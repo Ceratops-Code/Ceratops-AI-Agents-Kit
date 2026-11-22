@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
 import pathlib
 import runpy
 import sys
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -15,6 +17,7 @@ from tests.repository_lifecycle.support import (
     PR_WORKFLOW_ENTRYPOINT,
     SHIP_REPOSITORY,
     load_pr_workflow_module,
+    run_pending_work,
 )
 from tests.support.repositories import run_git, write_sdlc_contract
 
@@ -152,6 +155,12 @@ def _setup(
         assert kwargs.get("cwd") == repo
         commands.append(command)
         if len(command) > 1 and pathlib.Path(command[1]) == OPERATION_RUNNER:
+            code, result = original(command, **kwargs)
+            if code == 0 and state.get("check_summaries") and "--qualification-level" in command:
+                assert command[command.index("--qualification-level") + 1] == "beta"
+                result["check_summaries"] = state["check_summaries"]
+            return code, result
+        if state["scope"] == "real" and ("prepare" in command or "check" in command):
             return original(command, **kwargs)
         head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
         prepared = {
@@ -1161,6 +1170,10 @@ def test_publish_pr_preparation_flags_are_opt_in(
         "post-merge-resume-unreused",
         "post-merge-resume-without-checkpoint",
         "unverified-resume",
+        "summary-commit",
+        "summary-before-ref",
+        "summary-after-ref",
+        "summary-source-changed",
     ],
 )
 def test_repository_ship_checks_declared_test_selection_before_remote_work(
@@ -1220,6 +1233,73 @@ def test_repository_ship_checks_declared_test_selection_before_remote_work(
         repo, repository=contract["repository"], deliverables=contract["deliverables"]
     )
     head = _commit(repo)
+    if case.startswith("summary-"):
+        from retain_check_results import canonical
+        from sdlc_results import SHIP_CHECK_SUMMARY_PATH, SHIP_CHECK_SUMMARY_SUBJECT
+
+        inputs = {"product_inputs": {"code.txt": hashlib.sha256((repo / "code.txt").read_bytes()).hexdigest()}}
+        check_files = {"quality-check.py": hashlib.sha256((repo / "quality-check.py").read_bytes()).hexdigest()}
+        input_group = hashlib.sha256(canonical(inputs).rstrip(b"\n")).hexdigest()
+        check_group = hashlib.sha256(canonical(check_files).rstrip(b"\n")).hexdigest()
+        check = {
+            "id": "tests/test_fixture.py::test_package", "kind": "pytest", "status": "passed",
+            "result_id": "f" * 32, "qualificationLevel": "beta", "completed_ns": 123,
+            "inputGroup": input_group, "checkGroup": check_group,
+            "check_version": "b" * 64, "inputs_digest": "a" * 64,
+            "phases": {"setup": "passed", "call": "passed", "teardown": "passed"},
+        }
+        summary = {
+            "schema": "ceratops-check-summary.v1", "checks": [check],
+            "inputGroups": {input_group: inputs}, "checkGroups": {check_group: check_files},
+        }
+        state["check_summaries"] = [summary]
+        state["scope"] = "real"
+        args.commit = head
+        assert run_git(repo, "branch", "selected", head).returncode == 0
+        recorded = run_pending_work(
+            repo, "record", "--target-branch", "release/local", "--target-commit", head,
+            "--source-branch", "selected",
+        )
+        assert recorded.returncode == 0, recorded.stderr
+        scope = pathlib.Path(json.loads(recorded.stdout)["pending_work_scope"])
+        if case in {"summary-before-ref", "summary-after-ref"}:
+            stopped = Mock(side_effect=KeyboardInterrupt)
+            with monkeypatch.context() as patch:
+                patch.setitem(loaded["ship_repository"].__globals__, "fast_forward_branch", stopped)
+                with pytest.raises(KeyboardInterrupt):
+                    loaded["ship_repository"](args)
+            committed = stopped.call_args.args[1]
+            assert run_git(repo, "rev-parse", "HEAD").stdout.strip() == head
+            assert not (repo / SHIP_CHECK_SUMMARY_PATH).exists()
+            assert state["calls"] == 0
+            if case == "summary-after-ref":
+                assert run_git(
+                    repo, "update-ref", "-m", "ceratops: accepted fast-forward",
+                    "refs/heads/release/local", committed, head,
+                ).returncode == 0
+        result = loaded["ship_repository"](args)
+        shipped_commit = result["commit"]
+        assert result["status"] == "shipped"
+        assert (repo / SHIP_CHECK_SUMMARY_PATH).read_bytes() == canonical(summary)
+        assert run_git(repo, "show", "-s", "--format=%P%n%s", shipped_commit).stdout.splitlines() == [
+            head, SHIP_CHECK_SUMMARY_SUBJECT,
+        ]
+        assert run_git(repo, "diff", "--name-only", head, shipped_commit).stdout.splitlines() == [SHIP_CHECK_SUMMARY_PATH]
+        assert run_git(repo, "status", "--porcelain").stdout == ""
+        assert json.loads(scope.read_text())["target_commit"] == head
+        assert state["github_request"][2] == shipped_commit
+        assert json.loads(selection_log.read_text()) == [base, shipped_commit]
+        if case == "summary-source-changed":
+            (repo / "code.txt").write_text("different source", encoding="utf-8")
+            assert run_git(repo, "commit", "-am", SHIP_CHECK_SUMMARY_SUBJECT, "--amend").returncode == 0
+            args.commit = None
+            with pytest.raises(loaded["RepositoryShipError"], match="exact shipped branch"):
+                loaded["ship_repository"](args)
+            assert state["calls"] == 1
+            return
+        assert loaded["ship_repository"](args)["commit"] == shipped_commit
+        assert state["calls"] == 2
+        return
     if case == "fetch-failed":
         assert (
             run_git(

@@ -801,9 +801,8 @@ def check_pending_work_before_ship(
         if ship.FULL_SHA_RE.fullmatch(target_commit) is None:
             raise PendingWorkError("Target commit must be a full Git SHA.")
         if target_commit != recorded_commit:
-            raise PendingWorkError(
-                "Explicit target commit does not match the retained pending-work scope."
-            )
+            _validated_scope(repo_root, path, target_branch=target_branch, target_commit=target_commit)
+            checked["target_commit"] = target_commit
     require_success(
         _git(repo_root, "cat-file", "-e", f"{recorded_commit}^{{commit}}"),
         cwd=repo_root,

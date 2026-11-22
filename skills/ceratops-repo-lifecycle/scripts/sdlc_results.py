@@ -30,6 +30,9 @@ STEP_RESULT_DEPTH = 64
 COMMITTED_BUILD_RECEIPT_SCHEMA = "ceratops-build-result.v4"
 ARTIFACT_RECEIPT_SCHEMA = "ceratops-artifact-receipt.v1"
 NEW_RECEIPT_BYTES = 1024 * 1024
+SHIP_CHECK_SUMMARY_PATH = ".ceratops/results/check_summary.json"
+SHIP_CHECK_SUMMARY_SUBJECT = "Record Ship check summary"
+CHECK_SUMMARY_BYTES = 16 * 1024 * 1024
 NEW_RECEIPT_SCHEMAS = frozenset(
     {COMMITTED_BUILD_RECEIPT_SCHEMA, ARTIFACT_RECEIPT_SCHEMA}
 )
@@ -1033,7 +1036,7 @@ def _verify_receipt_inventory(
 
 def parse_check_summary(raw: bytes, *, requested_check: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Read self-contained check facts; missing historical facts grant no reuse."""
-    if len(raw) > 16 * 1024 * 1024:
+    if len(raw) > CHECK_SUMMARY_BYTES:
         raise ValueError("Check summary exceeds the size limit.")
     value = json.loads(raw)
     if (not isinstance(value, dict)
@@ -1115,10 +1118,12 @@ def build_qualification(version: str) -> str:
     return {"a": "alpha", "b": "beta", "rc": "rc"}[parsed.pre[0]] if parsed.pre else "final"
 
 
-def _build_git(root: pathlib.Path, *arguments: str, missing: bool = False) -> bytes:
+def _result_git(
+    root: pathlib.Path, *arguments: str, missing: bool = False, stdin: bytes | None = None,
+) -> bytes:
     command = ["git", "-C", str(root), *arguments]
     try:
-        result = subprocess.run(command, cwd=root, capture_output=True, check=False)
+        result = subprocess.run(command, cwd=root, input=stdin, capture_output=True, check=False)
     except OSError as exc:
         result = None
         cause = str(exc)
@@ -1128,9 +1133,9 @@ def _build_git(root: pathlib.Path, *arguments: str, missing: bool = False) -> by
             return result.stdout
         if missing and result.returncode == 1:
             return b""
-        cause = "Git could not read the selected build."
+        cause = "Git could not complete the result-record command."
     details = json.dumps({
-        "operation": "read-build-history", "target": str(root), "command": command,
+        "operation": "git-result-record", "target": str(root), "command": command,
         "python_runtime": sys.executable, "cwd": str(root),
         "exit_status": result.returncode if result is not None else None,
         "cause": cause,
@@ -1143,28 +1148,30 @@ def _build_git(root: pathlib.Path, *arguments: str, missing: bool = False) -> by
     raise ValueError(details)
 
 
-def _build_blob(root: pathlib.Path, commit: str, path: str, limit: int) -> bytes:
+def _build_blob(root: pathlib.Path, commit: str, path: str, limit: int, *, missing: bool = False) -> bytes:
     """Only literal regular Git files can supply committed reuse facts."""
     if ("\\" in path or path.startswith("/") or ":" in path
             or any(part in {"", ".", ".."} for part in path.split("/"))):
         raise ValueError("Build record path must be repository-relative.")
-    entry = _build_git(root, "ls-tree", "-z", commit, "--", f":(literal){path}")
+    entry = _result_git(root, "ls-tree", "-z", commit, "--", f":(literal){path}")
+    if not entry and missing:
+        return b""
     metadata, separator, actual = entry.rstrip(b"\0").partition(b"\t")
     fields = metadata.split()
     if (not separator or actual != path.encode() or len(fields) != 3
             or fields[0] not in {b"100644", b"100755"} or fields[1] != b"blob"):
         raise ValueError("Build history requires a regular committed file: " + path)
     oid = fields[2].decode("ascii")
-    if int(_build_git(root, "cat-file", "-s", oid)) > limit:
+    if int(_result_git(root, "cat-file", "-s", oid)) > limit:
         raise ValueError("Committed build record exceeds its size limit.")
-    return _build_git(root, "cat-file", "blob", oid)
+    return _result_git(root, "cat-file", "blob", oid)
 
 
 def read_build_check_summary(root: pathlib.Path, tag: str, receipt_path: str,
                            *, requested_check: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Read only the tagged receipt and summary; never open packages or full logs."""
-    _build_git(root, "check-ref-format", "refs/tags/" + tag)
-    commit = _build_git(root, "rev-parse", "--verify", "--end-of-options",
+    _result_git(root, "check-ref-format", "refs/tags/" + tag)
+    commit = _result_git(root, "rev-parse", "--verify", "--end-of-options",
                         f"refs/tags/{tag}^{{commit}}").decode().strip()
     raw = _build_blob(root, commit, receipt_path, 1024 * 1024)
     receipt = parse_committed_build_receipt(raw).value
@@ -1242,7 +1249,7 @@ def select_build_check_summaries(
         if (name, destination) in chosen:
             continue
         # An absent tag is an unfinished preparation, not an accepted baseline.
-        if not _build_git(root, "rev-parse", "--verify", "--quiet", "--end-of-options",
+        if not _result_git(root, "rev-parse", "--verify", "--quiet", "--end-of-options",
                           "refs/tags/" + tag, missing=True):
             continue
         selected = read_build_check_summary(root, tag, recorded_path, requested_check=requested_check)

@@ -635,7 +635,11 @@ explicit `run-tests.py --consolidate-results` call, not startup discovery.
 Previous-build selection still reads this worktree's `.ceratops/build` records
 and the
 eligible tag's `check_summary.json`, never another worktree or artifact storage.
-An applicable current failure blocks an older tagged pass. Local calls record
+Ship owns one tracked `.ceratops/results/check_summary.json`. It commits
+portable source test passes after the local release checks succeed and ships
+that commit with the code. Each local runner reads its own HEAD's summary.
+Replacing the file changes neither the source inventory nor test selection.
+An applicable current failure blocks an older committed pass. Local calls record
 alpha unless a declared level applies; `release/local` requests at least beta.
 Reusing a pass keeps its actual level and original result ID. The caller-owned
 `pytest-results.json` lives inside pytest's isolated temp directory,

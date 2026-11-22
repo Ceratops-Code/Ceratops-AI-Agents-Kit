@@ -88,7 +88,7 @@ def test_imported_baseline_keeps_original_results_and_skips(tmp_path):
         assert reference["completed_ns"] == 1234 and reference["qualificationLevel"] == "beta"
         assert reference["check_version"] == summary["checks"][0]["check_version"]
         assert fresh.reuse_reasons[original["nodeid"]]["reason"] == "Current worktree result."
-    completed = completion.compose_build_check_summary(
+    completed = completion.compose_check_summary(
         {"sourceChecks": [], "artifactTests": []}, [compact_results([reference])], source_root=root,
     )
     _tag_summary(root, "1.0.0b1", completed)
@@ -438,15 +438,19 @@ def test_dependency_input_diamond_invalidates_only_consumers(tmp_path, changed, 
     assert changed_inputs == set(affected) == set(selected.suites)
 
 
-@pytest.mark.parametrize("tagged", [False, True])
+@pytest.mark.parametrize("history", ["local", "tagged", "shipped"])
 @pytest.mark.parametrize("previously_shared", [False, True])
-def test_reporting_helper_edit_reuses_unrelated_original_passes(tmp_path, tagged, previously_shared):
+def test_reporting_helper_edit_reuses_unrelated_original_passes(tmp_path, monkeypatch, history, previously_shared):
+    import subprocess
+
     from reuse_test_results import compact_results
+    from select_test_groups import ChangedFile, load_manifest, selection_from_changes
 
     from tests.repository_lifecycle.test_completed_builds import (
         _tag_summary,
         completion,
     )
+    from tests.support.repositories import run_git
 
     root = _mapped_repository(tmp_path)
     _allow_build_records(root)
@@ -463,9 +467,47 @@ def test_reporting_helper_edit_reuses_unrelated_original_passes(tmp_path, tagged
     original = _level_store(root, "alpha")
     records = {name: original.save(node, original.inputs(node)) for name, node in nodes.items()}
     references = {name: original.reference(record, reused=False) for name, record in records.items()}
-    if tagged:
+    if history == "tagged":
         _tag_summary(root, "1.0.0a1", compact_results(list(references.values())))
         original.current.path.unlink()
+    elif history == "shipped":
+        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+        summary_path = ".ceratops/results/check_summary.json"
+        for arguments in (
+            ("config", "core.autocrlf", "false"),
+            ("config", "user.name", "Fixture"),
+            ("config", "user.email", "fixture@example.invalid"),
+            ("add", "."),
+            ("commit", "-m", "Source under test"),
+            ("branch", "-M", "release/local"),
+        ):
+            result = run_git(root, *arguments)
+            assert result.returncode == 0, result.stderr
+        checkout = tmp_path / "new-worktree"
+        result = run_git(root, "worktree", "add", "-b", "topic", str(checkout), "release/local")
+        assert result.returncode == 0, result.stderr
+        blob = subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"], cwd=root, check=True,
+            input=json.dumps(compact_results(list(references.values()))),
+            text=True, capture_output=True,
+        ).stdout.strip()
+        for arguments in (
+            ("update-index", "--add", "--cacheinfo", f"100644,{blob},{summary_path}"),
+            ("commit", "-m", "Record the completed checks"),
+            ("branch", "main", "release/local"),
+        ):
+            result = run_git(root, *arguments)
+            assert result.returncode == 0, result.stderr
+        before_ship = _level_store(checkout, "alpha")
+        assert before_ship.matching(nodes["a"], before_ship.inputs(nodes["a"])) is None
+        result = run_git(checkout, "merge", "--ff-only", "release/local")
+        assert result.returncode == 0, result.stderr
+        root, helper, path = checkout, checkout / helper.name, checkout / "tests/test-impact.json"
+        fresh = _level_store(root, "alpha")
+        assert fresh.current.records("pytest") == []
+        assert summary_path not in fresh.files
+        selected = selection_from_changes(load_manifest(path), (ChangedFile("A", (summary_path,)),))
+        assert selected.suites == () and not selected.full_suite
     if previously_shared:
         manifest["rules"].append(owner)
         path.write_text(json.dumps(manifest))
@@ -476,13 +518,15 @@ def test_reporting_helper_edit_reuses_unrelated_original_passes(tmp_path, tagged
         reused = []
         for name in "abc":
             selected = current.matching(nodes[name], current.inputs(nodes[name]))
-            assert selected is not None
+            assert selected is not None, current.reuse_reasons[nodes[name]]
             reference = current.reference(selected, reused=True)
             assert reference["result_id"] == references[name]["result_id"]
             assert reference["check_version"] == references[name]["check_version"]
+            if history == "shipped":
+                assert current.reuse_reasons[nodes[name]]["reason"] == "Committed Ship summary."
             reused.append(reference)
         assert current.matching(nodes["d"], current.inputs(nodes["d"])) is None
-        completed = completion.compose_build_check_summary(
+        completed = completion.compose_check_summary(
             {"sourceChecks": [], "artifactTests": []}, [compact_results(reused)], source_root=root,
         )
         assert {check["result_id"] for check in completed["checks"]} == {

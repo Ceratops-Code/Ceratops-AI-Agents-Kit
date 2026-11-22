@@ -20,6 +20,8 @@ from typing import Any
 from ceratops_repo_compatibility_engine.sdlc_contract_validation import (
     operation_entries,
 )
+from complete_artifact_builds import compose_check_summary
+from git_branch_operations import PromotionError, fast_forward_branch
 from repository_operation import (
     FAILED_STATUSES,
     OperationError,
@@ -35,6 +37,13 @@ from repository_operation import (
 )
 from repository_operation import (
     validation_operations as resolve_validations,
+)
+from retain_check_results import canonical
+from sdlc_results import (
+    CHECK_SUMMARY_BYTES,
+    SHIP_CHECK_SUMMARY_PATH,
+    SHIP_CHECK_SUMMARY_SUBJECT,
+    _result_git,
 )
 
 from github_pr_workflow import preserve_check_references
@@ -898,6 +907,7 @@ def _validate_phase(
     *,
     phase: str,
     remote_mutation: bool,
+    release_commit: str | None = None,
 ) -> dict[str, Any]:
     """Recheck the current committed checkout at each safe lifecycle boundary.
 
@@ -917,9 +927,11 @@ def _validate_phase(
             "--report-directory", str(report_directory),
             "--diagnostic-repo-root", str(owner_root), "--diagnostic-action", action,
         ))
-    commit = repository_commit(repo_root)
+    commit = release_commit or repository_commit(repo_root)
     if commit:
         command.extend(("--commit", commit))
+    if release_commit:
+        command.extend(("--qualification-level", "beta"))
     if args.check_answers:
         command.extend(("--check-answers", json.dumps(args.check_answers)))
     code, result = run_command_for_json(command, cwd=repo_root)
@@ -1096,6 +1108,29 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                 raise RepositoryShipError(
                     "refs/heads/release blocks the required release/local branch namespace."
                 )
+            release_commit = None
+            summary_parent = None
+            requested_commit = args.commit
+            current_branch = _result_git(repo_root, "branch", "--show-current").decode().strip()
+            if current_branch == args.head_branch:
+                release_commit = repository_commit(repo_root)
+                if release_commit:
+                    parent, _, subject = _result_git(
+                        repo_root, "show", "-s", "--format=%P%n%s", release_commit,
+                    ).decode().strip().partition("\n")
+                    if (github_ship.FULL_SHA_RE.fullmatch(parent)
+                            and subject == SHIP_CHECK_SUMMARY_SUBJECT
+                            and _result_git(
+                                repo_root, "diff-tree", "--no-commit-id", "--name-only",
+                                "--no-renames", "-r", "-z", release_commit,
+                            ) == SHIP_CHECK_SUMMARY_PATH.encode() + b"\0"):
+                        summary_parent = parent
+                        # Finish a checkout interrupted after the Git ref moved.
+                        fast_forward_branch(repo_root, release_commit, expected_old_commit=parent)
+                    if requested_commit is None or (
+                        summary_parent is not None and requested_commit.lower() == summary_parent
+                    ):
+                        requested_commit = release_commit
             _operation_ids(args.validation_operation, "pre-build-checks")
             release_operations = _operation_ids(args.publish_operation, "publish")
             deploy_operations = _operation_ids(args.deploy_operation, "deploy-local")
@@ -1115,7 +1150,7 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                 _prepare_pending_command(
                     repo_root=repo_root,
                     target_branch=args.head_branch,
-                    target_commit=args.commit,
+                    target_commit=requested_commit,
                 ),
                 cwd=repo_root,
             )
@@ -1132,19 +1167,68 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
             prepared_target_commit = _prepared_target_commit(
                 prepared,
                 pending_scope,
-                args.commit,
+                requested_commit,
             )
             _require_cleanup_safe_caller(
                 repo_root,
                 pending_scope,
                 preserved_worktrees,
             )
+            if release_commit:
+                require_clean_commit(repo_root, prepared_target_commit or release_commit)
             validation = _validate_phase(
                 args, repo_root, [*release_operations, *deploy_operations],
                 phase="before_remote", remote_mutation=False,
+                release_commit=release_commit,
             )
             if validation.get("status") == "decision_required":
                 return validation
+            if release_commit and summary_parent is None and validation.get("check_summaries"):
+                summary = compose_check_summary(None, validation["check_summaries"])
+                if summary["checks"]:
+                    raw = canonical(summary)
+                    if len(raw) > CHECK_SUMMARY_BYTES:
+                        raise RepositoryShipError("Ship check summary exceeds its 16 MiB size limit.")
+                    require_clean_commit(repo_root, release_commit)
+                    blob = _result_git(repo_root, "hash-object", "-w", "--stdin", stdin=raw).strip()
+                    # Prepare Git objects before advancing the branch. A stopped
+                    # command cannot leave an untracked or half-written summary.
+                    tree = release_commit
+                    parents: list[tuple[bytes, list[bytes]]] = []
+                    parts = SHIP_CHECK_SUMMARY_PATH.encode().split(b"/")
+                    previous = b""
+                    for depth, name in enumerate(parts):
+                        entries = _result_git(repo_root, "ls-tree", "-z", tree).split(b"\0")[:-1] if tree else []
+                        siblings = []
+                        previous = b""
+                        for entry in entries:
+                            metadata, _, filename = entry.partition(b"\t")
+                            if filename == name:
+                                previous = metadata
+                            else:
+                                siblings.append(entry)
+                        if previous:
+                            mode, _, oid = previous.split()
+                            allowed = {b"100644", b"100755"} if depth == len(parts) - 1 else {b"040000"}
+                            if mode not in allowed:
+                                raise RepositoryShipError("Ship check summary requires a regular file in Git.")
+                            tree = oid.decode("ascii")
+                        else:
+                            tree = ""
+                        parents.append((name, siblings))
+                    entry = b"100644 blob " + blob
+                    if entry != previous:
+                        for name, siblings in reversed(parents):
+                            listing = b"\0".join([*siblings, entry + b"\t" + name, b""])
+                            oid = _result_git(repo_root, "mktree", "-z", stdin=listing).strip()
+                            entry = b"040000 tree " + oid
+                        prepared_target_commit = _result_git(
+                            repo_root, "commit-tree", "--no-gpg-sign", oid.decode("ascii"),
+                            "-p", release_commit, "-m", SHIP_CHECK_SUMMARY_SUBJECT,
+                        ).decode("ascii").strip()
+                        fast_forward_branch(
+                            repo_root, prepared_target_commit, expected_old_commit=release_commit,
+                        )
             test_selection = (
                 None if _synchronized_post_merge_resume(args, repo_root, prepared_target_commit)
                 else _test_selection_phase(args, repo_root, prepared_target_commit)
@@ -1374,6 +1458,8 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                 result["validation_handoffs"] = validation_handoffs
             completed_result = _with_preserved_worktrees(result, preserved_worktrees)
             return completed_result
+        except PromotionError as exc:
+            raise RepositoryShipError(str(exc), exc.payload) from exc
         finally:
             if completed_result is not None and completed_result.get("status") in {"shipped", "already_shipped"}:
                 remove_resolved_failures(

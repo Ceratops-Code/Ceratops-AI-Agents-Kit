@@ -1005,6 +1005,13 @@ and [completion cleanup](docs/design-draft.md#shipped-task-work-and-planned-aban
 GitHub workflows call the repository commands directly. Ship executes the
 same declared commands from outside the repository.
 
+After its local checks pass, Ship commits reusable source test results to
+`.ceratops/results/check_summary.json` on `release/local` and includes that
+commit in the same pull request. Each later Ship replaces that file when it
+has fresh results to share. New worktrees inherit the summary through Git and
+match its original passes against their own inputs. The summary itself is
+excluded from check inputs and changed-file test selection.
+
 ### Generated-output lifecycle
 
 Persistent means intentionally retained, not necessarily overwritten. The owner

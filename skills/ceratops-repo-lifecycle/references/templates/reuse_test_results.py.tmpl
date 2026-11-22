@@ -499,8 +499,9 @@ class ResultStore:
         names = _git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z").decode("utf-8").split("\0")
         self.files: dict[str, str | None] = {}
         self.stats: dict[str, tuple[int, int] | None] = {}
+        ship_summary_path = ".ceratops/results/check_summary.json"
         for name in sorted(set(filter(None, names))):
-            if any(path_matches(pattern, name) for pattern in ignored):
+            if name == ship_summary_path or any(path_matches(pattern, name) for pattern in ignored):
                 continue
             path = self.root / name
             if not path.resolve().is_relative_to(self.root):
@@ -547,7 +548,7 @@ class ResultStore:
                         "setup": "passed", "call": "passed", "teardown": "passed",
                     })):
                 raise ValueError("Current pytest result conflicts with its recorded execution facts.")
-        self.tagged_by_check: dict[str, list[dict[str, Any]]] = {}
+        self.committed_by_check: dict[str, list[dict[str, Any]]] = {}
         self.reuse_reasons: dict[str, dict[str, Any]] = {}
         self.comparison_groups: dict[tuple[str, tuple[str, ...]], tuple[Suite, tuple[str, ...]]] = {}
         if self.qualification_level is not None:
@@ -557,8 +558,18 @@ class ResultStore:
             for build in reader["select_build_check_summaries"](
                 self.root, qualification_level=self.qualification_level,
             ):
-                self._load_summary(build["summary"], self.tagged_by_check,
+                self._load_summary(build["summary"], self.committed_by_check,
                                    {"build": {key: build[key] for key in ("tag", "commit", "receiptPath")}})
+            if os.environ.get("GITHUB_ACTIONS") != "true":
+                head = reader["_build_git"](
+                    self.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", missing=True,
+                ).decode("ascii").strip()
+                if head:
+                    # The checkout inherits this summary through its own history.
+                    raw = reader["_build_blob"](self.root, head, ship_summary_path, 16 * 1024 * 1024, missing=True)
+                    if raw:
+                        self._load_summary(reader["parse_check_summary"](raw), self.committed_by_check,
+                                           {"shipped_commit": head})
         self.inputs_by_group: dict[str, dict[str, Any]] = {}
 
     @staticmethod
@@ -678,7 +689,7 @@ class ResultStore:
     def matching(self, nodeid: str, inputs: Mapping[str, Any]) -> dict[str, Any] | None:
         self._load_check(nodeid)
         records = [*self.records_by_check.get((inputs["checkout"], nodeid), []),
-                   *self.tagged_by_check.get(nodeid, [])]
+                   *self.committed_by_check.get(nodeid, [])]
         candidates = sorted((record for record in records if self._same_inputs(record, inputs)),
                             key=lambda record: (record["completed_ns"], record["result_id"]), reverse=True)
         self.reuse_reasons[nodeid] = {"decision": "execute", "reason": "No recorded result for this check."}
@@ -691,9 +702,13 @@ class ResultStore:
                 return None
             changed_paths: list[str] = []
             if self._current(inputs, changed_paths=changed_paths):
+                reason = "Current worktree result."
+                if "build" in record:
+                    reason = "Git build summary."
+                elif "shipped_commit" in record:
+                    reason = "Committed Ship summary."
                 self.reuse_reasons[nodeid] = {
-                    "decision": "reuse", "reason": ("Git build summary." if "build" in record else
-                                                      "Current worktree result."),
+                    "decision": "reuse", "reason": reason,
                     "result_id": record["result_id"], **({"build": record["build"]} if "build" in record else {}),
                 }
                 return {**record, "applicable_product_inputs": dict(inputs["product_inputs"])}
@@ -739,9 +754,8 @@ class ResultStore:
         # required by this check. Keep the original group in the saved result
         # and compare the current scope against its recorded facts below.
         excluded = {"producer", "product_inputs", "group"}
-        if "build" in record or "imported" in record:
-            # Tagged facts are discovered through this checkout's .build history;
-            # their original physical checkout is not a product dependency.
+        if any(origin in record for origin in ("build", "imported", "shipped_commit")):
+            # Published facts retain their original worktree as evidence.
             excluded.add("checkout")
         original = record.get("comparison_inputs", record["inputs"])
         previous = original.get("product_inputs")

@@ -32,7 +32,7 @@ from retain_check_results import (
     read_check_result,
     result_reference,
 )
-from sdlc_results import select_build_check_summaries
+from sdlc_results import SHIP_CHECK_SUMMARY_PATH, select_build_check_summaries
 
 __all__ = ["CONTEXT_ENV", "CheckPlan", "collect_check_inputs", "decide_check_reuse"]
 
@@ -63,6 +63,7 @@ def _matches(path: str, pattern: str) -> bool:
 def _inventory(root: pathlib.Path, patterns: list[str], files: list[str]) -> dict[str, Any]:
     selected = {path for path in files if any(_matches(path, rule) for rule in patterns)}
     selected.update(rule for rule in patterns if not any(char in rule for char in "*?["))
+    selected.discard(SHIP_CHECK_SUMMARY_PATH)
     output = {}
     for name in sorted(selected):
         path = root / name

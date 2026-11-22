@@ -365,7 +365,7 @@ def prepare_versioned_build_receipt(
     if receipt is None:
         raise OperationError("Receipt preparation requires completed build outputs.")
     value = deepcopy(dict(receipt))
-    summary = compose_build_check_summary(value, check_summaries, source_root=transaction.repo_root)
+    summary = compose_check_summary(value, check_summaries, source_root=transaction.repo_root)
     summary_raw = (json.dumps(summary, sort_keys=True, separators=(",", ":"),
                               ensure_ascii=True, allow_nan=False) + "\n").encode()
     summary_path = str(pathlib.PurePosixPath(transaction.receipt_path(target)).with_name("check_summary.json"))
@@ -412,8 +412,8 @@ def prepare_versioned_build_receipt(
     return prepared
 
 
-def compose_build_check_summary(
-    receipt: Mapping[str, Any], summaries: Sequence[Mapping[str, Any]],
+def compose_check_summary(
+    receipt: Mapping[str, Any] | None, summaries: Sequence[Mapping[str, Any]],
     *, source_root: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Inline actual outcomes without upgrading their level or inventing facts.
@@ -428,6 +428,23 @@ def compose_build_check_summary(
     outcomes: dict[tuple[str | None, str], dict[str, Any]] = {}
     for supplied in summaries:
         parsed = sdlc_results.parse_check_summary(json.dumps(supplied).encode())
+        if receipt is None:
+            # Custom arguments, artifact paths and tool diagnostics remain in
+            # the original local results. Their raw values can be private.
+            portable_groups = {
+                identity for identity, inputs in parsed["inputGroups"].items()
+                if not inputs.get("arguments") and not inputs.get("artifacts")
+                and all(isinstance(tool, dict) and tool.get("version")
+                        for tool in inputs.get("tools", {}).values())
+            }
+            parsed["checks"] = [
+                check for check in parsed["checks"]
+                if check.get("kind") == "pytest" and check["status"] == "passed"
+                and check.get("reusable") is not False
+                and {"checkGroup", "result_id", "completed_ns", "inputs_digest", "phases", "check_version"} <= check.keys()
+                and check.get("inputGroup") in portable_groups
+                and check.get("comparisonInputGroup", check["inputGroup"]) in portable_groups
+            ]
         if source_root is not None:
             # The runner supplied execution facts; binding them to this build
             # checks only source-byte applicability, not acceptance again.
@@ -468,23 +485,27 @@ def compose_build_check_summary(
             if check.get("required", True) and check["status"] != "passed":
                 raise OperationError(f'Required check has not passed: {check["id"]}')
             key = (check.get("kind"), check["id"])
-            if key in outcomes and outcomes[key] != check:
-                raise OperationError(f'Conflicting outcomes for check: {check["id"]}')
+            if (existing := outcomes.get(key)) is not None and existing != check:
+                if receipt is not None:
+                    raise OperationError(f'Conflicting outcomes for check: {check["id"]}')
+                if (existing["completed_ns"], existing["result_id"]) >= (check["completed_ns"], check["result_id"]):
+                    continue
             outcomes[key] = dict(check)
     represented = {(check["id"], check.get("check_version")) for check in outcomes.values()}
     represented.update(("check-" + hashlib.sha256(check["id"].encode()).hexdigest()[:24], check.get("check_version"))
                        for check in outcomes.values() if check.get("kind") == "repository-check")
-    for kind, field in (("source-check", "sourceChecks"), ("artifact-test", "artifactTests")):
-        for check in receipt[field]:
-            if check["status"] != "passed":
-                raise OperationError(f'Required build check has not passed: {check["id"]}')
-            if (check["id"], check["version"]) in represented:
-                continue  # The original executed result already records this check.
-            outcomes[(kind, check["id"])] = {
-                "kind": kind, "id": check["id"], "status": check["status"],
-                "check_version": check["version"], "required": True,
-                "acceptance": dict(receipt["acceptance"]),
-            }
+    if receipt is not None:
+        for kind, field in (("source-check", "sourceChecks"), ("artifact-test", "artifactTests")):
+            for check in receipt[field]:
+                if check["status"] != "passed":
+                    raise OperationError(f'Required build check has not passed: {check["id"]}')
+                if (check["id"], check["version"]) in represented:
+                    continue  # The original executed result already records this check.
+                outcomes[(kind, check["id"])] = {
+                    "kind": kind, "id": check["id"], "status": check["status"],
+                    "check_version": check["version"], "required": True,
+                    "acceptance": dict(receipt["acceptance"]),
+                }
     result["checks"] = [outcomes[key] for key in sorted(outcomes, key=lambda item: (item[0] or "", item[1]))]
     for table, fields in (("inputGroups", ("inputGroup", "applicableInputGroup", "comparisonInputGroup")),
                           ("checkGroups", ("checkGroup", "comparisonCheckGroup"))):

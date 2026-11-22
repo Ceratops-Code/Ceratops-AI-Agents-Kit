@@ -501,6 +501,7 @@ def _check_inventory(root: pathlib.Path, patterns: list[str], files: list[str]) 
             pattern.startswith("**/") and fnmatch.fnmatchcase(name, pattern[3:]))
     names = {name for name in files if any(matches(name, rule) for rule in patterns)}
     names.update(rule for rule in patterns if not any(char in rule for char in "*?["))
+    names.discard(".ceratops/results/check_summary.json")
     return {name: _check_file_digest(root, name) for name in sorted(names)}
 
 
@@ -622,12 +623,15 @@ def _build_git(root: pathlib.Path, *arguments: str, missing: bool = False) -> by
     raise ValueError(details)
 
 
-def _build_blob(root: pathlib.Path, commit: str, path: str, limit: int) -> bytes:
+def _build_blob(root: pathlib.Path, commit: str, path: str, limit: int, *,
+                missing: bool = False) -> bytes:
     """Only literal regular Git files can supply committed reuse facts."""
     if ("\\" in path or path.startswith("/") or ":" in path
             or any(part in {"", ".", ".."} for part in path.split("/"))):
         raise ValueError("Build record path must be repository-relative.")
     entry = _build_git(root, "ls-tree", "-z", commit, "--", f":(literal){path}")
+    if missing and not entry:
+        return b""
     metadata, separator, actual = entry.rstrip(b"\0").partition(b"\t")
     fields = metadata.split()
     if (not separator or actual != path.encode() or len(fields) != 3

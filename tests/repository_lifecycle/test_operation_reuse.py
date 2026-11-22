@@ -901,7 +901,7 @@ def test_partial_build_reuse_keeps_only_referenced_input_tables():
                    "checkGroups": {stale_check: stale_check_facts}, "checks": [
                        {"kind": "repository-check", "id": "changed", "status": "passed",
                         "inputGroup": stale_input, "checkGroup": stale_check}]}
-        summary = completion.compose_build_check_summary(
+        summary = completion.compose_check_summary(
             {"sourceChecks": [], "artifactTests": []}, [summary, changed])
         original_bytes = json.dumps(summary, sort_keys=True)
         plan = reuse.CheckPlan(context={}, store=None, decision={
@@ -990,12 +990,25 @@ def test_promotion_pass_is_consumed_by_a_later_package_build(tmp_path, capsys):
 
 def test_unrelated_changes_keep_original_provenance_and_changed_inputs_execute(tmp_path):
     _fixture(tmp_path)
+    path = tmp_path / runner.DEFAULT_CONTRACT
+    contract = json.loads(path.read_text())
+    tests = contract["repository"]["actions"]["pre-build-checks"]["check-groups"]["tests"]
+    tests["check-results"]["product-inputs"].append(".ceratops/results/**")
+    path.write_text(json.dumps(contract))
+    assert run_git(tmp_path, "add", str(runner.DEFAULT_CONTRACT)).returncode == 0
+    assert run_git(tmp_path, "commit", "-m", "Include generated results in the check glob").returncode == 0
     first = runner.execute_prepared_operation(_check(tmp_path))
     assert first["status"] == "completed", first
     (tmp_path / "README.md").write_text("unrelated\n")
+    summary_path = tmp_path / ".ceratops/results/check_summary.json"
+    summary_path.parent.mkdir(exist_ok=True)
+    summary_path.write_text(json.dumps(first["check_summary"]))
+    assert run_git(tmp_path, "add", ".ceratops/results/check_summary.json").returncode == 0
+    assert run_git(tmp_path, "commit", "-m", "Record Ship check summary").returncode == 0
     assert runner.execute_prepared_operation(_check(tmp_path))["check_decision"] == "reused"
     (tmp_path / "source.py").write_text("value = 2\n")
     changed = runner.execute_prepared_operation(_check(tmp_path))
+    assert changed["status"] == "completed", (changed.get("message"), changed.get("diagnostic"))
     assert changed["check_decision"] == "executed"
     assert changed["check_result"]["result_id"] != first["check_result"]["result_id"]
     assert (tmp_path / "source-checks.txt").read_text() == "xx"
