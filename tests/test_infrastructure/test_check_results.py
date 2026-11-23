@@ -511,6 +511,7 @@ def test_declared_writer_rejects_input_drift_at_each_execution_boundary(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     context = _context(tmp_path)
+    replacement_tool = None
     if mutation == "dependency":
         (tmp_path / "dependency.lock").write_text("locked")
         context["scope"]["inputRules"]["dependencies"] = ["dependency.lock"]
@@ -522,7 +523,10 @@ def test_declared_writer_rejects_input_drift_at_each_execution_boundary(
             "CHECK_INPUT": hashlib.sha256(check_writer["canonical"]("before")).hexdigest(),
         }
     if mutation == "tool":
-        (tmp_path / ".git/tool.exe").symlink_to(sys.executable)
+        original_tool = shutil.which("uv")
+        replacement_tool = shutil.which("rg")
+        assert original_tool is not None and replacement_tool is not None
+        shutil.copy2(original_tool, tmp_path / ".git/tool.exe")
         context["scope"]["inputRules"]["tools"] = [".git/tool.exe"]
         context["environment"] = read_environment(tmp_path, context["scope"]["inputRules"], runtime=False)
     if mutation == "runtime":
@@ -543,10 +547,8 @@ def test_declared_writer_rejects_input_drift_at_each_execution_boundary(
         elif mutation == "environment":
             monkeypatch.setenv("CHECK_INPUT", "after")
         elif mutation == "tool":
-            (tmp_path / ".git/tool.exe").unlink()
-            uv = shutil.which("uv")
-            assert uv is not None
-            (tmp_path / ".git/tool.exe").symlink_to(uv)
+            assert replacement_tool is not None
+            shutil.copy2(replacement_tool, tmp_path / ".git/tool.exe")
         else:
             monkeypatch.setattr(platform, "python_version", lambda: "0.0.0")
 

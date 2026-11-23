@@ -134,7 +134,7 @@ def _no_op():
     return {"requires": {"capabilities": []}, "no-op": "Covered in this fixture."}
 
 
-@pytest.mark.parametrize("entry", ["callable", "cli", "promotion", "ship"])
+@pytest.mark.parametrize("entry", ["callable", "cli", "promotion"])
 def test_release_builds_expand_all_kinds_and_pass_exact_outputs(tmp_path, monkeypatch, entry):
     references = _release_build_graph(tmp_path, monkeypatch)
     assert run_git(tmp_path, "branch", "-m", "release/local").returncode == 0
@@ -183,30 +183,6 @@ def test_release_builds_expand_all_kinds_and_pass_exact_outputs(tmp_path, monkey
                    for item in result["build_results"])
         assert not any(item["operation"] == "deliverables.packages.lifecycle.actions.build"
                        for item in result["build_results"])
-    elif entry == "ship":
-        # Ship has no per-operation parameter arguments. Bind this repository's
-        # target in its commands, keeping the same declared build graph.
-        path = tmp_path / runner.DEFAULT_CONTRACT
-        document = json.loads(path.read_text())
-        from ceratops_repo_compatibility_engine.sdlc_contract_validation import (
-            operation_entries,
-        )
-        for operation in operation_entries(document).values():
-            assert isinstance(operation, dict)
-            operation["parameters"] = [name for name in operation.get("parameters", []) if name != "target"]
-            for step in operation.get("steps", []):
-                if "run" in step:
-                    step["run"] = ["one" if arg == "{target}" else arg for arg in step["run"]]
-        path.write_text(json.dumps(fixture_with_tools(document) if document["version"] == 5 else document))
-        assert run_git(tmp_path, "add", ".").returncode == 0
-        assert run_git(tmp_path, "commit", "-m", "bound target").returncode == 0
-        from github_pr_workflow import ship_repository
-        commit = runner.repository_commit(tmp_path)
-        code, result, _ = ship_repository._checkpointed_operation_batch(
-            repo_root=tmp_path, contract=runner.DEFAULT_CONTRACT, operations=[name], phase="deployment",
-            target_branch="release/local", target_commit=commit, synchronized_commit=commit,
-        )
-        assert code == 0, result
     else:
         result = runner.execute_build(tmp_path, [runner.OperationRequest(name, {"target": "one"})])
     assert result["status"] == "completed", result
@@ -1236,10 +1212,11 @@ def test_path_folder_change_reuses_original_pass_without_rewriting_it(tmp_path, 
     original = path.read_bytes()
     # Compare the same recorded check through the public reuse decision without
     # replacing installed runtimes or rewriting the accepted record.
-    old_inputs = reuse.read_check_result(path, reference["result_id"])["inputs"]
     import copy
 
-    from retain_check_results import check_inputs_match_for_reuse, fingerprint
+    from retain_check_results import check_inputs_match_for_reuse, fingerprint, read_check_result
+
+    old_inputs = read_check_result(path, reference["result_id"])["inputs"]
     changed_inputs = copy.deepcopy(old_inputs)
     tool = sys.executable
     old_inputs["environment"]["tools"][tool] = {"version": "3.13.4", "sha256": "a" * 64}

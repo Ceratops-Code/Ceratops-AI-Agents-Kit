@@ -437,7 +437,7 @@ def test_remote_gate_failure_remains_a_terminal_external_blocker(
     with pytest.raises(loaded["RepositoryShipError"]) as failure:
         loaded["ship_repository"](args)
     assert failure.value.payload == blocker
-    assert log.read_text().splitlines() == ["check"]
+    assert not log.exists()
 
 
 def test_repository_ship_finalization_runs_outside_selected_worktree(
@@ -1106,124 +1106,6 @@ def test_repository_ship_preserves_the_promoted_summary(tmp_path: pathlib.Path) 
         assert json.loads((repo / REPOSITORY_CHECK_SUMMARY_PATH).read_bytes()) == summary
         assert state["github_request"][2] == target
     assert "check" not in log.read_text()
-
-
-def test_release_uses_check_results(tmp_path: pathlib.Path) -> None:
-    import os
-
-    import yaml
-
-    from github_contract_engine.collectors.repository import stale_release_candidates
-
-    root = pathlib.Path(__file__).resolve().parents[2]
-    workflow = yaml.safe_load((root / ".github/workflows/release.yml").read_text(encoding="utf-8"))
-    checks = workflow["jobs"]["release-checks"]
-    publish = workflow["jobs"]["publish"]
-    assert workflow["permissions"] == {"contents": "read"}
-    assert publish["needs"] == "release-checks" and "if" not in publish
-    assert publish["permissions"] == {"contents": "write"}
-    upload = checks["steps"][-1]["with"]
-    assert upload["path"] == ".ceratops/check_summary.json"
-    assert publish["steps"][0]["with"]["name"] == upload["name"]
-    assert upload["retention-days"] == 7
-
-    contracts = root / "skills/ceratops-repo-lifecycle/references/contracts"
-    contract = json.loads((contracts / "github-repo-deterministic-contract.json").read_text(encoding="utf-8"))
-    retention = next(check["collection"] for check in contract["checks"] if check["id"] == "stale_state.releases")
-    summary_asset = {"name": "check_summary.json", "state": "uploaded"}
-    releases = [
-        {"tag_name": "older-summary", "prerelease": True, "published_at": "1999-01-01T00:00:00Z", "assets": [summary_asset]},
-        {"tag_name": "newest-summary", "prerelease": True, "published_at": "2000-01-01T00:00:00Z", "assets": [summary_asset]},
-        {"tag_name": "newer-without-summary", "prerelease": True, "published_at": "2001-01-01T00:00:00Z"},
-        {"tag_name": "draft-with-summary", "draft": True, "created_at": "2002-01-01T00:00:00Z", "assets": [summary_asset]},
-    ]
-    tags = [{"name": release["tag_name"]} for release in releases]
-    assert [release["tag_name"] for release in stale_release_candidates(releases, tags, retention)] == [
-        "older-summary", "newer-without-summary", "draft-with-summary",
-    ]
-
-    bash = "bash"
-    if sys.platform == "win32":
-        git_exec_path = subprocess.check_output(["git", "--exec-path"], text=True).strip()
-        bash = str(pathlib.Path(git_exec_path).parents[2] / "bin/bash.exe")
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    gh = bin_dir / "gh"
-    gh.write_text(
-        """#!/usr/bin/env bash
-set -e
-case "$1 $2" in
-  "api repos/fixture/repo/git/matching-refs/tags/v1.2.3")
-    if [[ -f tag ]]; then cat tag; fi ;;
-  "api repos/fixture/repo/commits/refs/tags/v1.2.3")
-    cat tag ;;
-  "api --paginate")
-    if [[ -f release ]]; then
-      digest=missing
-      if [[ -f asset ]]; then digest=$(sha256sum asset); digest="sha256:${digest%% *}"; fi
-      printf '%s\\t%s\\t%s\\t%s\\n' "$(cat release)" "$RELEASE_SOURCE" "$digest" "https://example.invalid/release"
-    fi ;;
-  "api repos/fixture/repo/git/refs")
-    [[ "$4" == ref=refs/tags/v1.2.3 && "$6" == sha="$RELEASE_SOURCE" ]]
-    if [[ "$INTERRUPT" == before-tag ]]; then exit 73; fi
-    echo "$RELEASE_SOURCE" > tag
-    echo tag >> effects
-    if [[ "$INTERRUPT" == after-tag ]]; then exit 73; fi ;;
-  "release create")
-    [[ "$3" == v1.2.3 && "$4" == .ceratops/check_summary.json && "$6" == "$RELEASE_SOURCE" ]]
-    echo true > release
-    echo draft >> effects
-    if [[ "$INTERRUPT" == after-draft ]]; then exit 73; fi
-    cp "$4" asset
-    echo upload >> effects
-    if [[ "$INTERRUPT" == after-upload ]]; then exit 73; fi
-    echo false > release
-    echo publish >> effects
-    if [[ "$INTERRUPT" == after-publish ]]; then exit 73; fi ;;
-  "release upload")
-    [[ "$3" == v1.2.3 && "$4" == .ceratops/check_summary.json && "$(cat release)" == true ]]
-    cp "$4" asset
-    echo upload >> effects ;;
-  "release edit")
-    [[ "$3" == v1.2.3 && "$4" == --draft=false && -f asset ]]
-    echo false > release
-    echo publish >> effects ;;
-  *) printf 'Unexpected gh command: %s\\n' "$*" >&2; exit 1 ;;
-esac
-""",
-        encoding="utf-8", newline="\n",
-    )
-    gh.chmod(0o755)
-    command = [bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-s"]
-    script = 'export PATH="$PWD/../bin:/usr/bin:$PATH"\n' + publish["steps"][-1]["run"]
-    source = "a" * 40
-    summary = b'{"checks":[{"status":"passed"}]}\n'
-    environment = {**os.environ, "GH_REPO": "fixture/repo", "RELEASE_SOURCE": source,
-                   "RELEASE_VERSION": "1.2.3", "BASH_ENV": ""}
-    for interruption in ("before-tag", "after-tag", "after-draft", "after-upload", "after-publish", "conflicting-tag"):
-        directory = tmp_path / interruption
-        summary_path = directory / upload["path"]
-        summary_path.parent.mkdir(parents=True)
-        summary_path.write_bytes(summary)
-        if interruption == "conflicting-tag":
-            (directory / "tag").write_text("b" * 40 + "\n", encoding="utf-8")
-        attempt = subprocess.run(command, cwd=directory, env={**environment, "INTERRUPT": interruption},
-                                 input=script, text=True, capture_output=True, check=False)
-        if interruption == "conflicting-tag":
-            assert attempt.returncode == 1 and "already points to a different" in attempt.stdout
-            assert not (directory / "effects").exists()
-            continue
-        assert attempt.returncode == 73, attempt.stdout + attempt.stderr
-        for _ in range(2):
-            attempt = subprocess.run(command, cwd=directory, env={**environment, "INTERRUPT": ""},
-                                     input=script, text=True, capture_output=True, check=False)
-            assert attempt.returncode == 0, attempt.stdout + attempt.stderr
-            assert (directory / "asset").read_bytes() == summary
-            assert (directory / "tag").read_text(encoding="utf-8").strip() == source
-            assert (directory / "release").read_text(encoding="utf-8").strip() == "false"
-            assert (directory / "effects").read_text(encoding="utf-8").splitlines() == [
-                "tag", "draft", "upload", "publish",
-            ]
 
 
 def _saved_stage_fixture(

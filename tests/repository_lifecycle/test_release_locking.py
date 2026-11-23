@@ -666,6 +666,9 @@ def test_workflow_owns_lock_for_preconditions_and_releases_on_failure(tmp_path, 
         call, target, boundary = module["promote"], module["git_branches"], "_primary_checkout"
     elif owner == "ship":
         from github_pr_workflow import ship_repository
+        args = runpy.run_path(str(SHIP_REPOSITORY))["build_parser"]().parse_args([
+            "--repo-root", str(repo), "--head-branch", "release/local",
+        ])
         call, target, boundary = ship_repository.ship_repository, ship_repository, "_local_branch_exists"
     elif owner == "github-ship":
         from github_pr_workflow import ship

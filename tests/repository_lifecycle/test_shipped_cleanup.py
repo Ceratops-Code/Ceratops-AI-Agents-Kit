@@ -943,7 +943,8 @@ def test_repository_cleanup_retires_only_its_exact_promotion_source(
             target_commit=original_head,
         )
         assert checked["status"] == "ready"
-        assert checked["pending_work_scope"] == ""
+        assert checked["pending_work_scope"] == str(scope)
+        assert json.loads(scope.read_text(encoding="utf-8")) == {**before, "sources": []}
         monkeypatch.setattr(cleanup, "_retire_promotion_source", retire)
         resumed = cleanup.retire_shipped_work(repository, "main", apply=True)
         assert resumed["status"] == "completed"
@@ -957,6 +958,8 @@ def test_repository_cleanup_retires_only_its_exact_promotion_source(
             for value in before["sources"]
             if value["branch"] == "codex/live-other"
         ]
+    elif condition == "interrupted":
+        assert json.loads(scope.read_text(encoding="utf-8")) == {**before, "sources": []}
     else:
         assert not scope.exists()
 

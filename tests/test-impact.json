@@ -587,6 +587,7 @@
         "uv",
         "node",
         "npm",
+        "rg",
         "powershell"
       ],
       "environment": [
@@ -1791,8 +1792,7 @@
       "suites": [
         "repository-lint",
         "repository-checks",
-        "dependabot-coverage",
-        "repository-shipping"
+        "dependabot-coverage"
       ]
     },
     {

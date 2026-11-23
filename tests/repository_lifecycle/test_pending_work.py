@@ -373,7 +373,7 @@ def test_pending_work_scope_is_selected_generic_and_finalized_late(
         advanced_commit,
     )
     assert mismatched.returncode == 1
-    assert "does not match" in json.loads(mismatched.stderr)["message"]
+    assert "exact commit accepted by Promote" in json.loads(mismatched.stderr)["message"]
     assert (
         run_git(
             repo,
@@ -530,7 +530,9 @@ def test_pending_work_scope_is_selected_generic_and_finalized_late(
 
     assert prepared.returncode == 0, prepared.stderr
     assert json.loads(prepared.stdout)["status"] == "ready"
-    assert not scope_path.exists()
+    assert json.loads(scope_path.read_text(encoding="utf-8")) == {
+        "version": 2, "target_branch": "release/local", "target_commit": descendant_target, "sources": [],
+    }
 
     # An absent branch retires only its saved name, regardless of its state or
     # the availability of its old commit. This does not authorize file cleanup.
@@ -538,7 +540,7 @@ def test_pending_work_scope_is_selected_generic_and_finalized_late(
     manager = runpy.run_path(str(MANAGE_PENDING_WORK))
     remove_missing = manager["_remove_missing_source_records"]
     for state in ("retained", "preserved", "deleting"):
-        record = {"version": 2, "target_branch": "release/local", "target_commit": "f" * 40,
+        record = {"version": 2, "target_branch": "release/local", "target_commit": descendant_target,
                   "sources": [{"branch": "already-gone", "commit": "f" * 40, "state": state},
                               {"branch": "also-gone", "commit": "e" * 40, "state": state}]}
         scope_path.write_text(json.dumps(record), encoding="utf-8")
