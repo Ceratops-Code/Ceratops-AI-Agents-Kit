@@ -1,9 +1,6 @@
-#!/usr/bin/env python3
-"""Write actual repository-check outcomes through the portable runner contract.
+"""Record check and test outcomes for repository-owned commands.
 
-The shared operation owner selects final paths and retains original records.
-This generated consumer contains only the marked runner interface from
-docs/result_records.py.tmpl; repository-specific legacy stores are not adopted.
+Generated from the shared runner template; refresh through repository update.
 """
 
 from __future__ import annotations
@@ -27,8 +24,8 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 # Repository check runner interface
-# Generated from docs/result_records.py.tmpl's marked runner interface.
-# The shared operation owner supplies paths, inputs and bounded retention.
+# This shared contract is also emitted as the standard runner's self-contained
+# writer. Repository-specific source/build record APIs above remain independent.
 CHECK_RESULT_SCHEMA = "ceratops-repository-check-result.v1"
 CONTRACT_SCHEMA = "ceratops-test-result-contract.v1"
 CHECK_CONTEXT_ENV = "CERATOPS_REPOSITORY_CHECK_CONTEXT"
