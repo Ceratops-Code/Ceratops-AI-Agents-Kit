@@ -26,13 +26,20 @@ from retain_check_results import (
     CONTEXT_SCHEMA,
     RESULT_SCHEMA,
     CheckResultStore,
+    _load,
     canonical,
     check_context,
     fingerprint,
-    read_check_result,
     result_reference,
 )
-from sdlc_results import SHIP_CHECK_SUMMARY_PATH, select_build_check_summaries
+from sdlc_results import (
+    CHECK_SUMMARY_BYTES,
+    REPOSITORY_CHECK_SUMMARY_PATH,
+    _build_blob,
+    _result_git,
+    parse_check_summary,
+    select_build_check_summaries,
+)
 
 __all__ = ["CONTEXT_ENV", "CheckPlan", "collect_check_inputs", "decide_check_reuse"]
 
@@ -63,7 +70,7 @@ def _matches(path: str, pattern: str) -> bool:
 def _inventory(root: pathlib.Path, patterns: list[str], files: list[str]) -> dict[str, Any]:
     selected = {path for path in files if any(_matches(path, rule) for rule in patterns)}
     selected.update(rule for rule in patterns if not any(char in rule for char in "*?["))
-    selected.discard(SHIP_CHECK_SUMMARY_PATH)
+    selected.discard(REPOSITORY_CHECK_SUMMARY_PATH)
     output = {}
     for name in sorted(selected):
         path = root / name
@@ -156,7 +163,7 @@ def artifact_inputs(root: pathlib.Path, artifacts: Any) -> dict[str, list[dict[s
     dependent check before it can run against a different installation.
     """
     if not isinstance(artifacts, dict):
-        raise ValueError("artifacts must map deliverable references to file-path arrays")  # noqa: TRY004 -- public command error
+        raise ValueError("artifacts must map deliverable references to file-path arrays")
     output = {}
     for reference, paths in artifacts.items():
         if (not isinstance(reference, str) or not reference.startswith("deliverables.")
@@ -277,7 +284,7 @@ class CheckPlan:
             return {"operation": prepared.operation, "commit": prepared.commit,
                     "status": "completed", "steps": [], "check_decision": "reused",
                     "check_reason": self.decision["reason"],
-                    "check_baseline": {key: build[key] for key in ("tag", "commit", "receiptPath")},
+                    "check_baseline": {key: build[key] for key in ("tag", "commit", "receiptPath", "summaryPath") if key in build},
                     "check_summary": selected_summary}
         original_path = self.store.current.path
         if result_reference(original_path, self.decision["reference"]["result_id"]) != self.decision["reference"]:
@@ -295,7 +302,8 @@ class CheckPlan:
         """Require the declared producer's actual terminal result, including failure."""
         if self.path is None:
             raise ValueError("Declared check has no allocated result path.")
-        record = read_check_result(self.path, self.result_id)
+        loaded = _load(self.path, self.result_id)
+        record = loaded[0]
         if (record["result_id"] != self.result_id
                 or record["candidate_id"] != self.context["workVersion"]
                 or record["check_id"] != self.context["group"]
@@ -304,7 +312,7 @@ class CheckPlan:
                 or (passed and record["status"] != "passed")
                 or (not passed and record["status"] not in {"failed", "interrupted"})):
             raise ValueError("Declared runner outcome conflicts with its requested inputs or exit status.")
-        reference = result_reference(self.path, self.result_id)
+        reference = result_reference(self.path, self.result_id, loaded=loaded)
         self.summary = record.get("check_summary")
         self.outcome = {key: record[key] for key in
                         ("result_id", "check_id", "check_version", "status", "execution")}
@@ -321,6 +329,24 @@ def decide_check_reuse(prepared: Any) -> CheckPlan | None:
     try:
         builds = select_build_check_summaries(prepared.repo_root, qualification_level=prepared.qualification_level,
                                             requested_check=context)
+        path = REPOSITORY_CHECK_SUMMARY_PATH
+        commits = _result_git(
+            prepared.repo_root, "log", "--full-history", "--no-merges", "--format=%H",
+            "HEAD", "--", path,
+        ).decode().splitlines()
+        for commit in commits:
+            raw = _build_blob(prepared.repo_root, commit, path, CHECK_SUMMARY_BYTES, missing=True)
+            if not raw:
+                continue
+            summary = parse_check_summary(raw, requested_check=context)
+            if any(
+                check.get("kind") == "repository-check"
+                and summary["inputGroups"].get(check.get("inputGroup"), {}).get("environment", {}).get("platform")
+                == context["environment"]["platform"]
+                for check in summary["checks"]
+            ):
+                builds.append({"commit": commit, "summaryPath": path, "summary": summary})
+                break
     except ValueError as exc:
         # Unusable historical results do not block executing the requested check.
         # They also cannot justify falling back to another saved passing result.

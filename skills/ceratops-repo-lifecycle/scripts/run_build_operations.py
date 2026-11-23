@@ -440,7 +440,7 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
             # of checks and repository metadata. This is a Git history read, not
             # a fallback for the current configuration location.
             relative = (item.repo_root / (item.contract_path or operations.DEFAULT_CONTRACT)).resolve().relative_to(item.repo_root).as_posix()
-            historical = sdlc_results._build_git(
+            historical = sdlc_results._result_git(
                 item.repo_root, "ls-tree", "-r", "--name-only", source_base, "--",
                 relative, "sdlc/sdlc.yml").decode().splitlines()
             old_path = relative if relative in historical else next(iter(historical), None)

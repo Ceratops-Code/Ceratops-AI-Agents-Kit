@@ -827,6 +827,16 @@ def execute(
 
     code = run_recorded_request(args, execute_request, repo_root=root,
                                 request_error=request_error, checks=lambda: observed, summary=lambda: summary)
+    if code == 0 and args.release_summary:
+        if not summary or not summary["checks"]:
+            emit({"status": "release-results-missing", "message": "The full suite returned no test outcomes."})
+            return CONFIGURATION_EXIT_CODE
+        path = root / ".ceratops/check_summary.json"
+        try:
+            path.write_bytes(json.dumps(summary, sort_keys=True, separators=(",", ":"), allow_nan=False).encode() + b"\n")
+        except (OSError, ValueError) as exc:
+            emit({"status": "release-summary-write-failed", "path": str(path), "message": str(exc)})
+            return CONFIGURATION_EXIT_CODE
     # Finished outcomes are saved before disposable failure diagnostics are removed.
     # A later call can finish deletion while reusing the already saved outcomes.
     if request_error is None and not args.describe_test_results and not args.select_only:
@@ -1063,7 +1073,7 @@ def execute_selected(
         "-q",
         *selection.pytest_targets,
     ]
-    token = BUILD_REUSE_LEVEL.set("alpha" if args.build_history else None)
+    token = BUILD_REUSE_LEVEL.set("final" if args.release_summary else "alpha" if args.build_history else None)
     inputs_token = CHECK_REQUEST_INPUTS.set({"checkGroup": args.check_group, "artifacts": args.artifacts,
                                             "diagnosticPath": str(diagnostic_path)})
     try:

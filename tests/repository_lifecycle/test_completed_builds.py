@@ -401,7 +401,7 @@ def test_release_build_consumes_existing_tagged_receipt_without_starting_builder
         "artifact_directory": str(repository / ".unused-output"),
     })
     for _ in range(2):
-        result = runner.execute_build(repository, [request], qualification_level="beta")
+        result = runner.execute_build(repository, [request], qualification_level=options["qualification_level"])
         assert result["status"] == "completed", result
         built = next(item for item in result["results"] if item["operation"].endswith(".build"))
         assert built["build_decision"] == "reused" and built["build_tag"] == first["tag"]
@@ -680,15 +680,17 @@ def build_reader(request, tmp_path):
 
 
 @pytest.mark.parametrize("key", ["claims", "members/packages/claims", "bundles/claims"])
-def test_build_selection_uses_checkout_records_and_levels_not_other_tags(tmp_path, build_reader, key):
+def test_build_selection_uses_tags_in_current_history(tmp_path, build_reader, key):
     repository, _ = _versioned_repository(tmp_path)
     for version in ("1.2.0", "1.3.0rc1", "1.3.0b1", "1.3.0a1"):
         _tag_summary(repository, version, _empty_summary(), key=key)
     # A newer unfinished preparation and a completed build from another branch
     # cannot replace this checkout's previous completed build.
     _tag_summary(repository, "1.4.0a1", _empty_summary(), tagged=False, key=key)
-    _, unrelated = _tag_summary(repository, "9.0.0", _empty_summary(), key=key)
-    shutil.rmtree(unrelated.parent)
+    original_branch = run_git(repository, "branch", "--show-current").stdout.strip()
+    assert run_git(repository, "switch", "-c", "different-history").returncode == 0
+    _tag_summary(repository, "9.0.0", _empty_summary(), key=key)
+    assert run_git(repository, "switch", original_branch).returncode == 0
     for level, version in {"alpha": "1.3.0rc1", "beta": "1.3.0rc1", "rc": "1.3.0rc1", "final": "1.2.0"}.items():
         selected = build_reader["select_build_check_summaries"](repository, qualification_level=level)
         assert [item["tag"] for item in selected] == [key + "/" + version]

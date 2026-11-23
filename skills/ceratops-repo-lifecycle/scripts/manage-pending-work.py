@@ -323,7 +323,7 @@ def _remove_missing_source_records(
     repo_root: pathlib.Path,
     path: pathlib.Path,
     scope: dict[str, Any],
-) -> dict[str, Any] | None:
+) -> dict[str, Any]:
     """Remove absent branch names without authorizing any filesystem cleanup.
 
     Complete every Git lookup before writing so a lookup failure preserves the
@@ -336,12 +336,11 @@ def _remove_missing_source_records(
     ]
     if len(retained) == len(scope["sources"]):
         return scope
-    if retained:
-        updated = _scope_with_sources(scope, retained)
-        preserve_check_references.write_scope(path, updated)
-        return updated
-    _remove_completed_state_file(path)
-    return None
+    # A deleted task branch leaves no cleanup work. The target commit still
+    # records the promotion that accepted this release.
+    updated = _scope_with_sources(scope, retained)
+    preserve_check_references.write_scope(path, updated)
+    return updated
 
 
 def _set_source_state(
@@ -552,7 +551,7 @@ def record_scope(
             target_branch=target_branch,
             target_commit=recorded_target.lower(),
         )
-        existing = _remove_missing_source_records(repo_root, path, existing) or requested_scope
+        existing = _remove_missing_source_records(repo_root, path, existing)
         old_target = str(existing["target_commit"])
         target_history_diverged = False
         if old_target != target_commit:
@@ -738,10 +737,7 @@ def check_scope(
         target_branch=target_branch,
         target_commit=target_commit,
     )
-    recovered_scope = _remove_missing_source_records(repo_root, path, scope)
-    if recovered_scope is None:
-        return _ready_without_scope()
-    scope = recovered_scope
+    scope = _remove_missing_source_records(repo_root, path, scope)
     preserved_worktrees = _preflight_preserved_worktrees(repo_root, scope)
     findings = ship._pending_work_findings(repo_root, scope)
     if findings:
@@ -801,8 +797,7 @@ def check_pending_work_before_ship(
         if ship.FULL_SHA_RE.fullmatch(target_commit) is None:
             raise PendingWorkError("Target commit must be a full Git SHA.")
         if target_commit != recorded_commit:
-            _validated_scope(repo_root, path, target_branch=target_branch, target_commit=target_commit)
-            checked["target_commit"] = target_commit
+            raise PendingWorkError("Ship requires the exact commit accepted by Promote.")
     require_success(
         _git(repo_root, "cat-file", "-e", f"{recorded_commit}^{{commit}}"),
         cwd=repo_root,
@@ -865,6 +860,8 @@ def remove_completed_task_work(
     preserved_worktrees: list[dict[str, str]] = []
     cleanup_roots: set[pathlib.Path] = set()
     sources = list(scope["sources"])
+    if not sources:
+        _remove_completed_state_file(path)
     for source in sources:
         branch = str(source["branch"])
         if branch in {current_branch, target_branch}:

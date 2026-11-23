@@ -7,7 +7,6 @@ import argparse
 import json
 import pathlib
 import sys
-from typing import Any
 
 from github_pr_workflow.command import CommandError, describe_command_failure
 from github_pr_workflow.ship_repository import (
@@ -23,9 +22,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     defaults = ShipOptions(repo_root=pathlib.Path.cwd(), head_branch="release/local")
     parser = argparse.ArgumentParser(
-        description=(
-            "Ship, publish the remote release, deploy locally, and finalize."
-        )
+        description="Ship the accepted promotion through the GitHub PR."
     )
     parser.add_argument("--repo-root", type=pathlib.Path, default=defaults.repo_root)
     parser.add_argument("--repo")
@@ -41,14 +38,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-branch", default=defaults.base_branch)
     parser.add_argument("--remote-name", default=defaults.remote_name)
     parser.add_argument("--commit")
-    parser.add_argument("--version-choices", type=json.loads)
-    parser.add_argument("--check-answers", type=json.loads)
-    parser.add_argument("--version-source-commit")
     parser.add_argument("--title")
     parser.add_argument("--body")
     parser.add_argument(
         "--merge-method",
-        choices=("merge", "squash", "rebase"),
+        choices=("merge",),
         default=defaults.merge_method,
     )
     parser.add_argument("--delete-branch", action="store_true")
@@ -62,24 +56,10 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--validation-operation",
-        action="append",
-        help=(
-            "Complete validate location; repeats replace repository check discovery."
-        ),
-    )
-    parser.add_argument(
-        "--publish-operation",
-        action="append",
-        help=(
-            "Complete publish location to run after merge; repeat in order."
-        ),
-    )
-    parser.add_argument(
         "--deploy-operation",
         action="append",
         help=(
-            "Complete deploy-local location to run after publication; repeat in order."
+            "Complete deploy-local location to run after synchronization; repeat in order."
         ),
     )
     parser.add_argument("--ci-wait-seconds", type=int, default=defaults.ci_wait_seconds)
@@ -118,17 +98,8 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    if result.get("status") == "version_decision_required":
-        answer: Any = result["answer_schema"]
-        result["next_command"] = [sys.executable, str(pathlib.Path(__file__).resolve()),
-            *(argv if argv is not None else sys.argv[1:]), "--version-source-commit",
-            result["source_commit"], "--version-choices", json.dumps(answer["version_choices"])]
-    if result.get("status") == "decision_required":
-        result["next_command"] = [sys.executable, str(pathlib.Path(__file__).resolve()),
-            *(argv if argv is not None else sys.argv[1:]), "--check-answers",
-            json.dumps({result["decision_id"]: "<answer matching answer_schema>"})]
     print(json.dumps(result, separators=(",", ":")))
-    return 2 if result.get("status") in {"pending_work", "version_decision_required", "decision_required"} else 0
+    return 2 if result.get("status") in {"pending_work", "decision_required"} else 0
 
 
 if __name__ == "__main__":

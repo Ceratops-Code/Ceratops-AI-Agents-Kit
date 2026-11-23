@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
 import os
 import pathlib
 import re
@@ -427,24 +428,40 @@ def compose_check_summary(
                               "inputGroups": {}, "checkGroups": {}, "checks": []}
     outcomes: dict[tuple[str | None, str], dict[str, Any]] = {}
     for supplied in summaries:
-        parsed = sdlc_results.parse_check_summary(json.dumps(supplied).encode())
+        parsed = sdlc_results.parse_check_summary(json.dumps(supplied).encode()) if receipt is not None else supplied
+        checks = parsed["checks"]
         if receipt is None:
-            # Custom arguments, artifact paths and tool diagnostics remain in
-            # the original local results. Their raw values can be private.
+            # The owner supplies actual outcomes. Keep only inputs that another
+            # checkout can match, without exporting machine-specific paths.
             portable_groups = {
                 identity for identity, inputs in parsed["inputGroups"].items()
-                if not inputs.get("arguments") and not inputs.get("artifacts")
+                if not inputs.get("artifacts") and not inputs.get("scope", {}).get("artifacts")
+                and all(not ntpath.isabs(argument.split("=", 1)[-1])
+                        and not argument.split("=", 1)[-1].startswith(("/", "\\"))
+                        for argument in inputs.get("arguments", ()))
                 and all(isinstance(tool, dict) and tool.get("version")
-                        for tool in inputs.get("tools", {}).values())
+                        for tool in inputs.get("tools", inputs.get("environment", {}).get("tools", {})).values())
             }
-            parsed["checks"] = [
-                check for check in parsed["checks"]
-                if check.get("kind") == "pytest" and check["status"] == "passed"
+            checks = [
+                {name: value for name, value in check.items() if name != "reused"}
+                for check in checks
+                if check.get("kind") in {"pytest", "repository-check"} and check["status"] == "passed"
                 and check.get("reusable") is not False
-                and {"checkGroup", "result_id", "completed_ns", "inputs_digest", "phases", "check_version"} <= check.keys()
+                and {"result_id", "completed_ns", "inputs_digest", "check_version"} <= check.keys()
+                and (check["kind"] == "repository-check" or {"checkGroup", "phases"} <= check.keys())
                 and check.get("inputGroup") in portable_groups
                 and check.get("comparisonInputGroup", check["inputGroup"]) in portable_groups
             ]
+            portable_checks = {(check["kind"], check["id"]) for check in checks}
+            checks = [check for check in checks if all(
+                (child.get("kind"), child["id"]) in portable_checks for child in check.get("children", ())
+            )]
+            for check in checks:
+                if "applicableInputGroup" in check and (
+                    parsed["inputGroups"][check["inputGroup"]].get("product_inputs")
+                    == parsed["inputGroups"][check["applicableInputGroup"]].get("product_inputs")
+                ):
+                    check.pop("applicableInputGroup")
         if source_root is not None:
             # The runner supplied execution facts; binding them to this build
             # checks only source-byte applicability, not acceptance again.
@@ -481,7 +498,7 @@ def compose_check_summary(
                         raise OperationError(f"Check summary names different source bytes: {name}")
         for table in ("inputGroups", "checkGroups"):
             result[table].update(parsed[table])
-        for check in parsed["checks"]:
+        for check in checks:
             if check.get("required", True) and check["status"] != "passed":
                 raise OperationError(f'Required check has not passed: {check["id"]}')
             key = (check.get("kind"), check["id"])

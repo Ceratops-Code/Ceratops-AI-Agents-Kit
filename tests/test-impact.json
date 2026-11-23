@@ -1791,7 +1791,8 @@
       "suites": [
         "repository-lint",
         "repository-checks",
-        "dependabot-coverage"
+        "dependabot-coverage",
+        "repository-shipping"
       ]
     },
     {

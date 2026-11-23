@@ -276,6 +276,13 @@
       "url": "https://docs.github.com/en/rest/releases"
     },
     {
+      "id": "github.rest.custom_properties",
+      "scope": [
+        "org"
+      ],
+      "url": "https://docs.github.com/en/rest/orgs/custom-properties"
+    },
+    {
       "id": "github.concepts.immutable_releases",
       "scope": [
         "org",

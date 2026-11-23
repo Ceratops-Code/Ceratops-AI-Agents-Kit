@@ -1266,6 +1266,8 @@ def test_repository_ship_missing_contract_blocks_remote_work(
     repo, loaded, args, log, state, _ = shipping_cases._setup(
         tmp_path, contract=False
     )
+    args.sdlc_contract = pathlib.Path(".ceratops/sdlc/missing.yml")
+    args.deploy_operation = [shipping_cases.LOCAL]
     state["scope"] = scope_present
     for _ in range(2):
         with pytest.raises(loaded["RepositoryShipError"], match="contract"):
@@ -1286,103 +1288,15 @@ def test_repository_ship_missing_contract_blocks_remote_work(
     assert received[0].pending_work_check is scope_present
 
 
-def test_repository_ship_prevalidates_and_executes_ordered_phase_selections(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_repository_ship_runs_only_requested_deployment_after_merge(tmp_path: pathlib.Path) -> None:
     _, loaded, args, log, _, commands = shipping_cases._setup(tmp_path)
-    prepare_calls = []
-    execute_builds = loaded["execute_build"]
-
-    def track_builds(*positional, **keywords):
-        if keywords.get("prepare_only"):
-            prepare_calls.append(keywords)
-        return execute_builds(*positional, **keywords)
-
-    monkeypatch.setitem(loaded["ship_repository"].__globals__, "execute_build", track_builds)
-    args.publish_operation = [shipping_cases.PUBLIC, shipping_cases.PUBLIC]
     result = loaded["ship_repository"](args)
-    assert log.read_text().splitlines() == [
-        "check",
-        "remote",
-        "check",
-        "publish",
-        "publish",
-        "check",
-        "deploy",
-        "finalize",
-    ]
-    assert result["release_publication"]["completed_operations"] == [
-        shipping_cases.PUBLIC,
-        shipping_cases.PUBLIC,
-    ]
+    assert log.read_text().splitlines() == ["remote", "deploy", "finalize"]
     assert result["deployment"]["completed_operations"] == [shipping_cases.LOCAL]
-    assert prepare_calls
-    assert "repository.actions.pre-build-checks.check-groups.source" in next(
-        command for command in commands if "repository.actions.pre-build-checks.check-groups.source" in command
-    )
+    assert all(pathlib.Path(command[1]) != OPERATION_RUNNER for command in commands)
 
 
-@pytest.mark.parametrize("gate", ["validate", "tests"])
-def test_failed_checks_prevent_remote_work_and_succeed_after_committed_repair(
-    tmp_path: pathlib.Path,
-    gate: str,
-) -> None:
-    repo, loaded, args, log, state, _ = shipping_cases._setup(tmp_path)
-    if gate == "tests":
-        import yaml
-
-        path = repo / ".ceratops/sdlc/sdlc.yml"
-        document = yaml.safe_load(path.read_text())
-        groups = document["repository"]["actions"]["pre-build-checks"]["check-groups"]
-        groups["tests"] = groups["source"]
-        groups["source"] = {
-            "requires": {"capabilities": []},
-            "no-op": "Fixture has no validation command.",
-        }
-        path.write_text(yaml.safe_dump(document))
-    (repo / "code.txt").write_text("broken", encoding="utf-8")
-    broken = shipping_cases._commit(repo)
-    with pytest.raises(loaded["RepositoryShipError"]) as failure:
-        loaded["ship_repository"](args)
-    assert failure.value.payload["status"] == "validation_failed"
-    assert failure.value.payload["phase"] == "before_remote"
-    assert failure.value.payload["commit"] == broken
-    assert failure.value.payload["diagnostic"]["stderr_tail"] == [
-        "ordinary check failure"
-    ]
-    assert failure.value.payload["remote_mutation"] is False
-    assert state["calls"] == 0 and log.read_text().splitlines() == ["check"]
-    (repo / "code.txt").write_text("good", encoding="utf-8")
-    repaired = shipping_cases._commit(repo)
-    result = loaded["ship_repository"](args)
-    assert result["commit"] == repaired != broken
-    assert result["status"] == "shipped"
-    assert log.read_text().splitlines()[-2:] == ["deploy", "finalize"]
-
-
-def test_synchronized_source_is_checked_before_publication_or_deployment(
-    tmp_path: pathlib.Path,
-) -> None:
-    repo, loaded, args, log, state, _ = shipping_cases._setup(tmp_path)
-    state["break_after_remote"] = True
-    with pytest.raises(loaded["RepositoryShipError"]) as failure:
-        loaded["ship_repository"](args)
-    payload = failure.value.payload
-    assert payload["status"] == "validation_failed"
-    assert payload["phase"] == "release_publication"
-    assert payload["remote_mutation"] is True
-    assert payload["commit"] == run_git(repo, "rev-parse", "HEAD").stdout.strip()
-    assert log.read_text().splitlines() == ["check", "remote", "check"]
-    state["break_after_remote"] = False
-    (repo / "code.txt").write_text("good", encoding="utf-8")
-    shipping_cases._commit(repo)
-    result = loaded["ship_repository"](args)
-    assert result["status"] == "already_shipped"
-    assert log.read_text().splitlines()[-2:] == ["deploy", "finalize"]
-
-
-def test_composed_promotion_and_shipping_each_run_their_validation_boundary(
+def test_composed_promotion_and_shipping_run_checks_only_in_promotion(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1417,22 +1331,12 @@ def test_composed_promotion_and_shipping_each_run_their_validation_boundary(
     original_shipping = shipping["run_command_for_json"]
 
     def ship_json(command: list[str], **kwargs: Any) -> tuple[int, dict[str, Any]]:
-        if pathlib.Path(command[1]) in (
-            OPERATION_RUNNER,
-            SHIP_REPOSITORY.with_name("retire_shipped_work.py"),
-        ):
-            return original_shipping(command, **kwargs)
-        if "prepare" in command:
-            return 0, {
-                "status": "ready",
-                "pending_work_scope": "",
-                "source_branches": [],
-            }
-        raise AssertionError(command)
+        assert pathlib.Path(command[1]) != OPERATION_RUNNER
+        return original_shipping(command, **kwargs)
 
     def github_ship(_args, repo_root, _scope, _commit):
         assert repo_root == repo
-        assert log.read_text().splitlines() == ["checked", "checked"]
+        assert log.read_text().splitlines() == ["checked"]
         assert run_git(repo, "switch", "main").returncode == 0
         assert run_git(repo, "merge", "--ff-only", head).returncode == 0
         assert run_git(repo, "update-ref", "refs/remotes/origin/main", head).returncode == 0
@@ -1451,5 +1355,5 @@ def test_composed_promotion_and_shipping_each_run_their_validation_boundary(
     )
     result = promotion["promote"](args)
     assert result["status"] == "shipped"
-    assert log.read_text().splitlines() == ["checked", "checked"]
+    assert log.read_text().splitlines() == ["checked"]
     assert not active.exists()

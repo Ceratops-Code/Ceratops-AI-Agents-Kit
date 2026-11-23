@@ -738,21 +738,15 @@ def test_promote_forwards_path_and_preserves_result_file(report_repo, monkeypatc
     assert result_path != path
 
 
-def test_ship_check_phase_forwards_selected_path_and_owner(report_repo, monkeypatch):
+def test_ship_forwards_selected_path_and_owner_to_github_gates(report_repo, monkeypatch):
     repo, path = report_repo
-    write_sdlc_contract(repo)
     args = ship_repository.ShipOptions(repo_root=repo, head_branch="release/local", report_directory=path.parents[2])
-    commands = []
-
-    def run(argv, **_kwargs):
-        commands.append(argv)
-        return 0, {"status": "completed"}
-
-    monkeypatch.setattr(ship_repository, "run_command_for_json", run)
-    ship_repository._validate_phase(args, repo, [], phase="before_remote", remote_mutation=False)
-    argv = commands[0]
-    assert argv[argv.index("--report-directory") + 1] == str(path.parents[2])
-    assert argv[argv.index("--diagnostic-action") + 1] == "ship"
+    receive = Mock(return_value={"status": "shipped"})
+    monkeypatch.setattr(ship_repository.github_ship, "ship", receive)
+    ship_repository._call_github_ship(args, repo, None, "a" * 40)
+    request = receive.call_args.args[0]
+    assert request.report_directory == path.parents[2]
+    assert request.require_base_in_source
 
 
 def test_composed_ship_retry_keeps_original_report_ownership(report_repo, monkeypatch):
@@ -778,7 +772,6 @@ def test_composed_ship_retry_keeps_original_report_ownership(report_repo, monkey
 def test_operation_cli_forwards_report_path_without_high_level_receipt(report_repo):
     repo, path = report_repo
     path = path.parent.with_name("operation") / path.name
-    from tests.support.repositories import write_sdlc_contract
 
     write_sdlc_contract(repo, repository={
         "capabilities": {},
@@ -911,41 +904,20 @@ def test_completed_handoff_uses_selected_operation_failure_identity(report_repo,
 
 def test_ship_retires_saved_delivery_failure_without_repeating_effect(report_repo, monkeypatch):
     repo, path = report_repo
-    operation = "deliverables.apps.sample.actions.publish"
-    save(repo, path, {operation + ":1": "old publish failure"})
+    operation = "deliverables.apps.sample.actions.install"
+    save(repo, path, {operation + ":1": "old install failure"})
     result = {"operation": operation, "status": "completed", "steps": [1]}
     monkeypatch.setattr(ship_repository, "_operation_checkpoint_path", lambda *_args: repo / "stored.json")
     monkeypatch.setattr(ship_repository, "_operation_identity", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(ship_repository, "_read_operation_checkpoint", lambda *_args: result)
-    monkeypatch.setattr(ship_repository, "prepare_operations", lambda *_args, **_kwargs: pytest.fail("must not republish"))
+    monkeypatch.setattr(ship_repository, "prepare_operations", lambda *_args, **_kwargs: pytest.fail("must not reinstall"))
     code, outcome, _ = ship_repository._checkpointed_operation_batch(
         repo_root=repo, contract=repo / "sdlc.yml", operations=[operation],
-        phase="publish", target_branch="release/local", target_commit="a" * 40,
+        phase="deployment", target_branch="release/local", target_commit="a" * 40,
         synchronized_commit="b" * 40, report_directory=path.parents[2], diagnostic_owner=(repo, "promote"),
     )
     assert code == 0 and outcome["results"] == [result]
     assert not path.exists()
-
-
-def test_ship_check_result_clears_report_before_delivery(report_repo, monkeypatch):
-    repo, path = report_repo
-    write_sdlc_contract(repo)
-    save(repo, path, {"tests.unit:1": "failed"})
-    calls = []
-
-    def passed(argv, **_kwargs):
-        calls.append(argv)
-        return 0, {"status": "completed", "results": [
-            {"operation": "tests.unit", "status": "completed", "steps": [1]},
-        ]}
-
-    monkeypatch.setattr(ship_repository, "run_command_for_json", passed)
-    args = ship_repository.ShipOptions(
-        repo_root=repo, head_branch="release/local", report_directory=path.parents[2],
-        diagnostic_owner=(repo, "promote"),
-    )
-    assert ship_repository._validate_phase(args, repo, [], phase="before_remote", remote_mutation=False)["status"] == "completed"
-    assert len(calls) == 1 and not path.exists()
 
 
 def test_promote_retires_check_report_before_reporting_ready(tmp_path, monkeypatch):
@@ -1015,8 +987,6 @@ def test_terminal_workflow_cleans_only_its_matching_failure(report_repo, monkeyp
         monkeypatch.setattr(ship_repository, "run_command_for_json", Mock(return_value=(0, {
             "status": "ready", "pending_work_scope": "", "source_branches": []})))
         monkeypatch.setattr(ship_repository, "_require_cleanup_safe_caller", Mock())
-        monkeypatch.setattr(ship_repository, "_validate_phase", Mock(return_value={"status": "completed", "results": []}))
-        monkeypatch.setattr(ship_repository, "_synchronized_post_merge_resume", Mock(return_value=True))
         monkeypatch.setattr(ship_repository, "_call_github_ship", Mock(return_value={
             "status": status, "commit": head, "synchronized_head": head}))
         monkeypatch.setattr(ship_repository, "_run_finalization", Mock(return_value=(0, {"status": "finalized"})))
@@ -1059,8 +1029,6 @@ def test_ship_report_cleanup_after_worktree_removal(report_repo, monkeypatch, re
     monkeypatch.setattr(ship_repository, "run_command_for_json", Mock(return_value=(0, {
         "status": "ready", "pending_work_scope": "", "source_branches": []})))
     monkeypatch.setattr(ship_repository, "_require_cleanup_safe_caller", Mock())
-    monkeypatch.setattr(ship_repository, "_validate_phase", Mock(return_value={"status": "completed", "results": []}))
-    monkeypatch.setattr(ship_repository, "_synchronized_post_merge_resume", Mock(return_value=True))
     monkeypatch.setattr(ship_repository, "_call_github_ship", Mock(return_value={
         "status": "shipped", "commit": head, "synchronized_head": head}))
     monkeypatch.setattr(ship_repository, "_run_finalization", finalize)

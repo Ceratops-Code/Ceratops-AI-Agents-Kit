@@ -24,6 +24,7 @@ from typing import Any, NamedTuple
 
 import git_branch_operations as git_branches
 from check_deployment_receipts import check_deployment_receipt
+from complete_artifact_builds import compose_check_summary
 from execute_worktree_build import execute_build
 from git_branch_operations import PromotionError, SourceState
 from github_contract_engine.format_report import sanitize_for_output
@@ -57,7 +58,7 @@ from repository_operation import (
     remove_operation_failures,
     require_clean_commit,
 )
-from sdlc_results import _unique_result_object
+from sdlc_results import _unique_result_object, commit_check_summary
 
 SCRIPT_ROOT = pathlib.Path(__file__).resolve().parent
 PENDING_MANAGER = SCRIPT_ROOT / "manage-pending-work.py"
@@ -148,11 +149,6 @@ def _ship_after_promotion(
         sdlc_contract=args.sdlc_contract,
         title=getattr(args, "title", None),
         body=getattr(args, "body", None),
-        validation_operation=args.validation_operation,
-        version_choices=getattr(args, "version_choices", None),
-        version_source_commit=getattr(args, "version_source_commit", None),
-        check_answers=getattr(args, "check_answers", None),
-        publish_operation=_operation_ids(args.publish_operation, "publish"),
         deploy_operation=_operation_ids(args.deploy_operation, "deploy-local"),
         report_directory=getattr(args, "report_directory", None),
         diagnostic_owner=(args.repo_root, "promote"),
@@ -171,7 +167,6 @@ def _ship_after_promotion(
         shipped.get("status") not in {"shipped", "already_shipped"}
         or shipped.get("commit") != target_commit
         or not isinstance(shipped.get("synchronized_head"), str)
-        or not isinstance(shipped.get("release_publication"), dict)
         or not isinstance(shipped.get("deployment"), dict)
         or "finalization" not in shipped
     ):
@@ -192,13 +187,7 @@ def _promotion_inputs(args: argparse.Namespace) -> tuple[pathlib.Path, list[str]
         getattr(args, field, None) is not None for field in ("title", "body")
     ):
         raise PromotionError("PR metadata requires --ship-after-promotion.")
-    shipping_operations_selected = any(
-        value is not None
-        for value in (
-            args.publish_operation,
-            args.deploy_operation,
-        )
-    )
+    shipping_operations_selected = args.deploy_operation is not None
     if len(branches) != len(args.source_branch or []):
         raise PromotionError("Source branches must be unique.")
     if args.prepare_release_only:
@@ -235,7 +224,6 @@ def _promotion_inputs(args: argparse.Namespace) -> tuple[pathlib.Path, list[str]
             raise PromotionError("Source branches cannot be release or main.")
     _operation_ids(args.run_operation, "deploy-local")
     _operation_ids(args.validation_operation, "pre-build-checks")
-    _operation_ids(args.publish_operation, "publish")
     _operation_ids(args.deploy_operation, "deploy-local")
     if args.parameter and args.run_operation is None:
         raise PromotionError("--parameter requires --run-operation.")
@@ -370,15 +358,26 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
                     "correction_owner": "source_branch" if len(matching_sources) == 1 else "promoting_chat",
                     "correction_branch": matching_sources[0] if len(matching_sources) == 1 else None,
                 })
-            target_commit = validation["accepted_commit"]
+            tested_commit = validation["accepted_commit"]
             try:
-                require_clean_commit(task_root, target_commit)
+                require_clean_commit(task_root, tested_commit)
             except OperationError as exc:
                 raise PromotionError(str(exc), {
                     "status": "state_changed", "phase": "promotion_checks",
-                    "tested_commit": target_commit, "head": observed_release,
+                    "tested_commit": tested_commit, "head": observed_release,
                     "task_worktree": str(task_root), "remote_mutation": False,
                 }) from exc
+            summary = compose_check_summary(None, [
+                result["check_summary"] for result in validation.get("results", ())
+                if result.get("check_summary")
+            ])
+            target_commit = tested_commit
+            if summary["checks"]:
+                target_commit = commit_check_summary(
+                    task_root, tested_commit, summary, message="Record promotion check results",
+                )
+                if target_commit != tested_commit:
+                    git_branches.fast_forward_branch(task_root, target_commit, expected_old_commit=tested_commit)
             try:
                 git_branches.fast_forward_branch(repo_root, target_commit, expected_old_commit=observed_release)
                 break
@@ -416,7 +415,7 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
             "release_branch": args.release_branch,
             "head": target_commit,
             "submitted_commits": {name: state.head for name, state in source_states.items()},
-            "tested_commit": target_commit, "accepted_commit": target_commit,
+            "tested_commit": tested_commit, "accepted_commit": target_commit,
             "release_start": release_start,
             "merged_branches": merged,
             "pending_work_scope": record["pending_work_scope"],
@@ -883,7 +882,6 @@ def finalize_result(args: argparse.Namespace) -> None:
         args.prepare_release_only,
         args.ship_after_promotion,
         args.validation_operation,
-        args.publish_operation,
         args.deploy_operation,
         args.parameter,
         getattr(args, "bundle", None),
@@ -1079,11 +1077,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--validation-operation",
         action="append",
         help="Validate YAML location; repeats replace repository check discovery.",
-    )
-    parser.add_argument(
-        "--publish-operation",
-        action="append",
-        help="Publish YAML location for composed shipping; repeat in order.",
     )
     parser.add_argument(
         "--deploy-operation",

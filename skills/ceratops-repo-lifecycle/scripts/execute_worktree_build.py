@@ -698,6 +698,7 @@ def execute_build(
                 # Own version preparation and receipt commits are direct target
                 # state, so retrying the same answer can finish interrupted work.
                 stale_choice = bool(ancestor.returncode or any(path and path not in version_paths
+                    and path != sdlc_results.REPOSITORY_CHECK_SUMMARY_PATH
                     and not path.startswith(('.ceratops/build/', '.ceratops/results/'))
                     for path in changes.stdout.split('\0')))
                 if stale_choice and ancestor.returncode == 0:
@@ -722,7 +723,7 @@ def execute_build(
                         changed = _git(root, 'diff-tree', '--no-commit-id', '--name-only', '--no-renames',
                                        '-r', '-z', commit.strip(), '--')
                         _require_command(changed, root=root)
-                        if any(path and path not in version_paths and not path.startswith(
+                        if any(path and path not in version_paths and path != sdlc_results.REPOSITORY_CHECK_SUMMARY_PATH and not path.startswith(
                                 ('.ceratops/build/', '.ceratops/results/')) for path in changed.stdout.split('\0')):
                             stale_choice = True
                             break

@@ -672,7 +672,7 @@ def test_promote_and_deploy_rejects_operation_created_repository_work(
 @pytest.mark.parametrize("effect", ["record", "delete"])
 @pytest.mark.parametrize("after", [False, True])
 @pytest.mark.parametrize("result_kind", ["deployment", "shipping-empty", "shipping-install", "shipping-no-op",
-                                       "shipping-publication", "shipping-recovered", "shipping-advanced"])
+                                       "shipping-recovered", "shipping-advanced"])
 def test_repo_owns_installation_result_recording_and_cleanup(
     tmp_path, monkeypatch, capsys, entrypoint, effect, after, result_kind,
 ):
@@ -727,16 +727,6 @@ def test_repo_owns_installation_result_recording_and_cleanup(
             noop = {"status": "no_op", "operation": operation, "commit": prepared.commit,
                     "steps": [], "reason": "Explicitly declared no-op"}
             result["deployment"] = {**empty, "completed_operations": [operation], "results": [noop]}
-        if result_kind == "shipping-publication":
-            publication = "deliverables.packages.installer.actions.publish"
-            # Match the public terminal report: publishing emits step evidence,
-            # has no local installation, and need not emit a JSON step receipt.
-            result["release_publication"] = {
-                **empty, "completed_operations": [publication], "results": [{
-                    "operation": publication, "commit": prepared.commit,
-                    "status": "completed", "steps": [1],
-                }],
-            }
     original_replace, original_unlink = pathlib.Path.replace, pathlib.Path.unlink
 
     def interrupted_replace(source, target):
@@ -841,7 +831,7 @@ def test_repo_cleanup_keeps_unfinished_installation_report(tmp_path, monkeypatch
     assert len((repo / "calls.jsonl").read_text().splitlines()) == 1
 
 
-@pytest.mark.parametrize("fault", ["wrong-repo", "wrong-commit", "missing-merge", "invalid-merge", "pending-publication",
+@pytest.mark.parametrize("fault", ["wrong-repo", "wrong-commit", "missing-merge", "invalid-merge",
                                   "pending-deployment", "unfinished-finalization", "cleanup-error",
                                   "wrong-operation", "invalid-noop"])
 def test_repo_cleanup_retains_mismatched_or_incomplete_shipping_results(tmp_path, monkeypatch, fault):
@@ -867,7 +857,7 @@ def test_repo_cleanup_retains_mismatched_or_incomplete_shipping_results(tmp_path
     elif fault == "invalid-merge":
         result["merge_commit"] = "not-a-commit"
     elif fault.startswith("pending-"):
-        result["release_publication" if fault.endswith("publication") else "deployment"]["pending_operations"] = ["pending"]
+        result["deployment"]["pending_operations"] = ["pending"]
     elif fault == "unfinished-finalization":
         result["finalization"]["status"] = "pending"
     elif fault == "cleanup-error":

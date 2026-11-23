@@ -40,10 +40,17 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
 
-      - name: Install ripgrep for repository tests
+      - name: Require current main in the promoted commit
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        shell: bash
+        env:
+          PR_BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ripgrep
+          if ! git merge-base --is-ancestor "$PR_BASE_COMMIT" "$PR_HEAD_COMMIT"; then
+            echo "::error::Promote again with the current main before shipping."
+            exit 1
+          fi
 
       - name: Install development validators
         run: |
@@ -62,7 +69,6 @@ jobs:
           uv run --project scripts --locked python -m ruff check --config scripts/pyproject.toml scripts mcp-servers skills/ceratops-repo-lifecycle/references/templates/deploy-skills.py.tmpl 2>&1 | tee -a "$RUNNER_TEMP/repository-validation.log"
           uv run --project scripts --locked python -m mypy --config-file scripts/pyproject.toml --platform linux 2>&1 | tee -a "$RUNNER_TEMP/repository-validation.log"
           uv run --project scripts --locked python -m mypy --config-file scripts/pyproject.toml --platform win32 2>&1 | tee -a "$RUNNER_TEMP/repository-validation.log"
-          uv run --project scripts --locked python scripts/testing/run-tests.py --auto 2>&1 | tee -a "$RUNNER_TEMP/repository-validation.log"
 
       - name: Set up Node.js for Renovate configuration checks
         id: renovate_node
@@ -122,4 +128,3 @@ jobs:
           path: |
             ${{ runner.temp }}/repository-validation.log
             .build/deploy-validation/repository-validation.log
-            .build/test-diagnostics/pytest-failure.json

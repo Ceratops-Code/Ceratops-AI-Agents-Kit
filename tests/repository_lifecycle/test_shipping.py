@@ -6,6 +6,7 @@ import importlib
 import json
 import pathlib
 import runpy
+import subprocess
 import sys
 from typing import Any
 from unittest.mock import Mock
@@ -13,8 +14,6 @@ from unittest.mock import Mock
 import pytest
 
 from tests.repository_lifecycle.support import (
-    OPERATION_RUNNER,
-    PR_WORKFLOW_ENTRYPOINT,
     SHIP_REPOSITORY,
     load_pr_workflow_module,
     run_pending_work,
@@ -22,7 +21,6 @@ from tests.repository_lifecycle.support import (
 from tests.support.repositories import run_git, write_sdlc_contract
 
 LOCAL = "deliverables.apps.fixture.actions.install"
-PUBLIC = "deliverables.apps.fixture.actions.publish"
 
 
 def _load_ship() -> dict[str, Any]:
@@ -57,7 +55,6 @@ def _setup(
     (repo / "code.txt").write_text("good", encoding="utf-8")
     for script, label in (
         ("quality-check.py", "check"),
-        ("publish-package.py", "publish"),
         ("install-local.py", "deploy"),
     ):
         (repo / script).write_text(
@@ -68,8 +65,8 @@ def _setup(
             "if label == 'check' and pathlib.Path('code.txt').read_text() != 'good':\n"
             "    print('ordinary check failure', file=sys.stderr)\n"
             "    raise SystemExit(7)\n"
-            f"if label == 'publish' and pathlib.Path({str(external_failure)!r}).exists():\n"
-            "    print('publication unavailable', file=sys.stderr)\n"
+            f"if label == 'deploy' and pathlib.Path({str(external_failure)!r}).exists():\n"
+            "    print('installation unavailable', file=sys.stderr)\n"
             "    raise SystemExit(8)\n",
             encoding="utf-8",
         )
@@ -100,11 +97,6 @@ def _setup(
                                 "steps": [
                                     {"run": [sys.executable, "install-local.py"]}
                                 ],
-                            }, "publish": {
-                                "requires": {"capabilities": []},
-                                "steps": [
-                                    {"run": [sys.executable, "publish-package.py"]}
-                                ],
                             }},
                     }
                 },
@@ -116,7 +108,7 @@ def _setup(
     commands: list[list[str]] = []
     scope = tmp_path / "scope.json"
     state: dict[str, Any] = {
-        "scope": False,
+        "scope": True,
         "late_block": None,
         "remote_error": None,
         "calls": 0,
@@ -133,7 +125,6 @@ def _setup(
             raise loaded["RepositoryShipError"](
                 state["remote_error"]["message"], state["remote_error"],
             )
-        assert not log.exists() or log.read_text().splitlines()[-1] == "check"
         with log.open("a") as out:
             out.write("remote\n")
         state["calls"] += 1
@@ -154,12 +145,6 @@ def _setup(
     def run_json(command: list[str], **kwargs: Any) -> tuple[int, dict[str, Any]]:
         assert kwargs.get("cwd") == repo
         commands.append(command)
-        if len(command) > 1 and pathlib.Path(command[1]) == OPERATION_RUNNER:
-            code, result = original(command, **kwargs)
-            if code == 0 and state.get("check_summaries") and "--qualification-level" in command:
-                assert command[command.index("--qualification-level") + 1] == "beta"
-                result["check_summaries"] = state["check_summaries"]
-            return code, result
         if state["scope"] == "real" and ("prepare" in command or "check" in command):
             return original(command, **kwargs)
         head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
@@ -199,7 +184,7 @@ def _setup(
             "--reusable-head",
             "--confirm-previous-commands-stopped",
             *(
-                ["--publish-operation", PUBLIC, "--deploy-operation", LOCAL]
+                ["--deploy-operation", LOCAL]
                 if contract
                 else []
             ),
@@ -296,48 +281,38 @@ def test_repository_ship_rejects_noncanonical_legacy_promotion_branch(
         loaded["ship_repository"](args)
 
 
-@pytest.mark.parametrize("reason", ["missing-contract", "decision-required"])
-def test_repository_ship_unfinished_checks_block_remote_mutation(
-    tmp_path: pathlib.Path,
-    reason: str,
+@pytest.mark.parametrize("reason", ["missing-contract", "missing-promotion", "different-head"])
+def test_repository_ship_requires_accepted_source_before_remote_mutation(
+    tmp_path: pathlib.Path, reason: str,
 ) -> None:
     repo, loaded, args, log, state, _ = _setup(tmp_path)
-    if reason == "decision-required":
-        request = {"schema": "ceratops-check-decision", "status": "decision_required",
-                   "question": "Accept the check observations?", "answer_schema": {"type": "boolean"}}
-        (repo / "quality-check.py").write_text("print(" + repr(json.dumps(request)) + ")\n")
-        path = repo / ".ceratops/sdlc/sdlc.yml"
-        contract = json.loads(path.read_text())
-        contract["repository"]["actions"]["pre-build-checks"]["check-groups"]["source"]["check-results"] = {
-            "product-inputs": ["code.txt"], "check-inputs": ["quality-check.py"]}
-        path.write_text(json.dumps(contract))
-        _commit(repo)
-        outcome = loaded["ship_repository"](args)
-        assert outcome["status"] == "decision_required", outcome
-        assert outcome["question"] == request["question"]
-        assert state["calls"] == 0 and not log.exists()
-        return
-    args.sdlc_contract = pathlib.Path(".ceratops/sdlc/missing.yml")
-    with pytest.raises(loaded["RepositoryShipError"], match="Required SDLC contract is missing"):
+    if reason == "missing-contract":
+        args.sdlc_contract = pathlib.Path(".ceratops/sdlc/missing.yml")
+        expected = "contract"
+    elif reason == "missing-promotion":
+        state["scope"] = False
+        expected = "Promote the exact"
+    else:
+        state["target_commit_override"] = "a" * 40
+        expected = "retained pending-work scope"
+    with pytest.raises(loaded["RepositoryShipError"], match=expected):
         loaded["ship_repository"](args)
     assert state["calls"] == 0 and not log.exists()
 
 
-def test_repository_ship_release_failure_blocks_deployment_and_cleanup(
+def test_repository_ship_deploy_failure_preserves_merge_and_cleanup_scope(
     tmp_path: pathlib.Path,
 ) -> None:
     repo, loaded, args, log, state, _ = _setup(tmp_path)
-    state["scope"] = True
     state["external_failure"].touch()
     with pytest.raises(loaded["RepositoryShipError"]) as failure:
         loaded["ship_repository"](args)
     payload = failure.value.payload
-    assert payload["phase"] == "release_publication"
-    assert payload["diagnostic"]["stderr_tail"] == ["publication unavailable"]
+    assert payload["phase"] == "deployment"
+    assert payload["diagnostic"]["stderr_tail"] == ["installation unavailable"]
     assert payload["remote_mutation"] is True
-    assert "deploy" not in log.read_text() and "finalize" not in log.read_text()
+    assert "check" not in log.read_text() and "finalize" not in log.read_text()
     assert pathlib.Path(payload["resume_action"]["cwd"]) == repo
-    assert "--review-replies-request" not in payload["resume_action"]["argv"]
     state["external_failure"].unlink()
     result = loaded["ship_repository"](args)
     assert result["status"] == "already_shipped"
@@ -354,9 +329,9 @@ def test_synchronized_dirty_state_preserves_remote_recovery(
     payload = failure.value.payload
     assert payload["status"] == "state_changed"
     assert payload["remote_mutation"] is True
-    assert payload["phase"] == "release_publication"
+    assert payload["phase"] == "deployment"
     assert pathlib.Path(payload["resume_action"]["cwd"]) == repo
-    assert log.read_text().splitlines() == ["check", "remote"]
+    assert log.read_text().splitlines() == ["remote"]
 
 
 @pytest.mark.parametrize("late_phase", ["post_sync", "post_finalize"])
@@ -375,96 +350,54 @@ def test_repository_ship_late_pending_work_reports_remote_mutation(
     )
     assert result["resume_action"]["argv"][:2] == [sys.executable, str(SHIP_REPOSITORY)]
     if late_phase == "post_sync":
-        assert "publish" not in log.read_text()
+        assert "deploy" not in log.read_text()
     else:
-        assert log.read_text().splitlines().count("publish") == 1
         assert loaded["_operation_checkpoint_directory"](repo).is_dir()
     state["late_block"] = None
     resumed = loaded["ship_repository"](args)
     assert resumed["status"] == "already_shipped"
-    assert log.read_text().splitlines().count("publish") == 1
     assert log.read_text().splitlines().count("deploy") == 1
     assert not list(loaded["_operation_checkpoint_directory"](repo).glob("*.json"))
 
 
-@pytest.mark.parametrize("category", ["publish", "deploy-local"])
 @pytest.mark.parametrize("capture_receipt", [False, True])
-@pytest.mark.parametrize("version_review", [False, True])
 def test_repository_ship_checkpoints_each_operation_before_the_next(
-    tmp_path: pathlib.Path,
-    category: str,
-    capture_receipt: bool,
-    version_review: bool,
+    tmp_path: pathlib.Path, capture_receipt: bool,
 ) -> None:
     repo, loaded, args, log, _state, _ = _setup(tmp_path)
-    phase = "release_publication" if category == "publish" else "deployment"
-    label = "publish" if category == "publish" else "deploy"
-    receipt = {"schema": "test.operation-receipt.v1", "status": "OK", "kind": label}
-    script = repo / (
-        "publish-package.py" if category == "publish" else "install-local.py"
-    )
+    receipt = {"schema": "test.operation-receipt.v1", "status": "OK", "kind": "deploy"}
     if capture_receipt:
-        with script.open("a", encoding="utf-8") as stream:
+        with (repo / "install-local.py").open("a", encoding="utf-8") as stream:
             stream.write(f"print({json.dumps(receipt)!r})\n")
         _commit(repo)
     expected_results = [{"step": 1, "result": receipt}] if capture_receipt else []
-    if category == "publish":
-        args.publish_operation = [PUBLIC, PUBLIC]
-    else:
-        args.deploy_operation = [LOCAL, LOCAL]
-    original = loaded["execute_build"]
+    args.deploy_operation = [LOCAL, LOCAL]
+    original = loaded["execute_prepared_operations"]
     count = 0
 
-    def execute(root: pathlib.Path, requests: Any, contract: Any, **kwargs: Any) -> dict[str, Any]:
+    def execute(prepared: Any, **kwargs: Any) -> dict[str, Any]:
         nonlocal count
-        if not kwargs.get("prepare_only") and requests[0].operation == (PUBLIC if category == "publish" else LOCAL):
-            if version_review:
-                assert kwargs["version_choices"] is None
-                return {"status": "version_decision_required", "source_commit": "a" * 40,
-                        "answer_schema": {"version_source_commit": "a" * 40,
-                                          "version_choices": {"deliverables.apps.fixture": {"version": "<version>"}}}}
-            count += 1
-            if count == 2:
-                records = [
-                    json.loads(path.read_text())
-                    for path in loaded["_operation_checkpoint_directory"](repo).glob(
-                        "*.json"
-                    )
-                ]
-                selected = [record for record in records if record["phase"] == phase]
-                assert len(selected) == 1
-                assert selected[0]["position"] == 1
-                assert selected[0]["result"].get("step_results", []) == expected_results
-                raise RuntimeError("interrupted between operations")
-        return original(root, requests, contract, **kwargs)
+        count += 1
+        if count == 2:
+            records = [json.loads(path.read_text())
+                       for path in loaded["_operation_checkpoint_directory"](repo).glob("*.json")]
+            assert len(records) == 1 and records[0]["position"] == 1
+            assert records[0]["result"].get("step_results", []) == expected_results
+            raise RuntimeError("interrupted between operations")
+        return original(prepared, **kwargs)
 
-    loaded["_checkpointed_operation_batch"].__globals__[
-        "execute_build"
-    ] = execute
-    if version_review:
-        review = loaded["ship_repository"](args)
-        assert review["status"] == "version_decision_required", review
-        assert review["phase"] == phase
-        assert review["remote_mutation"] is True
-        assert label not in log.read_text().splitlines()
-        assert review["answer_schema"]["version_source_commit"] == "a" * 40
-        version_review = False
-    with pytest.raises(RuntimeError, match="interrupted"):
-        loaded["ship_repository"](args)
-    assert log.read_text().splitlines().count(label) == 1
-    loaded["_checkpointed_operation_batch"].__globals__[
-        "execute_build"
-    ] = original
+    namespace = loaded["_checkpointed_operation_batch"].__globals__
+    namespace["execute_prepared_operations"] = execute
+    try:
+        with pytest.raises(RuntimeError, match="interrupted"):
+            loaded["ship_repository"](args)
+    finally:
+        namespace["execute_prepared_operations"] = original
+    assert log.read_text().splitlines().count("deploy") == 1
     resumed = loaded["ship_repository"](args)
     assert resumed["status"] == "already_shipped"
-    assert log.read_text().splitlines().count(label) == 2
-    assert (
-        log.read_text()
-        .splitlines()
-        .count("deploy" if label == "publish" else "publish")
-        == 1
-    )
-    for operation in resumed[phase]["results"]:
+    assert log.read_text().splitlines().count("deploy") == 2
+    for operation in resumed["deployment"]["results"]:
         assert operation.get("step_results", []) == expected_results
 
 
@@ -616,8 +549,6 @@ def test_repository_ship_blocks_selected_worktree_caller_before_remote_process(
                 delete_branch=False,
                 reusable_head=True,
                 sdlc_contract=pathlib.Path(".ceratops/sdlc/sdlc.yml"),
-                validation_operation=None,
-                publish_operation=None,
                 deploy_operation=None,
                 ci_wait_seconds=1,
                 review_wait_seconds=1,
@@ -1158,275 +1089,142 @@ def test_publish_pr_preparation_flags_are_opt_in(
     assert state["creates"] == 0
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        "passed",
-        "selection-failed",
-        "fetch-failed",
-        "missing-argument",
-        "source-changed",
-        "post-merge-resume",
-        "post-merge-resume-unreused",
-        "post-merge-resume-without-checkpoint",
-        "unverified-resume",
-        "summary-commit",
-        "summary-before-ref",
-        "summary-after-ref",
-        "summary-source-changed",
-    ],
-)
-def test_repository_ship_checks_declared_test_selection_before_remote_work(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    case: str,
-) -> None:
-    repo, loaded, args, _log, state, commands = _setup(tmp_path)
-    remote = tmp_path / "remote.git"
-    assert run_git(tmp_path, "init", "--bare", str(remote)).returncode == 0
-    args.remote_name = "ci-test"
-    args.base_branch = "target"
-    assert run_git(repo, "remote", "add", args.remote_name, str(remote)).returncode == 0
-    stale_base = run_git(repo, "rev-parse", "HEAD").stdout.strip()
-    assert (
-        run_git(repo, "push", args.remote_name, "HEAD:refs/heads/target").returncode
-        == 0
-    )
-    (repo / "base-advance.txt").write_text("fresh base", encoding="utf-8")
-    base = _commit(repo)
-    assert (
-        run_git(repo, "push", args.remote_name, "HEAD:refs/heads/target").returncode
-        == 0
-    )
-    assert (
-        run_git(
-            repo, "update-ref", "refs/remotes/ci-test/target", stale_base
-        ).returncode
-        == 0
-    )
-    selection_log = tmp_path / "selection.json"
-    script = repo / "selection.py"
-    script.write_text(
-        "import json, pathlib, sys\n"
-        f"pathlib.Path({str(selection_log)!r}).write_text(json.dumps(sys.argv[1:]))\n"
-        + (
-            "pathlib.Path('code.txt').write_text('dirty')\n"
-            if case == "source-changed"
-            else ""
-        )
-        + "print(json.dumps({'schema':'selection.fixture.v1','status':'"
-        + ("mapping-gap" if case == "selection-failed" else "selection-valid")
-        + "'}))\n"
-        + ("raise SystemExit(3)\n" if case == "selection-failed" else ""),
-        encoding="utf-8",
-    )
-    contract = loaded["read_repository_contract"](repo, None)
-    command = [sys.executable, "selection.py", "{base}", "{head}"]
-    if case == "missing-argument":
-        command.pop()
-    contract["repository"]["actions"]["test-selection"] = {
-        "requires": {"capabilities": []},
-        "parameters": ["base", "head"],
-        "steps": [{"run": command}],
-    }
-    write_sdlc_contract(
-        repo, repository=contract["repository"], deliverables=contract["deliverables"]
-    )
-    head = _commit(repo)
-    if case.startswith("summary-"):
-        from retain_check_results import canonical
-        from sdlc_results import SHIP_CHECK_SUMMARY_PATH, SHIP_CHECK_SUMMARY_SUBJECT
+def test_repository_ship_preserves_the_promoted_summary(tmp_path: pathlib.Path) -> None:
+    from sdlc_results import REPOSITORY_CHECK_SUMMARY_PATH, commit_check_summary
 
-        inputs = {"product_inputs": {"code.txt": hashlib.sha256((repo / "code.txt").read_bytes()).hexdigest()}}
-        check_files = {"quality-check.py": hashlib.sha256((repo / "quality-check.py").read_bytes()).hexdigest()}
-        input_group = hashlib.sha256(canonical(inputs).rstrip(b"\n")).hexdigest()
-        check_group = hashlib.sha256(canonical(check_files).rstrip(b"\n")).hexdigest()
-        check = {
-            "id": "tests/test_fixture.py::test_package", "kind": "pytest", "status": "passed",
-            "result_id": "f" * 32, "qualificationLevel": "beta", "completed_ns": 123,
-            "inputGroup": input_group, "checkGroup": check_group,
-            "check_version": "b" * 64, "inputs_digest": "a" * 64,
-            "phases": {"setup": "passed", "call": "passed", "teardown": "passed"},
-        }
-        summary = {
-            "schema": "ceratops-check-summary.v1", "checks": [check],
-            "inputGroups": {input_group: inputs}, "checkGroups": {check_group: check_files},
-        }
-        state["check_summaries"] = [summary]
-        state["scope"] = "real"
-        args.commit = head
-        assert run_git(repo, "branch", "selected", head).returncode == 0
-        recorded = run_pending_work(
-            repo, "record", "--target-branch", "release/local", "--target-commit", head,
-            "--source-branch", "selected",
-        )
-        assert recorded.returncode == 0, recorded.stderr
-        scope = pathlib.Path(json.loads(recorded.stdout)["pending_work_scope"])
-        if case in {"summary-before-ref", "summary-after-ref"}:
-            stopped = Mock(side_effect=KeyboardInterrupt)
-            with monkeypatch.context() as patch:
-                patch.setitem(loaded["ship_repository"].__globals__, "fast_forward_branch", stopped)
-                with pytest.raises(KeyboardInterrupt):
-                    loaded["ship_repository"](args)
-            committed = stopped.call_args.args[1]
-            assert run_git(repo, "rev-parse", "HEAD").stdout.strip() == head
-            assert not (repo / SHIP_CHECK_SUMMARY_PATH).exists()
-            assert state["calls"] == 0
-            if case == "summary-after-ref":
-                assert run_git(
-                    repo, "update-ref", "-m", "ceratops: accepted fast-forward",
-                    "refs/heads/release/local", committed, head,
-                ).returncode == 0
-        result = loaded["ship_repository"](args)
-        shipped_commit = result["commit"]
-        assert result["status"] == "shipped"
-        assert (repo / SHIP_CHECK_SUMMARY_PATH).read_bytes() == canonical(summary)
-        assert run_git(repo, "show", "-s", "--format=%P%n%s", shipped_commit).stdout.splitlines() == [
-            head, SHIP_CHECK_SUMMARY_SUBJECT,
-        ]
-        assert run_git(repo, "diff", "--name-only", head, shipped_commit).stdout.splitlines() == [SHIP_CHECK_SUMMARY_PATH]
-        assert run_git(repo, "status", "--porcelain").stdout == ""
-        assert json.loads(scope.read_text())["target_commit"] == head
-        assert state["github_request"][2] == shipped_commit
-        assert json.loads(selection_log.read_text()) == [base, shipped_commit]
-        if case == "summary-source-changed":
-            (repo / "code.txt").write_text("different source", encoding="utf-8")
-            assert run_git(repo, "commit", "-am", SHIP_CHECK_SUMMARY_SUBJECT, "--amend").returncode == 0
-            args.commit = None
-            with pytest.raises(loaded["RepositoryShipError"], match="exact shipped branch"):
-                loaded["ship_repository"](args)
-            assert state["calls"] == 1
-            return
-        assert loaded["ship_repository"](args)["commit"] == shipped_commit
-        assert state["calls"] == 2
-        return
-    if case == "fetch-failed":
-        assert (
-            run_git(
-                repo, "remote", "set-url", args.remote_name, str(tmp_path / "absent")
-            ).returncode
-            == 0
-        )
-    original = loaded["ship_repository"].__globals__["_call_github_ship"]
+    repo, loaded, args, log, state, _ = _setup(tmp_path)
+    source = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    summary = {"schema": "ceratops-check-summary.v1", "checks": [], "inputGroups": {}, "checkGroups": {}}
+    target = commit_check_summary(repo, source, summary, message="Record promotion check results")
+    assert run_git(repo, "merge", "--ff-only", target).returncode == 0
+    assert run_git(repo, "branch", "selected", target).returncode == 0
+    recorded = run_pending_work(repo, "record", "--target-branch", "release/local",
+                                "--target-commit", target, "--source-branch", "selected")
+    assert recorded.returncode == 0, recorded.stderr
+    state["scope"] = "real"
+    for _ in range(2):
+        assert loaded["ship_repository"](args)["commit"] == target
+        assert json.loads((repo / REPOSITORY_CHECK_SUMMARY_PATH).read_bytes()) == summary
+        assert state["github_request"][2] == target
+    assert "check" not in log.read_text()
 
-    def checked_remote(*values, **kwargs) -> dict[str, Any]:
-        assert json.loads(selection_log.read_text()) == [base, head]
-        payload = original(*values, **kwargs)
-        if (
-            case
-            in {
-                "post-merge-resume",
-                "post-merge-resume-unreused",
-                "post-merge-resume-without-checkpoint",
-            }
-            and state["calls"] == 2
-        ):
-            payload = {**payload, "commit": head}
-        return payload
 
-    loaded["ship_repository"].__globals__["_call_github_ship"] = checked_remote
-    if case in {
-        "post-merge-resume",
-        "post-merge-resume-unreused",
-        "post-merge-resume-without-checkpoint",
-        "unverified-resume",
-    }:
-        state["scope"] = True
-        state["late_block"] = "post_sync"
-        args.repo = "example/repository"
-        args.reusable_head = case != "post-merge-resume-unreused"
-        first = loaded["ship_repository"](args)
-        assert first["status"] == "pending_work"
-        assert json.loads(selection_log.read_text()) == [base, head]
-        args = loaded["build_parser"]().parse_args([
-            *first["resume_action"]["argv"][2:], "--confirm-previous-commands-stopped",
-        ])
-        assert run_git(repo, "checkout", "-b", args.base_branch).returncode == 0
-        (repo / "merged.txt").write_text("merged", encoding="utf-8")
-        synchronized = _commit(repo)
-        if args.reusable_head:
-            assert (
-                run_git(repo, "branch", "-f", "release/local", synchronized).returncode
-                == 0
-            )
-        state["late_block"] = None
-        state["target_commit_override"] = head
-        if case in {"post-merge-resume-without-checkpoint", "unverified-resume"}:
+def test_release_uses_check_results(tmp_path: pathlib.Path) -> None:
+    import os
 
-            def merged_pr(
-                _args: argparse.Namespace,
-                _root: pathlib.Path,
-                repository: str,
-                commit: str,
-                _pending: dict[str, Any],
-            ) -> dict[str, Any] | None:
-                assert repository == args.repo and commit == head
-                if case == "unverified-resume":
-                    return None
-                return {
-                    "repository": repository,
-                    "commit": commit,
-                    "head_branch": args.head_branch,
-                    "base_branch": args.base_branch,
-                    "phase": "merged",
-                    "merge_commit": synchronized,
-                }
+    import yaml
 
-            monkeypatch.setattr(
-                loaded["github_ship"], "_merged_pr_checkpoint", merged_pr
-            )
-        if case in {
-            "post-merge-resume",
-            "post-merge-resume-unreused",
-            "post-merge-resume-without-checkpoint",
-        }:
-            checkpoint = loaded["github_ship"]._checkpoint_path(repo, args.repo, head)
-            if case == "post-merge-resume-without-checkpoint":
-                assert not checkpoint.exists()
-            else:
-                checkpoint.parent.mkdir(parents=True, exist_ok=True)
-                checkpoint.write_text(
-                    json.dumps(
-                        {
-                            "repository": args.repo,
-                            "commit": head,
-                            "head_branch": args.head_branch,
-                            "base_branch": args.base_branch,
-                            "phase": "synchronized",
-                            "merge_commit": synchronized,
-                            "synchronized_head": synchronized,
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-            resumed = loaded["ship_repository"](args)
-            assert resumed["status"] == "already_shipped"
-            assert "test_selection" not in resumed
-            assert state["calls"] == 2
-        else:
-            with pytest.raises(
-                loaded["RepositoryShipError"], match="Repository HEAD changed"
-            ):
-                loaded["ship_repository"](args)
-            assert state["calls"] == 1
-    elif case == "passed":
-        result = loaded["ship_repository"](args)
-        assert result["status"] == "shipped"
-        assert result["test_selection"]["base"] == base
-        assert result["test_selection"]["head"] == head
-        assert result["test_selection"]["status"] == "completed"
-        assert state["calls"] == 1
-    else:
-        with pytest.raises(loaded["RepositoryShipError"]) as failure:
-            loaded["ship_repository"](args)
-        assert failure.value.payload["phase"] == "before_remote"
-        assert failure.value.payload["remote_mutation"] is False
-        assert state["calls"] == 0
-        assert not any(str(PR_WORKFLOW_ENTRYPOINT) in command for command in commands)
-        if case == "selection-failed":
-            assert failure.value.payload["diagnostic"]["exit_code"] == 3
-            assert failure.value.payload["base"] == base
-            assert failure.value.payload["head"] == head
+    from github_contract_engine.collectors.repository import stale_release_candidates
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load((root / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+    checks = workflow["jobs"]["release-checks"]
+    publish = workflow["jobs"]["publish"]
+    assert workflow["permissions"] == {"contents": "read"}
+    assert publish["needs"] == "release-checks" and "if" not in publish
+    assert publish["permissions"] == {"contents": "write"}
+    upload = checks["steps"][-1]["with"]
+    assert upload["path"] == ".ceratops/check_summary.json"
+    assert publish["steps"][0]["with"]["name"] == upload["name"]
+    assert upload["retention-days"] == 7
+
+    contracts = root / "skills/ceratops-repo-lifecycle/references/contracts"
+    contract = json.loads((contracts / "github-repo-deterministic-contract.json").read_text(encoding="utf-8"))
+    retention = next(check["collection"] for check in contract["checks"] if check["id"] == "stale_state.releases")
+    summary_asset = {"name": "check_summary.json", "state": "uploaded"}
+    releases = [
+        {"tag_name": "older-summary", "prerelease": True, "published_at": "1999-01-01T00:00:00Z", "assets": [summary_asset]},
+        {"tag_name": "newest-summary", "prerelease": True, "published_at": "2000-01-01T00:00:00Z", "assets": [summary_asset]},
+        {"tag_name": "newer-without-summary", "prerelease": True, "published_at": "2001-01-01T00:00:00Z"},
+        {"tag_name": "draft-with-summary", "draft": True, "created_at": "2002-01-01T00:00:00Z", "assets": [summary_asset]},
+    ]
+    tags = [{"name": release["tag_name"]} for release in releases]
+    assert [release["tag_name"] for release in stale_release_candidates(releases, tags, retention)] == [
+        "older-summary", "newer-without-summary", "draft-with-summary",
+    ]
+
+    bash = "bash"
+    if sys.platform == "win32":
+        git_exec_path = subprocess.check_output(["git", "--exec-path"], text=True).strip()
+        bash = str(pathlib.Path(git_exec_path).parents[2] / "bin/bash.exe")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(
+        """#!/usr/bin/env bash
+set -e
+case "$1 $2" in
+  "api repos/fixture/repo/git/matching-refs/tags/v1.2.3")
+    if [[ -f tag ]]; then cat tag; fi ;;
+  "api repos/fixture/repo/commits/refs/tags/v1.2.3")
+    cat tag ;;
+  "api --paginate")
+    if [[ -f release ]]; then
+      digest=missing
+      if [[ -f asset ]]; then digest=$(sha256sum asset); digest="sha256:${digest%% *}"; fi
+      printf '%s\\t%s\\t%s\\t%s\\n' "$(cat release)" "$RELEASE_SOURCE" "$digest" "https://example.invalid/release"
+    fi ;;
+  "api repos/fixture/repo/git/refs")
+    [[ "$4" == ref=refs/tags/v1.2.3 && "$6" == sha="$RELEASE_SOURCE" ]]
+    if [[ "$INTERRUPT" == before-tag ]]; then exit 73; fi
+    echo "$RELEASE_SOURCE" > tag
+    echo tag >> effects
+    if [[ "$INTERRUPT" == after-tag ]]; then exit 73; fi ;;
+  "release create")
+    [[ "$3" == v1.2.3 && "$4" == .ceratops/check_summary.json && "$6" == "$RELEASE_SOURCE" ]]
+    echo true > release
+    echo draft >> effects
+    if [[ "$INTERRUPT" == after-draft ]]; then exit 73; fi
+    cp "$4" asset
+    echo upload >> effects
+    if [[ "$INTERRUPT" == after-upload ]]; then exit 73; fi
+    echo false > release
+    echo publish >> effects
+    if [[ "$INTERRUPT" == after-publish ]]; then exit 73; fi ;;
+  "release upload")
+    [[ "$3" == v1.2.3 && "$4" == .ceratops/check_summary.json && "$(cat release)" == true ]]
+    cp "$4" asset
+    echo upload >> effects ;;
+  "release edit")
+    [[ "$3" == v1.2.3 && "$4" == --draft=false && -f asset ]]
+    echo false > release
+    echo publish >> effects ;;
+  *) printf 'Unexpected gh command: %s\\n' "$*" >&2; exit 1 ;;
+esac
+""",
+        encoding="utf-8", newline="\n",
+    )
+    gh.chmod(0o755)
+    command = [bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-s"]
+    script = 'export PATH="$PWD/../bin:/usr/bin:$PATH"\n' + publish["steps"][-1]["run"]
+    source = "a" * 40
+    summary = b'{"checks":[{"status":"passed"}]}\n'
+    environment = {**os.environ, "GH_REPO": "fixture/repo", "RELEASE_SOURCE": source,
+                   "RELEASE_VERSION": "1.2.3", "BASH_ENV": ""}
+    for interruption in ("before-tag", "after-tag", "after-draft", "after-upload", "after-publish", "conflicting-tag"):
+        directory = tmp_path / interruption
+        summary_path = directory / upload["path"]
+        summary_path.parent.mkdir(parents=True)
+        summary_path.write_bytes(summary)
+        if interruption == "conflicting-tag":
+            (directory / "tag").write_text("b" * 40 + "\n", encoding="utf-8")
+        attempt = subprocess.run(command, cwd=directory, env={**environment, "INTERRUPT": interruption},
+                                 input=script, text=True, capture_output=True, check=False)
+        if interruption == "conflicting-tag":
+            assert attempt.returncode == 1 and "already points to a different" in attempt.stdout
+            assert not (directory / "effects").exists()
+            continue
+        assert attempt.returncode == 73, attempt.stdout + attempt.stderr
+        for _ in range(2):
+            attempt = subprocess.run(command, cwd=directory, env={**environment, "INTERRUPT": ""},
+                                     input=script, text=True, capture_output=True, check=False)
+            assert attempt.returncode == 0, attempt.stdout + attempt.stderr
+            assert (directory / "asset").read_bytes() == summary
+            assert (directory / "tag").read_text(encoding="utf-8").strip() == source
+            assert (directory / "release").read_text(encoding="utf-8").strip() == "false"
+            assert (directory / "effects").read_text(encoding="utf-8").splitlines() == [
+                "tag", "draft", "upload", "publish",
+            ]
 
 
 def _saved_stage_fixture(

@@ -240,6 +240,7 @@ STATE_EXECUTABLE_FIELDS = frozenset(
         "def:collection.draft_review_after_days",
         "def:collection.prerelease_review_after_days",
         "def:collection.required_asset_name_patterns",
+        "def:collection.retain_newest_published_with_asset",
         "def:uninitializedError.status",
         "def:uninitializedError.message_contains",
         "def:uninitializedError.only_when_public_repos_count",

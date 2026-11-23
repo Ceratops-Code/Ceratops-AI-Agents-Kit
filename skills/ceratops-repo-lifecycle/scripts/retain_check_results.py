@@ -383,9 +383,11 @@ def read_check_result(path: pathlib.Path, result_id: str | None = None) -> dict[
     return _load(path, result_id)[0]
 
 
-def result_reference(path: pathlib.Path, result_id: str | None = None) -> dict[str, Any]:
+def result_reference(
+    path: pathlib.Path, result_id: str | None = None, *, loaded: tuple[dict[str, Any], bytes] | None = None,
+) -> dict[str, Any]:
     """Name the original result and its own bytes inside the current file."""
-    record, raw = _load(path, result_id)
+    record, raw = loaded if loaded is not None else _load(path, result_id)
     if path.name != "check_results.json" or path.parent.parent.parts[-3:] != ("ceratops", "results", "repository-checks"):
         raise ValueError("Reusable references require this worktree's current check results.")
     reference = {key: record[key] for key in
@@ -511,7 +513,9 @@ class CheckResultStore:
                 decision["reason"] = "A newer applicable failed attempt blocks the earlier pass."
                 return decision
             if source_build is not None:
-                return {"decision": "reuse", "reason": "Matching original result from Git build summary.",
+                reason = ("Matching original result from Git build summary." if source_build.get("tag")
+                          else "Matching original result from Git repository check summary.")
+                return {"decision": "reuse", "reason": reason,
                         "record": record, "reference": None, "build": source_build}
             assert candidate_path is not None
             reference = result_reference(candidate_path, record["result_id"])

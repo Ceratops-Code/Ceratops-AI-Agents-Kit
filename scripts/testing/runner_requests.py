@@ -27,6 +27,8 @@ def parse_request(argv: Sequence[str] | None) -> tuple[argparse.Namespace, str |
     parser = argparse.ArgumentParser()
     parser.add_argument("targets", nargs="*", help="Repository test paths or pytest node IDs.")
     parser.add_argument("--all", action="store_true")
+    parser.add_argument("--release-summary", action="store_true",
+                        help="Run the full suite for release and save its repository check summary.")
     parser.add_argument("--auto", action="store_true", help="PR impact checks; Git build-summary reuse locally and during promotion.")
     parser.add_argument("--check-group", help="One declared suite from tests/test-impact.json.")
     parser.add_argument("--artifacts", default="{}", help="JSON mapping deliverable references to exact built file-path arrays.")
@@ -48,6 +50,8 @@ def parse_request(argv: Sequence[str] | None) -> tuple[argparse.Namespace, str |
     args = parser.parse_args(list(argv) if argv is not None else None)
     args.context = None
     args.build_history = False
+    if args.release_summary and (not args.all or args.check_group or args.result_file or args.select_only):
+        return args, "--release-summary requires --all and owns its summary output"
     if args.check_group and not (args.targets or args.all or args.auto):
         args.auto = True
     modes = sum((bool(args.targets), args.all, args.auto, args.validate_manifest, args.consolidate_results is not None,

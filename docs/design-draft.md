@@ -632,13 +632,14 @@ Completing a build never clears it. Normal calls touch only their worktree;
 dedicated worktree retirement removes it in step 20C. Old-file conversion is an
 explicit `run-tests.py --consolidate-results` call, not startup discovery.
 
-Previous-build selection still reads this worktree's `.ceratops/build` records
-and the
-eligible tag's `check_summary.json`, never another worktree or artifact storage.
-Ship owns one tracked `.ceratops/results/check_summary.json`. It commits
-portable source test passes after the local release checks succeed and ships
-that commit with the code. Each local runner reads its own HEAD's summary.
-Replacing the file changes neither the source inventory nor test selection.
+Build reuse reads a committed receipt and its `check_summary.json` at an
+eligible completed-build tag reachable from the checkout's HEAD.
+Promote records portable repository check and test passes in the one tracked
+`.ceratops/check_summary.json` before advancing `release/local`. Ship merges
+that accepted commit. Release updates the same path with the Ubuntu results
+and tags the results commit. Each local runner reads this file's history on
+its own branch, so an Ubuntu snapshot does not discard earlier Windows passes.
+The repository summary is excluded from check and build sources.
 An applicable current failure blocks an older committed pass. Local calls record
 alpha unless a declared level applies; `release/local` requests at least beta.
 Reusing a pass keeps its actual level and original result ID. The caller-owned
@@ -843,12 +844,9 @@ create build versions. The receipt's `tag` and `checkSummary` path/size/SHA-256
 bind the summary to the intended `<unit>/<version>` tag. Receipt and summary enter
 the same result-only commit; artifact binding follows, and tag creation is last.
 
-`sdlc_results.select_build_check_summaries()` discovers only the current worktree's
-`.ceratops/build/<unit>/<version>/[<target>/]build_receipt.json` records. It
-chooses the
-highest completed eligible version for each requested unit/target and reads exact
-receipt and summary blobs at that tag. It neither walks commit ancestry nor reads
-other worktrees, deployments, packages or full logs. The portable reader is part
+`sdlc_results.select_build_check_summaries()` reads only completed-build tags
+reachable from HEAD. It chooses the highest eligible version for each
+requested unit and target using the receipt and summary at that tag. The portable reader is part
 of `docs/result_records.py.tmpl`, with generated repository/template consumers;
 repository maintenance does not import the installed skill implementation.
 
@@ -857,7 +855,7 @@ rc/final, and final accepts final only. Both the selected version and each
 original result must qualify. Missing historical summary facts supply no
 coverage; malformed committed links or content hashes stop selection. The latest
 eligible historical record with no summary does not silently select an older one.
-Checkout copies supply selection identities only, never acceptance bytes.
+The committed tag supplies both the build identity and the result bytes.
 
 `--auto` local/promotion execution collects the current required inventory once
 and compares each case's product/check inputs, arguments, runtime, relevant
@@ -1081,8 +1079,8 @@ README records implementation status and actual runtime paths after each step;
 the refactor plan owns delivery order. No additional methodology document is
 needed, and the portable result-record template remains an existing reference
 asset rather than a second release-acceptance authority.
-Qualification-level reuse, CI-written receipts, success-only lifecycle receipts
-and the full Ship/publication/installation sequence below are planned changes.
+Promote owns local qualification. Ship owns the protected PR merge. Release
+owns final Ubuntu coverage, the repository release tag, and publication.
 2B connects the 2A helper to current release invocations; 3A ends stopped attempts
 before model corrections. 3B supplies complete reports; 4 connects controlled cleanup.
 
@@ -1586,18 +1584,10 @@ A source-only check may survive an unrelated version change; an artifact test
 bound to changed bytes cannot. Build alpha/beta packages with their actual
 embedded versions, never relabel already accepted bytes.
 
-Ship compares each unit with its last successfully published final version, or
-last accepted final CI version when publication is not configured. A new/changed
-final unit initially runs its full declared suite for every required target and
-affected integration scope, not promotion's incremental subset. Unaffected tests
-from an older, different final unit cannot replace this initial full run; neither
-can alpha/beta/rc evidence. An identical already-final-qualified unit instead
-reuses its complete acceptance with no build or tests.
-
-Corrections/resumption within that final qualification retain applicable
-final-level passes and rerun only failed, missing or affected checks. The finished
-receipt must still cover the whole required final suite on the corrected inputs.
-Unchanged final units keep their existing versions, artifacts and acceptance.
+Release accounts for all required repository tests on Ubuntu for the exact source
+commit. It reuses matching final-level passes from release tags in that commit's
+history. Missing or affected cases run on the selected source. Packages use
+their own accepted final build receipts and required checks for the exact files.
 
 Separate artifact-producing inputs from check-only inputs in new records.
 Editing a test or validator alone cannot revoke acceptance of unchanged bytes.
@@ -1713,143 +1703,41 @@ Promote stops at release staging. Resume incomplete effects using their recorded
 receipts. Keep destination activation ordered and protect artifacts needed by
 active operations/rollback.
 
-### Ship, CI receipts and local installation
+### Ship, Release, and local installation
 
-Steps 9–12 implement the following sequence. CI owns deterministic release
-builds/tests, receipts, required-check reporting and publication. Local Ship owns
-the local release lock, source corrections, synchronization and local installation.
-Declared publication/install configuration does not itself authorize those actions;
-capture the requested units, target branch and selected delivery stages first.
+Promote merges the task changes with the local release in a task worktree.
+After the required source checks and builds pass, it records reusable repository
+checks and tests in the tracked file .ceratops/check_summary.json. That results
+commit enters release/local with its tested source. The normal retry uses the
+existing per-worktree results file in the Git common directory.
 
-1. Acquire the release lock before fetching or choosing a candidate. Keep the
-   same local Ship process and lock through every selected stage below, including
-   automatic CI/review waits. End the attempt and unlock when model correction
-   is needed; the next call reacquires and uses current state. Do not deploy
-   during preparation.
-2. Fetch remote `main`, record its commit and update local `main` without
-   overwriting independent or dirty work. Integrate that commit into
-   `release/local`: already included means no change; behind-only means
-   fast-forward; divergent histories require a merge. Do not rebase or create
-   ceremonial merge commits. Select affected units against their final baselines,
-   choose new final versions only for changed units and prepare versions/pins/locks
-   before B. Run applicable local source/preparation checks and correct failures.
-3. Push exact candidate B to remote `release/local` and create/update its PR into
-   `main`. Corrections update the same open PR. CI builds selected final artifacts
-   and runs their required final qualification in its normal checkout, recording
-   exact input/tool/platform identities, check outcomes and the tested main base.
-   Unchanged final units do no build/test work. Candidate execution has no receipt,
-   branch-write or publication credentials.
-4. A separate trusted CI job consumes the exact successful run's results and
-   constructs build receipts through the shared producer. Create receipt-only
-   commit C with parent exactly B and only declared result paths. Atomically append
-   C to remote `release/local` **only if its tip is still B**. A read followed by
-   an unconditional push is insufficient. Reject stale writes without overwriting
-   newer work or claiming completion; preserve applicable successful results.
-   If the push outcome is uncertain, inspect that exact remote effect before
-   attempting missing work. Bind all target artifact receipts to C and their
-   committed byte hashes, retain the complete asset set under exact CI artifact
-   identities, then create the immutable unit/version tag. No local receipt
-   serialization, commit or return trip to GitHub is required.
-5. Report the original successful acceptance against exact C for its required
-   checks. Do not rebuild, retest, validate the newly written receipt separately
-   or create another receipt commit. The reporting route trusts the producer's
-   selected run and constructed commit, not an arbitrary receipt-looking diff.
-   Local Ship fetches C **and explicitly fast-forwards** local `release/local`
-   and its checkout; fetch alone does not move the local branch. Unexpected local
-   divergence stops for diagnosis rather than a reset. CI/review corrections
-   end the attempt and unlock before model edits; a fresh call returns to preparation.
-6. Before final merge, fetch remote `main` again and compare it with the main
-   commit used for qualification. If different, apply the same already-included,
-   fast-forward or divergent-merge decision, then recompute changed inputs.
-   Fast-forward can change code; a merge can leave relevant inputs unchanged.
-   Reuse applicable acceptance or return to preparation/CI for affected work.
-   Merge only the exact approved PR head with required checks, reviews and
-   GitHub's strict up-to-date gate, without admin/bypass. If main advances after
-   the fetch and GitHub refuses, return to this refresh/integration decision.
-7. Accept GitHub's final PR merge commit, preserving B/C and their accepted
-   history. Record its head/base/parents/result and synchronize local main/release,
-   preferring fast-forward. A different commit ID alone causes no rebuild. If
-   the captured synchronized target includes newer relevant fixes, select and
-   qualify that successor through the normal version/PR flow before publication;
-   never silently fall back to an older candidate after failure. Later remote
-   movement belongs to another selection, not an endless latest-tip loop.
-8. After merge, a trusted GitHub Actions job publishes the selected accepted bytes
-   to the configured registry or GitHub Release when publication was selected.
-   Resolve exact unit/version tags, C, run/artifact IDs and receipt hashes; never
-   rebuild or move the version tag to the merge commit. For immutable GitHub
-   Releases, create a draft, attach the full matching asset set, then publish.
-   Recovery may complete an unpublished draft or consume an already published
-   exact set; it cannot overwrite conflicts or published assets. If no publication
-   is configured, explicitly skip it and select the accepted Actions artifacts
-   after merge. Failed configured publication cannot switch to that fallback.
-9. Local Ship downloads the selected published assets or CI artifacts directly
-   to their final owned cache paths, or uses an exact trusted cached copy. Install
-   through the same receipt consumer, with no source build or repeated acceptance
-   tests. Take the destination lock inside the still-held release lock; release
-   it after activation and owned installer cleanup. Once every selected stage
-   succeeds, record the successful effects and remove only this operation's
-   checkpoints. Dedicated worktree cleanup handles removed/absent worktrees'
-   records after ownership and stopped-command checks; 20C connects that path.
-   Then release the outer release lock. Cleanup-only recovery repeats no
-   successful effects.
+Ship takes the exact accepted promotion through the GitHub PR gates. Ordinary
+GitHub CI checks repository health and PR ancestry. A change on main outside
+the accepted source requires another promotion. Merge preserves the accepted
+commit in main's history. Ship then synchronizes the local branches, performs
+any explicitly requested installation, and retires eligible task work.
 
-If no artifacts need production, reuse selected existing final receipts and report
-applicable checks; create no empty receipt commit or new version tag. Explicitly
-unrequested publication or installation is skipped, not inferred from configuration.
-Empty change-scoped delivery does not suppress a separately requested existing
-version's installation.
+Release starts on GitHub Actions with a final version and the exact source
+commit on main. The read-only Ubuntu job accounts for the repository's full
+suite. It downloads the newest applicable check summary from an immutable
+published release whose tag is in that source's history. The test runner
+compares each recorded pass with the current check's files and environment.
 
-The receipt-writing job uses a protected trusted workflow/helper revision in a
-fresh job. It must not execute candidate code, candidate actions or executable
-artifacts with write credentials. Use narrowly scoped GitHub App permissions for
-the guarded receipt append and a deliberate trusted required-check reporting/trigger
-route. Ordinary `GITHUB_TOKEN` pushes do not trigger push workflows automatically.
-Every required context must report on C through its configured trusted owner,
-without a receipt loop or main-branch protection bypass. Incompatible release-branch
-write rules or final PR merge settings block activation until explicitly resolved.
-See [GitHub workflow security](https://docs.github.com/en/actions/reference/security/secure-use)
-and [token behavior](https://docs.github.com/en/actions/concepts/security/github_token).
+Only a passing suite starts publication. The publication job creates the tag
+on the commit Ubuntu tested, attaches `check_summary.json` to the draft, and
+publishes it. Retrying publication uses the existing tag and draft. The
+seven-day Actions artifact transfers results between jobs. Later releases
+read the attachment from GitHub Releases. Ceratops' shared repository contract
+keeps the newest published release with that attachment regardless of age.
+The Ceratops-Code organization also records the rule as a required repository
+property. Repository-owned package release jobs may attach their exact checked
+outputs alongside the summary.
 
-The local lock protects cooperating local writers, not remote main. A fetch is
-only a snapshot, and a PR-head guard does not pin its base. The final merge must
-enforce [GitHub branch protection](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches).
-Use [Git fast-forward behavior](https://git-scm.com/docs/git-merge#Documentation/git-merge.txt---ff)
-locally; allow GitHub's protected merge commit rather than introducing a separate
-direct-to-main fast-forward route, squash or rebase.
-
-`skills/ceratops-repo-lifecycle/scripts/action.yml` stays a thin composite wrapper:
-ordinary jobs call repository checks; release jobs use the same operation owner's
-build/test/result interface. Step 10 updates that wrapper, its workflow callers,
-`validate.yml.tmpl` and compatibility generation together. It owns no PR management,
-publication or local installation. Preserve applicable Ubuntu repository checks
-while the release-build jobs produce the declared targets.
-
-GitHub Actions artifacts have finite retention, not a permanent-release lifetime.
-Record repository, exact run/artifact IDs, unit/version/target, receipt hashes
-and expiry. Bound retained versions by unit/target/level, protecting active selections
-within service limits. Expired/missing artifacts without an exact trusted cached
-copy make delivery unavailable; never choose another run, wildcard/latest file or
-silent rebuild. Availability loss does not revoke recorded acceptance. Published
-assets instead follow the selected registry or
-[immutable GitHub Release lifecycle](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases).
-
-Local installation failure stops automatic execution and reports the concrete
-error alongside the completed delivery stage, for example: "1.4.0 published
-successfully; local installation failed." For CI-only delivery, report accepted
-CI artifacts rather than claiming publication. Preserve the previous active
-installation, stop writers, release locks cleanly and diagnose; uncertain shutdown
-retains unfinished-run handling. Save only essential resume inputs, not a failed
-high-level receipt.
-
-- A local-environment fault keeps the release. After fixing its cause, explicitly
-  resume installation from the same accepted files; do not retry automatically.
-- An artifact defect requires a new version. An ordinary backward-compatible
-  bug fix uses a patch version, such as `1.4.0` to `1.4.1`.
-- If a published version is unusable, obtain exact confirmation before the
-  publishing owner withdraws/removes it and issues a new version. Do not overwrite
-  immutable assets or reuse the old version/tag. Preserve accurate publication
-  history and stop selecting known withdrawn versions. A local installation
-  failure alone is not a reason to remove a release.
+Selected installation consumes the exact accepted bytes under its destination
+lock. A failure reports the completed GitHub work and its local cause. A local
+repair can retry consumption of the same version. A package defect requires a
+new version. An unusable published version can be withdrawn only through a
+separately authorized publication action.
 
 ### Integrity-only consumption and recovery
 
@@ -2532,7 +2420,7 @@ above are implemented. This is not a system-wide audit. The proposed health-audi
 rename remains unresolved.
 
 The qualification-level matrix, affected-unit/full-final-suite policy, success-only
-outcome changes, full-Ship lock lifetime, trusted CI receipt append and publication,
+outcome changes, full-Ship lock lifetime, and release publication,
 protected merge refresh, CI-only delivery and installation-failure handling remain
 planned. Their stated guarantees require the focused integration/race/failure
 tests in steps 2B–9, 17–22 and 24–27, including actual GitHub permission and required

@@ -1295,6 +1295,11 @@ def ship(args: argparse.Namespace) -> dict[str, Any]:
                         _write_checkpoint(checkpoint_path, state)
                         changes.append("gate_disposition")
 
+                if getattr(args, "require_base_in_source", False):
+                    base_head = _fresh_remote_base_head(repo_root, args.remote_name, args.base_branch)
+                    if not git_branches._is_ancestor(repo_root, base_head, commit):
+                        raise ShipError("GitHub main now contains changes outside the accepted source. Promote again.")
+
                 merge_result = merge.merge_verified_pr(
                     argparse.Namespace(
                         pr=pr,

@@ -438,10 +438,11 @@ def test_dependency_input_diamond_invalidates_only_consumers(tmp_path, changed, 
     assert changed_inputs == set(affected) == set(selected.suites)
 
 
-@pytest.mark.parametrize("history", ["local", "tagged", "shipped"])
+@pytest.mark.parametrize("history", ["local", "tagged", "promoted", "release-tag"])
 @pytest.mark.parametrize("previously_shared", [False, True])
 def test_reporting_helper_edit_reuses_unrelated_original_passes(tmp_path, monkeypatch, history, previously_shared):
     import subprocess
+    from unittest.mock import Mock
 
     from reuse_test_results import compact_results
     from select_test_groups import ChangedFile, load_manifest, selection_from_changes
@@ -464,15 +465,20 @@ def test_reporting_helper_edit_reuses_unrelated_original_passes(tmp_path, monkey
         manifest["rules"].append(owner)
     path.write_text(json.dumps(manifest))
     nodes = {name: f"tests/{name}/test_value.py::test_value" for name in "abcd"}
-    original = _level_store(root, "alpha")
+    level = "final" if history == "release-tag" else "alpha"
+    original = _level_store(root, level)
     records = {name: original.save(node, original.inputs(node)) for name, node in nodes.items()}
     references = {name: original.reference(record, reused=False) for name, record in records.items()}
     if history == "tagged":
         _tag_summary(root, "1.0.0a1", compact_results(list(references.values())))
         original.current.path.unlink()
-    elif history == "shipped":
-        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
-        summary_path = ".ceratops/results/check_summary.json"
+    elif history in {"promoted", "release-tag"}:
+        if history == "release-tag":
+            monkeypatch.setenv("GITHUB_ACTIONS", "true")
+            monkeypatch.setenv("GITHUB_REPOSITORY", "fixtures/repo")
+        else:
+            monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+        summary_path = ".ceratops/check_summary.json"
         for arguments in (
             ("config", "core.autocrlf", "false"),
             ("config", "user.name", "Fixture"),
@@ -486,24 +492,37 @@ def test_reporting_helper_edit_reuses_unrelated_original_passes(tmp_path, monkey
         checkout = tmp_path / "new-worktree"
         result = run_git(root, "worktree", "add", "-b", "topic", str(checkout), "release/local")
         assert result.returncode == 0, result.stderr
-        blob = subprocess.run(
-            ["git", "hash-object", "-w", "--stdin"], cwd=root, check=True,
-            input=json.dumps(compact_results(list(references.values()))),
-            text=True, capture_output=True,
-        ).stdout.strip()
-        for arguments in (
-            ("update-index", "--add", "--cacheinfo", f"100644,{blob},{summary_path}"),
-            ("commit", "-m", "Record the completed checks"),
-            ("branch", "main", "release/local"),
-        ):
-            result = run_git(root, *arguments)
-            assert result.returncode == 0, result.stderr
-        before_ship = _level_store(checkout, "alpha")
+        summary = json.dumps(compact_results(list(references.values())))
+        if history == "release-tag":
+            for arguments in (("commit", "--allow-empty", "-m", "Release source"), ("tag", "v1.0.0")):
+                result = run_git(root, *arguments)
+                assert result.returncode == 0, result.stderr
+            release_cli = Mock(side_effect=[
+                "2001-01-01T00:00:00Z\tv2.0.0\t80\n2000-01-01T00:00:00Z\tv1.0.0\t42\n", summary.encode(),
+            ] * 3)
+            monkeypatch.setattr(subprocess, "check_output", release_cli)
+        else:
+            blob = subprocess.run(
+                ["git", "hash-object", "-w", "--stdin"], cwd=root, check=True,
+                input=summary, text=True, capture_output=True,
+            ).stdout.strip()
+            for arguments in (
+                ("update-index", "--add", "--cacheinfo", f"100644,{blob},{summary_path}"),
+                ("commit", "-m", "Record the completed checks"),
+                ("branch", "main", "release/local"),
+            ):
+                result = run_git(root, *arguments)
+                assert result.returncode == 0, result.stderr
+        before_ship = _level_store(checkout, level)
         assert before_ship.matching(nodes["a"], before_ship.inputs(nodes["a"])) is None
         result = run_git(checkout, "merge", "--ff-only", "release/local")
         assert result.returncode == 0, result.stderr
+        if history == "release-tag":
+            for arguments in (("commit", "--allow-empty", "-m", "Another release source"), ("tag", "v2.0.0")):
+                result = run_git(root, *arguments)
+                assert result.returncode == 0, result.stderr
         root, helper, path = checkout, checkout / helper.name, checkout / "tests/test-impact.json"
-        fresh = _level_store(root, "alpha")
+        fresh = _level_store(root, level)
         assert fresh.current.records("pytest") == []
         assert summary_path not in fresh.files
         selected = selection_from_changes(load_manifest(path), (ChangedFile("A", (summary_path,)),))
@@ -513,7 +532,7 @@ def test_reporting_helper_edit_reuses_unrelated_original_passes(tmp_path, monkey
         path.write_text(json.dumps(manifest))
     helper.write_text("FORMAT = 2\n")
     for _ in range(2):
-        current = _level_store(root, "alpha")
+        current = _level_store(root, level)
         current.context["producer"] = "new-reporting-implementation"
         reused = []
         for name in "abc":
@@ -522,8 +541,10 @@ def test_reporting_helper_edit_reuses_unrelated_original_passes(tmp_path, monkey
             reference = current.reference(selected, reused=True)
             assert reference["result_id"] == references[name]["result_id"]
             assert reference["check_version"] == references[name]["check_version"]
-            if history == "shipped":
-                assert current.reuse_reasons[nodes[name]]["reason"] == "Committed Ship summary."
+            if history == "promoted":
+                assert current.reuse_reasons[nodes[name]]["reason"] == "Committed repository check summary."
+            elif history == "release-tag":
+                assert current.reuse_reasons[nodes[name]]["reason"] == "Published release check summary (v1.0.0)."
             reused.append(reference)
         assert current.matching(nodes["d"], current.inputs(nodes["d"])) is None
         completed = completion.compose_check_summary(
@@ -532,6 +553,9 @@ def test_reporting_helper_edit_reuses_unrelated_original_passes(tmp_path, monkey
         assert {check["result_id"] for check in completed["checks"]} == {
             references[name]["result_id"] for name in "abc"
         }
+    if history == "release-tag":
+        assets = [call.args[0][-1] for call in release_cli.call_args_list if "-H" in call.args[0]]
+        assert assets == ["repos/fixtures/repo/releases/assets/42"] * 3
 
 
 @pytest.mark.parametrize("change", ["added", "deleted", "renamed", "data", "helper"])

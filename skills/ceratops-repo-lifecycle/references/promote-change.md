@@ -7,7 +7,7 @@ chat's task worktree. Run the required SDLC checks and builds there, then advanc
 release to that accepted commit. Reject `refs/heads/release` occupying the branch
 namespace. For `promote-and-deploy`, install the accepted files through the
 requested `deploy-local` actions after release advances. Composed shipping owns
-its remote checks, publication, deployment and shipped-task cleanup.
+its GitHub gates, synchronization and shipped-task cleanup.
 
 ## Context
 
@@ -39,9 +39,9 @@ its remote checks, publication, deployment and shipped-task cleanup.
   different promotion branch.
 - (D) Promotion followed by terminal shipping uses the same command with
   `--ship-after-promotion` as its complete operation choice. Do not add
-  `--run-operation` or `--no-run-operation`; shipping alone publishes or
-  explicitly no-ops the release, then deploys or explicitly no-ops locally
-  after merge.
+  `--run-operation` or `--no-run-operation`; Ship merges the accepted
+  candidate and can perform the requested local deployment after merge.
+  The repository's GitHub Actions Release workflow publishes a version.
 - (D) Fast-change callers may prepare a clean release checkout without
   promotion or deployment:
   `python
@@ -183,7 +183,8 @@ abandonment/replacement and worktree removal rather than matching-work success.
 
 1. Require clean selected worktrees and pass the promoting task's path.
    The helper merges submitted commits and current release, runs required
-   checks/builds, then advances `release/local` to the accepted commit.
+   checks and builds, and commits reusable repository passes to
+   `.ceratops/check_summary.json` before advancing `release/local`.
 2. For `promote`, run the helper with `--no-run-operation`.
 3. For `promote-and-deploy`, repeat `--run-operation LOCATION` in order.
    Repeat `--parameter name=value` for required operation inputs; it is invalid
@@ -210,11 +211,10 @@ abandonment/replacement and worktree removal rather than matching-work success.
    not establish that installation failed.
    Explicit missing locations are errors;
    v4/v5 tests require declared commands, handoffs, or reasoned no-ops.
-4. For composed shipping, use `--ship-after-promotion`, one optional
-   `--sdlc-contract PATH`, and repeated `--publish-operation LOCATION` or
-   `--deploy-operation LOCATION` for requested post-merge work. Omitted mutation
-   selections do nothing. The helper records the exact head and scope, applies
-   its promotion gate, then invokes shipping with the same inputs.
+4. For composed shipping, use `--ship-after-promotion` and optional repeated
+   `--deploy-operation LOCATION` for requested installation after merge.
+   The helper records the exact accepted head and scope and passes them to Ship.
+   Use the Release action for version publication from GitHub main.
 5. Let the SDLC engine execute registered deterministic skill actions for
    v4/v5 structured handoffs. Resolve any returned judgment-required route
    within the selected skill action; dependent mutation remains blocked. SDLC

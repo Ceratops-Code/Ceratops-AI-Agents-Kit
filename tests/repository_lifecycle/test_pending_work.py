@@ -544,8 +544,9 @@ def test_pending_work_scope_is_selected_generic_and_finalized_late(
         scope_path.write_text(json.dumps(record), encoding="utf-8")
         for _ in range(2):
             checked = manager["check_pending_work_before_ship"](repo, target_branch="release/local")
-            assert checked["status"] == "ready" and not checked["pending_work_scope"]
-            assert not scope_path.exists()
+            assert checked["status"] == "ready" and checked["source_branches"] == []
+            assert json.loads(scope_path.read_bytes())["sources"] == []
+            assert checked["target_commit"] == record["target_commit"]
         assert unrelated_temp.exists()
         live = {"branch": "unrelated", "commit": run_git(repo, "rev-parse", "unrelated").stdout.strip(), "state": state}
         assert isinstance(record["sources"], list)

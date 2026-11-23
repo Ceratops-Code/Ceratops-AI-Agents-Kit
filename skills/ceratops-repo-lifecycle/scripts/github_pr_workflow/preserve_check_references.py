@@ -15,7 +15,6 @@ import runpy
 import subprocess
 from typing import Any
 
-from sdlc_results import SHIP_CHECK_SUMMARY_PATH, SHIP_CHECK_SUMMARY_SUBJECT
 
 from .command import release_write_context, run_command
 
@@ -83,22 +82,13 @@ def load_pending_work_scope(
         or not isinstance(raw_scope.get("target_branch"), str)
         or not isinstance(raw_scope.get("target_commit"), str)
         or not isinstance(raw_sources, list)
-        or not raw_sources
     ):
         raise error_type("Pending-work scope has invalid field values.")
     target_branch = str(raw_scope["target_branch"])
     target_commit = str(raw_scope["target_commit"]).lower()
     if FULL_SHA_RE.fullmatch(target_commit) is None:
         raise error_type("Pending-work scope has an invalid target commit.")
-    # Promotion records name the source commit. The one Ship summary commit
-    # can carry that source forward without changing its cleanup scope.
-    if target_branch != args.head_branch or (target_commit != commit and (
-        target_branch != "release/local" or FULL_SHA_RE.fullmatch(commit) is None
-        or _git_output(repo_root, "show", "-s", "--format=%P%n%s", commit)
-        != f"{target_commit}\n{SHIP_CHECK_SUMMARY_SUBJECT}"
-        or _git_output(repo_root, "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", commit)
-        != SHIP_CHECK_SUMMARY_PATH + "\0"
-    )):
+    if target_branch != args.head_branch or target_commit != commit:
         raise error_type(
             "Pending-work scope does not match the exact shipped branch and "
             "commit."

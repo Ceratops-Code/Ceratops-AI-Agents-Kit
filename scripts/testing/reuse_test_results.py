@@ -499,9 +499,9 @@ class ResultStore:
         names = _git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z").decode("utf-8").split("\0")
         self.files: dict[str, str | None] = {}
         self.stats: dict[str, tuple[int, int] | None] = {}
-        ship_summary_path = ".ceratops/results/check_summary.json"
+        repository_summary_path = ".ceratops/check_summary.json"
         for name in sorted(set(filter(None, names))):
-            if name == ship_summary_path or any(path_matches(pattern, name) for pattern in ignored):
+            if name == repository_summary_path or any(path_matches(pattern, name) for pattern in ignored):
                 continue
             path = self.root / name
             if not path.resolve().is_relative_to(self.root):
@@ -551,7 +551,8 @@ class ResultStore:
         self.committed_by_check: dict[str, list[dict[str, Any]]] = {}
         self.reuse_reasons: dict[str, dict[str, Any]] = {}
         self.comparison_groups: dict[tuple[str, tuple[str, ...]], tuple[Suite, tuple[str, ...]]] = {}
-        if self.qualification_level is not None:
+        in_ci = os.environ.get("GITHUB_ACTIONS") == "true"
+        if self.qualification_level is not None and not in_ci:
             # This repository-owned reader is also the generated runner's
             # public result contract. No installed skill or artifact store is
             # imported or searched to discover the previous built version.
@@ -560,16 +561,53 @@ class ResultStore:
             ):
                 self._load_summary(build["summary"], self.committed_by_check,
                                    {"build": {key: build[key] for key in ("tag", "commit", "receiptPath")}})
-            if os.environ.get("GITHUB_ACTIONS") != "true":
-                head = reader["_build_git"](
-                    self.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", missing=True,
-                ).decode("ascii").strip()
-                if head:
-                    # The checkout inherits this summary through its own history.
-                    raw = reader["_build_blob"](self.root, head, ship_summary_path, 16 * 1024 * 1024, missing=True)
-                    if raw:
-                        self._load_summary(reader["parse_check_summary"](raw), self.committed_by_check,
-                                           {"shipped_commit": head})
+        if self.qualification_level is not None:
+            head = reader["_build_git"](
+                self.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", missing=True,
+            ).decode("ascii").strip()
+            summary_limit = 16 * 1024 * 1024
+            summaries: dict[str, str | None] = {}
+            if head and not in_ci:
+                # Use the latest promoted summary from this source's history.
+                revisions = reader["_build_git"](
+                    self.root, "log", "--full-history", "--no-merges", "--format=%H", head,
+                    "--", repository_summary_path,
+                ).decode().splitlines()
+                summaries.update(dict.fromkeys(revisions))
+            elif head and self.qualification_level == "final" and (repository := os.getenv("GITHUB_REPOSITORY")):
+                # Git supplies ancestry. GitHub supplies the published, immutable results.
+                tags = set(reader["_build_git"](self.root, "tag", "--merged", head, "--list").decode().splitlines())
+                if tags:
+                    endpoint = f"repos/{repository}/releases"
+                    releases = subprocess.check_output(
+                        ["gh", "api", "--paginate", f"{endpoint}?per_page=100", "--jq",
+                         '.[] | select(.immutable and (.draft | not) and (.prerelease | not)) | '
+                         '. as $release | .assets[] | '
+                         f'select(.name == "check_summary.json" and .state == "uploaded" and .size <= {summary_limit}) | '
+                         '[$release.published_at, $release.tag_name, .id] | @tsv'],
+                        cwd=self.root, text=True, encoding="utf-8", timeout=60,
+                    )
+                    for _, tag, asset_id in sorted((row.split("\t") for row in releases.splitlines()), reverse=True):
+                        if tag in tags:
+                            summaries[tag] = f"{endpoint}/assets/{asset_id}"
+            for revision, asset in summaries.items():
+                if asset is None:
+                    raw = reader["_build_blob"](self.root, revision, repository_summary_path, summary_limit, missing=True)
+                    origin = {"repository_summary_commit": revision}
+                else:
+                    raw = subprocess.check_output(
+                        ["gh", "api", "-H", "Accept: application/octet-stream", asset],
+                        cwd=self.root, timeout=60,
+                    )
+                    origin = {"release_summary_tag": revision}
+                if not raw:
+                    continue
+                summary = reader["parse_check_summary"](raw)
+                system = self.target["platform"]
+                if any(str(group.get("runtime", {}).get("platform", "")).partition("-")[0] == system
+                       for group in summary["inputGroups"].values()):
+                    self._load_summary(summary, self.committed_by_check, origin)
+                    break
         self.inputs_by_group: dict[str, dict[str, Any]] = {}
 
     @staticmethod
@@ -705,8 +743,10 @@ class ResultStore:
                 reason = "Current worktree result."
                 if "build" in record:
                     reason = "Git build summary."
-                elif "shipped_commit" in record:
-                    reason = "Committed Ship summary."
+                elif "repository_summary_commit" in record:
+                    reason = "Committed repository check summary."
+                elif "release_summary_tag" in record:
+                    reason = f"Published release check summary ({record['release_summary_tag']})."
                 self.reuse_reasons[nodeid] = {
                     "decision": "reuse", "reason": reason,
                     "result_id": record["result_id"], **({"build": record["build"]} if "build" in record else {}),
@@ -754,7 +794,7 @@ class ResultStore:
         # required by this check. Keep the original group in the saved result
         # and compare the current scope against its recorded facts below.
         excluded = {"producer", "product_inputs", "group"}
-        if any(origin in record for origin in ("build", "imported", "shipped_commit")):
+        if any(origin in record for origin in ("build", "imported", "repository_summary_commit", "release_summary_tag")):
             # Published facts retain their original worktree as evidence.
             excluded.add("checkout")
         original = record.get("comparison_inputs", record["inputs"])

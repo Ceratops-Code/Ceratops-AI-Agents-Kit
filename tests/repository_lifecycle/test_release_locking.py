@@ -1098,8 +1098,7 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
     assert request.remote_name == "origin"
     assert request.commit == approved_head
     assert request.sdlc_contract == pathlib.Path(".ceratops/sdlc/sdlc.yml")
-    assert not request.publish_operation and not request.deploy_operation
-    assert request.validation_operation is None
+    assert not request.deploy_operation
     assert request.reusable_head
     for flag in ("--title", "--body"):
         if flag in metadata:
@@ -1391,8 +1390,6 @@ def test_ship_cli_and_callable_share_inputs_results_and_clean_exit(tmp_path, mon
     monkeypatch.setattr(module, "run_command_for_json", Mock(return_value=(0, {
         "status": "ready", "pending_work_scope": "", "source_branches": []})))
     monkeypatch.setattr(module, "_require_cleanup_safe_caller", Mock())
-    monkeypatch.setattr(module, "_validate_phase", Mock(return_value={"status": "completed", "results": []}))
-    monkeypatch.setattr(module, "_synchronized_post_merge_resume", Mock(return_value=True))
     monkeypatch.setattr(module, "_call_github_ship", body)
     monkeypatch.setattr(module, "_run_finalization", Mock(return_value=(0, {"status": "finalized"})))
     for _ in range(2):

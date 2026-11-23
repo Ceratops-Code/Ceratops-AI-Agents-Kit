@@ -263,7 +263,7 @@ without repository deduplication.
 | `skills/ceratops-governance-lifecycle/scripts/rule_graph.py` | Parses canonical AGENTS rules and rejects structural syntax or rule-local explicit-user override escape clauses. |
 | `skills/ceratops-repo-lifecycle/scripts/github_contract_engine/` | Package CLI for compact local audit snapshots, contract evaluation, shared GitHub API access, sanitized evidence, and evidence-gated CodeQL disposition. |
 | `skills/ceratops-repo-lifecycle/scripts/github_pr_workflow/` | Package CLI for individual PR operations, opt-in scoped branch/stage/commit preparation and checked draft or fork PR publication in `ensure_pr.py`, bounded standalone review and CI inspectors with caller-owned evidence files, shared readiness-owned CI diagnostics, one-call retry-safe review replies and resolutions, decision-complete gate blockers, single-snapshot terminal Actions outage detection, exact-commit checkpointed shipping, four-proof obsolete-prepared-checkpoint cleanup before automatic resume, scoped pending-work checks, concurrent gates, integrated admin merge, reusable-branch restoration, and terminal cleanup. Dependency preflight reads exact-head CheckRun annotations even for successful jobs, counts notices separately, retains up to fifty warning/failure messages per PR in its current report, reports omitted-message counts, and blocks the affected PR when annotation reads are unavailable. Dependency release batches require merge commits so every approved update remains an ancestor of the published branch. |
-| `skills/ceratops-repo-lifecycle/scripts/promote-repository.py` | Reuses an existing `release/local` without fetching or updating/checking out `main`; only a missing release branch is created from refreshed `main`. Prepares the required local `release/local` promotion branch and rejects repositories where `refs/heads/release` occupies that namespace; promotes selected branches with no deployment or an explicit ordered operation selection; or composes promotion into exact-head shipping with ordered release and deploy selections, finalization, and cleanup, automatically retaining the requesting linked worktree and its task files; merges submitted commits with release in the task worktree, runs required checks/builds there, and advances release with an expected-old-commit update; records outcomes, recreating the output directory at save time when needed, and finalizes verified promotion-only or bound deployment results within the task temp root without replay. |
+| `skills/ceratops-repo-lifecycle/scripts/promote-repository.py` | Reuses an existing `release/local` without fetching or updating/checking out `main`; only a missing release branch is created from refreshed `main`. Prepares the required local `release/local` promotion branch and rejects repositories where `refs/heads/release` occupies that namespace; promotes selected branches with no deployment or an explicit ordered operation selection; or composes promotion into exact-head shipping with selected installation, finalization, and cleanup, automatically retaining the requesting linked worktree and its task files; merges submitted commits with release in the task worktree, runs required checks/builds there, and advances release with an expected-old-commit update; records outcomes, recreating the output directory at save time when needed, and finalizes verified promotion-only or bound deployment results within the task temp root without replay. |
 | `skills/ceratops-repo-lifecycle/scripts/git_branch_operations.py` | Imported local branch/worktree lookup, initial-checkout repair, task merges, guarded fast-forward and alignment functions shared by promotion, sync and Ship; no CLI or lock acquisition. |
 | `skills/ceratops-repo-lifecycle/scripts/check_deployment_receipts.py` | Checks closed deployment receipts for promotion finalization, preserving MCP server underscores while keeping skill identities unchanged; rejects mismatched records, unfinished cleanup and duplicate identities without running installation or publication. |
 | `skills/ceratops-repo-lifecycle/scripts/manage-pending-work.py` | Records, checks, automatically resumes the retained target commit, and progressively finalizes the exact selected scope; preflight preserves and reports non-cleanup-eligible worktrees, while eligible residual-worktree and identity-matched task-temp cleanup delegates bounded removal to `pending-work-cleanup.py`. |
@@ -271,7 +271,8 @@ without repository deduplication.
 | `skills/ceratops-repo-lifecycle/scripts/repository_operation.py` | Runs named SDLC operations and keeps their structured results separate from command completion. Skill callers execute registered handoffs and use the repository's declared commands. |
 | `skills/ceratops-repo-lifecycle/scripts/execute_skill_actions.py` | Runs a skill action's declared commands for the repository runner. Selects ordinary, named-skill or package-backed MCP arguments before any command starts. MCP package selection uses the SDLC prerequisites, exact project pin, one existing wheel and its canonical package lock; it never builds or tests an artifact. Preserves installed/source agreement and pinned Python execution, and returns step results and complete failure-report paths. It calls the owning skill's implementation; it does not install skills itself. |
 | `skills/ceratops-repo-lifecycle/scripts/ship-repository.py` | Public Ship argument parser and JSON/exit-code adapter; calls `github_pr_workflow/ship_repository.py`. |
-| `skills/ceratops-repo-lifecycle/scripts/github_pr_workflow/ship_repository.py` | Callable Ship orchestration and shared inputs/errors, used by both the CLI and Promote: SDLC checks, direct GitHub workflow calls, publication, installation and cleanup. |
+| `skills/ceratops-repo-lifecycle/scripts/github_pr_workflow/ship_repository.py` | Ships the exact commit accepted by Promote through the GitHub PR gates and handles selected installation and cleanup. |
+| `.github/workflows/release.yml` | Runs the Ubuntu release suite for a chosen commit on GitHub main, tags that commit, and publishes its compact check summary with the release. |
 | `skills/ceratops-repo-lifecycle/scripts/rename-repository-path.py` | Plans or applies tracked file renames and exact filename references; accepts explicit or Git-detected rename pairs, updates relative Markdown links, blocks ambiguous references, preserves the index and text bytes outside replacements, and compensates caught file errors. |
 | `skills/ceratops-skill-lifecycle/scripts/skills-consistency-source-validator.py` | Source, metadata, runtime-input, contract, and portability validator invoked by source-validate and explicit skill workflows. It accepts optional skill-local `README.md` design documentation and a matching relative README Skills-table link. Full validation and selected skill-lifecycle validation check the deterministic contract against its closed schema, supported command arguments, and existing helper paths. The schema identifies descriptive fields as annotations; validation never executes contract-supplied commands. |
 | `skills/ceratops-skill-lifecycle/scripts/check_skill_runtime_inputs.py` | Checks runtime payload paths, shared Python declarations, and source files destined for installed skills. Imported by the source checker with an explicit repository and skill selection; writes no files and adds no separate command. |
@@ -320,7 +321,8 @@ Promotion compares build sources before asking for builder-only parameters,
 so a workflow-only edit does not require an unrelated installer build.
 Explicit installation requests still require the corresponding package.
 `promote-and-deploy` installs the requested accepted outputs after promotion.
-Ship uses the same Build operation before its GitHub publication work.
+Ship uses the accepted promotion commit and the GitHub PR gates. Release
+qualifies and publishes a separate version from GitHub main.
 The current promotion command still requires a configured remote. A repository
 with `refs/heads/release` must repair that namespace; the helper never substitutes
 another promotion branch.
@@ -969,29 +971,11 @@ The approved changes below are **planned**, not new behavior of today's commands
   level: alpha can reuse alpha/beta/rc/final; beta can reuse beta/rc/final; rc can
   reuse rc/final; final can reuse only final. Receipts, exact inputs and compatible
   execution context are required; a tag alone proves no test ran.
-- Ship compares each release bundle with its last published final version, or its
-  last accepted final CI version when publication is not configured. A changed
-  unit initially runs its full final suite; corrections retain applicable passes.
-  Unchanged final units retain their versions and do no build/test work. The
-  existing input/dependency graph selects changed units, affected consumers and
-  checks without rebuilding unchanged upstream prerequisites.
-- High-level receipts record successful effects only. Specific failed tests,
-  cause diagnostics and essential unfinished-request information remain useful;
-  there is no aggregate failed-candidate receipt or second validation of a newly
-  constructed successful receipt.
-- CI builds/tests the exact candidate, then a separate trusted job appends the
-  receipt-only commit to remote `release/local` only if its tip is still that
-  candidate. Required checks report the existing acceptance on the new commit
-  without rebuilding, retesting or creating a receipt loop. Local Ship fetches
-  **and fast-forwards** its release branch; it does not carry receipts to GitHub.
-- Ship refreshes remote `main` before merge, prefers local fast-forward and
-  merges only divergent histories. GitHub's final PR merge commit is allowed;
-  required checks, reviews and the up-to-date requirement cannot be bypassed.
-- After merge, trusted GitHub Actions publishes the accepted bytes when selected.
-  With no publication configured, installation uses the exact accepted Actions
-  artifacts instead. A failed configured publication cannot choose that fallback.
-  Expired artifacts without an exact trusted cached copy are unavailable, not
-  permission to rebuild an accepted version.
+- High-level receipts record successful effects. Check failures and interruption
+  details stay in the diagnostic reports owned by the workflow.
+- A future GitHub-backed installation can consume the exact published assets.
+  Missing files leave that version unavailable for installation. The original
+  acceptance remains bound to its receipt and delivered bytes.
 - Local installation failure stops for diagnosis, with no automatic retry.
   Report publication/CI success separately; a local fix permits explicit resume
   from the same files. An artifact fix requires a new version; ordinary compatible
@@ -1000,17 +984,21 @@ The approved changes below are **planned**, not new behavior of today's commands
   after its ownership and stopped-command checks; 20C connects that path.
 
 See [test reuse and affected checks](docs/design-draft.md#acceptance-reuse-and-affected-checks),
-[the complete Ship sequence](docs/design-draft.md#ship-ci-receipts-and-local-installation)
+[Ship, Release, and installation](docs/design-draft.md#ship-release-and-local-installation)
 and [completion cleanup](docs/design-draft.md#shipped-task-work-and-planned-abandoned-work-cleanup).
-GitHub workflows call the repository commands directly. Ship executes the
-same declared commands from outside the repository.
+Promote runs the declared source checks and accepts the required builds.
+It commits reusable repository checks and tests to
+`.ceratops/check_summary.json` before moving `release/local`. Ship carries
+that exact commit into GitHub main. Worktrees read matching passes in their
+own Git history, including completed-build tags they already contain. The
+repository summary is excluded from check and build sources.
 
-After its local checks pass, Ship commits reusable source test results to
-`.ceratops/results/check_summary.json` on `release/local` and includes that
-commit in the same pull request. Each later Ship replaces that file when it
-has fresh results to share. New worktrees inherit the summary through Git and
-match its original passes against their own inputs. The summary itself is
-excluded from check inputs and changed-file test selection.
+Start Release in GitHub Actions for a final version and a commit on main.
+The Ubuntu suite can reuse matching passes from an immutable GitHub release
+whose tag the tested commit contains. A passing suite allows GitHub to tag
+the tested commit and attach `check_summary.json` to the published release.
+The temporary Actions artifact expires after seven days. Release cleanup
+keeps the newest published release with a check summary regardless of age.
 
 ### Generated-output lifecycle
 
@@ -1383,7 +1371,7 @@ percentage and its 100% contract target; inventory alone is not a finding.
 Local health validates each present `.ceratops/sdlc/sdlc.yml` against its
 installed schema
 and checks generic repository compatibility. It rejects v1 through v3 instead
-of proposing an in-place migration. Ship validates selected publication
+of proposing an in-place migration. Ship prepares selected Install
 operations before remote mutation. Local health records structural
 compatibility and validation readiness, but does not execute repository
 validators, SDLC actions, or tests.
@@ -2080,20 +2068,13 @@ which removes the selected evidence file and prunes the dedicated default
 directory when it is empty.
 The source checks run Markdown and YAML lint, Ruff, and mypy for Linux and Win32.
 it never runs tests.
-SDLC separately runs `scripts/testing/run-tests.py --auto`: exact PR base/head
-impact selection in GitHub, build-summary reuse locally, and all-group scope on
-push. Every deliverable
-declares its tests, using a no-op when the repository test phase covers them.
-Promotion supplies `--test-trigger promotion` and the assembled commit to the
-SDLC runner. SDLC binds the current release branch and passes
-`CERATOPS_SDLC_TEST_CONTEXT` only to test commands. The test runner verifies
-that branch and commit before collection, accounts for every required group,
-and executes only checks without applicable passing results.
-PR results record source and destination branches from the GitHub event;
-the CI checkout may be a detached merge commit. Promotion context is removed
-from pytest's environment so nested runner calls cannot inherit it.
-Promotion checks the assembled release commit before requested deployment;
-shipping repeats the applicable checks before remote mutation.
+Promote runs the required SDLC checks and accounts for the required test groups
+through the repository test runner. It supplies the assembled branch and commit
+and commits reusable passes to .ceratops/check_summary.json. The runner removes
+the promotion context from the child environment for nested test calls.
+GitHub PR and main-push CI run repository health checks. The separately
+requested Release workflow accounts for the Ubuntu full suite and attaches
+the summary to the published GitHub release.
 Run an individual case with
 `uv run --project scripts --locked python scripts/testing/run-tests.py tests/path.py::test_name`.
 Local uncommitted selection is explicit

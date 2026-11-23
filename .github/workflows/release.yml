@@ -1,0 +1,151 @@
+name: Release
+run-name: "Release | ${{ inputs.version }} | ${{ inputs.source_commit }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Final repository version
+        required: true
+        type: string
+      source_commit:
+        description: Exact source commit on main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  release-checks:
+    name: Ubuntu release checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require main's release source
+        shell: bash
+        env:
+          WORKFLOW_SOURCE: ${{ github.sha }}
+          RELEASE_SOURCE: ${{ inputs.source_commit }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main || ! "$RELEASE_SOURCE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Release checks require an exact source commit on main."
+            exit 1
+          fi
+          if [[ ! "$RELEASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Use a final version in major.minor.patch form."
+            exit 1
+          fi
+          git merge-base --is-ancestor "$RELEASE_SOURCE" "$WORKFLOW_SOURCE"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      - name: Install test tools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep
+          uv sync --project scripts --locked
+          npm --prefix scripts ci
+
+      - name: Run the Ubuntu release suite
+        shell: bash
+        env:
+          CERATOPS_PROJECTS_ROOT: ${{ github.workspace }}/..
+          CERATOPS_TASK_TEMP_ROOT: ${{ runner.temp }}
+          GH_TOKEN: ${{ github.token }}
+        run: uv run --project scripts --locked python scripts/testing/run-tests.py --all --release-summary
+
+      - name: Pass the completed check summary to publication
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-check-summary
+          path: .ceratops/check_summary.json
+          if-no-files-found: error
+          include-hidden-files: true
+          overwrite: true
+          retention-days: 7
+
+  publish:
+    name: Publish the release
+    needs: release-checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the completed check summary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-check-summary
+          path: .ceratops
+
+      - name: Publish the tested commit and summary
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_SOURCE: ${{ inputs.source_commit }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          tag="v$RELEASE_VERSION"
+          summary=.ceratops/check_summary.json
+          api="repos/$GH_REPO"
+
+          # An existing tag can be annotated. Resolve it to its source commit.
+          tag_object=$(gh api "$api/git/matching-refs/tags/$tag" \
+            --jq ".[] | select(.ref == \"refs/tags/$tag\") | .object.sha")
+          if [[ -n "$tag_object" ]]; then
+            target=$(gh api "$api/commits/refs/tags/$tag" --jq .sha)
+            if [[ "$target" != "$RELEASE_SOURCE" ]]; then
+              echo "::error::$tag already points to a different source commit."
+              exit 1
+            fi
+          fi
+
+          release=$(gh api --paginate "$api/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$tag\") |
+              [(.draft | tostring), .target_commitish,
+               (([.assets[] | select(.name == \"check_summary.json\" and .state == \"uploaded\") |
+                   (.digest // \"uploaded\")][0]) // \"missing\"), .html_url] | @tsv")
+          IFS=$'\t' read -r draft commit asset url <<<"$release"
+          if [[ "$draft" == false ]]; then
+            if [[ -z "$tag_object" || "$asset" == missing ]]; then
+              echo "::error::The existing published release lacks its tag or completed summary."
+              exit 1
+            fi
+            echo "$url"
+            exit 0
+          fi
+          if [[ "$draft" == true && "$commit" != "$RELEASE_SOURCE" ]]; then
+            echo "::error::The existing draft belongs to a different source commit."
+            exit 1
+          fi
+
+          if [[ -z "$tag_object" ]]; then
+            gh api "$api/git/refs" -f ref="refs/tags/$tag" -f sha="$RELEASE_SOURCE" --silent
+          fi
+          if [[ -z "$release" ]]; then
+            # The CLI creates a draft and uploads the summary before publishing.
+            gh release create "$tag" "$summary" --target "$RELEASE_SOURCE" \
+              --verify-tag --title "$tag" --generate-notes
+          else
+            # On retry, GitHub's saved digest identifies a completed upload.
+            digest=$(sha256sum "$summary")
+            if [[ "$asset" != "sha256:${digest%% *}" ]]; then
+              gh release upload "$tag" "$summary" --clobber
+            fi
+            gh release edit "$tag" --draft=false
+          fi

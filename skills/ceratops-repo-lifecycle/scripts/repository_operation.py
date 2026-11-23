@@ -427,7 +427,7 @@ def prepare_operations(
                     commit_at_tag = sdlc_results._resolve_git_tag(root, tag)
                     # Read this exact tag's paths, including records moved in
                     # later checkouts. Never search an old checkout directory.
-                    paths = sdlc_results._build_git(root, "ls-tree", "-r", "--name-only", commit_at_tag,
+                    paths = sdlc_results._result_git(root, "ls-tree", "-r", "--name-only", commit_at_tag,
                                                    "--").decode().splitlines()
                     suffixes = (f"/{key}/{version}/build_receipt.json",
                                 f"/{key}/{version}/{target}/build_receipt.json")

@@ -30,8 +30,7 @@ STEP_RESULT_DEPTH = 64
 COMMITTED_BUILD_RECEIPT_SCHEMA = "ceratops-build-result.v4"
 ARTIFACT_RECEIPT_SCHEMA = "ceratops-artifact-receipt.v1"
 NEW_RECEIPT_BYTES = 1024 * 1024
-SHIP_CHECK_SUMMARY_PATH = ".ceratops/results/check_summary.json"
-SHIP_CHECK_SUMMARY_SUBJECT = "Record Ship check summary"
+REPOSITORY_CHECK_SUMMARY_PATH = ".ceratops/check_summary.json"
 CHECK_SUMMARY_BYTES = 16 * 1024 * 1024
 NEW_RECEIPT_SCHEMAS = frozenset(
     {COMMITTED_BUILD_RECEIPT_SCHEMA, ARTIFACT_RECEIPT_SCHEMA}
@@ -1148,6 +1147,53 @@ def _result_git(
     raise ValueError(details)
 
 
+def commit_check_summary(
+    root: pathlib.Path, source_commit: str, summary: Mapping[str, Any], *, message: str,
+) -> str:
+    """Create a results-only child of the accepted source, leaving refs to the caller.
+
+    Git writes the new trees from the returned blob ID and the unchanged entries
+    in the source tree. An interrupted write leaves the checkout untouched.
+    """
+    from retain_check_results import canonical
+
+    raw = canonical(summary)
+    if len(raw) > CHECK_SUMMARY_BYTES:
+        raise ValueError("Repository check summary exceeds its 16 MiB size limit.")
+    blob = _result_git(root, "hash-object", "-w", "--stdin", stdin=raw).strip()
+    entry = b"100644 blob " + blob
+    tree = source_commit
+    parents: list[tuple[bytes, list[bytes]]] = []
+    parts = REPOSITORY_CHECK_SUMMARY_PATH.encode().split(b"/")
+    for depth, name in enumerate(parts):
+        listing = _result_git(root, "ls-tree", "-z", tree) if tree else b""
+        siblings = []
+        tree = ""
+        for row in listing.split(b"\0")[:-1]:
+            metadata, _, filename = row.partition(b"\t")
+            if filename != name:
+                siblings.append(row)
+                continue
+            mode, _, oid = metadata.split()
+            if depth == len(parts) - 1:
+                if mode not in {b"100644", b"100755"}:
+                    raise ValueError("The committed check summary path must be a regular file.")
+                if metadata == entry:
+                    return source_commit
+            elif mode == b"040000":
+                tree = oid.decode("ascii")
+            else:
+                raise ValueError("The committed check summary parent must be a directory.")
+        parents.append((name, siblings))
+    for name, siblings in reversed(parents):
+        contents = b"\0".join([*siblings, entry + b"\t" + name, b""])
+        oid = _result_git(root, "mktree", "-z", stdin=contents).strip()
+        entry = b"040000 tree " + oid
+    return _result_git(
+        root, "commit-tree", "--no-gpg-sign", oid.decode("ascii"), "-p", source_commit, "-m", message,
+    ).decode("ascii").strip()
+
+
 def _build_blob(root: pathlib.Path, commit: str, path: str, limit: int, *, missing: bool = False) -> bytes:
     """Only literal regular Git files can supply committed reuse facts."""
     if ("\\" in path or path.startswith("/") or ":" in path
@@ -1203,60 +1249,45 @@ def select_build_check_summaries(
     unit: str | None = None, target: str | None = None,
     requested_check: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Choose the newest eligible version in this checkout's .ceratops/build records.
-
-    Git tags prove completion; the checkout supplies only selection identities.
-    No ancestry walk, other checkout, deployment history or artifact-store scan.
-    A newer completed historical build with no summary supplies no coverage,
-    instead of silently borrowing an older build.
-    """
+    """Read the newest eligible build per target from tags in HEAD's history."""
     from packaging.version import InvalidVersion, Version
 
     levels = ("alpha", "beta", "rc", "final")
-    if qualification_level not in levels:
-        raise ValueError("Unsupported build qualification level.")
-    history = root / ".ceratops/build"
-    if not history.is_dir():
+    minimum = levels.index(qualification_level)
+    head = _result_git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", missing=True).decode().strip()
+    if not head:
         return []
-    candidates: list[tuple[Any, str, str, pathlib.Path, str, str]] = []
-    for pattern in ("*/*/build_receipt.json", "*/*/*/build_receipt.json",
-                    "members/*/*/*/build_receipt.json", "members/*/*/*/*/build_receipt.json",
-                    "bundles/*/*/build_receipt.json", "bundles/*/*/*/build_receipt.json"):
-        for path in history.glob(pattern):
-            if any(parent.is_symlink() or parent.is_junction() for parent in (path, *path.parents)):
-                raise ValueError("Build history cannot traverse directory links.")
-            if path.stat().st_size > 1024 * 1024:
-                raise ValueError("Local build receipt exceeds its size limit.")
-            try:
-                receipt = json.loads(path.read_bytes())
-                if receipt.get("schema") != "ceratops-build-result.v4":
-                    continue
-                identity = receipt["identity"]
-                name, destination, version = receipt_storage_key(identity), identity["target"], identity["version"]
-                level = build_qualification(version)
-                if (unit is not None and name != unit) or (target is not None and destination != target):
-                    continue
-                if levels.index(level) < levels.index(qualification_level):
-                    continue
-                tag = name + "/" + version
-                if receipt.get("status") != "passed" or receipt.get("tag", tag) != tag:
-                    continue
-                candidates.append((Version(version), name, destination, path, tag, receipt["receiptPath"]))
-            except (ValueError, KeyError, TypeError, InvalidVersion):
-                continue  # Interrupted local preparation is not a completed build.
+    candidates: list[tuple[Version, str, str]] = []
+    for tag in _result_git(root, "tag", "--merged", head).decode().splitlines():
+        name, separator, version = tag.rpartition("/")
+        if not separator or unit is not None and name != unit:
+            continue
+        try:
+            parsed_version = Version(version)
+        except InvalidVersion:
+            continue
+        if levels.index(build_qualification(version)) >= minimum:
+            candidates.append((parsed_version, name, tag))
+
     chosen: dict[tuple[str, str], dict[str, Any]] = {}
-    for _version, name, destination, _path, tag, recorded_path in sorted(candidates, key=lambda row: (row[0], str(row[3])), reverse=True):
-        if (name, destination) in chosen:
-            continue
-        # An absent tag is an unfinished preparation, not an accepted baseline.
-        if not _result_git(root, "rev-parse", "--verify", "--quiet", "--end-of-options",
-                          "refs/tags/" + tag, missing=True):
-            continue
-        selected = read_build_check_summary(root, tag, recorded_path, requested_check=requested_check)
-        identity = selected["receipt"]["identity"]
-        if (receipt_storage_key(identity), identity["target"]) != (name, destination):
-            raise ValueError("Local build selector differs from the tagged identity.")
-        chosen[(name, destination)] = selected
+    for _version, name, tag in sorted(candidates, reverse=True):
+        primary = ".ceratops/build/" + tag + "/"
+        earlier = ".build/" + tag + "/"
+        paths = _result_git(
+            root, "ls-tree", "-r", "-z", "--name-only", "refs/tags/" + tag,
+            "--", f":(literal){primary.rstrip('/')}", f":(literal){earlier.rstrip('/')}",
+        ).decode().split("\0")
+        for path in paths:
+            prefix = earlier if path.startswith(earlier) else primary
+            parts = path.removeprefix(prefix).split("/")
+            if not path.startswith(prefix) or parts[-1] != "build_receipt.json" or len(parts) > 2:
+                continue
+            if len(parts) == 2 and ((name, parts[0]) in chosen or target is not None and parts[0] != target):
+                continue
+            selected = read_build_check_summary(root, tag, path, requested_check=requested_check)
+            destination = selected["receipt"]["identity"]["target"]
+            if target is None or destination == target:
+                chosen.setdefault((name, destination), selected)
     return [chosen[key] for key in sorted(chosen)]
 
 

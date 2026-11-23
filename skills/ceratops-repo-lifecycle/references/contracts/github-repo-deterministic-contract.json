@@ -1085,7 +1085,8 @@
       "collection": {
         "draft_review_after_days": 7,
         "prerelease_review_after_days": 30,
-        "required_asset_name_patterns": []
+        "required_asset_name_patterns": [],
+        "retain_newest_published_with_asset": "check_summary.json"
       }
     }
   ],

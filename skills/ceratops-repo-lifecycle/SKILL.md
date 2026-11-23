@@ -1,6 +1,6 @@
 ---
 name: ceratops-repo-lifecycle
-description: Route Ceratops repository lifecycle work to action references for repository creation, compatibility, contracts, health, dependencies, local promotion, remote release publication, deterministic local deployment, GitHub shipping, and PR merge. Use when Codex should create or harden a repository, make it Ceratops-compatible, review its contracts, disposition CodeQL, maintain dependencies, promote selected task branches into a local release branch with or without deployment, ship a staged branch through guarded GitHub merge, post-merge release publication, and local deployment, or finalize an already-ready PR. Also use for scoped GitHub item inspection and requested item changes, standalone PR publication or review follow-up, or GitHub Actions diagnosis and repair.
+description: Route Ceratops repository lifecycle work to action references for repository creation, compatibility, contracts, health, dependencies, local promotion, remote release publication, deterministic local deployment, GitHub shipping, and PR merge. Use when Codex should create or harden a repository, make it Ceratops-compatible, review its contracts, disposition CodeQL, maintain dependencies, promote selected task branches into a local release branch with or without deployment, ship a staged branch through guarded GitHub merge, publish a chosen version from GitHub main, or finalize an already-ready PR. Also use for scoped GitHub item inspection and requested item changes, standalone PR publication or review follow-up, or GitHub Actions diagnosis and repair.
 ---
 
 # Ceratops Repository Lifecycle
@@ -29,8 +29,9 @@ and publication.
 - Maintain dependency PRs or alerts: `references/dependency-maintenance.md`
 - Promote selected branches with or without deployment:
   `references/promote-change.md`
-- Ship, synchronize, publish, deploy, and finalize selected work:
+- Ship the accepted promotion and finalize selected work:
   `references/ship.md`
+- Qualify and publish a version from GitHub main: `references/release.md`
 - Finalize an already-ready PR: `references/merge-pr.md`
 - Inspect GitHub repositories, PRs, and issues: `references/github-triage.md`
 - Publish selected changes as an open PR: `references/publish-pr.md`
@@ -63,7 +64,7 @@ and publication.
   The operation runner completes or reuses required builds for the requested
   action. A structured `steps.handoff` is pending work for the named lifecycle,
   not evidence that validation, installation, or publication completed.
-- When Build, Promote or Ship returns `version_decision_required`, recommend
+- When Build or Promote returns `version_decision_required`, recommend
   each requested deliverable or bundle version from its current version and
   returned Git diff, stating the resulting version and reason. Ask the user only
   when compatibility intent is unclear. Run the returned `next_command`,
@@ -93,7 +94,7 @@ and publication.
   or publication solely to recover missing output.
 - Keep ordinary repository-check failures, including `validation_failed` and `tests_failed`,
   inside the active action: diagnose and repair in the selected task worktree,
-  commit, then repeat promotion or restart shipping for the new commit. Do not
+  commit, then repeat promotion for the new commit. Do not
   perform later deployment or remote mutation before successful validation and tests.
   Stop only when safe authorized repair cannot proceed, naming the exact cause.
 - Use `references/merge-pr.md` for standalone PR finalization. Integrated ship
@@ -133,11 +134,12 @@ and publication.
 - Use `promote-and-deploy` when promotion should run explicitly selected
   `deploy-local` entries and use their advisory routing for domain work.
 - Use composed promotion and shipping when selected committed branches should
-  enter the complete ship workflow immediately after promotion; only shipping
-  may publish a release or deploy in this mode.
+  enter the complete ship workflow immediately after promotion.
 - Use `ship` for GitHub delivery from the same branch selected during promotion
-  and for repository-wide shipped-task cleanup; publication and local deployment
-  run only when their operations are selected.
+  and for repository-wide shipped-task cleanup. Run an explicitly requested
+  local installation after synchronization.
+- Use `release` for an explicitly requested version publication from GitHub
+  main. The Release action owns the Ubuntu suite, release tag, and publication.
 - Use `merge-pr` only when standalone PR finalization is the whole task.
 - Use `publish-pr` when explicitly asked to publish selected changes as a PR;
   preserve repository branch and promotion policies, and stop after verifying

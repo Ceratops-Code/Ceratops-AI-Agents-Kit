@@ -993,19 +993,20 @@ def test_unrelated_changes_keep_original_provenance_and_changed_inputs_execute(t
     path = tmp_path / runner.DEFAULT_CONTRACT
     contract = json.loads(path.read_text())
     tests = contract["repository"]["actions"]["pre-build-checks"]["check-groups"]["tests"]
-    tests["check-results"]["product-inputs"].append(".ceratops/results/**")
+    tests["check-results"]["product-inputs"].append(".ceratops/*.json")
     path.write_text(json.dumps(contract))
     assert run_git(tmp_path, "add", str(runner.DEFAULT_CONTRACT)).returncode == 0
     assert run_git(tmp_path, "commit", "-m", "Include generated results in the check glob").returncode == 0
     first = runner.execute_prepared_operation(_check(tmp_path))
     assert first["status"] == "completed", first
     (tmp_path / "README.md").write_text("unrelated\n")
-    summary_path = tmp_path / ".ceratops/results/check_summary.json"
+    summary_path = tmp_path / ".ceratops/check_summary.json"
     summary_path.parent.mkdir(exist_ok=True)
     summary_path.write_text(json.dumps(first["check_summary"]))
-    assert run_git(tmp_path, "add", ".ceratops/results/check_summary.json").returncode == 0
+    assert run_git(tmp_path, "add", ".ceratops/check_summary.json").returncode == 0
     assert run_git(tmp_path, "commit", "-m", "Record Ship check summary").returncode == 0
-    assert runner.execute_prepared_operation(_check(tmp_path))["check_decision"] == "reused"
+    after_summary = runner.execute_prepared_operation(_check(tmp_path))
+    assert after_summary["check_decision"] == "reused", after_summary.get("check_reason")
     (tmp_path / "source.py").write_text("value = 2\n")
     changed = runner.execute_prepared_operation(_check(tmp_path))
     assert changed["status"] == "completed", (changed.get("message"), changed.get("diagnostic"))
