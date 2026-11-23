@@ -336,8 +336,7 @@
         "retained_branch_name_patterns": { "type": "array", "items": { "type": "string" } },
         "draft_review_after_days": { "type": "number" },
         "prerelease_review_after_days": { "type": "number" },
-        "required_asset_name_patterns": { "type": "array", "items": { "type": "string" } },
-        "retain_newest_published_with_asset": { "type": "string", "minLength": 1 }
+        "required_asset_name_patterns": { "type": "array", "items": { "type": "string" } }
       }
     },
     "uninitializedError": {

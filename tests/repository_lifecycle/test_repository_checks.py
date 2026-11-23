@@ -44,7 +44,9 @@ def test_release_uses_check_results(tmp_path: pathlib.Path) -> None:
 
     contracts = root / "skills/ceratops-repo-lifecycle/references/contracts"
     contract = json.loads((contracts / "github-repo-deterministic-contract.json").read_text(encoding="utf-8"))
-    retention = next(check["collection"] for check in contract["checks"] if check["id"] == "stale_state.releases")
+    release_report_settings = next(
+        check["collection"] for check in contract["checks"] if check["id"] == "stale_state.releases"
+    )
     summary_asset = {"name": "check_summary.json", "state": "uploaded"}
     releases = [
         {"tag_name": "older-summary", "prerelease": True, "published_at": "1999-01-01T00:00:00Z", "assets": [summary_asset]},
@@ -53,8 +55,8 @@ def test_release_uses_check_results(tmp_path: pathlib.Path) -> None:
         {"tag_name": "draft-with-summary", "draft": True, "created_at": "2002-01-01T00:00:00Z", "assets": [summary_asset]},
     ]
     tags = [{"name": release["tag_name"]} for release in releases]
-    assert [release["tag_name"] for release in stale_release_candidates(releases, tags, retention)] == [
-        "older-summary", "newer-without-summary", "draft-with-summary",
+    assert [release["tag_name"] for release in stale_release_candidates(releases, tags, release_report_settings)] == [
+        "older-summary", "newest-summary", "newer-without-summary", "draft-with-summary",
     ]
 
     bash = "bash"
