@@ -81,12 +81,14 @@ def test_explicit_reference_removal_repeats_after_each_effect(repository, monkey
 def test_empty_scope_does_not_manufacture_source_cleanup_work(repository):
     repo, commit = repository
     path = owner.scope_path(repo, "main")
-    owner.write_scope(path, {"version": 2, "target_branch": "main", "target_commit": commit, "sources": []})
-    with pytest.raises(ValueError, match="field values"):
-        owner.load_pending_work_scope(
-            argparse.Namespace(pending_work_check=True, pending_work_scope=path, head_branch="main"),
-            repo, commit,
-        )
+    scope = {"version": 2, "target_branch": "main", "target_commit": commit, "sources": []}
+    owner.write_scope(path, scope)
+    identity, recorded = owner.load_pending_work_scope(
+        argparse.Namespace(pending_work_check=True, pending_work_scope=path, head_branch="main"),
+        repo, commit,
+    )
+    assert identity["enabled"]
+    assert recorded == scope
 
 
 @pytest.mark.parametrize("after", [False, True])
