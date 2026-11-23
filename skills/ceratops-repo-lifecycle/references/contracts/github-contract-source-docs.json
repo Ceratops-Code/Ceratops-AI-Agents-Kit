@@ -150,6 +150,13 @@
       "url": "https://docs.github.com/en/actions/concepts/security/workflow-dependency-lockfiles"
     },
     {
+      "id": "github.rest.actions.variables",
+      "scope": [
+        "repo"
+      ],
+      "url": "https://docs.github.com/en/rest/actions/variables#get-a-repository-variable"
+    },
+    {
       "id": "github.rest.actions.oidc",
       "scope": [
         "repo",

@@ -125,6 +125,7 @@ CONDITION_STATE_PATTERNS = (
     "repo.delete_branch_on_merge",
     "repo.fork",
     "repo.has_pages",
+    "repo.owner.login",
     "repo.owner.type",
     "repo.visibility",
     "repository.codeowners_present",

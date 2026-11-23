@@ -329,6 +329,14 @@
       "requests": [
         {
           "method": "GET",
+          "endpoint": "/repos/${owner}/${repo}/actions/variables/RELEASE_RETENTION",
+          "applies_when": "repo.owner.login == RomanOstr && repo.owner.type == User && repo.archived == false",
+          "covers_checks": [
+            "process.release_summary_retention"
+          ]
+        },
+        {
+          "method": "GET",
           "endpoint": "/repos/${owner}/${repo}/releases?per_page=100",
           "paginate": true,
           "covers_checks": [
@@ -1067,6 +1075,19 @@
           "path": "/repository/stale/tags/candidates",
           "operator": "empty",
           "level": "NEEDS_AI_AGENT_REVIEW"
+        }
+      ]
+    },
+    {
+      "id": "process.release_summary_retention",
+      "kind": "api",
+      "endpoint": "/repos/${owner}/${repo}/actions/variables/RELEASE_RETENTION",
+      "applies_when": "repo.owner.login == RomanOstr && repo.owner.type == User && repo.archived == false",
+      "assertions": [
+        {
+          "path": "/api/process.release_summary_retention/data/value",
+          "operator": "equal",
+          "expected": "keep-newest-with-check-summary"
         }
       ]
     },
