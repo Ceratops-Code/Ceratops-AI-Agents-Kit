@@ -974,20 +974,20 @@ def execute_prepared_operation(
             expected_stage = None
             try:
                 result_text = stdout
-                reads_receipt = prepared.build_receipt_file is not None and step is prepared.steps[-1]
-                if reads_receipt:
-                    with prepared.build_receipt_file.open("rb") as report:
+                receipt_file = prepared.build_receipt_file if step is prepared.steps[-1] else None
+                if receipt_file is not None:
+                    with receipt_file.open("rb") as report:
                         raw_receipt = report.read(sdlc_results.STEP_RESULT_BYTES + 1)
                     if len(raw_receipt) > sdlc_results.STEP_RESULT_BYTES:
                         raise StepResultError("Build receipt exceeds the supported result size.")
                     result_text = raw_receipt.decode("utf-8-sig")
                 captured = capture_step_result(
                     result_text,
-                    require_identity=not reads_receipt or expected_schema is not None,
+                    require_identity=receipt_file is None or expected_schema is not None,
                     expected_schema=expected_schema,
                     expected_stage=expected_stage if expected_schema else None,
                 )
-                if reads_receipt and "result" not in captured:
+                if receipt_file is not None and "result" not in captured:
                     raise StepResultError(f"The builder must write its JSON result to {prepared.build_receipt_file}.")
                 if prepared.installation is not None and step is prepared.steps[-1]:
                     installed = captured.get("result", {})
