@@ -1358,7 +1358,7 @@ def test_compatibility_materializer_supports_repositories_without_skills(
 
 
 def test_generated_scripts_and_skill_owned_ci_keep_environments_and_tests_separate(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def install_npm(target: pathlib.Path) -> None:
         npm = "npm.cmd" if os.name == "nt" else "npm"
@@ -1370,12 +1370,13 @@ def test_generated_scripts_and_skill_owned_ci_keep_environments_and_tests_separa
 
     from tests.repository_lifecycle.test_sdlc_handoffs import _repository
 
+    # Avoid the long test-name prefix for the nested Windows tooling environment.
+    tmp_path = tmp_path_factory.mktemp("ci")
     primary = tmp_path / "primary"
     primary.mkdir()
     (primary / "README.md").write_text("# Test repository\n")
     _repository(primary)
-    # Leave room for the tooling environment's compiled imports on Windows.
-    repo = tmp_path / "repo"
+    repo = tmp_path / "independent"
     subprocess.run(["git", "-C", str(primary), "worktree", "add", "-b", "task", str(repo)], check=True)
     (repo / "scripts").mkdir()
     (repo / "scripts/.gitignore").write_text("/custom-output/\n")
