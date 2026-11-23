@@ -161,7 +161,6 @@
       "venv",
       "node_modules",
       "__pycache__",
-      ".build",
       ".test-results",
       "build",
       "dist"
@@ -186,7 +185,6 @@
       "venv",
       "node_modules",
       "__pycache__",
-      ".build",
       "build",
       "dist"
     ]

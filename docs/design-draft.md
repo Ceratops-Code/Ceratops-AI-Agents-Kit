@@ -931,7 +931,7 @@ mutable latest-test-result layout.
 The template keeps current validation and test JSON under tracked
 `.ceratops/results/`, raw screenshots and logs under ignored
 `.test-results/evidence/`, tracked build metadata and approvals under
-`.ceratops/build/builds/`, and package bytes under ignored `.build/artifacts/`.
+`.ceratops/build/builds/`, and package bytes under ignored `dist/`.
 Records
 bind to source bytes, the latest commit that changed non-result files, execution
 context, and exact artifact bytes. An immutable source tag is the build version;

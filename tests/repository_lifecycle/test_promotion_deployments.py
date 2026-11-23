@@ -391,7 +391,7 @@ def test_promotion_output_keeps_full_report_across_interruption(
     }
     failed = status in {"validation_failed", "tests_failed"}
     if failed:
-        payload["diagnostic_output"] = str(repo / ".build" / "failed-check.log")
+        payload["diagnostic_output"] = str(repo / ".test-tmp" / "failed-check.log")
         payload["message"] += ('check: "mypy"\nevidence_file: ' +
                                json.dumps(payload["diagnostic_output"]) + '\nexit_code: 1')
 

@@ -11,7 +11,7 @@ Repository runners may import this helper after copying the template to
 source bytes and the latest commit that changed non-result files. Raw evidence
 is ignored and bounded to the current run plus two predecessors. Candidate
 build records use an immutable source tag as the version and bind the exact
-artifact bytes stored under ``.build/artifacts``.
+artifact bytes stored under ``dist/``.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ VALIDATION_SCHEMA = "ceratops-repository-validation.v1"
 RESULT_SCHEMA = "ceratops-repository-tests.v1"
 GROUP_SCHEMA = "ceratops-test-group-result.v1"
 BUILD_SCHEMA = "ceratops-build-record.v1"
-_EXCLUDED_SOURCE_PREFIXES = (".build/", ".test-results/", ".ceratops/build/", ".ceratops/results/")
+_EXCLUDED_SOURCE_PREFIXES = ("dist/", ".test-results/", ".ceratops/build/", ".ceratops/results/")
 _SAFE_TAG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 
 
@@ -167,7 +167,7 @@ def resolve_source_identity(repo_root: pathlib.Path) -> SourceIdentity:
         "--format=%H",
         "--",
         ".",
-        ":(exclude).build/**",
+        ":(exclude)dist/**",
         ":(exclude).ceratops/build/**",
         ":(exclude).ceratops/results/**",
     ).stdout.strip()
@@ -212,7 +212,7 @@ def resolve_artifact_identity(
             tagged_commit,
             "--",
             ".",
-            ":(exclude).build/**",
+            ":(exclude)dist/**",
             ":(exclude).ceratops/build/**",
             ":(exclude).ceratops/results/**",
             check=False,
@@ -220,15 +220,15 @@ def resolve_artifact_identity(
         if comparison.returncode:
             raise ValueError("current source bytes differ from the source tag")
     artifact = artifact.expanduser().resolve(strict=True)
-    artifact_root = (repo_root / ".build" / "artifacts").resolve()
+    artifact_root = (repo_root / "dist").resolve()
     try:
         relative = artifact.relative_to(artifact_root).as_posix()
     except ValueError as error:
-        raise ValueError("artifact must be stored under .build/artifacts") from error
+        raise ValueError("artifact must be stored under dist/") from error
     return ArtifactIdentity(
         version=source_tag,
         source_commit=tagged_commit,
-        path=f".build/artifacts/{relative}",
+        path=f"dist/{relative}",
         sha256=_sha256(artifact),
         length=artifact.stat().st_size,
     )

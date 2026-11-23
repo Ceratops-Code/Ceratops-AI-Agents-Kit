@@ -1115,10 +1115,10 @@ def _saved_stage_fixture(
     """Use real subprocesses and Git identities without any remote or app effects."""
     repo = root / repository_name
     (repo / ".ceratops/sdlc").mkdir(parents=True)
-    (repo / ".gitignore").write_text(".build/\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("_ship-output/\n", encoding="utf-8")
     (repo / "probe.py").write_text(
         "import pathlib,sys\n"
-        "root=pathlib.Path('.build'); root.mkdir(exist_ok=True)\n"
+        "root=pathlib.Path('_ship-output'); root.mkdir(exist_ok=True)\n"
         "with (root/'events').open('a') as stream: stream.write(sys.argv[1]+'\\n')\n"
         "raise SystemExit(7 if sys.argv[1]=='tests' and (root/'fail').exists() else 0)\n",
         encoding="utf-8",
@@ -1213,11 +1213,11 @@ def test_promotion_skips_rechecks_only_for_codex_desktop_repositories(
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "completed"
     assert result["results"] == []
-    assert not (repo / ".build/events").exists()
+    assert not (repo / "_ship-output/events").exists()
 
     assert runner.main([*base, "--operation", "repository.actions.pre-build-checks.check-groups.source"]) == 0
     capsys.readouterr()
-    assert (repo / ".build/events").read_text().splitlines() == ["validation"]
+    assert (repo / "_ship-output/events").read_text().splitlines() == ["validation"]
 
 
 @pytest.mark.parametrize("repository_ignores_build", [False, True])
@@ -1232,7 +1232,7 @@ def test_delivery_uses_saved_stages_without_running_checks(
     runner = importlib.import_module("repository_operation")
     repo, deploy = _saved_stage_fixture(tmp_path)
     if not repository_ignores_build:
-        (repo / ".gitignore").write_text(".build/events\n.build/fail\n")
+        (repo / ".gitignore").write_text("_ship-output/events\n_ship-output/fail\n")
         assert run_git(repo, "add", "-u").returncode == 0
         assert (
             run_git(
@@ -1256,13 +1256,13 @@ def test_delivery_uses_saved_stages_without_running_checks(
     assert runner.main([*base, "--operation", "repository.actions.pre-build-checks.check-groups.source"]) == 0
     assert runner.main([*base, "--operation", "repository.actions.pre-build-checks.check-groups.tests"]) == 0
     assert runner.main([*base, "--operation", "repository.actions.pre-build-checks.check-groups.tests"]) == 0
-    assert (repo / ".build/events").read_text().splitlines() == [
+    assert (repo / "_ship-output/events").read_text().splitlines() == [
         "validation",
         "tests",
         "tests",
     ]
     assert runner.main([*base, "--operation", deploy]) == 0
-    assert (repo / ".build/events").read_text().splitlines() == [
+    assert (repo / "_ship-output/events").read_text().splitlines() == [
         "validation",
         "tests",
         "tests",
@@ -1270,7 +1270,7 @@ def test_delivery_uses_saved_stages_without_running_checks(
         "tests",
         "deploy",
     ]
-    assert not (repo / ".build/sdlc").exists()
+    assert not (repo / "_ship-output/sdlc").exists()
     assert run_git(repo, "status", "--porcelain").stdout == ""
     capsys.readouterr()
 
@@ -1294,26 +1294,26 @@ def test_delivery_rejects_inapplicable_latest_stage_without_retesting(
     if change == "source":
         (repo / "probe.py").write_text("changed source")
         assert runner.main([*base, "--operation", deploy]) == 1
-        assert (repo / ".build/events").read_text().splitlines() == [
+        assert (repo / "_ship-output/events").read_text().splitlines() == [
             "validation",
             "tests",
         ]
         return
     # Model the repository deciding that its saved result is unusable. Generic
     # orchestration receives only the exit code, never the result schema.
-    (repo / ".build/fail").write_text(change)
+    (repo / "_ship-output/fail").write_text(change)
     assert runner.main([*base, "--operation", deploy]) == 1
-    assert (repo / ".build/events").read_text().splitlines() == [
+    assert (repo / "_ship-output/events").read_text().splitlines() == [
         "validation",
         "tests",
         "validation",
         "tests",
     ]
-    (repo / ".build/fail").unlink()
+    (repo / "_ship-output/fail").unlink()
     assert runner.main([*base, "--operation", deploy]) == 0
-    assert (repo / ".build/events").read_text().splitlines()[-3:] == [
+    assert (repo / "_ship-output/events").read_text().splitlines()[-3:] == [
         "validation",
         "tests",
         "deploy",
     ]
-    assert not (repo / ".build/sdlc").exists()
+    assert not (repo / "_ship-output/sdlc").exists()

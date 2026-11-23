@@ -8,29 +8,30 @@ does not establish coverage or require a particular application environment.
 from __future__ import annotations
 
 import fnmatch
-import os
 import pathlib
 import tomllib
 from collections.abc import Mapping
 from typing import Any
 
+from .generate_repository_checks import repository_owned_paths
 from .repository_validation_contract import load_validation_contract
 
 
 def discover_python_tests(root: pathlib.Path, rules: Mapping[str, Any]) -> list[str]:
-    """Return stable repository-relative candidates, skipping linked directories."""
+    """Find tests in repository-owned files, honoring ignored output directories."""
 
     found: list[str] = []
     excluded = set(rules["excluded_directories"])
-    for directory, names, files in os.walk(root, followlinks=False):
-        base = pathlib.Path(directory)
-        names[:] = sorted(name for name in names if name not in excluded and not (base / name).is_symlink())
-        for name in sorted(files):
-            path = base / name
-            if path.is_symlink():
-                continue
-            if any(fnmatch.fnmatchcase(name, pattern) for pattern in rules["patterns"]):
-                found.append(path.relative_to(root).as_posix())
+    for name in repository_owned_paths(root):
+        relative = pathlib.PurePosixPath(name)
+        if excluded.intersection(relative.parts[:-1]):
+            continue
+        if not any(fnmatch.fnmatchcase(relative.name, pattern) for pattern in rules["patterns"]):
+            continue
+        if any(parent.is_symlink() or parent.is_junction()
+               for parent in (root / name).parents if root in parent.parents):
+            continue
+        found.append(name)
     if found:
         return found
     if any((root / name).is_file() for name in rules["configuration_files"]):

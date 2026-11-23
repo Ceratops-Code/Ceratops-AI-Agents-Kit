@@ -992,8 +992,8 @@ def test_compatibility_materializer_supports_repositories_without_skills(
         )
         assert workflow is not None
         assert f"{manager} {flag} scripts " in workflow
-        (nested / ".build").mkdir()
-        (nested / ".build/test_diagnostic.py").write_text("raise AssertionError\n", encoding="utf-8")
+        (nested / "build").mkdir()
+        (nested / "build/test_diagnostic.py").write_text("raise AssertionError\n", encoding="utf-8")
         rules = materializer.load_compatibility_contract()["python_test_detection"]
         assert materializer.discover_python_tests(nested, rules) == []
 
@@ -1592,7 +1592,8 @@ def test_configuration_policy_preserves_nested_projects_and_ignores_dependencies
         "scripts/.markdownlint.json": "{}\n",
         "scripts/node_modules/vendor/requirements.txt": "vendor\n",
         "scripts/.venv/requirements.txt": "third-party\n",
-        ".build/requirements.txt": "output\n",
+        "build/requirements.txt": "output\n",
+        "application/test_application.py": "def test_application():\n    pass\n",
         ".gitignore": ".local-cache/\n",
     }
     for relative, content in files.items():
@@ -1611,9 +1612,14 @@ def test_configuration_policy_preserves_nested_projects_and_ignores_dependencies
         subprocess.run(["git", "add", "."], cwd=repo, check=True)
         (repo / ".local-cache").mkdir()
         (repo / ".local-cache/requirements.txt").write_text("ignored\n")
+        (repo / ".local-cache/test_generated.py").write_text("raise AssertionError\n")
     environment = importlib.import_module("ceratops_repo_compatibility_engine.validation_environment")
     contracts = importlib.import_module("ceratops_repo_compatibility_engine.compatibility_contract")
     contract = contracts.load_compatibility_contract()
+    test_script = importlib.import_module("ceratops_repo_compatibility_engine.generate_test_script")
+    assert test_script.discover_python_tests(repo, contract["python_test_detection"]) == [
+        "application/test_application.py",
+    ]
     for _ in range(2):
         assert environment.repository_configuration_errors(repo, contract) == []
         assert {name: (repo / name).read_text() for name in files} == files

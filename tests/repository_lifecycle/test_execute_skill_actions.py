@@ -918,7 +918,7 @@ def test_mcp_handoff_selects_shared_project_lock(tmp_path, monkeypatch, missing_
     source = repo / "mcp"
     package = repo / "package"
     project = repo / "scripts"
-    output = repo / ".build"
+    output = repo / "dist"
     installed = tmp_path / "codex/skills/ceratops-mcp-server-lifecycle"
     for directory in (source, package, project, output, installed / "scripts", installed / "references"):
         directory.mkdir(parents=True)
@@ -953,7 +953,7 @@ def test_mcp_handoff_selects_shared_project_lock(tmp_path, monkeypatch, missing_
                "packages": {"sample-package": {
         "project": "package/pyproject.toml", "artifact": {
             "type": "python-wheel", "distribution": "sample-package",
-            "output-directory": ".build", "filename-pattern": "*.whl",
+            "output-directory": "dist", "filename-pattern": "*.whl",
         },
     }}}
     for _ in range(2):

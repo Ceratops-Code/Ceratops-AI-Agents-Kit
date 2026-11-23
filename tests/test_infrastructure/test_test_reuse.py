@@ -286,7 +286,7 @@ def test_auto_uses_successive_unpromoted_builds_without_package_or_log_reads(tes
     assert test_runner_module.execute(["--auto"], repo_root=root, text_runner=execute) == 0
     first = json.loads(capsys.readouterr().out)
     assert first["mode"] == "build-history" and first["pytest"]["checks"]["executed"] == 4
-    assert not (root / ".build").exists()
+    assert not (root / ".git/ceratops/artifacts").exists()
     tag, _ = _tag_summary(root, "1.0.0a1", summaries[-1])
     for path in (root / ".git/ceratops/results/repository-checks").glob("*/check_results.json"):
         path.unlink()
@@ -1131,7 +1131,7 @@ def test_deleted_case_cleanup_resumes_between_effects(tmp_path, monkeypatch, eff
 
 def test_runner_cleans_aborted_first_report_write_before_tests(test_runner_module, tmp_path, capsys):
     root = _acceptance_repository(tmp_path)
-    (root / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n.build/\n")
+    (root / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n")
     pending = root / ".ceratops/results/test-diagnostics/.pytest-failure.in_process.json"
     (root / "tests/test_report.py").write_text(
         "from pathlib import Path\ndef test_no_partial_report():\n"
