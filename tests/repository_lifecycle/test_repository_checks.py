@@ -1374,7 +1374,8 @@ def test_generated_scripts_and_skill_owned_ci_keep_environments_and_tests_separa
     primary.mkdir()
     (primary / "README.md").write_text("# Test repository\n")
     _repository(primary)
-    repo = tmp_path / "independent"
+    # Leave room for the tooling environment's compiled imports on Windows.
+    repo = tmp_path / "repo"
     subprocess.run(["git", "-C", str(primary), "worktree", "add", "-b", "task", str(repo)], check=True)
     (repo / "scripts").mkdir()
     (repo / "scripts/.gitignore").write_text("/custom-output/\n")
