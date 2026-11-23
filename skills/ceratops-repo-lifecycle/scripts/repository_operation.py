@@ -144,6 +144,7 @@ class PreparedOperation:
     install_from_build: bool = False
     installation: Mapping[str, Any] | None = None
     install_input_file: pathlib.Path | None = None
+    build_receipt_file: pathlib.Path | None = None
     deferred_parameters: tuple[str, ...] = ()
     check_answers: Mapping[str, Any] | None = None
 
@@ -392,6 +393,7 @@ def prepare_operations(
             install_from_build = selected.get("install-inputs") == "accepted-build"
             installation: dict[str, Any] | None = None
             input_file = None
+            build_receipt_file = None
             derived_parameters: dict[str, str] = {}
             if install_from_build and not defer_install_inputs:
                 reference = location.rsplit(".actions.", 1)[0]
@@ -476,7 +478,8 @@ def prepare_operations(
             command_parameters = {**parameters, **derived_parameters, "artifacts": "{artifacts}"}
             if defer_builder:
                 command_parameters.update({name: "{" + name + "}" for name in deferred_parameters})
-            if any("{temporary_root}" in step.get("run", []) for step in selected.get("steps", [])):
+            arguments = {arg for step in selected.get("steps", []) for arg in step.get("run", [])}
+            if {"{temporary_root}", "{build_receipt}"} & arguments:
                 if temporary_root is None:
                     # Linked worktrees share the primary repository's temp base;
                     # their own folder names keep test scratch in separate tasks.
@@ -488,6 +491,12 @@ def prepare_operations(
                         raise OperationError("Test temporary root must be an unredirected directory outside the checkout: "
                                              + str(temporary_root))
                 command_parameters["temporary_root"] = str(temporary_root)
+                if "{build_receipt}" in arguments:
+                    target = parameters.get("target", "default")
+                    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", target):
+                        target = hashlib.sha256(target.encode()).hexdigest()
+                    build_receipt_file = temporary_root / f"_build-receipt-{location}-{target}.json"
+                    command_parameters["build_receipt"] = str(build_receipt_file)
             if group:
                 command_parameters["check_group"] = group
             steps = () if install_from_build and defer_install_inputs else tuple(
@@ -504,7 +513,7 @@ def prepare_operations(
                 mcp_source=deliverable.get("root-dir") if owner[:2] == ["deliverables", "mcp-servers"] else None,
                 check_group=group,
                 install_from_build=install_from_build, installation=installation, install_input_file=input_file,
-                deferred_parameters=deferred_parameters,
+                deferred_parameters=deferred_parameters, build_receipt_file=build_receipt_file,
                 check_phase=category.removesuffix("-checks") if category in {"pre-build-checks", "post-build-checks"} else None,
                 build_source_files=tuple(deliverable_source_files(root, deliverable))
                 if category == "build" and commit else (),
@@ -706,6 +715,10 @@ def execute_prepared_operation(
         completed: list[int | str] = []
         step_results: list[dict[str, Any]] = []
         operation_records_check = (prepared.check_results or {}).get("result-owner") == "operation"
+        if prepared.build_receipt_file is not None:
+            # One build runs per checkout. A fresh attempt discards its abandoned report.
+            prepared.build_receipt_file.parent.mkdir(parents=True, exist_ok=True)
+            prepared.build_receipt_file.unlink(missing_ok=True)
         for step in prepared.steps:
             if step.handoff is not None:
                 if prepared.commit and prepared.category in MUTATION_CATEGORIES:
@@ -960,11 +973,22 @@ def execute_prepared_operation(
             # checks their own stage; the action name must not invent a result stage.
             expected_stage = None
             try:
+                result_text = stdout
+                reads_receipt = prepared.build_receipt_file is not None and step is prepared.steps[-1]
+                if reads_receipt:
+                    with prepared.build_receipt_file.open("rb") as report:
+                        raw_receipt = report.read(sdlc_results.STEP_RESULT_BYTES + 1)
+                    if len(raw_receipt) > sdlc_results.STEP_RESULT_BYTES:
+                        raise StepResultError("Build receipt exceeds the supported result size.")
+                    result_text = raw_receipt.decode("utf-8-sig")
                 captured = capture_step_result(
-                    stdout,
+                    result_text,
+                    require_identity=not reads_receipt or expected_schema is not None,
                     expected_schema=expected_schema,
                     expected_stage=expected_stage if expected_schema else None,
                 )
+                if reads_receipt and "result" not in captured:
+                    raise StepResultError(f"The builder must write its JSON result to {prepared.build_receipt_file}.")
                 if prepared.installation is not None and step is prepared.steps[-1]:
                     installed = captured.get("result", {})
                     if any(installed.get(name) != prepared.installation[name] for name in ("version", "destination")):
@@ -973,7 +997,7 @@ def execute_prepared_operation(
                     base["result_commit"] = require_build_result_commit(prepared, captured)
                 if prepared.build_check_groups and step is prepared.steps[-1]:
                     base["check_summary"] = reuse_operation_checks.completed_build_checks(captured, prepared.build_check_groups)
-            except StepResultError as exc:
+            except (StepResultError, OSError, UnicodeError) as exc:
                 failure = {
                     **base,
                     "status": "result_invalid",
@@ -1022,6 +1046,8 @@ def execute_prepared_operation(
         )
         return result_value
     finally:
+        if prepared.build_receipt_file is not None:
+            prepared.build_receipt_file.unlink(missing_ok=True)
         if prepared.install_input_file is not None:
             prepared.install_input_file.unlink(missing_ok=True)
         active_error = sys.exception()

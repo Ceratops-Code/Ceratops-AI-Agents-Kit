@@ -261,6 +261,10 @@ meet that schema and the shared checks. New configuration uses the newest
 installed schema; updates preserve an existing supported version. There is one
 SDLC template and no separate generation-version setting.
 
+The final build command can write its JSON report to the path passed as
+`{build_receipt}`. The operation runner reads it once and removes the temporary
+file. The package and its permanent receipt keep their own lifecycles.
+
 The current completed-build format is `ceratops-build-result.v4`, paired with
 `ceratops-artifact-receipt.v1` beside its package. The native builder reports
 `ceratops-builder-output`; common Build writes the completed receipt after its

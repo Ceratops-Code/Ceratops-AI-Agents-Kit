@@ -439,7 +439,13 @@ meet that schema and the shared checks. New configuration uses the newest
 installed schema; updates preserve an existing supported version. There is one
 SDLC template and no separate generation-version setting.
 
-Completed builds use `ceratops-build-result.v4`; native builders return
+A native build can accept `{build_receipt}` as a complete command argument in
+its final SDLC step. Ceratops supplies a temporary file path. The command writes
+its JSON result there and can print ordinary progress to the terminal. A standalone
+caller supplies its own path. Ceratops removes its temporary file after the
+command or at the beginning of the next attempt after an interruption.
+
+Completed builds use `ceratops-build-result.v4`; versioned native builders return
 `ceratops-builder-output`. There is one completed-build format. Historical
 unsupported records remain in Git but cannot supply accepted package files.
 The runner can still reuse applicable individual test passes.

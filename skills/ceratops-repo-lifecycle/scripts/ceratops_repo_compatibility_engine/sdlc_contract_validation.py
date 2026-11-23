@@ -407,6 +407,11 @@ def _find_sdlc_declaration_errors(
         assert match is not None
         action_name = match.group("repository") or match.group("action")
         owner = location.split(".actions.", 1)[0]
+        if "build_receipt" in action.get("parameters", []):
+            errors.append(f"{location}.parameters cannot declare build_receipt; SDLC supplies the file path")
+        for position, step in enumerate(action.get("steps", []), 1):
+            if "{build_receipt}" in step.get("run", []) and (action_name != "build" or position != len(action["steps"])):
+                errors.append(f"{location}: only the final build command may write {{build_receipt}}")
         if "temporary_root" in action.get("parameters", []):
             errors.append(f"{location}.parameters cannot declare temporary_root; SDLC supplies the task temp directory")
         for tool in action["requires"][key]:

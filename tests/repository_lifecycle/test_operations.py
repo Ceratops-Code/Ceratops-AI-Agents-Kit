@@ -613,7 +613,7 @@ def test_prepare_operations_validates_the_whole_sequence_before_execution(
 
 
 def test_operation_cli_prevalidates_and_runs_explicit_ids_in_order(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for script in ("a-different-check.py", "deploy-other.py", "publish-other.py"):
         (tmp_path / script).write_text(
@@ -651,6 +651,43 @@ def test_operation_cli_prevalidates_and_runs_explicit_ids_in_order(
         "deployment",
     ]
     assert json.loads(result.stdout)["completed_operations"] == list(names)
+
+    # The native builder writes its result to the supplied path even if stdout is a log.
+    native = tmp_path / "native"
+    native.mkdir()
+    monkeypatch.setenv("CERATOPS_TASK_TEMP_ROOT", str(tmp_path / "scratch"))
+    native_script = native / "build.py"
+    native_script.write_text(
+        "import pathlib, sys\n"
+        "path = pathlib.Path(sys.argv[1])\n"
+        "assert not path.exists(), 'stale report survived'\n"
+        "mode = sys.argv[2]\n"
+        "if mode != 'missing': path.write_text('{' if mode == 'partial' else '{\"built\": [\"demo.whl\"]}')\n"
+        "print('native build log')\n"
+        "sys.exit(int(mode == 'failed'))\n", encoding="utf-8",
+    )
+    native_action = "deliverables.packages.sample.actions.build"
+    for mode in ("pass", "missing", "partial", "failed", "pass"):
+        write_sdlc_contract(native, deliverables={"packages": {"sample": {
+            "root-dir": ".", "build-after": [],
+            "artifact": {"type": "zip", "output-directory": "dist", "filename-pattern": "*.zip"},
+            "actions": {"build": _step("build.py", "{build_receipt}", mode)},
+        }}})
+        if not (native / ".git").exists():
+            _repository(native)
+        item, = runner.prepare_operations(native, [runner.OperationRequest(native_action)])
+        receipt = item.build_receipt_file
+        assert receipt and receipt.is_relative_to(tmp_path / "scratch")
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        receipt.write_text("abandoned attempt", encoding="utf-8")
+        outcome = runner.execute_prepared_operation(item)
+        if mode == "pass":
+            assert outcome["status"] == "completed", outcome
+            assert outcome["step_results"][-1]["result"] == {"built": ["demo.whl"]}
+        else:
+            assert outcome["status"] != "completed"
+        assert not receipt.exists()
+
 
 
 @pytest.mark.parametrize("structured", [False, True])
