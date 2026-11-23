@@ -1713,7 +1713,8 @@ their allocated version/target directory. Missing or changed files block only
 dependent work; dependent builds receive their selected files in the same
 environment mapping as tests.
 
-Test errors are saved in `.ceratops/results/test-diagnostics/pytest-failure.json` or the
+Test errors are saved in
+`.ceratops/results/test-diagnostics/pytest-failure.json` or the
 caller-selected diagnostic path. Repeated errors replace that request's current
 details; shared output is stored once per diagnostic, rather than copied into
 every failed test entry. Newer passes remove the corresponding failures from
