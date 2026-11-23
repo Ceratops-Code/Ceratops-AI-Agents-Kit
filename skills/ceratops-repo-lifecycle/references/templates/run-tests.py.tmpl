@@ -643,12 +643,14 @@ def _build_blob(root: pathlib.Path, commit: str, path: str, limit: int, *,
     return _build_git(root, "cat-file", "blob", oid)
 
 
-def read_build_check_summary(root: pathlib.Path, tag: str, receipt_path: str) -> dict[str, Any]:
-    """Read only the tagged receipt and summary; never open packages or full logs."""
+def read_build_check_summary(
+    root: pathlib.Path, tag: str, receipt_path: str, *, revision: str = "HEAD",
+) -> dict[str, Any]:
+    """Bind the committed receipt to the exact receipt and summary at its tag."""
     _build_git(root, "check-ref-format", "refs/tags/" + tag)
     commit = _build_git(root, "rev-parse", "--verify", "--end-of-options",
                         f"refs/tags/{tag}^{{commit}}").decode().strip()
-    raw = _build_blob(root, commit, receipt_path, 1024 * 1024)
+    raw = _build_blob(root, revision, receipt_path, 1024 * 1024)
     receipt = json.loads(raw)
     identity = receipt["identity"]
     key = identity.get("storageKey", identity.get("releaseBundle"))
@@ -656,18 +658,21 @@ def read_build_check_summary(root: pathlib.Path, tag: str, receipt_path: str) ->
     if not isinstance(key, str) or not re.fullmatch(rf"(?:{slug}|members/{slug}/{slug}|bundles/{slug})", key):
         raise ValueError("Receipt storage key has invalid path segments.")
     expected_tag = key + "/" + identity["version"]
-    directory = ".build" if receipt_path.startswith(".build/") else ".ceratops/build"
-    parent = f'{directory}/{key}/{identity["version"]}'
+    parent = f".ceratops/build/{expected_tag}"
     expected_paths = {parent + "/build_receipt.json",
                       parent + "/" + identity["target"] + "/build_receipt.json"}
     if (receipt.get("schema") != "ceratops-build-result.v4" or receipt.get("status") != "passed"
-            or receipt.get("receiptPath") != receipt_path or receipt_path not in expected_paths
+            or receipt_path not in expected_paths
             or tag != expected_tag or receipt.get("tag", tag) != tag):
         raise ValueError("Build tag, identity and committed receipt path disagree.")
+    recorded_path = receipt["receiptPath"]
+    if ((revision, receipt_path) != (commit, recorded_path)
+            and _build_blob(root, commit, recorded_path, 1024 * 1024) != raw):
+        raise ValueError("Checkout receipt differs from the exact tagged receipt.")
     summary = {"schema": "ceratops-check-summary.v1", "inputGroups": {}, "checkGroups": {}, "checks": []}
     reference = receipt.get("checkSummary")
     if reference is not None:
-        expected = str(pathlib.PurePosixPath(receipt_path).with_name("check_summary.json"))
+        expected = str(pathlib.PurePosixPath(recorded_path).with_name("check_summary.json"))
         if (receipt.get("tag") != tag or reference.get("root") != "git"
                 or reference.get("path") != expected
                 or expected not in receipt["committedResultPaths"]):
@@ -676,7 +681,7 @@ def read_build_check_summary(root: pathlib.Path, tag: str, receipt_path: str) ->
         if len(content) != reference["size"] or hashlib.sha256(content).hexdigest() != reference["sha256"]:
             raise ValueError("Committed check summary differs from its receipt.")
         summary = parse_check_summary(content)
-    return {"tag": tag, "commit": commit, "receiptPath": receipt_path,
+    return {"tag": tag, "commit": commit, "receiptPath": recorded_path,
             "receipt": receipt, "summary": summary}
 
 
@@ -706,20 +711,18 @@ def select_build_check_summaries(
 
     chosen: dict[tuple[str, str], dict[str, Any]] = {}
     for _version, name, tag in sorted(candidates, reverse=True):
-        primary = ".ceratops/build/" + tag + "/"
-        earlier = ".build/" + tag + "/"
+        prefix = ".ceratops/build/" + tag + "/"
         paths = _build_git(
-            root, "ls-tree", "-r", "-z", "--name-only", "refs/tags/" + tag,
-            "--", f":(literal){primary.rstrip('/')}", f":(literal){earlier.rstrip('/')}",
+            root, "ls-tree", "-r", "-z", "--name-only", head,
+            "--", f":(literal){prefix.rstrip('/')}",
         ).decode().split("\0")
         for path in paths:
-            prefix = earlier if path.startswith(earlier) else primary
             parts = path.removeprefix(prefix).split("/")
             if not path.startswith(prefix) or parts[-1] != "build_receipt.json" or len(parts) > 2:
                 continue
             if len(parts) == 2 and ((name, parts[0]) in chosen or target is not None and parts[0] != target):
                 continue
-            selected = read_build_check_summary(root, tag, path)
+            selected = read_build_check_summary(root, tag, path, revision=head)
             destination = selected["receipt"]["identity"]["target"]
             if target is None or destination == target:
                 chosen.setdefault((name, destination), selected)
@@ -1271,7 +1274,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Required for execution. Parent for owned test files; SDLC supplies the external task temp directory.")
     parser.add_argument("--artifacts", default="{}", help="JSON mapping deliverable references to selected file-path arrays.")
     parser.add_argument("--diagnostic-output", type=pathlib.Path,
-                        help="Full failure report; files outside .build/test-diagnostics are caller-retained.")
+                        help="Full failure report; files outside .ceratops/results/test-diagnostics are caller-retained.")
     add_result_arguments(parser)
     args = parser.parse_args(argv)
     if args.describe_test_results:
@@ -1291,7 +1294,7 @@ def main(argv: list[str] | None = None) -> int:
         args.observed_checks = []
         args.check_summary = None
         args.executed = False
-        args.diagnostic_path = (ROOT / (args.diagnostic_output or pathlib.Path(".build/test-diagnostics/pytest-failure.json"))).resolve()
+        args.diagnostic_path = (ROOT / (args.diagnostic_output or pathlib.Path(".ceratops/results/test-diagnostics/pytest-failure.json"))).resolve()
         args.current_results = CurrentCheckResults(ROOT) if support is not None and (ROOT / ".git").exists() else None
         if support is not None:
             support.remove_test_diagnostic(args.diagnostic_path, root=ROOT, current=args.current_results)

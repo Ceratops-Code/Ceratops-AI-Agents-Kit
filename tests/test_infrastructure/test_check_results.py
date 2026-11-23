@@ -74,7 +74,7 @@ def test_saved_success_finishes_report_cleanup_without_repeating_tests(
     writer = runpy.run_path(str(ROOT / "scripts/result_records.py"))
     current = writer["CurrentCheckResults"](root)
     identity = str(uuid.uuid4())
-    diagnostic = root / ".build/test-diagnostics/pytest-failure.json"
+    diagnostic = root / ".ceratops/results/test-diagnostics/pytest-failure.json"
     arguments = ["--all", "--result-file", str(current.path), "--result-id", identity,
                  "--candidate-id", "1" * 40, "--check-id", "repository.actions.pre-build-checks.check-groups.tests",
                  "--check-version", "2" * 64]

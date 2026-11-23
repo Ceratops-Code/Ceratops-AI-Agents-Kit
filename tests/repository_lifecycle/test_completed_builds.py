@@ -705,12 +705,15 @@ def test_git_summary_survives_missing_logs_and_ignores_checkout_summary_edits(tm
     tag, path = _tag_summary(repository, "1.2.9b1", summary,
                              receipt_root=".build" if moved else ".ceratops/build")
     if moved:
+        assert build_reader["select_build_check_summaries"](repository) == []
         original = path.read_bytes()
         relative = path.relative_to(repository / ".build")
         (repository / ".ceratops").mkdir(exist_ok=True)
         (repository / ".build").rename(repository / ".ceratops/build")
         path = repository / ".ceratops/build" / relative
         assert path.read_bytes() == original
+        assert run_git(repository, "add", "-A", "--", ".build", ".ceratops/build").returncode == 0
+        assert run_git(repository, "commit", "-m", "Move unchanged build records").returncode == 0
     path.with_name("check_summary.json").write_text("broken local bytes")
     selected = build_reader["select_build_check_summaries"](repository)[0]
     assert selected["summary"] == summary and selected["tag"] == tag

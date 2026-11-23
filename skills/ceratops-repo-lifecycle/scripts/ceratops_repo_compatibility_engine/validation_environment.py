@@ -153,9 +153,10 @@ def runtime_files(
         existing_root_ignore = planned_files.get(".gitignore")
         if existing_root_ignore is None:
             existing_root_ignore = root_ignore.read_bytes().decode("utf-8") if root_ignore.is_file() else ""
-        if "/.build/" not in existing_root_ignore.splitlines():
+        diagnostic_ignore = "/.ceratops/results/test-diagnostics/"
+        if diagnostic_ignore not in existing_root_ignore.splitlines():
             newline = "\r\n" if "\r\n" in existing_root_ignore else "\n"
-            existing_root_ignore += (newline if existing_root_ignore and not existing_root_ignore.endswith("\n") else "") + "/.build/" + newline
+            existing_root_ignore += (newline if existing_root_ignore and not existing_root_ignore.endswith("\n") else "") + diagnostic_ignore + newline
         if ".gitignore" in planned_files or not root_ignore.is_file() or root_ignore.read_bytes().decode("utf-8") != existing_root_ignore:
             files[root_ignore] = existing_root_ignore
     dependabot = root / ".github/dependabot.yml"

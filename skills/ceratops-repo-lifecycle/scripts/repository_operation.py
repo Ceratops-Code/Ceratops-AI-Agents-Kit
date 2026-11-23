@@ -422,17 +422,18 @@ def prepare_operations(
                     raise OperationError(f"Invalid Install version: {version}")
                 tag = tag or key + "/" + version
                 if record is None:
-                    # The tag fixes the receipt, including its repository identity.
-                    # No latest-version search or installed-version fallback occurs.
-                    commit_at_tag = sdlc_results._resolve_git_tag(root, tag)
-                    # Read this exact tag's paths, including records moved in
-                    # later checkouts. Never search an old checkout directory.
-                    paths = sdlc_results._result_git(root, "ls-tree", "-r", "--name-only", commit_at_tag,
-                                                   "--").decode().splitlines()
-                    suffixes = (f"/{key}/{version}/build_receipt.json",
-                                f"/{key}/{version}/{target}/build_receipt.json")
-                    paths = [path for path in paths if path.endswith(suffixes)
-                             and path.startswith((".ceratops/build/", ".build/"))]
+                    # Find the exact version in this checkout's committed
+                    # records, then use its own Git reference for the tag.
+                    directory = f".ceratops/build/{tag}"
+                    expected_paths = {
+                        f"{directory}/build_receipt.json",
+                        f"{directory}/{target}/build_receipt.json",
+                    }
+                    paths = sdlc_results._result_git(
+                        root, "ls-tree", "-r", "-z", "--name-only", "HEAD",
+                        "--", f":(literal){directory}",
+                    ).decode().split("\0")
+                    paths = [path for path in paths if path in expected_paths]
                     if len(paths) != 1:
                         raise OperationError(f"Install receipt is missing or ambiguous for {tag} on {target}.")
                     saved = sdlc_results.read_build_check_summary(root, tag, paths[0])

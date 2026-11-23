@@ -412,7 +412,7 @@ def test_generated_script_tests_only_the_selected_built_files(tmp_path):
 
 def test_generated_report_survives_partial_fixes_and_preserves_user_copy(tmp_path):
     root, script = _mapped_generated_runner(tmp_path)
-    report = root / ".build/test-diagnostics/pytest-failure.json"
+    report = root / ".ceratops/results/test-diagnostics/pytest-failure.json"
     retained = tmp_path / "retained-report.json"
     for name in ("a", "b"):
         (root / (name + ".data")).write_text("bad")
@@ -445,7 +445,7 @@ def test_generated_report_survives_partial_fixes_and_preserves_user_copy(tmp_pat
 @pytest.mark.parametrize("when", ["before", "after"])
 def test_generated_report_deletion_interruption_needs_no_test_rerun(tmp_path, when):
     root, script = _mapped_generated_runner(tmp_path)
-    report = root / ".build/test-diagnostics/pytest-failure.json"
+    report = root / ".ceratops/results/test-diagnostics/pytest-failure.json"
     (root / "a.data").write_text("bad")
     assert _run_result_runner(root, script, ["tests/test_a.py"]).returncode == 1
     (root / "a.data").write_text("good")
@@ -483,7 +483,7 @@ def test_generated_failure_report_keeps_redacted_streams(tmp_path, monkeypatch):
     )
     failed = _run_result_runner(root, script, ["tests/test_a.py"])
     assert failed.returncode == 1
-    report = json.loads((root / ".build/test-diagnostics/pytest-failure.json").read_text())
+    report = json.loads((root / ".ceratops/results/test-diagnostics/pytest-failure.json").read_text())
     assert "hidden-value-123" not in json.dumps(report)
     assert "hidden-value-123" not in failed.stdout + failed.stderr
     assert "stdout [REDACTED]" in report["stdout"]
@@ -497,7 +497,7 @@ def test_generated_runner_retires_removed_parameter_cases_and_only_their_diagnos
     test = root / "tests/test_a.py"
     test.write_text("import pytest\n@pytest.mark.parametrize('value', ['old', 'gone'])\ndef test_value(value):\n    assert False\n")
     (root / "b.data").write_text("bad")
-    report = root / ".build/test-diagnostics" / filename
+    report = root / ".ceratops/results/test-diagnostics" / filename
     options = ["--diagnostic-output", str(report)]
     failed = _run_result_runner(root, script, ["tests", *options])
     assert failed.returncode == 1, failed.stdout + failed.stderr
@@ -523,7 +523,7 @@ def test_generated_runner_retires_removed_parameter_cases_and_only_their_diagnos
 @pytest.mark.parametrize("external", [False, True])
 def test_generated_runner_cleans_aborted_first_report_write_before_tests(tmp_path, external):
     root, script = _mapped_generated_runner(tmp_path)
-    report = tmp_path / "retained.json" if external else root / ".build/test-diagnostics/pytest-failure.json"
+    report = tmp_path / "retained.json" if external else root / ".ceratops/results/test-diagnostics/pytest-failure.json"
     pending = report.with_name(f".{report.stem}.in_process.json")
     pending.parent.mkdir(parents=True, exist_ok=True)
     if external:
@@ -562,7 +562,7 @@ def test_generated_runner_records_real_pytest_and_reuses_exact_acceptance(tmp_pa
     assert payload["status"] == "passed" and payload["exit_code"] == 0
     assert accepted == (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
     assert count.read_text() == "x"
-    report = root / ".build/test-diagnostics/pytest-failure.json"
+    report = root / ".ceratops/results/test-diagnostics/pytest-failure.json"
     report.parent.mkdir(parents=True)
     report.write_text(json.dumps({"schema": "ceratops-ai-agents-kit-pytest-diagnostic.v1", "cwd": str(root),
                                  "request": payload["invocation"], "exit_code": 1}))

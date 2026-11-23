@@ -8,6 +8,7 @@ venv/
 node_modules/
 dist/
 .build/
+/.ceratops/results/test-diagnostics/
 *.egg-info/
 *.log
 worktrees/

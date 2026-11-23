@@ -755,7 +755,7 @@ Unchanged packages retain their versions and original results. Missing package
 files require only that producer to build again. Check-only changes leave package
 acceptance intact; directly requested checks still use normal result reuse.
 
-The test runner owns `.build/test-diagnostics/pytest-failure.json`. Its shared
+The test runner owns `.ceratops/results/test-diagnostics/pytest-failure.json`. Its shared
 support module stores current failure IDs and deduplicated full, redacted command
 details. Newer local passes remove their failures. Following a successful pytest
 session, the same owner removes cases absent from completely collected,

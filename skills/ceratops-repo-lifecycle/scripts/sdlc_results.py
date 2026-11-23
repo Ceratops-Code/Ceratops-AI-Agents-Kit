@@ -315,17 +315,19 @@ def artifact_identity(repository, key, version, target, attempt_id=None):
     return value
 
 def _expected_build_receipt_paths(identity: Mapping[str, Any], recorded_path: str = "") -> set[str]:
-    # Saved records bind their exact historical path. New producers use only
-    # build_receipt.json; accepting the recorded old path does not search for,
-    # copy, rename, or create an alias for an existing committed receipt.
-    directory = ".build" if recorded_path.startswith(".build/") else ".ceratops/build"
-    base = f"{directory}/{receipt_storage_key(identity)}/{identity['version']}"
-    return {
+    base = f"{receipt_storage_key(identity)}/{identity['version']}"
+    paths = {
         f"{base}/build_receipt.json",
         f"{base}/{identity['target']}/build_receipt.json",
         f"{base}/receipt.json",
         f"{base}/{identity['target']}/receipt.json",
     }
+    if recorded_path:
+        # The tagged file uses the exact path recorded at completion. Its
+        # directory prefix is data; the identity still owns the path suffix.
+        _bundle_relative_path(recorded_path, label="committed build receipt")
+        return {recorded_path} if any(recorded_path.endswith("/" + path) for path in paths) else set()
+    return {".ceratops/build/" + path for path in paths}
 
 
 def _validate_committed_build_receipt(value: Mapping[str, Any]) -> None:
@@ -1214,24 +1216,29 @@ def _build_blob(root: pathlib.Path, commit: str, path: str, limit: int, *, missi
 
 
 def read_build_check_summary(root: pathlib.Path, tag: str, receipt_path: str,
-                           *, requested_check: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Read only the tagged receipt and summary; never open packages or full logs."""
+                           *, revision: str = "HEAD",
+                           requested_check: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Bind the committed receipt to the exact receipt and summary at its tag."""
     _result_git(root, "check-ref-format", "refs/tags/" + tag)
     commit = _result_git(root, "rev-parse", "--verify", "--end-of-options",
                         f"refs/tags/{tag}^{{commit}}").decode().strip()
-    raw = _build_blob(root, commit, receipt_path, 1024 * 1024)
+    raw = _build_blob(root, revision, receipt_path, 1024 * 1024)
     receipt = parse_committed_build_receipt(raw).value
     identity = receipt["identity"]
     expected_tag = receipt_storage_key(identity) + "/" + identity["version"]
-    expected_paths = _expected_build_receipt_paths(identity, receipt_path)
+    expected_paths = _expected_build_receipt_paths(identity)
     if (receipt.get("schema") != COMMITTED_BUILD_RECEIPT_SCHEMA or receipt.get("status") != "passed"
-            or receipt.get("receiptPath") != receipt_path or receipt_path not in expected_paths
+            or receipt_path not in expected_paths
             or tag != expected_tag or receipt.get("tag", tag) != tag):
         raise ValueError("Build tag, identity and committed receipt path disagree.")
+    recorded_path = receipt["receiptPath"]
+    if ((revision, receipt_path) != (commit, recorded_path)
+            and _build_blob(root, commit, recorded_path, 1024 * 1024) != raw):
+        raise ValueError("Checkout receipt differs from the exact tagged receipt.")
     summary = {"schema": "ceratops-check-summary.v1", "inputGroups": {}, "checkGroups": {}, "checks": []}
     reference = receipt.get("checkSummary")
     if reference is not None:
-        expected = str(pathlib.PurePosixPath(receipt_path).with_name("check_summary.json"))
+        expected = str(pathlib.PurePosixPath(recorded_path).with_name("check_summary.json"))
         if (receipt.get("tag") != tag or reference.get("root") != "git"
                 or reference.get("path") != expected
                 or expected not in receipt["committedResultPaths"]):
@@ -1240,7 +1247,7 @@ def read_build_check_summary(root: pathlib.Path, tag: str, receipt_path: str,
         if len(content) != reference["size"] or hashlib.sha256(content).hexdigest() != reference["sha256"]:
             raise ValueError("Committed check summary differs from its receipt.")
         summary = parse_check_summary(content, requested_check=requested_check)
-    return {"tag": tag, "commit": commit, "receiptPath": receipt_path,
+    return {"tag": tag, "commit": commit, "receiptPath": recorded_path,
             "receipt": receipt, "summary": summary}
 
 
@@ -1271,20 +1278,18 @@ def select_build_check_summaries(
 
     chosen: dict[tuple[str, str], dict[str, Any]] = {}
     for _version, name, tag in sorted(candidates, reverse=True):
-        primary = ".ceratops/build/" + tag + "/"
-        earlier = ".build/" + tag + "/"
+        prefix = ".ceratops/build/" + tag + "/"
         paths = _result_git(
-            root, "ls-tree", "-r", "-z", "--name-only", "refs/tags/" + tag,
-            "--", f":(literal){primary.rstrip('/')}", f":(literal){earlier.rstrip('/')}",
+            root, "ls-tree", "-r", "-z", "--name-only", head,
+            "--", f":(literal){prefix.rstrip('/')}",
         ).decode().split("\0")
         for path in paths:
-            prefix = earlier if path.startswith(earlier) else primary
             parts = path.removeprefix(prefix).split("/")
             if not path.startswith(prefix) or parts[-1] != "build_receipt.json" or len(parts) > 2:
                 continue
             if len(parts) == 2 and ((name, parts[0]) in chosen or target is not None and parts[0] != target):
                 continue
-            selected = read_build_check_summary(root, tag, path, requested_check=requested_check)
+            selected = read_build_check_summary(root, tag, path, revision=head, requested_check=requested_check)
             destination = selected["receipt"]["identity"]["target"]
             if target is None or destination == target:
                 chosen.setdefault((name, destination), selected)
