@@ -1394,8 +1394,23 @@ a release lock; their ordinary request and source checks still run. A failed
 Git launch for a real checkout reports its original cause as a source-lock error.
 They acquire release before the existing destination lock and finish their local
 commands before unlocking. Destination code never starts a release writer.
-Artifact-only installers remain steps 17–19; 22/27B switch callers and allow
-release unlock before installation without exposing a mutable checkout.
+The planned artifact-only installers (17–19) will use one repository-wide
+deployment lock at `<git-common-dir>/ceratops/locks/deployment`. The deployment
+runner holds it for the entire operation across all selected deliverables,
+installer types, and worktrees of the repository. Steps 22/27B switch all
+callers to that entry point, including standalone deployments. A caller with a
+plain source directory must supply or resolve the owning repository before
+deployment writes begin. When both locks are needed, callers acquire release
+protection before deployment protection. Receipt-based inputs allow the
+release lock to be released before installation reads the artifacts.
+
+This migration moves MCP package publication, activation, and retirement
+under the same owning repository's deployment lock. It migrates existing
+registered packages to one atomically published `artifacts/<version>`
+directory with its manifest and wheels, so the version path identifies the
+package. After every MCP writer uses the repository lock and the existing
+packages have migrated, the manager retires `registry.json` and
+`locks/registry.lock`.
 
 The current Ship invocation holds the same lock through its CI/review waits,
 local synchronization, selected publication, installation and completion calls.

@@ -32,6 +32,7 @@ separately owns skill deployment.
 %USERPROFILE%\.codex\mcp\<mcp-server-name>\
   bin\                              stable launcher for this MCP server
   artifacts\<version>\<manifest-sha256>\
+  artifacts\<version>\.publish\       wheels and manifest awaiting publication
   versions\<version>\<instance>\environment\
   current.json                      selected complete installation
   registry.json                     exact version-to-manifest mapping
@@ -258,6 +259,15 @@ identities. Each MCP server's registry has only `schema`, its matching
 `mcp_server_id`, and `versions`; its mapping is
 `versions[version] = manifest_sha256`.
 An existing identity/version cannot be reassigned to different artifact bytes.
+
+Packaging creates `.publish` under the artifact version directory while it
+holds the registry lock. The directory and copied files inherit the cache
+parent's permissions on Windows. Packaging atomically renames the complete
+folder to its manifest hash and then records that hash in the registry. A copy
+or rename failure removes partial staging. A fresh packaging attempt or
+maintenance pass clears abandoned staging under the same lock, including
+before the first registry exists. If execution stops after publication, a
+retry uses the complete artifact at its manifest path.
 Use a new version for changed releases.
 
 ## Activation and self-update

@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -238,6 +239,22 @@ def test_packaging_refuses_changed_version_and_publishes_atomically(source_packa
     registry_path.write_text('{"schema":1,"mcp_server_id":"fixture","versions":{}}')
     result = package_module.package(project)
     assert json.loads(registry_path.read_text())["versions"]["1.0.0"] == result["manifest_sha256"]
+    artifact = runtime_root / "fixture/artifacts/1.0.0" / result["manifest_sha256"]
+    assert artifact.is_dir() and not (artifact.parent / ".publish").exists()
+    if sys.platform == "win32":
+        import win32security
+
+        for path in [artifact, *artifact.iterdir()]:
+            descriptor = win32security.GetNamedSecurityInfo(
+                str(path), win32security.SE_FILE_OBJECT, win32security.DACL_SECURITY_INFORMATION
+            )
+            control, _ = descriptor.GetSecurityDescriptorControl()
+            assert not control & win32security.SE_DACL_PROTECTED
+            acl = descriptor.GetSecurityDescriptorDacl()
+            assert any(
+                acl.GetAce(index)[0][1] & win32security.INHERITED_ACE
+                for index in range(acl.GetAceCount())
+            )
     assert not list((runtime_root / "fixture/staging").iterdir())
     assert package_module.package(project) == result
     assert not (runtime_root / "fixture/current.json").exists()
@@ -490,7 +507,7 @@ def test_uv_source_lock_is_exported_without_changing_source_and_repeat_is_exact(
     assert not list((runtime_root / "fixture/staging").iterdir())
 
 
-@pytest.mark.parametrize("effect", ["export", "build", "preflight", "registry"])
+@pytest.mark.parametrize("effect", ["export", "build", "preflight", "stage", "copy", "publish", "registry"])
 @pytest.mark.parametrize("timing", ["before", "after"])
 def test_uv_source_packaging_repeats_after_interruption(source_package, monkeypatch, effect, timing):
     project, runtime_root, _ = source_package
@@ -501,34 +518,55 @@ def test_uv_source_packaging_repeats_after_interruption(source_package, monkeypa
     atomic_json = storage.Layout.atomic_json
     fired = False
 
-    def around(selected, operation):
+    def around(selected, operation, *args, staging_argument=None, **kwargs):
         nonlocal fired
+        if selected and staging_argument is not None:
+            path = Path(args[staging_argument])
+            selected = path.name == ".publish" or path.parent.name == ".publish"
         interrupt = selected and not fired
         if interrupt and timing == "before":
             fired = True
             raise KeyboardInterrupt
-        result = operation()
+        result = operation(*args, **kwargs)
         if interrupt and timing == "after":
             fired = True
             raise KeyboardInterrupt
         return result
 
     monkeypatch.setattr(package_module, "run", lambda command, **kwargs: around(
-        command[1] == effect, lambda: run(command, **kwargs)))
+        command[1] == effect, run, command, **kwargs))
     monkeypatch.setattr(package_module, "preflight_release", lambda *args: around(
-        effect == "preflight", lambda: preflight(*args)))
+        effect == "preflight", preflight, *args))
     monkeypatch.setattr(storage.Layout, "atomic_json", lambda self, path, payload: around(
         effect == "registry" and path.name == "registry.json",
-        lambda: atomic_json(self, path, payload)))
+        atomic_json, self, path, payload))
+    monkeypatch.setattr(package_module.os, "mkdir", partial(
+        around, effect == "stage", package_module.os.mkdir, staging_argument=0))
+    monkeypatch.setattr(package_module.shutil, "copyfile", partial(
+        around, effect == "copy", package_module.shutil.copyfile, staging_argument=1))
+    monkeypatch.setattr(package_module.os, "replace", partial(
+        around, effect == "publish", package_module.os.replace, staging_argument=0))
     with pytest.raises(KeyboardInterrupt):
         package_module.package(project)
     assert fired and lock.read_bytes() == before
     registry = runtime_root / "fixture/registry.json"
     assert registry.exists() == (effect == "registry" and timing == "after")
+    version_root = runtime_root / "fixture/artifacts/1.0.0"
+    staged = version_root / ".publish"
+    assert not staged.exists()
+    published = list(version_root.iterdir()) if version_root.exists() else []
+    if effect == "registry" or (effect == "publish" and timing == "after"):
+        assert len(published) == 1 and (published[0] / "manifest.json").is_file()
+    else:
+        assert not published
+    # An abrupt exit can leave the staging folder without running cleanup.
+    staged.mkdir(parents=True)
+    (staged / "manifest.json").write_bytes(b"interrupted copy")
     result = package_module.package(project)
     assert package_module.package(project) == result
     assert json.loads(registry.read_text())["versions"] == {"1.0.0": result["manifest_sha256"]}
     assert not (runtime_root / "fixture/current.json").exists()
+    assert not staged.exists()
     assert not list((runtime_root / "fixture/staging").iterdir())
 
 
@@ -1147,6 +1185,14 @@ raise SystemExit(main([sys.argv[5], '--source', sys.argv[3]]))
 
 def test_package_cache_is_removed_with_operation_scratch(source_package):
     project, runtime_root, calls = source_package
+    layout = storage.Layout("fixture")
+    staged = layout.directory("artifacts", "1.0.0", ".publish")
+    (staged / "manifest.json").write_bytes(b"interrupted first publication")
+    with layout.lock("deployment"):
+        maintenance = layout.maintain()
+    assert str(staged) in maintenance["removed"]
+    assert not maintenance["errors"] and not staged.parent.exists()
+    assert not layout.path("registry.json").exists()
     package_module.package(project)
     caches = {Path(kwargs["env"]["UV_CACHE_DIR"]) for _, kwargs in calls}
     assert caches and all(path.name == "uv-cache" for path in caches)
