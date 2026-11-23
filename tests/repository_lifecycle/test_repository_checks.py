@@ -44,7 +44,9 @@ def test_release_uses_check_results(tmp_path: pathlib.Path) -> None:
 
     contracts = root / "skills/ceratops-repo-lifecycle/references/contracts"
     contract = json.loads((contracts / "github-repo-deterministic-contract.json").read_text(encoding="utf-8"))
-    retention = next(check["collection"] for check in contract["checks"] if check["id"] == "stale_state.releases")
+    release_report_settings = next(
+        check["collection"] for check in contract["checks"] if check["id"] == "stale_state.releases"
+    )
     summary_asset = {"name": "check_summary.json", "state": "uploaded"}
     releases = [
         {"tag_name": "older-summary", "prerelease": True, "published_at": "1999-01-01T00:00:00Z", "assets": [summary_asset]},
@@ -53,8 +55,8 @@ def test_release_uses_check_results(tmp_path: pathlib.Path) -> None:
         {"tag_name": "draft-with-summary", "draft": True, "created_at": "2002-01-01T00:00:00Z", "assets": [summary_asset]},
     ]
     tags = [{"name": release["tag_name"]} for release in releases]
-    assert [release["tag_name"] for release in stale_release_candidates(releases, tags, retention)] == [
-        "older-summary", "newer-without-summary", "draft-with-summary",
+    assert [release["tag_name"] for release in stale_release_candidates(releases, tags, release_report_settings)] == [
+        "older-summary", "newest-summary", "newer-without-summary", "draft-with-summary",
     ]
 
     bash = "bash"
@@ -1356,7 +1358,7 @@ def test_compatibility_materializer_supports_repositories_without_skills(
 
 
 def test_generated_scripts_and_skill_owned_ci_keep_environments_and_tests_separate(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def install_npm(target: pathlib.Path) -> None:
         npm = "npm.cmd" if os.name == "nt" else "npm"
@@ -1368,6 +1370,8 @@ def test_generated_scripts_and_skill_owned_ci_keep_environments_and_tests_separa
 
     from tests.repository_lifecycle.test_sdlc_handoffs import _repository
 
+    # Avoid the long test-name prefix for the nested Windows tooling environment.
+    tmp_path = tmp_path_factory.mktemp("ci")
     primary = tmp_path / "primary"
     primary.mkdir()
     (primary / "README.md").write_text("# Test repository\n")

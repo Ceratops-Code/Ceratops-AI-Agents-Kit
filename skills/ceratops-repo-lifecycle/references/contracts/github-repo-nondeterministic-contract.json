@@ -28,7 +28,7 @@
     {
       "id": "ND.github.release-posture-fit",
       "applies_when": "The repository has releases, tags, a protected release process, or public release claims.",
-      "review_required": "Confirm releases, tags, draft and prerelease state, release-note source, rollback expectations, and user-facing text match the project. Retain the newest published release with check_summary.json when proposing cleanup.",
+      "review_required": "Confirm releases, tags, draft and prerelease state, release-note source, rollback expectations, and user-facing text match the project.",
       "evidence_keys": ["repository.stale.releases", "repository.stale.tags"]
     },
     {

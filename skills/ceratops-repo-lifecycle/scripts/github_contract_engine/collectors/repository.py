@@ -22,7 +22,6 @@ COLLECTION_KEYS = {
     "draft_review_after_days",
     "prerelease_review_after_days",
     "required_asset_name_patterns",
-    "retain_newest_published_with_asset",
 }
 
 
@@ -224,26 +223,15 @@ def stale_tag_candidates(tags: list[Any], releases: list[Any]) -> list[dict[str,
 def stale_release_candidates(
     releases: list[Any], tags: list[Any], expected: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    """Find stale releases while retaining the newest published summary."""
+    """Return draft, old prerelease, tag-mismatched, or incomplete release candidates."""
 
     tag_names = {str(item.get("name")) for item in tags if isinstance(item, dict)}
     draft_days = int(expected.get("draft_review_after_days", 7))
     prerelease_days = int(expected.get("prerelease_review_after_days", 30))
     required_patterns = expected.get("required_asset_name_patterns", [])
-    retained_asset = expected.get("retain_newest_published_with_asset")
-    retained = max(
-        (
-            (item["published_at"], index)
-            for index, item in enumerate(releases)
-            if isinstance(item, dict) and not item.get("draft") and item.get("published_at")
-            and any(isinstance(asset, dict) and asset.get("name") == retained_asset
-                    and asset.get("state") == "uploaded" for asset in _items(item.get("assets")))
-        ),
-        default=("", -1),
-    )[1] if retained_asset else -1
     result: list[dict[str, Any]] = []
-    for index, item in enumerate(releases):
-        if index == retained or not isinstance(item, dict):
+    for item in releases:
+        if not isinstance(item, dict):
             continue
         reasons: list[str] = []
         if item.get("draft") and _older_than(

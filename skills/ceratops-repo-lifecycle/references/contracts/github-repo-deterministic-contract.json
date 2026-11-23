@@ -329,14 +329,6 @@
       "requests": [
         {
           "method": "GET",
-          "endpoint": "/repos/${owner}/${repo}/actions/variables/RELEASE_RETENTION",
-          "applies_when": "repo.owner.login == RomanOstr && repo.owner.type == User && repo.archived == false",
-          "covers_checks": [
-            "process.release_summary_retention"
-          ]
-        },
-        {
-          "method": "GET",
           "endpoint": "/repos/${owner}/${repo}/releases?per_page=100",
           "paginate": true,
           "covers_checks": [
@@ -1079,19 +1071,6 @@
       ]
     },
     {
-      "id": "process.release_summary_retention",
-      "kind": "api",
-      "endpoint": "/repos/${owner}/${repo}/actions/variables/RELEASE_RETENTION",
-      "applies_when": "repo.owner.login == RomanOstr && repo.owner.type == User && repo.archived == false",
-      "assertions": [
-        {
-          "path": "/api/process.release_summary_retention/data/value",
-          "operator": "equal",
-          "expected": "keep-newest-with-check-summary"
-        }
-      ]
-    },
-    {
       "id": "stale_state.releases",
       "kind": "api",
       "endpoint": "/repos/${owner}/${repo}/releases?per_page=100",
@@ -1106,8 +1085,7 @@
       "collection": {
         "draft_review_after_days": 7,
         "prerelease_review_after_days": 30,
-        "required_asset_name_patterns": [],
-        "retain_newest_published_with_asset": "check_summary.json"
+        "required_asset_name_patterns": []
       }
     }
   ],

@@ -207,9 +207,9 @@
       "requests": [
         {
           "method": "GET",
-          "endpoint": "/orgs/${org_login}/properties/schema/release_retention",
+          "endpoint": "/orgs/${org_login}/properties/schema",
           "covers_checks": [
-            "custom_properties.release_retention"
+            "custom_properties.schema"
           ]
         },
         {
@@ -826,24 +826,14 @@
       ]
     },
     {
-      "id": "custom_properties.release_retention",
-      "endpoint": "/orgs/${org_login}/properties/schema/release_retention",
+      "id": "custom_properties.schema",
+      "endpoint": "/orgs/${org_login}/properties/schema",
       "method": "GET",
-      "desired": {
-        "property_name": "release_retention",
-        "value_type": "single_select",
-        "required": true,
-        "default_value": "keep-newest-with-check-summary",
-        "description": "Always retain the newest published release containing check_summary.json, regardless of age.",
-        "allowed_values": [
-          "keep-newest-with-check-summary"
-        ],
-        "values_editable_by": "org_actors"
-      },
+      "desired": [],
       "assertions": [
         {
-          "path": "/api/custom_properties.release_retention/data",
-          "operator": "subset_equal",
+          "path": "/api/custom_properties.schema/data",
+          "operator": "equal",
           "desired_path": "/desired"
         }
       ]

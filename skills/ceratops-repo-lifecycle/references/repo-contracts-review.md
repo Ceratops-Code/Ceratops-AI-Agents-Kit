@@ -51,11 +51,6 @@ are applied.
   `references/contracts/github-org-deterministic-contract.json`
 - GitHub repo deterministic contract:
   `references/contracts/github-repo-deterministic-contract.json`
-  The release cleanup report omits the newest published release containing
-  `check_summary.json` regardless of age. The organization contract also
-  declares this as Ceratops-Code's required `release_retention` property.
-  The repository contract checks the same policy in each RomanOstr
-  repository's `RELEASE_RETENTION` Actions variable.
 - GitHub PR readiness deterministic contract:
   `references/contracts/github-pr-readiness-deterministic-contract.json`
 - Code repo deterministic contract:
