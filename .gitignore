@@ -7,7 +7,7 @@ __pycache__/
 venv/
 node_modules/
 dist/
-/.ceratops/results/test-diagnostics/
+/.test-diagnostics/
 *.egg-info/
 *.log
 worktrees/

@@ -72,9 +72,7 @@ COLLECTION_SCHEMA = "ceratops-ai-agents-kit-pytest-collection.v1"
 NODE_MAP_SCHEMA = "ceratops-ai-agents-kit-pytest-node-map.v1"
 PYTEST_DIAGNOSTIC_SCHEMA = "ceratops-ai-agents-kit-pytest-diagnostic.v1"
 RUNNER_DIAGNOSTIC_SCHEMA = "ceratops-ai-agents-kit-test-runner-diagnostic.v1"
-DEFAULT_DIAGNOSTIC_PATH = pathlib.Path(
-    ".ceratops", "results", "test-diagnostics", "pytest-failure.json"
-)
+DEFAULT_DIAGNOSTIC_PATH = pathlib.Path(".test-diagnostics", "pytest-failure.json")
 MAPPING_GAP_EXIT_CODE = 3
 COLLECTION_MISMATCH_EXIT_CODE = 4
 CONFIGURATION_EXIT_CODE = 2

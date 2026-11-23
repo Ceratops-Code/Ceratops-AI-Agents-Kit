@@ -1021,7 +1021,7 @@ policy. These are the runtime paths used by the foundation and update workflow:
 | `<shared-git-directory>/ceratops/locks/{skill-updates,artifact-versions}/<worktree-id>.lock` | Obsolete files from the old checkpoint helper | No new creation or use. One-time retirement removed 26 files for absent worktrees after Git-registration and native-lock checks; five present-worktree files remain. Dedicated worktree cleanup owns their later removal, not another task's startup. Other locks and saved requests stay untouched. |
 | `operations/skill-updates/<worktree-id>/update_request.json`, `states/<generation>.json`, `check_results/<generation>.json`, `completion_receipt.json` under the shared Git directory's `ceratops/` | Disposable update continuity; `skill-update-workflow.py` | Keep the original request/baseline, current state plus two predecessors and their referenced check results. Write new generations directly; repair only malformed unreferenced tails, never valid conflicts or changed accepted results. Explicit `close_skill_change` consumes saved success, writes the completion receipt, then removes only that request's checkpoints. The receipt survives interrupted cleanup and is deleted last. Caller input requests remain caller-owned. |
 | Update check scratch directories and cleanup records | Temporary check work; `skill_update_scratch.py` | Removed when each check scope exits; recorded unfinished cleanup is retried before another check. Explicit check-output paths remain caller-owned. |
-| Existing test-runner scratch and `.ceratops/results/test-diagnostics/pytest-failure.json` | Temporary execution scratch and persistent latest-failure report; repository test runner | Scratch is removed when the subprocess exits; failure evidence is rewritten on failure and removed by a successful run at that selected path. The existing runner remains its owner. |
+| Existing test-runner scratch and `.test-diagnostics/pytest-failure.json` | Temporary execution scratch and persistent latest-failure report; repository test runner | Scratch is removed when the subprocess exits; failure evidence is rewritten on failure and removed by a successful run at that selected path. The existing runner remains its owner. |
 | Configured `.venv`/dependency environments, `__pycache__`, `.pytest_cache`, `.mypy_cache` and `.ruff_cache` | Persistent reusable development data; uv/Python and the owning check tool | Environments are synchronized to their project lock; cache entries are refreshed or invalidated by their owning tool. They are not bundle inputs or proof of passing artifact tests, and this flow does not purge them. |
 
 No new rotated history is introduced. Test evidence and dependency locks inside
@@ -1715,7 +1715,7 @@ dependent work; dependent builds receive their selected files in the same
 environment mapping as tests.
 
 Test errors are saved in
-`.ceratops/results/test-diagnostics/pytest-failure.json` or the
+`.test-diagnostics/pytest-failure.json` or the
 caller-selected diagnostic path. Repeated errors replace that request's current
 details; shared output is stored once per diagnostic, rather than copied into
 every failed test entry. Newer passes remove the corresponding failures from
@@ -2110,7 +2110,7 @@ from a private copy of Git's selected template, preserving the template's
 other files and configuration.
 
 Failed pytest runs write complete stdout and stderr to
-`.ceratops/results/test-diagnostics/pytest-failure.json` by default. Use
+`.test-diagnostics/pytest-failure.json` by default. Use
 `--diagnostic-output PATH` to select another file; the terminal JSON contains a
 bounded failing-test summary plus the file path, byte count, and SHA-256 hash.
 Compact summaries prioritize pytest's reported assertion differences and

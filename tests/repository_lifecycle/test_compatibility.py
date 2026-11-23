@@ -472,7 +472,7 @@ def test_compatibility_materializer_supplies_target_identity_and_assignments(
         configuration.unlink()
     probe.unlink()
     assert (repo / ".gitignore").read_text(encoding="utf-8").endswith(
-        "/scripts/node_modules/\n/.ceratops/results/test-diagnostics/\n"
+        "/scripts/node_modules/\n/.test-diagnostics/\n"
     )
     steps = yaml.safe_load(
         (repo / ".github/workflows/validate.yml").read_text(encoding="utf-8")
@@ -1059,7 +1059,7 @@ def test_compatibility_materializer_preserves_existing_identity_and_custom_secti
     assert markdown_config.read_bytes() == configuration_bytes
     assert not (repo / ".markdownlint.json").exists()
     assert ignore.read_bytes() == (
-        b"build/\r\n!node_modules/\r\n/scripts/node_modules/\r\n/.ceratops/results/test-diagnostics/\r\n"
+        b"build/\r\n!node_modules/\r\n/scripts/node_modules/\r\n/.test-diagnostics/\r\n"
     )
     package = json.loads((repo / "scripts/package.json").read_text(encoding="utf-8"))
     selected_configuration = pathlib.PurePosixPath(configuration).name

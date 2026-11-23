@@ -113,7 +113,7 @@ helpers retain their previous environments until the owner can retire them.
 Thus adding a tool does not replace an unchanged installed skill environment.
 Node tooling manifests and Markdown/YAML lint settings also live under
 `scripts`. The test runner writes its default failure report under the ignored
-`.ceratops/results/test-diagnostics/` directory.
+`.test-diagnostics/` directory.
 
 The shared Ruff baseline belongs to `repository-validation-contract.json` under
 `ruff_policy`: it supplies the Python analysis target, required rule selectors,
@@ -756,7 +756,7 @@ files require only that producer to build again. Check-only changes leave packag
 acceptance intact; directly requested checks still use normal result reuse.
 
 The test runner owns
-`.ceratops/results/test-diagnostics/pytest-failure.json`. Its shared
+`.test-diagnostics/pytest-failure.json`. Its shared
 support module stores current failure IDs and deduplicated full, redacted command
 details. Newer local passes remove their failures. Following a successful pytest
 session, the same owner removes cases absent from completely collected,

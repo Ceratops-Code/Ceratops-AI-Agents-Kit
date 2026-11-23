@@ -1078,7 +1078,7 @@ def test_deleted_case_cleanup_resumes_between_effects(tmp_path, monkeypatch, eff
     a, b = "tests/a/test_value.py::old_case", "tests/b/test_value.py::test_value"
     failed = store.save(a, store.inputs(a), outcome="failed", phases={"call": "failed"})
     other = store.save(b, store.inputs(b), outcome="failed", phases={"call": "failed"})
-    report = root / ".ceratops/results/test-diagnostics/pytest-failure.json"
+    report = root / ".test-diagnostics/pytest-failure.json"
     support.save_test_diagnostic(report, {"cwd": str(root), "exit_code": 1, "stdout": "original failure", "stderr": ""},
                                 root=root, current=store.current, summary=support.compact_results([
                                     store.reference(row, reused=False) for row in [failed, other]
@@ -1132,10 +1132,10 @@ def test_deleted_case_cleanup_resumes_between_effects(tmp_path, monkeypatch, eff
 def test_runner_cleans_aborted_first_report_write_before_tests(test_runner_module, tmp_path, capsys):
     root = _acceptance_repository(tmp_path)
     (root / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n")
-    pending = root / ".ceratops/results/test-diagnostics/.pytest-failure.in_process.json"
+    pending = root / ".test-diagnostics/.pytest-failure.in_process.json"
     (root / "tests/test_report.py").write_text(
         "from pathlib import Path\ndef test_no_partial_report():\n"
-        "    assert not Path('.ceratops/results/test-diagnostics/.pytest-failure.in_process.json').exists()\n")
+        "    assert not Path('.test-diagnostics/.pytest-failure.in_process.json').exists()\n")
     for _ in range(2):
         pending.parent.mkdir(parents=True, exist_ok=True)
         pending.write_text('{"incomplete":')
