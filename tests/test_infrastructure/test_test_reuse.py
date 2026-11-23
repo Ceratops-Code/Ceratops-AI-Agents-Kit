@@ -479,6 +479,7 @@ def test_reporting_helper_edit_reuses_unrelated_original_passes(tmp_path, monkey
         else:
             monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
         summary_path = ".ceratops/check_summary.json"
+        arguments: tuple[str, ...]
         for arguments in (
             ("config", "core.autocrlf", "false"),
             ("config", "user.name", "Fixture"),

@@ -846,9 +846,9 @@ the same result-only commit; artifact binding follows, and tag creation is last.
 
 `sdlc_results.select_build_check_summaries()` reads only completed-build tags
 reachable from HEAD. It chooses the highest eligible version for each
-requested unit and target using the receipt and summary at that tag. The portable reader is part
-of `docs/result_records.py.tmpl`, with generated repository/template consumers;
-repository maintenance does not import the installed skill implementation.
+requested unit and target using the receipt and summary at that tag. The
+portable reader is part of `docs/result_records.py.tmpl`, with generated
+repository/template consumers.
 
 Alpha accepts alpha/beta/rc/final results, beta accepts beta/rc/final, rc accepts
 rc/final, and final accepts final only. Both the selected version and each
