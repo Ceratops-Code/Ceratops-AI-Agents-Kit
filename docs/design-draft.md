@@ -111,9 +111,9 @@ disposable source view cannot remove the code used by installed helpers.
 Existing editable environments are replaced at new version paths; running
 helpers retain their previous environments until the owner can retire them.
 Thus adding a tool does not replace an unchanged installed skill environment.
-Node tooling manifests
-and Markdown/YAML lint settings also live under `scripts`; generated diagnostic
-files live under the ignored `.build` directory.
+Node tooling manifests and Markdown/YAML lint settings also live under
+`scripts`. The test runner writes its default failure report under the ignored
+`.ceratops/results/test-diagnostics/` directory.
 
 The shared Ruff baseline belongs to `repository-validation-contract.json` under
 `ruff_policy`: it supplies the Python analysis target, required rule selectors,
@@ -968,10 +968,11 @@ invocations still run disposable tests; they do not create reusable acceptance.
 The retained-result invocation is:
 
 ```text
-uv run --project scripts --locked python scripts/run-tests.py --temporary-root .build/test-tmp [TEST_TARGET ...] --result-file RESULT --result-id RESULT_ID --candidate-id CANDIDATE_ID --check-id CHECK_ID --check-version CHECK_VERSION
+uv run --project scripts --locked python scripts/run-tests.py --temporary-root TEMPORARY_ROOT [TEST_TARGET ...] --result-file RESULT --result-id RESULT_ID --candidate-id CANDIDATE_ID --check-id CHECK_ID --check-version CHECK_VERSION
 ```
 
-The caller supplies all identities and the final path together, serializes its
+Set `TEMPORARY_ROOT` to the task's temporary directory. The caller supplies all
+identities and the final path together, serializes its
 producer and never reuses an execution ID for different work. `candidate_id`
 names exact work; `check_id` and `check_version` name the selected check definition.
 The runner does not infer acceptance from current test source or replace a passed
@@ -1032,8 +1033,8 @@ operation's check-context environment values before launching its own command;
 it does not read the repository's local result store. Both the generated runner
 and Ceratops's runner finish pending report deletion when they reuse a saved
 successful command, without running that command again.
-SDLC passes `--temporary-root .build/test-tmp` to the generated runner. The
-runner owns a private namespace there and uses a separate directory per live
+SDLC passes the task's temporary directory as `--temporary-root`. The runner
+owns a private namespace there and uses a separate directory per live
 run for pytest and subprocess temporary files. It deletes each finished run
 and reclaims abandoned directories on the next run. The compatibility checker
 flags missing or unsafe roots on SDLC commands that invoke the standard

@@ -14,7 +14,7 @@ import pytest
 def _allow_build_records(root):
     path = root / "tests/test-impact.json"
     manifest = json.loads(path.read_text())
-    manifest["ignored_paths"].append({"id": "build-records", "paths": [".build/**"], "reason": "Produced check summaries."})
+    manifest["ignored_paths"].append({"id": "build-records", "paths": [".ceratops/build/**"], "reason": "Produced check summaries."})
     path.write_text(json.dumps(manifest))
 
 

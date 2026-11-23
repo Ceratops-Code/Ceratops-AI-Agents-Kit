@@ -659,7 +659,7 @@ def validate_manifest(
             matching = [path for path in tracked if path_matches(pattern, path)]
             # The contract-owned result tree does not exist before the first
             # build. Its absence is expected, not an abandoned source mapping.
-            if not matching and pattern != ".build/**":
+            if not matching and pattern != ".ceratops/build/**":
                 errors.append(
                     f"stale ignored glob {ignored_group.ignore_id}: {pattern}"
                 )

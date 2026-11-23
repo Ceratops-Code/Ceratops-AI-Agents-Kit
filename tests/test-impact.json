@@ -2240,7 +2240,7 @@
     {
       "id": "completed-build-records",
       "paths": [
-        ".build/**"
+        ".ceratops/build/**"
       ],
       "reason": "Build receipts and compact outcomes select reuse; they are not executable inputs to the checks they record."
     },

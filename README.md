@@ -606,7 +606,7 @@ only the remaining cleanup; it does not repeat the build or tests. A new release
 build preserves the two successful deployment versions recorded in that
 deliverable's retention record while replacing its latest approved-build slot.
 Old flat artifact-store locations are no longer read.
-`.build/` receipts and check summaries remain committed in Git.
+Build receipts and check summaries are committed under `.ceratops/build/`.
 
 Cleanup examines only the requested checkout, deliverable or bundle, and target.
 It never asks for file-usage information. Retained-output rotation uses the short
@@ -1559,10 +1559,11 @@ The validator owns validation checks and reporting. The test runner owns test
 execution and result recording. The 1e.3 standard runner accepts:
 
 ```text
-uv run --project scripts --locked python scripts/run-tests.py --temporary-root .build/test-tmp [TEST_TARGET ...] --result-file RESULT --result-id RESULT_ID --candidate-id CANDIDATE_ID --check-id CHECK_ID --check-version CHECK_VERSION
+uv run --project scripts --locked python scripts/run-tests.py --temporary-root TEMPORARY_ROOT [TEST_TARGET ...] --result-file RESULT --result-id RESULT_ID --candidate-id CANDIDATE_ID --check-id CHECK_ID --check-version CHECK_VERSION
 ```
 
-The caller chooses the final `RESULT` path and binds the four nonempty identities
+Set `TEMPORARY_ROOT` to the task's temporary directory. The caller chooses the
+final `RESULT` path and binds the four nonempty identities
 to exact work and the check definition it selected. All five options are supplied
 together. Without them, the runner executes tests without retained acceptance.
 It writes canonical UTF-8 JSON directly to the final file, flushes/fsyncs and
