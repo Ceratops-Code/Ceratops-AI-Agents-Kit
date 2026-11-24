@@ -125,20 +125,8 @@ def _ship_after_promotion(
     repo_root: pathlib.Path,
     *,
     target_commit: str,
-    pending_work_scope: object,
 ) -> dict[str, object]:
-    """Delegate one exact promoted release to the terminal ship owner.
-
-    ``ship-repository.py`` intentionally derives the canonical scope from the
-    head branch. The recorded scope remains an explicit local handoff invariant
-    while ``--commit`` binds that derived scope to the promoted head.
-    """
-
-    if not isinstance(pending_work_scope, str) or not pending_work_scope:
-        raise PromotionError("Scope recording lacks its pending-work scope.")
-    scope = pathlib.Path(pending_work_scope)
-    if not scope.is_absolute() or not scope.resolve(strict=True).is_file():
-        raise PromotionError("Recorded pending-work scope is unavailable for shipping.")
+    """Ship the commit just promoted while the release lock is still held."""
     request = repository_ship.ShipOptions(
         repo_root=repo_root,
         head_branch=args.release_branch,
@@ -442,7 +430,6 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
             validation, report_directory=getattr(args, "report_directory", None),
             diagnostic_owner=(args.repo_root, "promote"),
         )
-        pending_work_scope = record["pending_work_scope"]
         if ship_after_promotion:
             # Shipping owns its resumable retained state and may already have made
             # remote changes, so the local promotion transaction ends at handoff.
@@ -450,7 +437,6 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
                 args,
                 repo_root,
                 target_commit=target_commit,
-                pending_work_scope=pending_work_scope,
             )
         if record.get("preserved_sources"):
             result["preserved_sources"] = record["preserved_sources"]

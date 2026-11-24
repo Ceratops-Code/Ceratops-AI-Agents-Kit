@@ -104,7 +104,7 @@ def _preflight_preserved_worktrees(
     repo_root: pathlib.Path,
     scope: dict[str, Any],
 ) -> list[dict[str, str]]:
-    """Classify every registered selected path before remote mutation."""
+    """Identify registered worktree paths outside automatic cleanup."""
 
     preserved: list[dict[str, str]] = []
     for source in scope["sources"]:
@@ -230,15 +230,11 @@ def _validated_scope(
         raise PendingWorkError(
             "Pending-work manager accepts only its generated scope path."
         )
-    args = argparse.Namespace(
-        pending_work_check=True,
-        pending_work_scope=path,
-        head_branch=target_branch,
+    raw_scope = _read_scope(path)
+    scope = preserve_check_references.parse_promotion_scope(
+        raw_scope, repo_root, target_branch, target_commit, ship.ShipError,
     )
-    _, scope = preserve_check_references.load_pending_work_scope(args, repo_root, target_commit, ship.ShipError)
-    if scope is None:
-        raise PendingWorkError("Pending-work scope unexpectedly disabled its check.")
-    if _read_scope(path) != scope:
+    if raw_scope != scope:
         preserve_check_references.write_scope(path, scope)
     return scope
 
@@ -712,8 +708,9 @@ def check_scope(
     *,
     target_branch: str,
     target_commit: str,
+    preserve_changed_work: bool = False,
 ) -> dict[str, object]:
-    """Recheck every branch named by one exact persisted scope."""
+    """Inspect recorded branches, preserving changed work during post-merge cleanup."""
 
     expected_path = _scope_path(repo_root, target_branch)
     if path.resolve() != expected_path:
@@ -738,8 +735,14 @@ def check_scope(
         target_commit=target_commit,
     )
     scope = _remove_missing_source_records(repo_root, path, scope)
-    preserved_worktrees = _preflight_preserved_worktrees(repo_root, scope)
     findings = ship._pending_work_findings(repo_root, scope)
+    if preserve_changed_work and findings:
+        scope, preserved_sources = _preserve_evolved_sources(scope, findings)
+        if preserved_sources:
+            preserve_check_references.write_scope(path, scope)
+            preserved_branches = {source["branch"] for source in preserved_sources}
+            findings = [finding for finding in findings if finding["subject"] not in preserved_branches]
+    preserved_worktrees = _preflight_preserved_worktrees(repo_root, scope)
     if findings:
         result: dict[str, object] = {
             "status": "pending_work",
@@ -762,47 +765,33 @@ def check_scope(
     return result
 
 
-def check_pending_work_before_ship(
+def select_promotion_for_cleanup(
     repo_root: pathlib.Path,
     *,
     target_branch: str,
     target_commit: str | None = None,
 ) -> dict[str, object]:
-    """Read promoted branch records before Ship and report unfinished work."""
+    """Select a recorded promotion only when the shipped commit contains it."""
 
     _validate_branch(repo_root, target_branch)
     path = _scope_path(repo_root, target_branch)
     if not path.exists():
         return _ready_without_scope()
-    recorded_scope = _normalize_legacy_scope(
-        repo_root,
-        path,
-        target_branch=target_branch,
-    )
-    if recorded_scope is None:
-        return _ready_without_scope()
-    recorded_commit = recorded_scope.get("target_commit")
-    if (
-        not isinstance(recorded_commit, str)
-        or ship.FULL_SHA_RE.fullmatch(recorded_commit) is None
-    ):
+    recorded_commit = _read_scope(path).get("target_commit")
+    if not isinstance(recorded_commit, str) or ship.FULL_SHA_RE.fullmatch(recorded_commit) is None:
         raise PendingWorkError("Pending-work scope has an invalid target commit.")
-    checked = check_scope(
-        repo_root, path, target_branch=target_branch, target_commit=recorded_commit
-    )
-    if not checked.get("pending_work_scope"):
-        return checked
     if target_commit is not None:
-        target_commit = target_commit.lower()
         if ship.FULL_SHA_RE.fullmatch(target_commit) is None:
             raise PendingWorkError("Target commit must be a full Git SHA.")
-        if target_commit != recorded_commit:
-            raise PendingWorkError("Ship requires the exact commit accepted by Promote.")
-    require_success(
-        _git(repo_root, "cat-file", "-e", f"{recorded_commit}^{{commit}}"),
-        cwd=repo_root,
+        if not _commit_exists(repo_root, recorded_commit) or not _is_ancestor(
+            repo_root, recorded_commit, target_commit
+        ):
+            # Another release's record stays available to its own cleanup.
+            return _ready_without_scope()
+    return check_scope(
+        repo_root, path, target_branch=target_branch, target_commit=recorded_commit,
+        preserve_changed_work=target_commit is not None,
     )
-    return checked
 
 
 def remove_completed_task_work(
@@ -827,6 +816,7 @@ def remove_completed_task_work(
         path,
         target_branch=target_branch,
         target_commit=target_commit,
+        preserve_changed_work=True,
     )
     if checked["status"] != "ready":
         return checked
@@ -1004,7 +994,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "discard-check-references":
             result = preserve_check_references.discard_check_references(repo_root, args.target_branch)
         elif args.command == "prepare":
-            result = check_pending_work_before_ship(
+            result = select_promotion_for_cleanup(
                 repo_root,
                 target_branch=args.target_branch,
                 target_commit=(

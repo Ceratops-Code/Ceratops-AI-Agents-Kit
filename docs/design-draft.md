@@ -201,9 +201,8 @@ remains in `scripts/pyproject.toml`; Node's LTS requirement lives once in
 
 Supported SDLC v4 and v5 place tests in explicit actions. A deliverable may declare
 a no-op with a reason, including coverage by repository-wide tests. Different
-deliverables can name different test entrypoints. The repository validator
-does not execute tests; promotion, shipping, and CI require both applicable
-validation and test results before dependent work proceeds.
+deliverables can name different test entrypoints. Promote runs the applicable checks and tests. Ship uses GitHub's required
+PR checks for the selected release tip.
 
 The reusable operation procedure belongs to the repository-lifecycle skill's
 `repository_operation.py`: read the selected repository's YAML, select the
@@ -640,7 +639,7 @@ Build reuse reads a committed receipt and its `check_summary.json` at an
 eligible completed-build tag reachable from the checkout's HEAD.
 Promote records portable repository check and test passes in the one tracked
 `.ceratops/check_summary.json` before advancing `release/local`. Ship merges
-that accepted commit. Release updates the same path with the Ubuntu results
+the branch tip, which can also include direct commits. Release updates the same path with the Ubuntu results
 and tags the results commit. Each local runner reads this file's history on
 its own branch, so an Ubuntu snapshot does not discard earlier Windows passes.
 The repository summary is excluded from check and build sources.
@@ -1732,11 +1731,13 @@ checks and tests in the tracked file .ceratops/check_summary.json. That results
 commit enters release/local with its tested source. The normal retry uses the
 existing per-worktree results file in the Git common directory.
 
-Ship takes the exact accepted promotion through the GitHub PR gates. Ordinary
-GitHub CI checks repository health and PR ancestry. A change on main outside
-the accepted source requires another promotion. Merge preserves the accepted
-commit in main's history. Ship then synchronizes the local branches, performs
-any explicitly requested installation, and retires eligible task work.
+Ship takes the current `release/local` commit through the GitHub PR gates.
+Ordinary GitHub CI checks repository health and PR ancestry. If main has
+changes outside the selected release history, integrate them into the release
+branch before retrying. A successful merge preserves the shipped source in
+main. Ship synchronizes local branches, performs any explicitly requested
+installation, then cleans up eligible work named in an applicable promotion
+record. A direct commit can ship without having run Promote's source checks.
 
 Release starts on GitHub Actions with a final version and the exact source
 commit on main. The read-only Ubuntu job accounts for the repository's full
@@ -2044,13 +2045,13 @@ or whole-system recovery.
 
 ### Shipped task work and planned abandoned-work cleanup
 
-Implemented Ship cleanup is owned by `retire_shipped_work.py`. After selected
-operations succeed, the helper finalizes the optional promotion scope and
-discovers task worktrees and unchecked-out local `codex/` task branches throughout
-the repository.
-An absent scope does not suppress discovery. Removal requires clean Git state
-including untracked files and exact head ancestry in the synchronized shipped
-commit. Thread archive status and catalog availability do not prevent removal.
+After the merge, `retire_shipped_work.py finalize` removes only the eligible
+task branches recorded by a promotion in the shipped history. A missing record
+selects none. An older record in that history can identify eligible branches
+even after a direct release commit. An unrelated record remains untouched.
+Worktree removal requires clean Git state, including untracked files, and its
+current head must still equal its recorded tip. Standalone `cleanup` can
+discover other shipped branches and worktrees across the repository.
 The existing thread catalog is read-only and identifies exact task-temp owners.
 The primary checkout, main/master, reusable `release/local` and locked worktrees
 remain protected. Current state is checked before removal, and expected-head Git
@@ -2067,7 +2068,7 @@ and installations to their existing owners.
 Standalone `cleanup --worktree <absolute-path>` narrows discovery and unfinished
 removal handling to one canonical task-worktree path and its associated branch.
 Unrelated removal records and atomic scratch remain with their existing owners;
-the default Ship cleanup continues to discover repository-wide candidates.
+standalone cleanup without a path discovers repository-wide candidates.
 After removing a worktree, the helper clears its exact name and captured thread
 UUID groups under `<repo-parent>/tmp/<repo-name>`, using the existing scoped
 temp owner. Redirected roots and matching links stop removal. A temp-removal

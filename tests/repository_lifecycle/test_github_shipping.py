@@ -395,7 +395,6 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
     )
     monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", lambda *args: "example/repository")
     monkeypatch.setattr(ship, "_resolve_commit", lambda *args: head)
-    monkeypatch.setattr(ship, "load_pending_work_scope", lambda *args: (None, None))
     monkeypatch.setattr(
         ship,
         "_load_or_create_checkpoint",
@@ -452,8 +451,6 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
             merge_method="merge",
             delete_branch=False,
             reusable_head=False,
-            pending_work_check=False,
-            pending_work_scope=None,
             ci_wait_seconds=0,
             review_wait_seconds=0,
             interval_seconds=0,
@@ -975,7 +972,6 @@ def test_ship_stops_before_remote_mutation_on_confirmed_actions_outage(
     )
     monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", lambda *args: "example/repository")
     monkeypatch.setattr(ship, "_resolve_commit", lambda *args: head)
-    monkeypatch.setattr(ship, "load_pending_work_scope", lambda *args: (None, None))
     monkeypatch.setattr(
         ship,
         "_load_or_create_checkpoint",
@@ -1005,8 +1001,6 @@ def test_ship_stops_before_remote_mutation_on_confirmed_actions_outage(
                 merge_method="merge",
                 delete_branch=False,
                 reusable_head=False,
-                pending_work_check=False,
-                pending_work_scope=None,
                 ci_wait_seconds=900,
                 review_wait_seconds=260,
                 interval_seconds=10,
@@ -1059,7 +1053,6 @@ def test_ship_reconciles_merged_pr_before_actions_outage(
     )
     monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", lambda *args: "example/repository")
     monkeypatch.setattr(ship, "_resolve_commit", lambda *args: head)
-    monkeypatch.setattr(ship, "load_pending_work_scope", lambda *args: (None, None))
     monkeypatch.setattr(
         ship,
         "_load_or_create_checkpoint",
@@ -1098,8 +1091,6 @@ def test_ship_reconciles_merged_pr_before_actions_outage(
             merge_method="merge",
             delete_branch=False,
             reusable_head=False,
-            pending_work_check=False,
-            pending_work_scope=None,
             ci_wait_seconds=0,
             review_wait_seconds=0,
             interval_seconds=0,

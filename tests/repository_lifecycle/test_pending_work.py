@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import argparse
-import hashlib
 import json
 import os
 import pathlib
@@ -165,15 +163,8 @@ def test_pending_work_scope_is_selected_generic_and_finalized_late(
         encoding="utf-8",
         newline="\n",
     )
-    identity, normalized = ship_module.load_pending_work_scope(
-        argparse.Namespace(
-            pending_work_check=True,
-            pending_work_scope=identity_scope,
-            head_branch="release/local",
-        ),
-        repo,
-        target_commit,
-        ship_module.ShipError,
+    normalized = loaded["preserve_check_references"].parse_promotion_scope(
+        json.loads(identity_scope.read_text()), repo, "release/local", target_commit, ship_module.ShipError,
     )
     expected_normalized = {
         "version": 2,
@@ -193,13 +184,6 @@ def test_pending_work_scope_is_selected_generic_and_finalized_late(
         ],
     }
     assert normalized == expected_normalized
-    serialized_scope = json.dumps(
-        expected_normalized, separators=(",", ":"), sort_keys=True
-    ).encode("utf-8")
-    assert identity == {
-        "enabled": True,
-        "scope_sha256": hashlib.sha256(serialized_scope).hexdigest(),
-    }
 
     scope_value = json.loads(scope_path.read_text(encoding="utf-8"))
     scope_value["sources"][0]["state"] = "deleting"
@@ -372,8 +356,9 @@ def test_pending_work_scope_is_selected_generic_and_finalized_late(
         "--target-commit",
         advanced_commit,
     )
-    assert mismatched.returncode == 1
-    assert "exact commit accepted by Promote" in json.loads(mismatched.stderr)["message"]
+    assert mismatched.returncode == 0, mismatched.stderr
+    assert json.loads(mismatched.stdout)["pending_work_scope"] == ""
+    assert json.loads(scope_path.read_bytes())["target_commit"] == target_commit
     assert (
         run_git(
             repo,
@@ -545,7 +530,7 @@ def test_pending_work_scope_is_selected_generic_and_finalized_late(
                               {"branch": "also-gone", "commit": "e" * 40, "state": state}]}
         scope_path.write_text(json.dumps(record), encoding="utf-8")
         for _ in range(2):
-            checked = manager["check_pending_work_before_ship"](repo, target_branch="release/local")
+            checked = manager["select_promotion_for_cleanup"](repo, target_branch="release/local")
             assert checked["status"] == "ready" and checked["source_branches"] == []
             assert json.loads(scope_path.read_bytes())["sources"] == []
             assert checked["target_commit"] == record["target_commit"]

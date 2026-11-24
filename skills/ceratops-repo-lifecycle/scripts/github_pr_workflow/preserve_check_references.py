@@ -6,7 +6,6 @@ Source cleanup metadata never pins old local executions.
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import pathlib
@@ -32,46 +31,16 @@ def _git(repo_root: pathlib.Path, *arguments: str) -> list[str]:
     return ["git", "-C", str(repo_root), *arguments]
 
 
-def load_pending_work_scope(
-    args: argparse.Namespace,
+def parse_promotion_scope(
+    raw_scope: object,
     repo_root: pathlib.Path,
-    commit: str,
+    expected_branch: str,
+    expected_commit: str,
     error_type: type[Exception] = PendingScopeError,
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Validate and identity-pin one explicitly selected local-work scope."""
-
-    enabled = getattr(args, "pending_work_check", None)
-    scope_argument = getattr(args, "pending_work_scope", None)
-    if enabled is None:
-        raise error_type(
-            "Select exactly one of --pending-work-check or "
-            "--no-pending-work-check."
-        )
-    if not enabled:
-        if scope_argument is not None:
-            raise error_type(
-                "--pending-work-scope cannot be used with "
-                "--no-pending-work-check."
-            )
-        return {"enabled": False}, None
-    if scope_argument is None:
-        raise error_type(
-            "--pending-work-check requires --pending-work-scope PATH."
-        )
-
-    scope_path = pathlib.Path(scope_argument).expanduser()
-    if not scope_path.is_absolute():
-        scope_path = repo_root / scope_path
-    try:
-        scope_path = scope_path.resolve(strict=True)
-        raw_scope = json.loads(scope_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise error_type(
-            f"Could not read pending-work scope {scope_path}: {exc}"
-        ) from exc
+) -> dict[str, Any]:
+    """Read the task branch tips belonging to one recorded promotion."""
     expected_fields = {"version", "target_branch", "target_commit", "sources"}
-    if (not isinstance(raw_scope, dict) or not expected_fields.issubset(raw_scope)
-            or set(raw_scope) != expected_fields):
+    if not isinstance(raw_scope, dict) or set(raw_scope) != expected_fields:
         raise error_type(
             "Pending-work scope must contain exactly version, target_branch, "
             "target_commit and sources."
@@ -88,9 +57,9 @@ def load_pending_work_scope(
     target_commit = str(raw_scope["target_commit"]).lower()
     if FULL_SHA_RE.fullmatch(target_commit) is None:
         raise error_type("Pending-work scope has an invalid target commit.")
-    if target_branch != args.head_branch or target_commit != commit:
+    if target_branch != expected_branch or target_commit != expected_commit:
         raise error_type(
-            "Pending-work scope does not match the exact shipped branch and "
+            "Pending-work scope does not match the recorded promotion branch and "
             "commit."
         )
     normalized_sources: list[dict[str, str]] = []
@@ -139,22 +108,12 @@ def load_pending_work_scope(
             }
         )
 
-    normalized_scope = {
+    return {
         "version": PENDING_WORK_SCOPE_VERSION,
         "target_branch": target_branch,
         "target_commit": target_commit,
         "sources": sorted(normalized_sources, key=lambda source: source["branch"]),
     }
-    serialized = json.dumps(
-        {key: normalized_scope[key] for key in expected_fields},
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
-    identity = {
-        "enabled": True,
-        "scope_sha256": hashlib.sha256(serialized).hexdigest(),
-    }
-    return identity, normalized_scope
 
 
 def _git_output(repo_root: pathlib.Path, *arguments: str) -> str:

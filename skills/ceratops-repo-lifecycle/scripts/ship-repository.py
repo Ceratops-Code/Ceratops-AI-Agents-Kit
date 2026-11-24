@@ -22,7 +22,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     defaults = ShipOptions(repo_root=pathlib.Path.cwd(), head_branch="release/local")
     parser = argparse.ArgumentParser(
-        description="Ship the accepted promotion through the GitHub PR."
+        description="Ship the current release/local commit through the GitHub PR."
     )
     parser.add_argument("--repo-root", type=pathlib.Path, default=defaults.repo_root)
     parser.add_argument("--repo")
@@ -33,7 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--head-branch",
         required=True,
-        help="required local promotion branch: release/local",
+        help="local branch to publish: release/local",
     )
     parser.add_argument("--base-branch", default=defaults.base_branch)
     parser.add_argument("--remote-name", default=defaults.remote_name)

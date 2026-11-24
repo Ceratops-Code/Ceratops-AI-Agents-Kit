@@ -1,7 +1,6 @@
 """Source cleanup scopes do not preserve local check execution history."""
 from __future__ import annotations
 
-import argparse
 import importlib
 import json
 import pathlib
@@ -32,11 +31,8 @@ def test_source_cleanup_scope_has_no_dependency_on_old_local_results(repository)
              "sources": [{"branch": "codex/task", "commit": commit, "state": "retained"}]}
     for _ in range(2):
         owner.write_scope(path, scope)
-        identity, read = owner.load_pending_work_scope(
-            argparse.Namespace(pending_work_check=True, pending_work_scope=path, head_branch="main"),
-            repo, commit,
-        )
-        assert read == scope and identity["enabled"]
+        read = owner.parse_promotion_scope(json.loads(path.read_text()), repo, "main", commit)
+        assert read == scope
     assert json.loads(path.read_text()) == scope
 
 
@@ -83,11 +79,7 @@ def test_empty_scope_does_not_manufacture_source_cleanup_work(repository):
     path = owner.scope_path(repo, "main")
     scope = {"version": 2, "target_branch": "main", "target_commit": commit, "sources": []}
     owner.write_scope(path, scope)
-    identity, recorded = owner.load_pending_work_scope(
-        argparse.Namespace(pending_work_check=True, pending_work_scope=path, head_branch="main"),
-        repo, commit,
-    )
-    assert identity["enabled"]
+    recorded = owner.parse_promotion_scope(json.loads(path.read_text()), repo, "main", commit)
     assert recorded == scope
 
 

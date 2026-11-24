@@ -977,7 +977,7 @@ def test_repository_cleanup_retires_only_its_exact_promotion_source(
         (True, "stale-upstream"),
     ],
 )
-def test_ship_finalization_removes_shipped_unarchived_worktrees(
+def test_ship_finalization_removes_only_eligible_recorded_worktrees(
     cleanup: ModuleType,
     repository: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1044,10 +1044,10 @@ def test_ship_finalization_removes_shipped_unarchived_worktrees(
         current_commit=head,
     )
     assert result["status"] == "finalized"
-    assert not older.exists()
-    assert selected.exists() is (condition == "locked")
+    assert older.exists()
+    assert selected.exists() is (not with_scope or condition == "locked")
     assert selected_results.exists() is selected.exists()
-    assert not older_results.parent.exists()
+    assert older_results.exists()
     assert primary_results.read_bytes() == primary_original
     assert temp.exists() is selected.exists()
     assert scope is None or not scope.exists()
@@ -1116,20 +1116,19 @@ def test_ship_finalization_uses_live_head_after_selected_source_moves(
 
     completed = finalize()
     assert completed["status"] == "finalized"
-    assert completed["removed"] == [branch]
-    assert completed["repository_cleanup"]["removed"][0]["head"] == head
+    assert completed["removed"] == []
+    assert git(repository, "rev-parse", branch) == head
     assert not scope.exists()
     assert finalize()["removed"] == []
 
 
-def test_ship_finalization_command_without_scope_calls_repository_cleanup(
+def test_ship_finalization_without_scope_leaves_worktrees_in_place(
     cleanup: ModuleType,
     repository: pathlib.Path,
 ) -> None:
     wrapper = shipping_cases._load_ship()
     head = git(repository, "rev-parse", "HEAD")
-    command = wrapper["_pending_command"](
-        "finalize",
+    command = wrapper["_finalize_cleanup_command"](
         repo_root=repository,
         scope=None,
         target_branch="release/local",
@@ -1225,8 +1224,8 @@ def test_shipping_requires_caller_outside_selected_worktree(
             wrapper["_require_cleanup_safe_caller"](repository, scope, [])
     monkeypatch.chdir(tmp_path)
     wrapper["_require_cleanup_safe_caller"](repository, scope, [])
-    command = wrapper["_pending_command"](
-        "finalize", repo_root=repository, scope=scope, target_branch="release/local",
+    command = wrapper["_finalize_cleanup_command"](
+        repo_root=repository, scope=scope, target_branch="release/local",
         target_commit=head, current_branch="main", current_commit=head,
     )
     result = subprocess.run(command, cwd=repository, capture_output=True, text=True, check=False)
@@ -1277,7 +1276,6 @@ def test_repository_ship_missing_contract_blocks_remote_work(
             loaded["ship_repository"](args)
         assert state["calls"] == 0
         assert not log.exists() or not log.read_text()
-    pending_scope = tmp_path / "scope.json" if scope_present else None
     received = []
 
     def receive(request):
@@ -1286,9 +1284,9 @@ def test_repository_ship_missing_contract_blocks_remote_work(
 
     monkeypatch.setattr(loaded["github_ship"], "ship", receive)
     args.review_replies_request = tmp_path / "review-replies.json"
-    loaded["_call_github_ship"](args, repo, pending_scope, None)
+    loaded["_call_github_ship"](args, repo, None)
     assert received[0].review_replies_request == args.review_replies_request
-    assert received[0].pending_work_check is scope_present
+    assert not hasattr(received[0], "pending_work_scope")
 
 
 def test_repository_ship_runs_only_requested_deployment_after_merge(tmp_path: pathlib.Path) -> None:
@@ -1337,7 +1335,7 @@ def test_composed_promotion_and_shipping_run_checks_only_in_promotion(
         assert pathlib.Path(command[1]) != OPERATION_RUNNER
         return original_shipping(command, **kwargs)
 
-    def github_ship(_args, repo_root, _scope, _commit):
+    def github_ship(_args, repo_root, _commit):
         assert repo_root == repo
         assert log.read_text().splitlines() == ["checked"]
         assert run_git(repo, "switch", "main").returncode == 0
@@ -1359,4 +1357,4 @@ def test_composed_promotion_and_shipping_run_checks_only_in_promotion(
     result = promotion["promote"](args)
     assert result["status"] == "shipped"
     assert log.read_text().splitlines() == ["checked"]
-    assert not active.exists()
+    assert active.exists()  # Only the approved branch was submitted to Promote.

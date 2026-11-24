@@ -572,7 +572,7 @@ def test_wrapped_command_failure_keeps_original_output_and_cleanup_cause(report_
 
 @pytest.mark.parametrize("module,extra", [
     (promote, []), (ship_cli, ["--head-branch", "release/local"]),
-    (ship_pull_request, ["--head-branch", "release/local", "--no-pending-work-check"]),
+    (ship_pull_request, ["--head-branch", "release/local"]),
 ])
 def test_all_public_parsers_accept_selected_diagnostic_path(report_repo, module, extra):
     _, path = report_repo
@@ -743,7 +743,7 @@ def test_ship_forwards_selected_path_and_owner_to_github_gates(report_repo, monk
     args = ship_repository.ShipOptions(repo_root=repo, head_branch="release/local", report_directory=path.parents[2])
     receive = Mock(return_value={"status": "shipped"})
     monkeypatch.setattr(ship_repository.github_ship, "ship", receive)
-    ship_repository._call_github_ship(args, repo, None, "a" * 40)
+    ship_repository._call_github_ship(args, repo, "a" * 40)
     request = receive.call_args.args[0]
     assert request.report_directory == path.parents[2]
     assert request.require_base_in_source
@@ -997,7 +997,6 @@ def test_terminal_workflow_cleans_only_its_matching_failure(report_repo, monkeyp
         monkeypatch.setattr(ship.merge, "restore_unfinished_checkpoints", Mock())
         monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", Mock(return_value="example/repository"))
         monkeypatch.setattr(ship, "_resolve_commit", Mock(return_value=head))
-        monkeypatch.setattr(ship, "load_pending_work_scope", Mock(return_value=(None, None)))
         monkeypatch.setattr(ship, "_load_or_create_checkpoint", Mock(return_value=(
             repo / ".git-checkpoint", {"phase": "synchronized", "pr": 24})))
         monkeypatch.setattr(ship, "_address_review_replies", Mock(return_value=None))

@@ -13,6 +13,7 @@ from unittest.mock import Mock
 import pytest
 
 from tests.repository_lifecycle.support import (
+    MANAGE_PENDING_WORK,
     SHIP_REPOSITORY,
     load_pr_workflow_module,
     run_pending_work,
@@ -116,9 +117,9 @@ def _setup(
         "target_commit_override": None,
     }
 
-    def call_github_ship(_args, repo_root, pending_scope, candidate_commit):
+    def call_github_ship(_args, repo_root, candidate_commit):
         assert repo_root == repo
-        state["github_request"] = (_args, pending_scope, candidate_commit)
+        state["github_request"] = (_args, candidate_commit)
         head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
         if state["remote_error"]:
             raise loaded["RepositoryShipError"](
@@ -127,6 +128,10 @@ def _setup(
         with log.open("a") as out:
             out.write("remote\n")
         state["calls"] += 1
+        if state.get("synchronize_main"):
+            assert candidate_commit == head
+            assert run_git(repo, "switch", "main").returncode == 0
+            assert run_git(repo, "merge", "--ff-only", candidate_commit).returncode == 0
         if state["break_after_remote"]:
             (repo / "code.txt").write_text("broken", encoding="utf-8")
             if state["break_after_remote"] != "dirty":
@@ -144,7 +149,7 @@ def _setup(
     def run_json(command: list[str], **kwargs: Any) -> tuple[int, dict[str, Any]]:
         assert kwargs.get("cwd") == repo
         commands.append(command)
-        if state["scope"] == "real" and ("prepare" in command or "check" in command):
+        if state["scope"] == "real" and ("prepare" in command or state.get("synchronize_main")):
             return original(command, **kwargs)
         head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
         prepared = {
@@ -154,10 +159,9 @@ def _setup(
             "target_commit": state["target_commit_override"] or head,
         }
         if "prepare" in command:
-            return 0, prepared
-        if "check" in command:
-            if state["late_block"] == "post_sync":
-                return 2, {"status": "pending_work", "findings": ["advanced source"]}
+            assert state["calls"] > 0
+            if state["late_block"] == "select_cleanup":
+                return 2, {"status": "pending_work", "findings": ["unfinished removal"]}
             return 0, prepared
         if "finalize" in command:
             if state["late_block"] == "post_finalize":
@@ -216,7 +220,6 @@ def test_repository_ship_metadata_reaches_shared_pr_producer(
     monkeypatch.setattr(ship.merge, "restore_unfinished_checkpoints", lambda root: None)
     monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", lambda *args: "example/repository")
     monkeypatch.setattr(ship, "_resolve_commit", lambda *args: "a" * 40)
-    monkeypatch.setattr(ship, "load_pending_work_scope", lambda *args: (None, None))
     monkeypatch.setattr(
         ship,
         "_load_or_create_checkpoint",
@@ -243,7 +246,7 @@ def test_repository_ship_metadata_reaches_shared_pr_producer(
 
     monkeypatch.setattr(ship.ensure_pr, "ensure_pr", ensure)
     with pytest.raises(ProducerReached):
-        loaded["_call_github_ship"](args, repo, None, "a" * 40)
+        loaded["_call_github_ship"](args, repo, "a" * 40)
     assert events == ["availability", "producer"]
 
 
@@ -280,23 +283,61 @@ def test_repository_ship_rejects_noncanonical_legacy_promotion_branch(
         loaded["ship_repository"](args)
 
 
-@pytest.mark.parametrize("reason", ["missing-contract", "missing-promotion", "different-head"])
-def test_repository_ship_requires_accepted_source_before_remote_mutation(
-    tmp_path: pathlib.Path, reason: str,
-) -> None:
-    repo, loaded, args, log, state, _ = _setup(tmp_path)
-    if reason == "missing-contract":
-        args.sdlc_contract = pathlib.Path(".ceratops/sdlc/missing.yml")
-        expected = "contract"
-    elif reason == "missing-promotion":
-        state["scope"] = False
-        expected = "Promote the exact"
+@pytest.mark.parametrize("record", ["none", "matching", "older", "divergent", "damaged"])
+def test_repository_ship_uses_release_tip_and_cleans_only_shipped_promotions(tmp_path, record):
+    repo, loaded, args, log, state, commands = _setup(tmp_path, contract=False)
+    args.deploy_operation = None
+    base = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    assert run_git(repo, "branch", "main", base).returncode == 0
+    recorded = base
+    if record == "divergent":
+        recorded = run_git(repo, "commit-tree", "HEAD^{tree}", "-m", "separate history").stdout.strip()
+    for branch in ("codex/selected", "codex/changed", "codex/dirty", "codex/unrelated"):
+        assert run_git(repo, "branch", branch, recorded).returncode == 0
+    manager = runpy.run_path(str(MANAGE_PENDING_WORK))
+    path = manager["_scope_path"](repo, "release/local")
+    if record != "none":
+        if record == "divergent":
+            assert run_git(repo, "update-ref", "refs/heads/release/local", recorded, base).returncode == 0
+        manager["record_scope"](repo, target_branch="release/local", target_commit=recorded,
+                                source_branches=["codex/selected", "codex/changed", "codex/dirty"])
+        if record == "divergent":
+            assert run_git(repo, "update-ref", "refs/heads/release/local", base, recorded).returncode == 0
+    dirty = tmp_path / "worktrees" / repo.name / "dirty"
+    assert run_git(repo, "worktree", "add", str(dirty), "codex/dirty").returncode == 0
+    (dirty / "unfinished.txt").write_text("keep my work", encoding="utf-8")
+    later = run_git(repo, "commit-tree", "HEAD^{tree}", "-p", recorded, "-m", "new work").stdout.strip()
+    assert run_git(repo, "update-ref", "refs/heads/codex/changed", later, recorded).returncode == 0
+    if record != "matching":
+        (repo / "README.md").write_text("direct release edit", encoding="utf-8")
+        _commit(repo)
+    if record == "damaged":
+        path.write_text("{", encoding="utf-8")
+    target = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    original = path.read_bytes() if path.exists() else None
+    state.update(scope="real", synchronize_main=True)
+    for _ in range(2):
+        if record == "damaged":
+            with pytest.raises(loaded["RepositoryShipError"]) as failure:
+                loaded["ship_repository"](args)
+            assert failure.value.payload["remote_mutation"] and failure.value.payload["phase"] == "finalization"
+        else:
+            result = loaded["ship_repository"](args)
+            assert result["commit"] == target and result["status"] in {"shipped", "already_shipped"}
+        assert state["github_request"][1] == target
+        assert run_git(repo, "rev-parse", "main").stdout.strip() == target
+        args.commit = target  # Exact post-merge retry from the synchronized checkout.
+    assert log.read_text().splitlines() == ["remote", "remote"]
+    assert commands and all("check" not in command for command in commands)
+    included = record in {"older", "matching"}
+    assert (run_git(repo, "show-ref", "--verify", "--quiet", "refs/heads/codex/selected").returncode == 0) != included
+    assert run_git(repo, "rev-parse", "codex/changed").stdout.strip() == later
+    assert run_git(repo, "rev-parse", "codex/unrelated").stdout.strip() == recorded
+    assert (dirty / "unfinished.txt").read_text() == "keep my work"
+    if record in {"divergent", "damaged"}:
+        assert path.read_bytes() == original
     else:
-        state["target_commit_override"] = "a" * 40
-        expected = "retained pending-work scope"
-    with pytest.raises(loaded["RepositoryShipError"], match=expected):
-        loaded["ship_repository"](args)
-    assert state["calls"] == 0 and not log.exists()
+        assert not path.exists()
 
 
 def test_repository_ship_deploy_failure_preserves_merge_and_cleanup_scope(
@@ -333,7 +374,7 @@ def test_synchronized_dirty_state_preserves_remote_recovery(
     assert log.read_text().splitlines() == ["remote"]
 
 
-@pytest.mark.parametrize("late_phase", ["post_sync", "post_finalize"])
+@pytest.mark.parametrize("late_phase", ["select_cleanup", "post_finalize"])
 def test_repository_ship_late_pending_work_reports_remote_mutation(
     tmp_path: pathlib.Path,
     late_phase: str,
@@ -344,14 +385,10 @@ def test_repository_ship_late_pending_work_reports_remote_mutation(
     result = loaded["ship_repository"](args)
     assert result["status"] == "pending_work"
     assert result["remote_mutation"] is True
-    assert result["remaining"] == (
-        "selected_work_recheck" if late_phase == "post_sync" else "finalization"
-    )
+    assert result["remaining"] == "finalization"
     assert result["resume_action"]["argv"][:2] == [sys.executable, str(SHIP_REPOSITORY)]
-    if late_phase == "post_sync":
-        assert "deploy" not in log.read_text()
-    else:
-        assert loaded["_operation_checkpoint_directory"](repo).is_dir()
+    assert log.read_text().splitlines() == ["remote", "deploy"]
+    assert loaded["_operation_checkpoint_directory"](repo).is_dir()
     state["late_block"] = None
     resumed = loaded["ship_repository"](args)
     assert resumed["status"] == "already_shipped"
@@ -473,7 +510,7 @@ def test_repository_ship_finalization_runs_outside_selected_worktree(
     ]
 
 
-def test_repository_ship_blocks_selected_worktree_caller_before_remote_process(
+def test_repository_ship_reports_pinned_cleanup_after_remote_merge(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -529,6 +566,8 @@ def test_repository_ship_blocks_selected_worktree_caller_before_remote_process(
         None
     )
     monkeypatch.chdir(selected)
+    remote = Mock(return_value={"status": "shipped", "commit": "a" * 40, "synchronized_head": "a" * 40})
+    ship_repository.__globals__["_call_github_ship"] = remote
 
     with pytest.raises(
         loaded["RepositoryShipError"],
@@ -555,6 +594,7 @@ def test_repository_ship_blocks_selected_worktree_caller_before_remote_process(
             )
         )
 
+    assert remote.call_count == 1
     assert len(child_calls) == 1
     assert "prepare" in child_calls[0]
 
@@ -1104,7 +1144,7 @@ def test_repository_ship_preserves_the_promoted_summary(tmp_path: pathlib.Path) 
     for _ in range(2):
         assert loaded["ship_repository"](args)["commit"] == target
         assert json.loads((repo / REPOSITORY_CHECK_SUMMARY_PATH).read_bytes()) == summary
-        assert state["github_request"][2] == target
+        assert state["github_request"][1] == target
     assert "check" not in log.read_text()
 
 

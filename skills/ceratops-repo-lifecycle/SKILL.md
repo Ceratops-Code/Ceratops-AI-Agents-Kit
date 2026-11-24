@@ -29,7 +29,7 @@ and publication.
 - Maintain dependency PRs or alerts: `references/dependency-maintenance.md`
 - Promote selected branches with or without deployment:
   `references/promote-change.md`
-- Ship the accepted promotion and finalize selected work:
+- Ship the current release branch and clean up its recorded task branches:
   `references/ship.md`
 - Qualify and publish a version from GitHub main: `references/release.md`
 - Finalize an already-ready PR: `references/merge-pr.md`
@@ -100,8 +100,8 @@ and publication.
 - Use `references/merge-pr.md` for standalone PR finalization. Integrated ship
   must preserve every readiness, CI, Codex-review, and exact-head gate before
   its final admin merge.
-- Limit promotion checks to the selected pending-work scope. Ship cleanup
-  discovers eligible shipped task branches and worktrees across that repository.
+- Limit promotion checks to the selected task branches. After the PR merges,
+  Ship can remove eligible worktrees named by a promotion in the shipped history.
 
 ### Boundaries
 

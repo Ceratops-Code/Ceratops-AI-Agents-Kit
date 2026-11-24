@@ -476,8 +476,6 @@ class ShipTests(unittest.TestCase):
             title=None,
             body=None,
             merge_method="merge",
-            pending_work_check=False,
-            pending_work_scope=None,
             delete_branch=False,
             reusable_head=True,
             ci_wait_seconds=30,
@@ -701,100 +699,24 @@ class ShipTests(unittest.TestCase):
 
         self.assertEqual(findings, [])
 
-    def test_pending_work_blocks_before_ensure_pr(self) -> None:
-        state = {
-            "version": 1,
-            "repository": "owner/repo",
-            "commit": self.commit,
-            "head_branch": "release/local",
-            "base_branch": "main",
-            "pending_work": {
-                "enabled": True,
-                "scope_sha256": "b" * 64,
-            },
-            "phase": "prepared",
-        }
-        finding = {
-            "kind": "dirty_worktree",
-            "subject": "selected",
-            "detail": "1 status entry",
-        }
+    def test_pr_creation_runs_without_promotion_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root = pathlib.Path(temporary_directory)
-            args = self.args(repo_root)
-            args.pending_work_check = True
-            args.pending_work_scope = repo_root / "scope.json"
-            checkpoint = repo_root / "checkpoint.json"
+            repo = pathlib.Path(temporary_directory)
+            args = self.args(repo)
             with (
-                mock.patch.object(
-                    ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"
-                ),
-                mock.patch.object(ship, "_resolve_commit", return_value=self.commit),
-                mock.patch.object(
-                    ship,
-                    "load_pending_work_scope",
-                    return_value=(
-                        state["pending_work"],
-                        self.pending_scope(self.commit),
-                    ),
-                ),
-                mock.patch.object(
-                    ship,
-                    "_load_or_create_checkpoint",
-                    return_value=(checkpoint, state),
-                ),
-                mock.patch.object(
-                    ship,
-                    "_pending_work_findings",
-                    return_value=[finding],
-                ),
-                mock.patch.object(ship.ensure_pr, "ensure_pr") as ensure,
-                mock.patch.object(ship, "_live_pr") as live_pr,
-                mock.patch.object(ship, "run_parallel_gates") as gates,
-                mock.patch.object(ship.merge, "merge_verified_pr") as merge_pr,
-                mock.patch.object(ship.sync, "sync_main") as sync_main,
+                mock.patch.object(ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"),
+                mock.patch.object(ship.ensure_pr, "ensure_pr", side_effect=ValueError("reached PR creation")) as ensure,
+                mock.patch.object(ship, "_repository_has_exact_head_pr", return_value=False),
+                self.assertRaisesRegex(ValueError, "reached PR creation"),
             ):
-                result = ship.ship(args)
+                ship.ship(args)
+            ensure.assert_called_once()
 
-        self.assertEqual(
-            result,
-            {
-                "status": "pending_work",
-                "phase": "prepared",
-                "repository": "owner/repo",
-                "commit": self.commit,
-                "remote_mutation": False,
-                "findings": [finding],
-            },
-        )
-        ensure.assert_not_called()
-        live_pr.assert_not_called()
-        gates.assert_not_called()
-        merge_pr.assert_not_called()
-        sync_main.assert_not_called()
+    def test_ship_cli_accepts_the_release_branch_alone(self) -> None:
+        self.assertEqual(ship_pull_request.build_parser().parse_args(
+            ["--head-branch", "release/local"]).head_branch, "release/local")
 
-    def test_pending_work_flags_are_explicit_and_consistent(self) -> None:
-        parser = ship_pull_request.build_parser()
-        with self.assertRaises(SystemExit):
-            parser.parse_args(["--head-branch", "release/local"])
-
-        args = self.args(pathlib.Path.cwd())
-        args.pending_work_check = True
-        with self.assertRaisesRegex(
-            ship.ShipError,
-            "requires --pending-work-scope",
-        ):
-            ship.load_pending_work_scope(args, pathlib.Path.cwd(), self.commit, ship.ShipError)
-
-        args.pending_work_check = False
-        args.pending_work_scope = pathlib.Path("scope.json")
-        with self.assertRaisesRegex(
-            ship.ShipError,
-            "cannot be used",
-        ):
-            ship.load_pending_work_scope(args, pathlib.Path.cwd(), self.commit, ship.ShipError)
-
-    def test_pending_work_scope_is_normalized_and_hashed(self) -> None:
+    def test_promotion_scope_returns_recorded_branch_tips(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             repo_root = pathlib.Path(temporary_directory)
             scope_path = repo_root / "scope.json"
@@ -820,20 +742,10 @@ class ShipTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            args = self.args(repo_root)
-            args.pending_work_check = True
-            args.pending_work_scope = scope_path
-
-            identity, scope = ship.load_pending_work_scope(
-                args,
-                repo_root,
-                self.commit,
-                ship.ShipError,
+            scope = preserve_check_references.parse_promotion_scope(
+                json.loads(scope_path.read_text()), repo_root, "release/local", self.commit, ship.ShipError,
             )
 
-        self.assertTrue(identity["enabled"])
-        self.assertRegex(identity["scope_sha256"], r"^[0-9a-f]{64}$")
-        assert scope is not None
         self.assertEqual(
             scope["sources"],
             [
@@ -850,7 +762,7 @@ class ShipTests(unittest.TestCase):
             ],
         )
 
-    def test_pending_work_mode_is_pinned_in_checkpoint(self) -> None:
+    def test_ship_checkpoint_identity_is_independent_of_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             repo_root = pathlib.Path(temporary_directory)
             self.git(repo_root, "init")
@@ -867,28 +779,15 @@ class ShipTests(unittest.TestCase):
             commit = self.git(repo_root, "rev-parse", "HEAD")
             args = self.args(repo_root)
             args.commit = commit
-            first_identity = {"enabled": False}
-            checkpoint, _ = ship._load_or_create_checkpoint(
-                args,
-                repo_root,
-                "owner/repo",
-                commit,
-                first_identity,
-            )
-            with self.assertRaisesRegex(
-                ship.ShipError,
-                "checkpoint identity drift",
-            ):
-                ship._load_or_create_checkpoint(
-                    args,
-                    repo_root,
-                    "owner/repo",
-                    commit,
-                    {
-                        "enabled": True,
-                        "scope_sha256": "c" * 64,
-                    },
-                )
+            checkpoint, state = ship._load_or_create_checkpoint(args, repo_root, "owner/repo", commit)
+            self.assertNotIn("pending_work", state)
+            state["pending_work"] = {"enabled": True, "scope_sha256": "c" * 64}
+            ship._write_checkpoint(checkpoint, state)
+            _, resumed = ship._load_or_create_checkpoint(args, repo_root, "owner/repo", commit)
+            self.assertEqual(resumed["commit"], commit)
+            with self.assertRaisesRegex(ship.ShipError, "checkpoint identity drift"):
+                args.base_branch = "other-base"
+                ship._load_or_create_checkpoint(args, repo_root, "owner/repo", commit)
 
             checkpoint.unlink()
 
@@ -1078,26 +977,16 @@ class ShipTests(unittest.TestCase):
             self.assertTrue(second.is_file())
             lookup.assert_not_called()
 
-    def test_pending_work_cli_result_is_nonzero(self) -> None:
-        pending = {
-            "status": "pending_work",
-            "phase": "prepared",
-            "remote_mutation": False,
-            "findings": [],
-        }
+    def test_ship_cli_reports_the_merged_commit(self) -> None:
+        merged = {"status": "shipped", "commit": self.commit}
         with (
-            mock.patch.object(ship, "ship", return_value=pending),
-            mock.patch("builtins.print"),
+            mock.patch.object(ship, "ship", return_value=merged),
+            mock.patch("builtins.print") as output,
         ):
-            exit_code = ship_pull_request.main(
-                [
-                    "--head-branch",
-                    "release/local",
-                    "--no-pending-work-check",
-                ]
-            )
+            exit_code = ship_pull_request.main(["--head-branch", "release/local"])
 
-        self.assertEqual(exit_code, 2)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(json.loads(output.call_args.args[0]), merged)
 
     def test_passing_mergeability_is_not_treated_as_pending(self) -> None:
         findings = [
@@ -1922,7 +1811,6 @@ class ShipTests(unittest.TestCase):
                 pathlib.Path.cwd(),
                 "owner/repo",
                 self.commit,
-                {"enabled": False},
             )
 
         self.assertIsNotNone(state)
@@ -2005,7 +1893,6 @@ class ShipTests(unittest.TestCase):
             repo_root,
             "owner/repo",
             self.commit,
-            {"enabled": False},
         )
         ensure.assert_not_called()
         gates.assert_not_called()

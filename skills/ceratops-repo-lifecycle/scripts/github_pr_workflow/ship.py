@@ -42,7 +42,6 @@ from .command import (
     require_success,
     run_command,
 )
-from .preserve_check_references import load_pending_work_scope
 
 PHASES = ("prepared", "pr_ready", "gates_passed", "merged", "synchronized")
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -488,7 +487,6 @@ def _new_checkpoint(
     repo_root: pathlib.Path,
     repository: str,
     commit: str,
-    pending_work_identity: dict[str, Any],
 ) -> dict[str, Any]:
     current_branch = require_output(
         _git(repo_root, "branch", "--show-current"), cwd=repo_root
@@ -507,7 +505,6 @@ def _new_checkpoint(
         "commit": commit,
         "head_branch": args.head_branch,
         "base_branch": args.base_branch,
-        "pending_work": pending_work_identity,
         "phase": "prepared",
     }
 
@@ -517,7 +514,6 @@ def _merged_pr_checkpoint(
     repo_root: pathlib.Path,
     repository: str,
     commit: str,
-    pending_work_identity: dict[str, Any],
 ) -> dict[str, Any] | None:
     """Reconstruct completed state only from a merged PR at the exact head."""
 
@@ -576,7 +572,6 @@ def _merged_pr_checkpoint(
         "commit": commit,
         "head_branch": args.head_branch,
         "base_branch": args.base_branch,
-        "pending_work": pending_work_identity,
         "phase": "merged",
         "pr": pr["number"],
         "url": pr["url"],
@@ -590,7 +585,6 @@ def _load_or_create_checkpoint(
     repo_root: pathlib.Path,
     repository: str,
     commit: str,
-    pending_work_identity: dict[str, Any],
 ) -> tuple[pathlib.Path, dict[str, Any]]:
     path = _checkpoint_path(repo_root, repository, commit)
     if path.is_file():
@@ -602,7 +596,6 @@ def _load_or_create_checkpoint(
                 repo_root,
                 repository,
                 commit,
-                pending_work_identity,
             )
         except ShipError:
             merged_state = _merged_pr_checkpoint(
@@ -610,7 +603,6 @@ def _load_or_create_checkpoint(
                 repo_root,
                 repository,
                 commit,
-                pending_work_identity,
             )
             if merged_state is None:
                 raise
@@ -620,7 +612,6 @@ def _load_or_create_checkpoint(
         "commit": commit,
         "head_branch": args.head_branch,
         "base_branch": args.base_branch,
-        "pending_work": pending_work_identity,
     }
     drift = {
         key: {"expected": value, "actual": state.get(key)}
@@ -1161,18 +1152,11 @@ def ship(args: argparse.Namespace) -> dict[str, Any]:
             merge.restore_unfinished_checkpoints(repo_root)
             repository = wait_pr_checks.resolve_repository_name(repo_root, args.repo)
             commit = _resolve_commit(args, repo_root, repository)
-            pending_work_identity, pending_work_scope = load_pending_work_scope(
-                args,
-                repo_root,
-                commit,
-                ShipError,
-            )
             checkpoint_path, state = _load_or_create_checkpoint(
                 args,
                 repo_root,
                 repository,
                 commit,
-                pending_work_identity,
             )
             changes: list[str] = []
             availability_checked = False
@@ -1181,18 +1165,6 @@ def ship(args: argparse.Namespace) -> dict[str, Any]:
                 _enforce_actions_availability(repository, commit)
                 availability_checked = True
 
-                if pending_work_scope is not None:
-                    findings = _pending_work_findings(repo_root, pending_work_scope)
-                    if findings:
-                        completed_result = {
-                            "status": "pending_work",
-                            "phase": "prepared",
-                            "repository": repository,
-                            "commit": commit,
-                            "remote_mutation": False,
-                            "findings": findings,
-                        }
-                        return completed_result
                 pr_result = ensure_pr.ensure_pr(
                     argparse.Namespace(
                         repo_root=repo_root,
@@ -1298,7 +1270,7 @@ def ship(args: argparse.Namespace) -> dict[str, Any]:
                 if getattr(args, "require_base_in_source", False):
                     base_head = _fresh_remote_base_head(repo_root, args.remote_name, args.base_branch)
                     if not git_branches._is_ancestor(repo_root, base_head, commit):
-                        raise ShipError("GitHub main now contains changes outside the accepted source. Promote again.")
+                        raise ShipError("GitHub main has changes outside the selected release commit. Integrate main into release/local before retrying Ship.")
 
                 merge_result = merge.merge_verified_pr(
                     argparse.Namespace(

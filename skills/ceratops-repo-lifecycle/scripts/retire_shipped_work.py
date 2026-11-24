@@ -406,11 +406,7 @@ def _matching_promotion_sources(
 def _prepare_promotion_source_retirement(
     repo: pathlib.Path, branch: str, expected: str
 ) -> None:
-    """Mark exact matching sources before Git mutation, so preflight can recover.
-
-    Missing retained sources block Ship. A durable deleting state lets the
-    existing scope owner prove an interruption after our exact ref deletion.
-    """
+    """Mark each recorded source so cleanup can finish after its ref is removed."""
     manager = _scope_manager()
     try:
         for path, scope in _matching_promotion_sources(repo, branch, expected):
@@ -743,9 +739,10 @@ def finalize_shipping(
     target_commit: str,
     current_branch: str,
     current_commit: str,
-    codex_home: pathlib.Path | None = None,
 ) -> dict[str, Any]:
-    """Consume selected-scope checks and then sweep all eligible shipped work."""
+    """Remove only the worktrees and branches named by the shipped promotion."""
+    if scope is None or not scope.exists():
+        return {"status": "finalized", "removed": [], "pending_work_scope": ""}
     repo = _primary(repo_root)
     if (
         _git(repo, "branch", "--show-current") != current_branch
@@ -776,40 +773,13 @@ def finalize_shipping(
             return "outside_repository_worktree_root"
         return None
 
-    selected: dict[str, Any] = {
-        "status": "finalized",
-        "removed": [],
-        "pending_work_scope": "",
-    }
-    if scope is not None:
-        selected = manager["remove_completed_task_work"](
-            repo,
-            scope,
-            target_branch=target_branch,
-            target_commit=target_commit,
-            current_branch=current_branch,
-            current_commit=current_commit,
-            retention_reason=retention_reason,
-            remove_branch=_remove_branch,
-        )
-        if selected["status"] != "finalized":
-            return selected
-    cleanup = retire_shipped_work(
-        repo,
-        current_commit,
-        apply=True,
-        protected_branches=(target_branch, current_branch),
-        codex_home=codex_home,
+    if not _contained(repo, target_commit, current_commit):
+        raise CleanupError("The synchronized branch does not contain the selected promotion.")
+    return manager["remove_completed_task_work"](
+        repo, scope, target_branch=target_branch, target_commit=target_commit,
+        current_branch=current_branch, current_commit=current_commit,
+        retention_reason=retention_reason, remove_branch=_remove_branch,
     )
-    return {
-        **selected,
-        "status": "error" if cleanup["status"] == "blocked" else "finalized",
-        "removed": [
-            *selected["removed"],
-            *(item["branch"] for item in cleanup["removed"] if item["branch"]),
-        ],
-        "repository_cleanup": cleanup,
-    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -833,13 +803,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     cleanup.add_argument("--apply", action="store_true")
     finalize = commands.add_parser(
-        "finalize", help="Finish Ship's selected and repository-wide cleanup."
+        "finalize", help="Remove eligible work named by the shipped promotion."
     )
     finalize.add_argument("--scope", type=pathlib.Path)
     for name in ("target-branch", "target-commit", "current-branch", "current-commit"):
         finalize.add_argument(f"--{name}", required=True)
+    cleanup.add_argument("--codex-home", type=pathlib.Path)
     for command in (cleanup, finalize):
-        command.add_argument("--codex-home", type=pathlib.Path)
         command.add_argument("--report", type=pathlib.Path)
     args = parser.parse_args(argv)
     try:
@@ -851,7 +821,6 @@ def main(argv: list[str] | None = None) -> int:
                 target_commit=args.target_commit,
                 current_branch=args.current_branch,
                 current_commit=args.current_commit,
-                codex_home=args.codex_home,
             )
         else:
             result = retire_shipped_work(
