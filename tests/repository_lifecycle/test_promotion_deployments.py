@@ -895,8 +895,6 @@ def test_composed_shipping_preserves_caller_identity_at_delegation(tmp_path, mon
     task.mkdir(parents=True)
     retained = task / "accepted-output"
     retained.write_bytes(b"accepted product and original checks")
-    scope = repo / ".git" / "selected-scope.json"
-    scope.write_text("{}")
     module = runpy.run_path(str(PROMOTE_REPOSITORY))
     requested = repo if caller == "primary" else nested if caller == "subdirectory" else workspace
     args = module["build_parser"]().parse_args([
@@ -922,9 +920,7 @@ def test_composed_shipping_preserves_caller_identity_at_delegation(tmp_path, mon
     monkeypatch.chdir(requested)
     for _ in range(2):
         def call():
-            return module["_ship_after_promotion"](
-                args, repo, target_commit=commit, pending_work_scope=str(scope),
-            )
+            return module["_ship_after_promotion"](args, repo, target_commit=commit)
         if outcome == "shipped":
             assert call()["status"] == "shipped"
         else:
