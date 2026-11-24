@@ -1769,7 +1769,7 @@ def test_accepted_package_install_inputs(tmp_path, monkeypatch, input_mode, entr
     accepted = []
     for version in ("1.2.3b1", "1.2.4b1"):
         source = tmp_path / version
-        source.mkdir()
+        assert run_git(repo, "worktree", "add", "-b", "producer-" + version, str(source), "HEAD").returncode == 0
         _, build, _, _, artifact, _ = _new_receipt_fixtures(source, version=version, target=target, required_targets=[target])
         for identity in (build["identity"], artifact["identity"]):
             identity.pop("releaseBundle")
@@ -1779,23 +1779,38 @@ def test_accepted_package_install_inputs(tmp_path, monkeypatch, input_mode, entr
         build["committedResultPaths"] = [build["receiptPath"] if name == old_path else name for name in build["committedResultPaths"]]
         build["preTestCommit"] = run_git(repo, "rev-parse", "HEAD").stdout.strip()
         encoded = results.encode_new_receipt(build)
-        _write_fixture_bytes(repo, build["receiptPath"], encoded)
-        _write_fixture_bytes(repo, build["supportingFiles"][0]["path"], b'{"status":"passed"}\n')
-        assert run_git(repo, "add", ".").returncode == 0
-        assert run_git(repo, "commit", "-m", "accepted " + version).returncode == 0
-        artifact["finalCommit"] = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        store = runner.store_artifacts._artifact_store_path(source, worktree=True) / key / version / target
+        if version == "1.2.3b1":
+            # Simulate the original immutable bytes of an accepted historical build.
+            # The released package outlives the raw test observation and checkout.
+            observation = b"installed successfully\n"
+            relative = "evidence/install.log"
+            _write_fixture_bytes(store, relative, observation)
+            descriptor = {"root": "store", "path": relative, "size": len(observation),
+                          "sha256": hashlib.sha256(observation).hexdigest()}
+            build["supportingFiles"] = [{"type": "source-check-evidence", **descriptor}]
+            build["sourceChecks"][0]["evidence"] = [descriptor]
+            build["artifactTests"][0]["evidence"] = []
+            encoded = (json.dumps(build, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        _write_fixture_bytes(source, build["receiptPath"], encoded)
+        assert run_git(source, "add", "--", build["receiptPath"]).returncode == 0
+        assert run_git(source, "commit", "-m", "accepted " + version).returncode == 0
+        artifact["finalCommit"] = run_git(source, "rev-parse", "HEAD").stdout.strip()
+        assert run_git(repo, "merge", "--ff-only", artifact["finalCommit"]).returncode == 0
         artifact["buildReceipt"].update(path=build["receiptPath"], size=len(encoded), sha256=hashlib.sha256(encoded).hexdigest())
-        store = runner.store_artifacts._artifact_store_path(repo, worktree=True) / key / version / target
         for name, content in {
             build["artifacts"][0]["path"]: f"claims-{version}-py3-none-any.whl".encode(),
             build["dependencies"][0]["artifacts"][0]["path"]: b"converter-0.4.0.whl",
-            build["supportingFiles"][1]["path"]: b'{"installed":true,"status":"passed"}\n',
-            build["supportingFiles"][2]["path"]: b"sanitized fixture log\n",
         }.items():
             _write_fixture_bytes(store, name, content)
         _write_fixture_bytes(store, "artifact-receipt.json", results.encode_new_receipt(artifact))
         tag = key + "/" + version
         assert run_git(repo, "tag", tag).returncode == 0
+        assert run_git(repo, "worktree", "remove", "--force", str(source)).returncode == 0
+        if version == "1.2.3b1":
+            (store / relative).unlink()
+            assert not (store / relative).exists()
+        assert not source.exists()
         accepted.append({"operation": reference + ".actions.build", "identity": build["identity"], "tag": tag})
 
     older = accepted[0]

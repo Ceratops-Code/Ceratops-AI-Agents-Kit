@@ -7,6 +7,7 @@ import pathlib
 import runpy
 import subprocess
 import sys
+from functools import partial
 from typing import Any
 from unittest.mock import Mock
 
@@ -14,6 +15,7 @@ import pytest
 
 from tests.repository_lifecycle.support import (
     MANAGE_PENDING_WORK,
+    PROMOTE_REPOSITORY,
     SHIP_REPOSITORY,
     load_pr_workflow_module,
     run_pending_work,
@@ -345,11 +347,20 @@ def test_repository_ship_deploy_failure_preserves_merge_and_cleanup_scope(
 ) -> None:
     repo, loaded, args, log, state, _ = _setup(tmp_path)
     state["external_failure"].touch()
+    args.report_directory = repo.parent / "tmp" / repo.name / repo.name
+    timed_phase = runpy.run_path(str(PROMOTE_REPOSITORY))["_timed_phase"]
+    timings = {}
+    args.deployment_timer = partial(timed_phase, timings, "deployment")
     with pytest.raises(loaded["RepositoryShipError"]) as failure:
         loaded["ship_repository"](args)
     payload = failure.value.payload
     assert payload["phase"] == "deployment"
-    assert payload["diagnostic"]["stderr_tail"] == ["installation unavailable"]
+    assert timings["deployment"] >= 0
+    report = pathlib.Path(payload["operation_report"])
+    assert report.name == "failures.json" and list(report.parent.iterdir()) == [report]
+    details = json.loads(report.read_bytes())
+    assert set(details["unresolved_operations"]) == set(payload["pending_operations"])
+    assert any("installation unavailable" in json.dumps(failure) for failure in details["failures"].values())
     assert payload["remote_mutation"] is True
     assert "check" not in log.read_text() and "finalize" not in log.read_text()
     assert pathlib.Path(payload["resume_action"]["cwd"]) == repo
@@ -357,6 +368,7 @@ def test_repository_ship_deploy_failure_preserves_merge_and_cleanup_scope(
     result = loaded["ship_repository"](args)
     assert result["status"] == "already_shipped"
     assert log.read_text().splitlines()[-2:] == ["deploy", "finalize"]
+    assert timings["deployment"] >= 0 and not report.parent.parent.exists()
 
 
 def test_synchronized_dirty_state_preserves_remote_recovery(

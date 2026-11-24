@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import pathlib
 import runpy
@@ -227,16 +226,14 @@ def test_promote_repository_requires_an_explicit_deployment_choice(
     task = tmp_path / "task"
     assert run_git(repo, "worktree", "add", str(task), "approved").returncode == 0
     release_start = run_git(repo, "rev-parse", "main").stdout.strip()
-    task_temp = repo.parent / "tmp" / repo.name / "non-json-deployment"
-    task_temp.mkdir(parents=True)
-    result_file = task_temp / "result.json"
+    task_temp = repo.parent / "tmp" / repo.name / task.name
 
     promoted = subprocess.run(
         [
             sys.executable,
             str(PROMOTE_REPOSITORY),
-            "--result-file",
-            str(result_file),
+            "--report-directory",
+            str(task_temp),
             "--repo-root",
             str(task),
             "--source-branch",
@@ -251,13 +248,11 @@ def test_promote_repository_requires_an_explicit_deployment_choice(
 
     if declared_handoff is not None:
         assert promoted.returncode == 1
-        summary = json.loads(promoted.stderr)
-        failure = json.loads(result_file.read_text(encoding="utf-8"))
-        assert summary["status"] == failure["status"]
+        failure = json.loads(promoted.stderr.splitlines()[-1])
         assert failure["status"] == "handoff_required"
         assert failure["phase"] == "deployment"
-        assert summary["next_command"] == failure["next_command"]
-        assert summary["pending_operations"] == failure["pending_operations"]
+        assert failure["next_command"]
+        assert pathlib.Path(failure["operation_report"]).name == "failures.json"
         assert failure["completed_operations"] == []
         assert failure["pending_operations"] == [
             "deliverables.apps.sample.actions.install"
@@ -268,9 +263,7 @@ def test_promote_repository_requires_an_explicit_deployment_choice(
         result = failure["promotion"]
     else:
         assert promoted.returncode == 0, promoted.stderr
-        summary = json.loads(promoted.stdout)
-        result = json.loads(result_file.read_text(encoding="utf-8"))
-        assert summary["status"] == result["status"]
+        result = json.loads(promoted.stdout.splitlines()[-1])
     assert result["status"] == "ready"
     assert result["release_branch"] == "release/local"
     assert result["merged_branches"] == ["approved"]
@@ -307,6 +300,7 @@ def test_promote_repository_requires_an_explicit_deployment_choice(
     assert result.get("handoffs", []) == expected_handoffs
     scope_path = pathlib.Path(result["pending_work_scope"])
     assert json.loads(scope_path.read_text(encoding="utf-8")) == {
+        "timings_seconds": (failure if declared_handoff is not None else result)["timings_seconds"],
         "sources": [
             {
                 "branch": "approved",
@@ -327,156 +321,9 @@ def test_promote_repository_requires_an_explicit_deployment_choice(
     else:
         assert log.read_text(encoding="utf-8") == "no-base\n"
 
-    # The caller validated command completion and the saved envelope above.
-    # Finalization must not require output the producer never emitted.
-    data = result_file.read_bytes()
-    assert json.loads(data) == (failure if declared_handoff is not None else result)
-    scope_before = scope_path.read_bytes()
-    finalized = subprocess.run(
-        [
-            sys.executable,
-            str(PROMOTE_REPOSITORY),
-            "--repo-root",
-            str(repo),
-            "--finalize-result",
-            "--result-file",
-            str(result_file),
-            "--task-temp-root",
-            str(task_temp),
-            "--expected-commit",
-            approved_head,
-            "--verified-result-sha256",
-            hashlib.sha256(data).hexdigest(),
-            *(["--promotion-only"] if expected_operation is None else []),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=environment,
-    )
-    if expected_operation is None:
-        assert finalized.returncode == 0, finalized.stderr
-        assert finalized.stdout == "OK\n"
-        assert not result_file.exists()
-        assert not log.exists()
-    elif expected_handoff is not None:
-        assert finalized.returncode == 1
-        assert "Deployment is missing or incomplete" in json.loads(finalized.stderr)["message"]
-        assert result_file.read_bytes() == data
-        assert log.read_text(encoding="utf-8") == "no-base\n"
-    else:
-        assert "step_results" not in result["operations"]["results"][0]
-        assert finalized.returncode == 0, finalized.stderr
-        assert finalized.stdout == "OK\n"
-        assert not result_file.exists()
-        assert log.read_text(encoding="utf-8") == "no-base\n"
-    assert scope_path.read_bytes() == scope_before
+    if declared_handoff is None:
+        assert not (task_temp / "_operation-reports").exists()
     assert run_git(repo, "rev-parse", "HEAD").stdout.strip() == approved_head
-
-
-@pytest.mark.parametrize("status", ["ready", "validation_failed", "tests_failed", "pending_work"])
-@pytest.mark.parametrize("boundary", [
-    "uninterrupted", "record-before", "record-after", "output-before", "output-after", "no-report",
-])
-def test_promotion_output_keeps_full_report_across_interruption(
-    tmp_path, monkeypatch, capsys, status, boundary,
-):
-    module = runpy.run_path(str(PROMOTE_REPOSITORY))
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    task = tmp_path / "tmp" / repo.name / "summary"
-    report = task / "result.json"
-    payload = {
-        "status": status, "head": "a" * 40, "release_branch": "release/local",
-        "phase": "promotion_validation", "message": "Repository test step failed.\n" + "details\n" * 10000,
-        "check_summary": {"checks": [{"evidence": "complete-record" * 20000}]},
-        "operations": {"status": "completed", "step_results": [{"result": "complete-receipt"}]},
-    }
-    failed = status in {"validation_failed", "tests_failed"}
-    if failed:
-        payload["diagnostic_output"] = str(repo / ".test-tmp" / "failed-check.log")
-        payload["message"] += ('check: "mypy"\nevidence_file: ' +
-                               json.dumps(payload["diagnostic_output"]) + '\nexit_code: 1')
-
-    def promote(_args, **_kwargs):
-        if failed:
-            raise module["PromotionError"]("Repository test step failed.", dict(payload))
-        return dict(payload)
-
-    monkeypatch.setitem(module["main"].__globals__, "promote", promote)
-    arguments = ["--repo-root", str(repo), "--source-branch", "approved", "--no-run-operation"]
-    if boundary != "no-report":
-        arguments += ["--result-file", str(report)]
-    original_replace, original_print = pathlib.Path.replace, print
-
-    def interrupted_replace(source, target):
-        assert pathlib.Path(target) == report
-        if boundary == "record-after":
-            original_replace(source, target)
-        raise OSError("interrupted report publication")
-
-    def interrupted_print(*args, **kwargs):
-        if boundary == "output-after":
-            original_print(*args, **kwargs)
-        raise BrokenPipeError("interrupted result output")
-
-    if boundary.startswith("record-"):
-        with monkeypatch.context() as patch:
-            patch.setattr(pathlib.Path, "replace", interrupted_replace)
-            assert module["main"](arguments) == 1
-        failure = json.loads(capsys.readouterr().err)
-        assert failure["status"] == "result_recording_failed"
-        assert failure["operation_result"]["check_summary"] == payload["check_summary"]
-        assert failure["replay_required"] is False
-        assert report.exists() == boundary.endswith("after")
-    elif boundary.startswith("output-"):
-        with monkeypatch.context() as patch:
-            patch.setattr("builtins.print", interrupted_print)
-            with pytest.raises(BrokenPipeError, match="result output"):
-                module["main"](arguments)
-        assert json.loads(report.read_text(encoding="utf-8"))["operations"] == payload["operations"]
-        capsys.readouterr()
-    for base in (task / "nested-base", tmp_path / "tmp"):
-        monkeypatch.setenv("CERATOPS_TASK_TEMP_ROOT", str(base))
-        assert module["main"](arguments) == (1 if failed else 2 if status == "pending_work" else 0)
-        observed = capsys.readouterr()
-        output = observed.err if failed else observed.out
-        summary = json.loads(output)
-        assert summary["status"] == status
-        if boundary == "no-report":
-            assert summary["check_summary"] == payload["check_summary"]
-            assert not report.exists()
-        else:
-            assert len(output.encode("utf-8")) < 4096
-            assert summary["result_file"] == str(report)
-            assert summary["result_sha256"] == hashlib.sha256(report.read_bytes()).hexdigest()
-            recorded = json.loads(report.read_text(encoding="utf-8"))
-            assert recorded["check_summary"] == payload["check_summary"]
-            assert recorded["operations"] == payload["operations"]
-            assert recorded["message"] == payload["message"]
-            if failed:
-                assert summary["diagnostic_output"] == payload["diagnostic_output"]
-                assert 'check: "mypy"' in summary["message"]
-                assert "failed-check.log" in summary["message"]
-                assert len(summary["message"].encode("utf-8")) <= 2000
-            else:
-                assert summary["message"] == "Repository test step failed."
-                assert "diagnostic_output" not in summary
-    assert not list(task.glob("*.tmp"))
-
-
-@pytest.mark.parametrize("context", [False, True], ids=["absent", "structured"])
-def test_promotion_error_summary_uses_only_available_failure_context(tmp_path, context):
-    module = runpy.run_path(str(PROMOTE_REPOSITORY))
-    token = "ghp_" + "a" * 36
-    payload = {"status": "validation_failed", "message": "Gate failed.\n" + "details\n" * 1000 + token}
-    if context:
-        payload.update(check="markdown-lint", evidence_file=str(tmp_path / "check.log"))
-    result = module["_result_summary"](payload, tmp_path / "unopened.json", "a" * 64, failed=True)
-    for field in ("check", "evidence_file", "diagnostic_output"):
-        assert (result[field] == payload[field]) if field in payload else field not in result
-    assert token not in result["message"]
-    assert not (tmp_path / "unopened.json").exists()
 
 
 def test_promote_and_deploy_does_not_inject_base_revision(
@@ -562,6 +409,7 @@ def test_promote_and_deploy_does_not_inject_base_revision(
     assert json.loads(
         pathlib.Path(second_result["pending_work_scope"]).read_text(encoding="utf-8")
     ) == {
+        "timings_seconds": second_result["timings_seconds"],
         "sources": [
             {
                 "branch": "approved",
@@ -671,221 +519,6 @@ def test_promote_and_deploy_rejects_operation_created_repository_work(
     assert (repo / "generated-by-deploy.txt").is_file()
 
 
-@pytest.mark.parametrize("entrypoint", ["callable", "cli"])
-@pytest.mark.parametrize("effect", ["record", "delete"])
-@pytest.mark.parametrize("after", [False, True])
-@pytest.mark.parametrize("result_kind", ["deployment", "shipping-empty", "shipping-install", "shipping-no-op",
-                                       "shipping-recovered", "shipping-advanced"])
-def test_repo_owns_installation_result_recording_and_cleanup(
-    tmp_path, monkeypatch, capsys, entrypoint, effect, after, result_kind,
-):
-    from tests.repository_lifecycle.test_execute_skill_actions import (
-        _registered_skill_fixture,
-        runner,
-    )
-
-    repo = _registered_skill_fixture(tmp_path, monkeypatch)
-    operation = "deliverables.skills.claims-catalog-invoice.actions.install"
-    prepared = runner.prepare_operations(repo, [runner.OperationRequest(operation)], context="skill")[0]
-    outcome = runner.execute_prepared_operation(prepared)
-    assert outcome["status"] == "completed" and outcome["handoff_completed"]
-    receipt = outcome["step_results"][-1]["result"]
-    assert "promotion" not in receipt
-    assert receipt["deployed"] == ["claims-catalog-invoice"]
-    installed_calls = (repo / "calls.jsonl").read_bytes()
-    assert len(installed_calls.splitlines()) == 1
-
-    module = runpy.run_path(str(PROMOTE_REPOSITORY))
-    workspace = tmp_path / "worktrees" / repo.name / "completion"
-    assert run_git(repo, "worktree", "add", "-b", "completion", str(workspace)).returncode == 0
-    nested = workspace / "nested"
-    nested.mkdir()
-    requested = workspace if entrypoint == "callable" else nested
-    task = repo.parent / "tmp" / repo.name / "completion"
-    task.mkdir(parents=True)
-    report, unrelated = task / "promotion.json", task / "keep.json"
-    unrelated.write_text("unrelated")
-    result = {
-        "status": "ready", "head": prepared.commit, "release_branch": "release/local",
-        "operations": {"status": "completed", "pending_operations": [],
-                       "completed_operations": [operation], "results": [outcome]},
-    }
-    if result_kind.startswith("shipping"):
-        assert run_git(repo, "remote", "add", "origin", "https://github.com/owner/repo.git").returncode == 0
-        empty = {"status": "completed", "completed_operations": [], "pending_operations": [], "results": []}
-        synchronized = prepared.commit
-        if result_kind == "shipping-advanced":
-            assert run_git(repo, "commit", "--allow-empty", "-m", "Concurrent merge").returncode == 0
-            synchronized = run_git(repo, "rev-parse", "HEAD").stdout.strip()
-            assert synchronized != prepared.commit
-        result = {
-            "status": "already_shipped" if result_kind == "shipping-recovered" else "shipped",
-            "repository": "owner/repo", "commit": prepared.commit,
-            "pr": 1, "merge_commit": prepared.commit, "synchronized_head": synchronized,
-            "release_publication": empty,
-            "deployment": result["operations"] if result_kind in ("shipping-install", "shipping-recovered") else empty,
-            "finalization": {"status": "finalized"},
-        }
-        if result_kind == "shipping-no-op":
-            noop = {"status": "no_op", "operation": operation, "commit": prepared.commit,
-                    "steps": [], "reason": "Explicitly declared no-op"}
-            result["deployment"] = {**empty, "completed_operations": [operation], "results": [noop]}
-    original_replace, original_unlink = pathlib.Path.replace, pathlib.Path.unlink
-
-    def interrupted_replace(source, target):
-        if pathlib.Path(target) != report:
-            return original_replace(source, target)
-        if after:
-            original_replace(source, target)
-        raise OSError("interrupted installation-result recording")
-
-    def interrupted_unlink(path, *args, **kwargs):
-        if path != report:
-            return original_unlink(path, *args, **kwargs)
-        if after:
-            original_unlink(path, *args, **kwargs)
-        raise OSError("interrupted repository-report deletion")
-
-    if effect == "record":
-        with monkeypatch.context() as patch:
-            patch.setattr(pathlib.Path, "replace", interrupted_replace)
-            with pytest.raises(OSError, match="recording"):
-                module["_save_result"](report, result)
-        assert report.exists() == after
-    # The actual result is still in the caller, not reconstructed by reinstalling.
-    module["_save_result"](report, result)
-    digest = hashlib.sha256(report.read_bytes()).hexdigest()
-    arguments = ["--repo-root", str(requested), "--finalize-result", "--result-file", str(report),
-                 "--task-temp-root", str(task), "--expected-commit", prepared.commit,
-                 "--verified-result-sha256", digest]
-
-    def cleanup():
-        if entrypoint == "callable":
-            module["finalize_result"](module["build_parser"]().parse_args(arguments))
-            return 0
-        return module["main"](arguments)
-
-    if effect == "delete":
-        with monkeypatch.context() as patch:
-            patch.setattr(pathlib.Path, "unlink", interrupted_unlink)
-            if entrypoint == "callable":
-                with pytest.raises(OSError, match="deletion"):
-                    cleanup()
-            else:
-                assert cleanup() == 1
-                failure = json.loads(capsys.readouterr().err)
-                assert failure["replay_required"] is False
-        assert report.exists() != after
-    for _ in range(2):
-        assert cleanup() == 0
-    assert not report.exists()
-    assert unrelated.read_text() == "unrelated"
-    assert (repo / "calls.jsonl").read_bytes() == installed_calls
-    assert not list(task.glob("*.tmp"))
-
-
-@pytest.mark.parametrize("fault", ["pending", "failed", "cleanup-debt", "missing-result"])
-@pytest.mark.parametrize("result_kind", ["deployment", "shipping"])
-def test_repo_cleanup_keeps_unfinished_installation_report(tmp_path, monkeypatch, fault, result_kind):
-    from tests.repository_lifecycle.test_execute_skill_actions import (
-        _registered_skill_fixture,
-        runner,
-    )
-
-    repo = _registered_skill_fixture(tmp_path, monkeypatch)
-    operation = "deliverables.skills.claims-catalog-invoice.actions.install"
-    prepared = runner.prepare_operations(repo, [runner.OperationRequest(operation)], context="skill")[0]
-    outcome = runner.execute_prepared_operation(prepared)
-    module = runpy.run_path(str(PROMOTE_REPOSITORY))
-    if fault == "pending":
-        outcome.update(status="handoff_required", handoff_completed=False)
-    elif fault == "failed":
-        outcome["status"] = "operation_failed"
-    elif fault == "cleanup-debt":
-        outcome["step_results"][-1]["result"]["cleanup_debt"] = ["busy retired directory"]
-    else:
-        outcome["step_results"] = []
-        outcome["steps"] = []
-    result = {"status": "ready", "head": prepared.commit, "release_branch": "release/local",
-              "operations": {"status": "completed", "pending_operations": [],
-                             "completed_operations": [operation], "results": [outcome]}}
-    if result_kind == "shipping":
-        assert run_git(repo, "remote", "add", "origin", "https://github.com/owner/repo.git").returncode == 0
-        result = {
-            "status": "shipped", "repository": "owner/repo", "commit": prepared.commit,
-            "pr": 1, "merge_commit": prepared.commit, "synchronized_head": prepared.commit,
-            "release_publication": {"status": "completed", "completed_operations": [], "pending_operations": [], "results": []},
-            "deployment": result["operations"], "finalization": {"status": "finalized"},
-        }
-    task = repo.parent / "tmp" / repo.name / "pending"
-    task.mkdir(parents=True)
-    report = task / "promotion.json"
-    module["_save_result"](report, result)
-    before = report.read_bytes()
-    args = module["build_parser"]().parse_args([
-        "--repo-root", str(repo), "--finalize-result", "--result-file", str(report),
-        "--task-temp-root", str(task), "--expected-commit", prepared.commit,
-        "--verified-result-sha256", hashlib.sha256(before).hexdigest(),
-    ])
-    for _ in range(2):
-        with pytest.raises(module["PromotionError"]):
-            module["finalize_result"](args)
-        assert report.read_bytes() == before
-    assert len((repo / "calls.jsonl").read_text().splitlines()) == 1
-
-
-@pytest.mark.parametrize("fault", ["wrong-repo", "wrong-commit", "missing-merge", "invalid-merge",
-                                  "pending-deployment", "unfinished-finalization", "cleanup-error",
-                                  "wrong-operation", "invalid-noop"])
-def test_repo_cleanup_retains_mismatched_or_incomplete_shipping_results(tmp_path, monkeypatch, fault):
-    from tests.repository_lifecycle.test_execute_skill_actions import (
-        _registered_skill_fixture,
-    )
-
-    repo = _registered_skill_fixture(tmp_path, monkeypatch)
-    assert run_git(repo, "remote", "add", "origin", "https://github.com/owner/repo.git").returncode == 0
-    commit = run_git(repo, "rev-parse", "HEAD").stdout.strip()
-    module = runpy.run_path(str(PROMOTE_REPOSITORY))
-    empty = {"status": "completed", "completed_operations": [], "pending_operations": [], "results": []}
-    result: dict[str, Any] = {"status": "shipped", "repository": "owner/repo", "commit": commit, "pr": 1,
-              "merge_commit": commit, "synchronized_head": commit,
-              "release_publication": dict(empty), "deployment": dict(empty),
-              "finalization": {"status": "finalized"}}
-    if fault == "wrong-repo":
-        result["repository"] = "other/repo"
-    elif fault == "wrong-commit":
-        result["commit"] = "b" * 40
-    elif fault == "missing-merge":
-        result["merge_commit"] = None
-    elif fault == "invalid-merge":
-        result["merge_commit"] = "not-a-commit"
-    elif fault.startswith("pending-"):
-        result["deployment"]["pending_operations"] = ["pending"]
-    elif fault == "unfinished-finalization":
-        result["finalization"]["status"] = "pending"
-    elif fault == "cleanup-error":
-        result["finalization"]["repository_cleanup"] = {"status": "completed", "errors": ["busy"]}
-    else:
-        operation = "deliverables.apps.sample.actions.install"
-        noop = {"status": "no_op", "operation": "wrong" if fault == "wrong-operation" else operation,
-                "steps": [], "reason": "" if fault == "invalid-noop" else "No install", "configured": False}
-        result["deployment"] = {**empty, "completed_operations": [operation], "results": [noop]}
-    task = repo.parent / "tmp" / repo.name / "shipping-result"
-    task.mkdir(parents=True)
-    report = task / "shipping.json"
-    module["_save_result"](report, result)
-    original = report.read_bytes()
-    args = module["build_parser"]().parse_args([
-        "--repo-root", str(repo), "--finalize-result", "--result-file", str(report),
-        "--task-temp-root", str(task), "--expected-commit", commit,
-        "--verified-result-sha256", hashlib.sha256(original).hexdigest(),
-    ])
-    for _ in range(2):
-        with pytest.raises(module["PromotionError"]):
-            module["finalize_result"](args)
-        assert report.read_bytes() == original
-
-
 @pytest.mark.parametrize("caller", ["primary", "worktree", "subdirectory"])
 @pytest.mark.parametrize("outcome", ["shipped", "failed", "interrupted"])
 def test_composed_shipping_preserves_caller_identity_at_delegation(tmp_path, monkeypatch, caller, outcome):
@@ -902,16 +535,20 @@ def test_composed_shipping_preserves_caller_identity_at_delegation(tmp_path, mon
     requested = repo if caller == "primary" else nested if caller == "subdirectory" else workspace
     args = module["build_parser"]().parse_args([
         "--repo-root", str(requested), "--source-branch", "active-task", "--ship-after-promotion",
+        "--deploy-operation", "deliverables.apps.sample.actions.install",
     ])
     commit = run_git(workspace, "rev-parse", "HEAD").stdout.strip()
     original_branch = run_git(workspace, "branch", "--show-current").stdout.strip()
     owner = module["repository_ship"]
+    timings = {}
 
     def ship(request):
         assert request.repo_root == repo
         assert request.commit == commit
         assert request.diagnostic_owner == (requested, "promote")
         assert not hasattr(request, "preserve_worktree")
+        with request.deployment_timer():
+            assert request.deploy_operation == ["deliverables.apps.sample.actions.install"]
         if outcome == "failed":
             raise owner.RepositoryShipError("remote gate refused")
         if outcome == "interrupted":
@@ -923,13 +560,14 @@ def test_composed_shipping_preserves_caller_identity_at_delegation(tmp_path, mon
     monkeypatch.chdir(requested)
     for _ in range(2):
         def call():
-            return module["_ship_after_promotion"](args, repo, target_commit=commit)
+            return module["_ship_after_promotion"](args, repo, target_commit=commit, timings=timings)
         if outcome == "shipped":
             assert call()["status"] == "shipped"
         else:
             expected = KeyboardInterrupt if outcome == "interrupted" else module["PromotionError"]
             with pytest.raises(expected):
                 call()
+        assert timings["deployment"] >= 0
         assert pathlib.Path.cwd() == requested
         assert retained.read_bytes() == b"accepted product and original checks"
         assert run_git(workspace, "rev-parse", "HEAD").stdout.strip() == commit
@@ -996,7 +634,7 @@ def _prepare_failed_install(tmp_path, monkeypatch, *, linked=False, action="prom
     report = command.write_operation_report(task, failed, repo_root=source, action=action)
     unrelated = command.write_operation_report(task, {
         "status": "operation_failed", "operation": "deliverables.skills.other.actions.install",
-    }, repo_root=source, action=action)
+    }, repo_root=source, action="unrelated-install")
     assert report != unrelated
     binding.write_bytes(original)
     return runner, source, operation, report, unrelated, failed["next_command"]

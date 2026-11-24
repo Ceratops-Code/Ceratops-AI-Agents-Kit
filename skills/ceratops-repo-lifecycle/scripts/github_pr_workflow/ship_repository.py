@@ -8,6 +8,8 @@ import os
 import pathlib
 import subprocess
 import sys
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -35,6 +37,7 @@ from github_pr_workflow.command import (
     remove_resolved_failures,
     report_phase,
     run_command_for_json,
+    write_operation_report,
 )
 
 SCRIPT_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -72,6 +75,8 @@ class ShipOptions:
     confirm_previous_commands_stopped: bool = False
     report_directory: pathlib.Path | None = None
     diagnostic_owner: tuple[pathlib.Path, str] | None = None
+    # A composed Promote times installation separately from remote CI and merge.
+    deployment_timer: Callable[[], AbstractContextManager[None]] | None = None
 
 
 class RepositoryShipError(RuntimeError):
@@ -514,7 +519,7 @@ def _call_github_ship(
     target_commit: str | None,
 ) -> dict[str, Any]:
     """Call the GitHub workflow directly with the same options as the CLI."""
-    request = argparse.Namespace(**vars(args))
+    request = argparse.Namespace(**{key: value for key, value in vars(args).items() if key != "deployment_timer"})
     request.repo_root = repo_root
     request.commit = target_commit
     request.require_base_in_source = True
@@ -792,8 +797,9 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
 
             operation_checkpoints: list[pathlib.Path] = []
             if deployment is None:
-                deploy_code, deployment, deployment_checkpoints = (
-                    _checkpointed_operation_batch(
+                deployment_timer = getattr(args, "deployment_timer", None) or nullcontext
+                with deployment_timer():
+                    deploy_code, deployment, deployment_checkpoints = _checkpointed_operation_batch(
                         repo_root=repo_root,
                         contract=args.sdlc_contract,
                         operations=deploy_operations,
@@ -804,8 +810,14 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                         report_directory=getattr(args, "report_directory", None),
                         diagnostic_owner=getattr(args, "diagnostic_owner", None) or (args.repo_root, "ship"),
                     )
-                )
                 operation_checkpoints.extend(deployment_checkpoints)
+                if deploy_code and (report_directory := getattr(args, "report_directory", None)) is not None:
+                    try:
+                        path = write_operation_report(report_directory, deployment, repo_root=owner_root, action=action)
+                        if path is not None:
+                            deployment["operation_report"] = str(path)
+                    except (OSError, ValueError, CommandError) as exc:
+                        deployment["report_write_error"] = str(exc)
                 if deploy_code == 2:
                     return {**deployment, "phase": "deployment", "remote_mutation": True}
                 if deploy_code:

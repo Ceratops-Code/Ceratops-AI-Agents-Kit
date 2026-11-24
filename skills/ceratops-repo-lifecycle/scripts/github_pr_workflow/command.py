@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
+import errno
 import importlib
 import json
 import os
@@ -390,15 +390,16 @@ def _read_failure_report(path: pathlib.Path) -> dict[str, Any]:
     if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
         raise ValueError(f"Failure report is redirected or not a regular file: {path}")
     try:
-        report = json.loads(path.read_text(encoding="utf-8"))
+        report = json.loads(path.read_bytes())
     except FileNotFoundError:
         return {}
     if (
         not isinstance(report, dict)
-        or set(report) != {"schema", "failures", "successful_result_paths"}
+        or set(report) - {"unresolved_operations"} != {"schema", "failures", "successful_result_paths"}
         or report["schema"] != "ceratops-lifecycle-failure-report.v1"
         or not isinstance(report["failures"], dict)
-        or not report["failures"]
+        or not isinstance(report.get("unresolved_operations", {}), dict)
+        or not (report["failures"] or report.get("unresolved_operations"))
         or not isinstance(report["successful_result_paths"], list)
     ):
         raise ValueError(f"Cannot read unresolved failures from {path}.")
@@ -408,7 +409,7 @@ def _read_failure_report(path: pathlib.Path) -> dict[str, Any]:
 def write_failure_report(
     task_root: pathlib.Path, *, repo_root: pathlib.Path, action: str,
     failures: dict[str, Any], successful_result_paths: tuple[str, ...] = (),
-    resolved_failures: tuple[str, ...] = (),
+    resolved_failures: tuple[str, ...] = (), unfinished: dict[str, Any] | None = None,
 ) -> pathlib.Path:
     """Keep one current report, carrying unfixed failures into its replacement.
 
@@ -419,15 +420,17 @@ def write_failure_report(
     failures if writing is interrupted; no report ownership label is needed.
     """
     selected = operation_report_directory(task_root, repo_root, action) / "failures.json"
-    if not failures or any(not isinstance(key, str) or not key for key in failures):
+    if not (failures or unfinished) or any(not isinstance(key, str) or not key for key in failures):
         raise ValueError("A failure report requires named failed work.")
     previous = _read_failure_report(selected)
     remaining = {
         key: value for key, value in previous.get("failures", {}).items()
         if key not in resolved_failures
     }
+    outstanding = {**(unfinished or {}), **previous.get("unresolved_operations", {})}
     report = sanitize_for_output({
         "schema": "ceratops-lifecycle-failure-report.v1",
+        **({"unresolved_operations": outstanding} if outstanding else {}),
         "failures": {**remaining, **failures},
         "successful_result_paths": sorted({
             *previous.get("successful_result_paths", []), *successful_result_paths,
@@ -435,31 +438,6 @@ def write_failure_report(
     }, retain_diagnostics=True)
     _write_report_bytes(selected, (json.dumps(report, ensure_ascii=True, indent=2) + "\n").encode("utf-8"))
     return selected
-
-
-def remove_failure_report(
-    task_root: pathlib.Path, *, repo_root: pathlib.Path, action: str,
-    resolved_failures: tuple[str, ...], commands_stopped: bool,
-) -> bool:
-    """Remove only our exact managed file when its requester resolves every failure.
-
-    This is not a result-retention cleaner. Receipts, mixed result records,
-    other writers' reports and user-retained files are never deletion targets.
-    The caller decides from actual matching results, without running checks here.
-    """
-    if not commands_stopped:
-        return False
-    try:
-        selected = operation_report_directory(task_root, repo_root, action) / "failures.json"
-        report = _read_failure_report(selected)
-    except (OSError, ValueError, CommandError):
-        return False
-    if not report:
-        return True
-    if not set(report["failures"]).issubset(resolved_failures):
-        return False
-    selected.unlink(missing_ok=True)
-    return True
 
 
 def successful_result_paths(value: Any) -> tuple[str, ...]:
@@ -604,7 +582,7 @@ def _operation_report_files(task_root: pathlib.Path) -> list[pathlib.Path]:
                   for path in action.iterdir()
                   if path.is_file() and not path.is_symlink() and not path.is_junction()
                   and path.stat().st_nlink == 1
-                  and (path.suffix == ".json" or path.name.endswith(".operation-report.tmp")))
+                  and (path.name == "failures.json" or path.name.endswith(".operation-report.tmp")))
 
 
 def _publish_report_cleanup_errors(result: dict[str, Any], errors: dict[str, str]) -> None:
@@ -620,21 +598,15 @@ def _publish_report_cleanup_errors(result: dict[str, Any], errors: dict[str, str
 def write_operation_report(
     task_root: pathlib.Path, result: dict[str, Any], *, repo_root: pathlib.Path,
     action: str, pending_operations: tuple[str, ...] = (),
-) -> pathlib.Path:
-    """Replace the current outcome for the same operation set in our directory.
-
-    The filename depends on the original unresolved operations, never an attempt
-    ID or caller-chosen filename. One file per group bounds retries by construction.
-    Successful outcomes use result.json; unfinished outcomes keep their original
-    cause while unresolved_operations shrinks as actual work completes. These
-    fields are diagnostic only and never authorize skipping lifecycle work.
-    """
-    directory = operation_report_directory(task_root, repo_root, action)
+) -> pathlib.Path | None:
+    """Record unfinished operations in the failure report. Success needs no file."""
     unresolved = _operation_report_work(result, pending=True)
+    if not unresolved and not pending_operations and result.get("status") in {
+        "decision_required", "version_decision_required", "pending_work", "handoff_required", "deferred_handoff",
+    }:
+        return None
     if not unresolved and result.get("status") not in _FINISHED_REPORT_STATES:
         unresolved.update(pending_operations or (action,))
-    group = hashlib.sha256(json.dumps(sorted(unresolved)).encode("utf-8")).hexdigest()[:24]
-    selected = directory / (f"result-{group}.json" if unresolved else "result.json")
     completed = set(completed_operation_report_ids(result))
     if result.get("status") in _FINISHED_REPORT_STATES and not unresolved:
         completed.add(action)
@@ -643,10 +615,14 @@ def write_operation_report(
         resolved_failures=tuple(completed),
         resolved_prefixes=tuple(key + ":" for key in completed),
     )
-    document = {**result, "unresolved_operations": sorted(unresolved)}
-    data = (json.dumps(document, ensure_ascii=True, indent=2) + "\n").encode("utf-8")
-    _write_report_bytes(selected, data)
-    return selected
+    if not unresolved:
+        return None
+    cause_fields = ("status", "message", "phase", "failed_step", "command", "exit_code", "causes",
+                    "diagnostic", "diagnostic_output", "diagnostic_outputs", "command_output", "next_command")
+    cause = {key: result[key] for key in cause_fields if key in result}
+    return write_failure_report(task_root, repo_root=repo_root, action=action, failures={},
+                                successful_result_paths=successful_result_paths(result),
+                                unfinished=dict.fromkeys(sorted(unresolved), cause))
 
 
 def remove_resolved_failures(
@@ -669,39 +645,49 @@ def remove_resolved_failures(
     try:
         directory = operation_report_directory(report_directory, repo_root, action)
         task_root = directory.parent.parent
+        owned = directory.parent
         for path in _operation_report_files(task_root):
             failed_path = path
             if path.name.endswith(".operation-report.tmp"):
                 path.unlink(missing_ok=True)
                 errors.pop(str(path), None)
                 continue
-            if path.name == "result.json":
-                continue  # The writer reserves this filename for successful outcomes.
-            is_failure = path.name == "failures.json"
-            if is_failure and path.parent.name != action:
+            document = _read_failure_report(path)
+            if not document:
                 continue
-            try:
-                document = json.loads(path.read_bytes())
-            except FileNotFoundError:
-                errors.pop(str(path), None)
+            unfinished = document.get("unresolved_operations", {})
+            completed = {key for key in unfinished if key in resolved_failures or key.startswith(resolved_prefixes)}
+            # A standalone retry may finish an operation reported by Promote.
+            # Unrelated failures of another action keep their own lifecycle.
+            cleared = {key for key in document["failures"]
+                       if (path.parent == directory and (key in resolved_failures or key.startswith(resolved_prefixes)))
+                       or key in completed or key.startswith(tuple(operation + ":" for operation in completed))}
+            if not completed and not cleared:
                 continue
-            failures = document.get("failures", {}) if is_failure else document.get("unresolved_operations", [])
-            resolved = {key for key in failures if key in resolved_failures or key.startswith(resolved_prefixes)}
-            if not resolved:
-                continue
-            remaining = [key for key in failures if key not in resolved]
-            if not remaining:
-                path.unlink(missing_ok=True)
+            document["failures"] = {key: value for key, value in document["failures"].items() if key not in cleared}
+            remaining = {key: value for key, value in unfinished.items() if key not in completed}
+            if remaining:
+                document["unresolved_operations"] = remaining
             else:
-                if is_failure:
-                    document["failures"] = {key: failures[key] for key in remaining}
-                    document["successful_result_paths"] = sorted({
-                        *document.get("successful_result_paths", []), *successful_result_paths(result),
-                    })
-                else:
-                    document["unresolved_operations"] = remaining
+                document.pop("unresolved_operations", None)
+            if document["failures"] or remaining:
+                document["successful_result_paths"] = sorted({
+                    *document["successful_result_paths"], *successful_result_paths(result),
+                })
                 _write_report_bytes(path, (json.dumps(document, indent=2) + "\n").encode("utf-8"))
+            else:
+                path.unlink(missing_ok=True)
             errors.pop(str(path), None)
+        if owned.is_dir():
+            for folder in (*owned.iterdir(), owned):
+                if folder.is_dir() and not folder.is_symlink() and not folder.is_junction():
+                    try:
+                        folder.rmdir()
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
+                            raise
         for path in tuple(errors):
             previous = pathlib.Path(path)
             if previous == task_root or (previous.is_relative_to(task_root / "_operation-reports") and not previous.exists()):
@@ -820,6 +806,13 @@ def capture_failure_report(
         if not getattr(exc, "release_not_started", False):
             payload = describe_command_failure(exc)
             if payload.get("status") in {"pending_work", "handoff_required", "deferred_handoff"}:
+                if report_directory is not None and not payload.get("operation_report"):
+                    try:
+                        path = write_operation_report(report_directory, payload, repo_root=repo_root, action=action)
+                        if path is not None:
+                            exc.__dict__["payload"] = {**payload, "operation_report": str(path)}
+                    except (OSError, ValueError, CommandError) as report_error:
+                        exc.__dict__["payload"] = {**payload, "report_write_error": str(report_error)}
                 raise
             if isinstance(payload.get("blocker"), dict) and payload["blocker"].get("kind") == "review_threads":
                 raise

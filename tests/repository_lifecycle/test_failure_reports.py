@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib
 import json
 import pathlib
@@ -64,10 +63,12 @@ def save(repo, path, failures=None, **kwargs):
 
 
 def remove(repo, path, resolved=("tests:unit",), action="promote"):
-    return command.remove_failure_report(
-        path.parents[2], repo_root=repo, action=action, resolved_failures=resolved,
-        commands_stopped=True,
-    )
+    outcome = {}
+    command.remove_resolved_failures(outcome, report_directory=path.parents[2], repo_root=repo,
+                                    action=action, resolved_failures=resolved)
+    if outcome.get("report_cleanup_error"):
+        return False
+    return not (path.parent.with_name(action) / "failures.json").exists()
 
 
 def report_primary_checkout(repo):
@@ -183,10 +184,7 @@ def test_task_temp_environment_keeps_owner_when_execution_uses_primary_checkout(
     report = json.loads(path.read_text())
     assert "owner" not in report
     for _ in range(2):
-        assert command.remove_failure_report(
-            path.parents[2], repo_root=primary, action=action,
-            resolved_failures=("tests:unit",), commands_stopped=True,
-        )
+        assert remove(primary, path, action=action)
     assert not path.exists()
 
 
@@ -330,7 +328,7 @@ def test_partial_success_does_not_discard_other_failures(report_repo):
     repo, path = report_repo
     save(repo, path, {"lint": "failed", "tests": "failed"})
     assert not remove(repo, path, ("lint",))
-    assert set(json.loads(path.read_text())["failures"]) == {"lint", "tests"}
+    assert set(json.loads(path.read_text())["failures"]) == {"tests"}
     assert remove(repo, path, ("lint", "tests"))
 
 
@@ -338,10 +336,12 @@ def test_busy_or_unknown_writer_retains_report(report_repo):
     repo, path = report_repo
     save(repo, path)
     original = path.read_bytes()
-    assert not command.remove_failure_report(
-        path.parents[2], repo_root=repo, action="promote",
-        resolved_failures=("tests:unit",), commands_stopped=False,
-    )
+    locks = command.release_lock_module()
+    token = locks._COMMAND_COMPLETION.set(locks._CommandCompletion(active=1, uncertain=False))
+    try:
+        assert not remove(repo, path)
+    finally:
+        locks._COMMAND_COMPLETION.reset(token)
     assert path.read_bytes() == original
 
 
@@ -711,12 +711,11 @@ def test_json_command_forwards_phase_events_and_decodes_failure(monkeypatch, cap
     assert json.loads(capsys.readouterr().out) == event
 
 
-def test_promote_forwards_path_and_preserves_result_file(report_repo, monkeypatch, capsys):
+def test_promote_returns_error_and_keeps_one_failure_report(report_repo, monkeypatch, capsys):
     repo, path = report_repo
-    result_path = path.parents[2] / "_promotion_result.json"
     args = promote.build_parser().parse_args([
         "--repo-root", str(repo), "--source-branch", "feature", "--no-run-operation",
-        "--report-directory", str(path.parents[2]), "--result-file", str(result_path),
+        "--report-directory", str(path.parents[2]),
     ])
     assert args.report_directory == path.parents[2]
 
@@ -727,15 +726,12 @@ def test_promote_forwards_path_and_preserves_result_file(report_repo, monkeypatc
     monkeypatch.setattr(promote, "promote", fail)
     assert promote.main([
         "--repo-root", str(repo), "--source-branch", "feature", "--no-run-operation",
-        "--report-directory", str(path.parents[2]), "--result-file", str(result_path),
+        "--report-directory", str(path.parents[2]),
     ]) == 1
-    summary = json.loads(capsys.readouterr().err)
-    result = json.loads(result_path.read_text())
-    assert summary["status"] == result["status"] == "tests_failed"
-    assert summary["result_file"] == str(result_path)
-    assert summary["result_sha256"] == hashlib.sha256(result_path.read_bytes()).hexdigest()
-    assert result["diagnostic_output"] == str(path)
-    assert result_path != path
+    result = json.loads(capsys.readouterr().err)
+    assert result["status"] == "tests_failed"
+    assert result["operation_report"] == result["diagnostic_output"] == str(path)
+    assert list(path.parent.iterdir()) == [path]
 
 
 def test_ship_forwards_selected_path_and_owner_to_github_gates(report_repo, monkeypatch):
@@ -1231,15 +1227,18 @@ def test_each_operation_cleans_prior_attempts_at_other_paths(report_repo, operat
     accepted.write_text('{"status":"passed","result_id":"accepted-original"}')
     unrelated = command.write_operation_report(task_root, {"status": "failed", "operation": "different.operation"},
                                                 repo_root=repo, action="promote")
-    original = unrelated.read_bytes(), accepted.read_bytes()
+    assert attempt == unrelated == diagnostic
+    other = json.loads(unrelated.read_bytes())["unresolved_operations"]["different.operation"]
+    original = accepted.read_bytes()
     for _ in range(2):
         result = runner.execute_prepared_operation(
             replace(prepared(repo, operation, "print('done')"), category=category),
             report_directory=task_root, diagnostic_owner=(repo, "promote"),
         )
         assert result["status"] == "completed", result
-        assert not diagnostic.exists() and not attempt.exists()
-        assert (unrelated.read_bytes(), accepted.read_bytes()) == original
+        report = json.loads(attempt.read_bytes())
+        assert report["unresolved_operations"] == {"different.operation": other}
+        assert not report["failures"] and accepted.read_bytes() == original
 
 
 def test_pending_attempt_is_cleaned_by_later_normal_operation_not_promotion(report_repo):
@@ -1268,9 +1267,9 @@ def test_attempt_keeps_unresolved_operations_and_original_failure_until_all_fini
         assert result["status"] == "completed"
         if operation == "checks.first":
             document = json.loads(path.read_bytes())
-            assert document["message"] == "the original cause"
-            assert document["status"] == "tests_failed"
-            assert document["unresolved_operations"] == ["checks.second"]
+            assert document["unresolved_operations"] == {
+                "checks.second": {"status": "tests_failed", "message": "the original cause"},
+            }
     assert not path.exists()
 
 
@@ -1325,7 +1324,7 @@ def test_attempt_report_repeats_after_interruption_around_each_effect(report_rep
     assert old.exists() == (effect == "publication") and accepted.read_bytes() == before
     assert not list(anchor.parent.glob(".*.tmp"))
     if effect == "publication":
-        assert json.loads(current.read_bytes())["message"] == "current cause"
+        assert json.loads(current.read_bytes())["unresolved_operations"]["checks.unit"]["message"] == "current cause"
 
 
 @pytest.mark.parametrize("active,uncertain", [(1, False), (0, True)])
@@ -1354,10 +1353,10 @@ def test_successful_shipping_report_with_noop_is_never_an_unsuccessful_attempt(r
         "status": "shipped", "operations": {"status": "completed", "pending_operations": [],
         "completed_operations": [operation], "results": [{"operation": operation, "status": "no_op"}]},
     }, repo_root=repo, action="promote")
-    original = path.read_bytes()
+    assert path is None
     result = runner.execute_prepared_operation(prepared(repo, operation, "print('done')"),
                                               report_directory=anchor.parents[2], diagnostic_owner=(repo, "promote"))
-    assert result["status"] == "completed" and path.read_bytes() == original
+    assert result["status"] == "completed" and not anchor.parent.parent.exists()
 
 
 def test_grouped_operation_completion_removes_its_whole_pending_attempt(report_repo):
@@ -1397,8 +1396,8 @@ def test_partial_attempt_cleanup_repeats_after_atomic_update_interruption(report
     for _ in range(2):
         assert execute("checks.first")["status"] == "completed"
     document = json.loads(path.read_bytes())
-    assert document["unresolved_operations"] == ["checks.second"]
-    assert document["message"] == "keep this cause"
+    assert set(document["unresolved_operations"]) == {"checks.second"}
+    assert document["unresolved_operations"]["checks.second"]["message"] == "keep this cause"
     assert execute("checks.second")["status"] == "completed" and not path.exists()
 
 
@@ -1413,7 +1412,8 @@ def test_attempt_lookup_preserves_accepted_peer_task_and_hard_linked_reports(rep
                                    repo_root=repo, action="promote")
     peer = command.write_operation_report(anchor.parents[2].with_name("another-task"), {"status": "tests_failed", "operation": operation},
                                    repo_root=report_primary_checkout(repo), action="promote")
-    original = {path: path.read_bytes() for path in (linked, external, accepted, peer)}
+    assert accepted is None
+    original = {path: path.read_bytes() for path in (linked, external, peer)}
     for _ in range(2):
         result = runner.execute_prepared_operation(prepared(repo, operation, "print('done')"),
                                                   report_directory=anchor.parents[2], diagnostic_owner=(repo, "promote"))
@@ -1429,7 +1429,7 @@ def test_stopped_writer_cleanup_removes_only_reserved_unpublished_staging(report
     for _ in range(4):
         assert command.write_operation_report(anchor.parents[2], {"status": "tests_failed", "operation": "checks.unit"},
                                                repo_root=repo, action="promote") == current
-    assert list(current.parent.glob("result-*.json")) == [current]
+    assert list(current.parent.iterdir()) == [current]
     orphan = anchor.with_name("._unpublished.json.operation-report.tmp")
     orphan.write_bytes(b"incomplete JSON from a stopped worker")
     foreign = anchor.parents[2] / "unrelated.tmp"

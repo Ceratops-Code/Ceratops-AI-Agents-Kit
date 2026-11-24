@@ -1035,7 +1035,7 @@ def execute_build(
                                 "acceptance": {"operation": f"repository.release-bundles.{name}.build", "id": transaction.attempt_id},
                                 "receiptPath": receipt_path, "members": members,
                                 "artifactInputs": [], "checkInputs": [], "dependencies": [], "artifacts": [],
-                                "sourceChecks": [], "artifactTests": [], "requiredChecks": [], "supportingFiles": [],
+                                "sourceChecks": [], "artifactTests": [], "requiredChecks": [],
                                 "committedResultPaths": [receipt_path],
                             }
                             if (root / receipt_path).is_file():

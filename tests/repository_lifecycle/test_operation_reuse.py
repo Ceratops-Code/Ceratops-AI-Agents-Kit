@@ -176,7 +176,6 @@ def test_release_builds_expand_all_kinds_and_pass_exact_outputs(tmp_path, monkey
         with release_write_context(tmp_path):
             promoted = module["_deploy_completed_promotion"](args, accepted)
             result = promoted["operations"]
-        module["_completed_deployment"](promoted, accepted.result["head"], repo_root=tmp_path)
         assert [item["operation"] for item in result["results"]] == [name]
         assert any(item["operation"].endswith(".actions.build") for item in result["build_results"])
         assert any(item["operation"] == lifecycle and item["status"] == "completed"

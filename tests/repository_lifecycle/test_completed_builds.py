@@ -231,7 +231,7 @@ def _tag_summary(repository, version, summary, *, target="python-3.14-windows", 
         for name in ("installationArtifactPath", "commandsAndSettings", "platformAndTools"):
             receipt.pop(name)
         for name in ("artifactInputs", "checkInputs", "artifacts", "dependencies", "requiredChecks",
-                     "sourceChecks", "artifactTests", "supportingFiles"):
+                     "sourceChecks", "artifactTests"):
             receipt[name] = []
         receipt["committedResultPaths"] = [receipt["receiptPath"]]
     receipt = json.loads(json.dumps(receipt).replace(".ceratops/build/", receipt_root + "/"))
@@ -1289,8 +1289,8 @@ def test_versioned_completion_rejects_changed_prepared_result(tmp_path) -> None:
             attempt_id="attempt-result-change",
         )
     )
-    evidence = receipts[transaction.required_targets[0]]["supportingFiles"][0]
-    _write_fixture_bytes(repository, evidence["path"], b'{"status":"changed"}\n')
+    summary = prepared[0].git_files[0]
+    _write_fixture_bytes(repository, summary["path"], b'{"status":"changed"}\n')
 
     with pytest.raises(storage.RecoveryRequired, match="result bytes changed"):
         completion.complete_versioned_artifacts(transaction, prepared)

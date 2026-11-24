@@ -683,13 +683,9 @@ def record_scope(
         "target_commit": target_commit,
         "sources": merged,
     }
+    if raw_existing and raw_existing.get("target_commit") == target_commit and "timings_seconds" in raw_existing:
+        scope["timings_seconds"] = raw_existing["timings_seconds"]
     preserve_check_references.write_scope(path, scope)
-    _validated_scope(
-        repo_root,
-        path,
-        target_branch=target_branch,
-        target_commit=target_commit,
-    )
     result: dict[str, object] = {
         "status": "ready",
         "target_branch": target_branch,

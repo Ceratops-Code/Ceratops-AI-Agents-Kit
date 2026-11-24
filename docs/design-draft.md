@@ -1129,12 +1129,12 @@ a version, artifact receipt, tag or empty receipt-only commit.
    its tests merely because a check definition or commit identifier changed.
 4. After every required target succeeds, construct each receipt from the complete
    successful results and serialize it once. Retain its SHA-256, write its exact
-   bytes with owned evidence directly at the declared final worktree paths and
+   bytes and the check summary directly at the declared final worktree paths and
    create C. If correct construction is not possible, write no receipt. Do not
    add a separate post-write receipt-validation phase.
    Targets share prepared source checkpoint B and final receipt commit C, with
    separate artifact inventories, toolchain identities and test outcomes.
-5. Compare B and C. Only exact producer-owned receipt/evidence paths may differ;
+5. Compare B and C. Only the producer's receipt and check-summary paths may differ;
    test code, validator code, source, build configuration and locks are inputs.
    Account for changed inputs in the index and working folder, including new
    input files, so unstaged edits cannot escape closure. Read each receipt from
@@ -1319,8 +1319,8 @@ Retention is one current failure-only document per worktree/requested action.
 Named command/check failures replace only their same-work entries; other
 unresolved entries and accepted-result references survive replacement. The
 requesting workflow decides obsolescence from existing matching results.
-`remove_failure_report()` requires all recorded failure IDs to be resolved and
-commands to have stopped, and removes only the matching managed file. For
+`remove_resolved_failures()` clears the completed IDs once commands stop and
+removes the file when its final entry is gone. For
 example, corrected tests passing can resolve their report before Ship finishes;
 one passing check cannot clear a report containing another unfixed failure.
 Unlock, restart, exception and phase advancement confer no deletion authority.
@@ -1479,7 +1479,7 @@ only optional command supervision remains deferred.
 
 | Record | Authoritative content | Storage and creation |
 | --- | --- | --- |
-| Build receipt | Attempt ID, pre-test B, unit/version/target and required targets, declared build inputs, artifacts and dependencies by digest, original required checks and completed outcomes, and evidence digests | Written after checks and committed at `.ceratops/build/<unit>/<version>/build_receipt.json`; add `<target>` below the version for separately qualified targets; it contains neither its own hash nor C |
+| Build receipt | Attempt ID, pre-test B, unit/version/target and required targets, declared build inputs, artifacts and dependencies by digest, original required checks and completed outcomes, and the check-summary digest | Written after checks and committed at `.ceratops/build/<unit>/<version>/build_receipt.json`; add `<target>` below the version for separately qualified targets; it contains neither its own hash nor C |
 | Artifact receipt | Final C, repository-relative build-receipt path, hash of its exact committed bytes, store-relative artifact locations and completed acceptance reference | Stored alongside immutable artifacts in the Git common directory after closure passes |
 | Promotion/deployment completion record | Selected artifact receipts, integrated release commit, version/target, expected old and resulting refs, successful completed effects | Existing owning lifecycle result; it does not duplicate test acceptance or record aggregate failure; essential unfinished-request data stays in checkpoints |
 
@@ -1514,18 +1514,14 @@ verifies that completed C/store record without rerunning acceptance.
 
 Each artifact-test result identifies the exact artifact paths/hashes it tested;
 source-check results identify their applicable inputs and check versions.
-Retained evidence, dependency locks and supporting files declare safe relative
+Dependency artifacts and locks declare safe relative
 paths, byte sizes, hashes and a `git` or `store` root. Git references are read
 from C; store references are read within the selected version/target directory.
 Retain required dependency artifacts in that stored output set rather than
 depending on the producing worktree or temporary environments remaining present.
 Portable context is closed to logical OS, architecture, runtime and tool
 identities; secrets, credentials, raw logs, temporary paths, installation paths
-and machine-specific absolute paths are not receipt fields. A supporting log is
-retained only when a result needs it and only after sanitization. Completed logs
-use a `store` reference inside the version directory and inherit its bounded
-artifact-store retention. The internal route creates no temporary log; a future
-caller that creates one must own and remove it. The readers perform no creation,
+and machine-specific absolute paths are not receipt fields. The readers perform no creation,
 cleanup or retention mutation.
 
 Select the full version before B, independently of the not-yet-created C.
@@ -1648,7 +1644,7 @@ selected completed identity, with no new build inputs or current test list. It
 uses recorded successful completion without reconstructing acceptance from
 today's test catalog, performs safe parsing, identity matching and recorded-file
 integrity comparisons once at the consumption boundary, and returns exact
-artifact, dependency and supporting-file paths. The original build-inputs record
+artifact and dependency paths. The original build-inputs record
 is retained and hash-checked, not compared with new inputs. Changed source or
 locks belong to a new build; they do not revoke an earlier artifact's acceptance.
 Missing, failed, unfinished, malformed, wrong-identity or corrupt records/files
@@ -1790,7 +1786,7 @@ boundary. It resolves the receipt-derived tag for explicit-path, version/tag and
 completed-operation selections alike. A supplied tag must equal the derived
 name; a completed-operation selection additionally supplies its saved C and
 acceptance identity. No mode discovers a latest receipt. The function reads the
-committed receipt and every `git`-rooted input/evidence as Git objects at C,
+committed receipt, check summary and every `git`-rooted input as Git objects at C,
 reads `store`-rooted files only under the selected receipt's version/target
 directory, and returns the identity, C, exact artifact paths and the original
 recorded checks/results. It does not change the checkout.
@@ -1920,8 +1916,8 @@ generation. Alpha-only destinations have no invented beta/stable slot. A named
 worktree keeps its latest approved build, including alpha. Overlapping slots
 deduplicate; failed installations cannot advance a successful slot.
 
-`retain_artifact_versions()` copies each complete selected package, dependencies,
-supporting files and original receipt bytes directly to
+`retain_artifact_versions()` copies each complete selected package, dependencies
+and original receipt bytes directly to
 `<git-common-dir>/ceratops/artifacts/beta-stable/<unit>/<version>/<target>/`, or
 `<destination>/deployed/<unit>/<existing-generation>/<target>/`. Destination
 copies also include the installer's recorded runnable files and successful
@@ -2140,9 +2136,9 @@ they do not rename old files, alter tags or rerun accepted builds/tests.
 | `ceratops/locks/{skill-updates,artifact-versions}/<worktree-id>.lock` | Obsolete checkpoint-lock files; no new creation or use. Retire exact files during the next authorized deployment after old invocations stop; retain/report any still in use. No recurring scan or effect on other locks. |
 | `ceratops/locks/release-local` | Implemented internal write-lock helper; one persistent native lock per Git common directory, with an in-place one-byte unfinished-run flag. Clear only after explicit clean completion, never during checkpoint cleanup or worktree removal. Current release writers use it in 2B; steps 3 and 4 complete the batch. |
 | `<destination>/locks/install` | Planned in steps 17–19; use the same helper and unfinished-run flag across source worktrees, through generation production, activation and cleanup. Retain the file; no mandatory OS process groups. |
-| Committed build receipt/evidence | Producer; current record plus at most two predecessors per unit/check group in the checkout; Git commit history supplies historical retrieval without an extra record database |
-| `ceratops/artifacts/<unit>/<version>/` with optional target subdirectory | Artifact store; immutable artifacts, supporting files and artifact receipt. The 4F retention functions keep each unpromoted worktree's latest approved build and the separate shared/destination selections described above. Unconnected callers retain the existing current-plus-two policy per repository/unit/target and version class until their planned adoption. |
-| `.ceratops/build/<unit>/<version>/build_receipt.json` with optional target directory | Operation runner; directly written final result, validated and reused by exact bytes, committed at C with other declared Git evidence and retained historically by Git |
+| Committed build receipt and check summary | Producer; current record plus at most two predecessors per unit/check group in the checkout; Git commit history supplies historical retrieval without an extra record database |
+| `ceratops/artifacts/<unit>/<version>/` with optional target subdirectory | Artifact store; immutable artifacts, dependencies and artifact receipt. The 4F retention functions keep each unpromoted worktree's latest approved build and the separate shared/destination selections described above. Unconnected callers retain the existing current-plus-two policy per repository/unit/target and version class until their planned adoption. |
+| `.ceratops/build/<unit>/<version>/build_receipt.json` with optional target directory | Operation runner; directly written final result, validated and reused by exact bytes, committed at C with its check summary and retained historically by Git |
 | `artifacts/worktrees/<checkout>/_in-test/<unit>/<version>/` with optional target directory | Temporary build/test output; one build runs per worktree. Passing target receipts and saved check outcomes preserve checked work until storage/tag completion. Exclusive directory creation allocates the version. Cleanup removes unfinished output only within that checkout/item. |
 | `artifacts/<unit>/<version>/.diagnostics/<target>.json` | Completion owner; one bounded directly replaced report per version/target, removed after that build completes. Separate from accepted evidence. |
 
@@ -2152,7 +2148,7 @@ reported.
 Deleting an unreferenced local copy changes availability, not the historical
 acceptance of its bytes. Version selection checks immutable version tags, so
 pruning a directory never makes a completed version reusable. Pruning tracked
-receipt/evidence copies belongs to preparation before B; Git at C retains their
+copies of receipts and check summaries belongs to preparation before B; Git at C retains their
 historical contents. No new generic cleanup daemon, source-copy owner or unbounded
 operational history is introduced.
 
@@ -2223,31 +2219,21 @@ removed names, destination, source commit, transaction ID and runtime-cleanup de
 The MCP installer follows the same separation and also returns the manager's
 complete `maintenance` object (`removed`, `deferred`, `errors`).
 
-`command.py::write_operation_report()` owns operation snapshots in
-`TASK_TEMP/_operation-reports/<action>/`, including after Ship removes the source
-worktree. Promotion and the operation CLI return their actual `operation_report`
-path. Successful outcomes replace `result.json`; unfinished outcomes replace
-`result-<operation-set-digest>.json`, derived from the original unresolved work.
-Identical retries therefore retain exactly one snapshot per operation set.
-No per-file ownership marker or scan of other task outputs is used.
+Promote keeps its elapsed seconds in the existing branch record at
+`<git-common-dir>/codex/repository-lifecycle/promotions/sha256-<branch-hash>.json`.
+Only a live record for the accepted commit receives timings. Ship and source
+cleanup use the branch, commit and sources even when timings are absent.
+The public command returns the outcome directly.
 
-Atomic publication uses the existing `.<report-name>.operation-report.tmp`
-staging file. It is removed on completion or interruption; the next stopped-writer
-cleanup also removes abandoned staging files in the dedicated directory.
-Successful operations remove matching failed reports there. Partial completion
-updates `unresolved_operations` while retaining the original outcome and error.
-Successful snapshots remain until replaced or the task temp directory is removed.
-Reports never authorize skipping or resuming lifecycle effects. Cleanup failures
-preserve completed work and return path-specific `report_cleanup_errors` plus
-the compact `report_cleanup_error` message.
-
-Promotion's `--result-file` is an explicitly retained export, written without
-ownership metadata regardless of the configured temporary-folder base. It stays
-outside `_operation-reports`. Its caller can remove the export explicitly with
-`--finalize-result`. `--evidence-file` similarly names the operation CLI's
-explicit failure export, removed by that same CLI after success. Test results,
-accepted build receipts and installer-owned records retain their own stores
-and lifetimes. They are never inferred to be temporary reports from their JSON.
+Promote and repository operations share one managed file per task and action,
+`TASK_TEMP/_operation-reports/<action>/failures.json`. It holds command errors,
+references to saved successful results, and original causes for outstanding
+operations. Matching completions retire those entries and empty report directories.
+Publication replaces the file atomically. An interruption preserves the previous
+complete report, and a later retry removes unpublished staging after writers stop.
+A cleanup failure identifies its path without revoking any completed operation.
+The operation CLI also accepts an explicit `--evidence-file` for a caller's
+failure export. Test results, build receipts and installer records have their own lifetimes.
 
 Repository Install dispatches the skill or MCP installer named in the checkout's
 SDLC declaration. The installer returns its result to that call. A successful
@@ -2257,14 +2243,7 @@ normal command for the same source and inputs. After correcting the cause,
 run that command to finish the installation. A standalone installer has no
 authority over the repository's reports.
 
-For an explicit promotion export, `--finalize-result` uses the caller's path,
-digest and expected commit to remove that exact completed report. An export
-requested for retention stays available. A pending or failed installation
-keeps its report until the matching operation finishes. Removing a report
-leaves the recorded installation outcome intact. Repeating the explicit cleanup
-after the exact file is gone succeeds without running Install or Promote again.
-Build receipts, successful results and unrelated files are excluded. An optional
-MCP `--evidence-output` is a caller-owned installation result, not a promotion
+An optional MCP `--evidence-output` is a caller-owned installation result, not a promotion
 record; its parent must exist and it cannot overwrite an installation input.
 It keeps one current file; its caller removes it after use.
 Repository package build/test acceptance remains with the SDLC caller: current

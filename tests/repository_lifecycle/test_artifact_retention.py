@@ -121,8 +121,16 @@ def test_copy_preserves_receipts_results_dependencies_and_reader_paths(accepted)
     assert reread.recorded_acceptance == base.build.recorded_acceptance
     assert reread.final_commit == base.build.final_commit
     assert len(reread.dependencies) == len(base.build.dependencies)
-    assert all(path.is_relative_to(root) for path in (*reread.artifacts, *reread.dependencies, *reread.supporting_files))
+    assert all(path.is_relative_to(root) for path in (*reread.artifacts, *reread.dependencies))
     assert case["build_path"].exists()
+    # Reuse an existing retained copy even when its former diagnostic is gone.
+    marker = root / retention.INVENTORY_FILE
+    previous = json.loads(marker.read_bytes())
+    previous["files"]["old-observation.log"] = {"size": 1, "sha256": "a" * 64}
+    marker.write_text(json.dumps(previous), encoding="utf-8")
+    original = marker.read_bytes()
+    assert not _run(scope, approved=base).deferred
+    assert marker.read_bytes() == original and not (root / "old-observation.log").exists()
 
 
 def test_new_approved_version_does_not_evict_two_deployed_versions(accepted):
@@ -228,7 +236,7 @@ def test_bundle_copy_keeps_all_accepted_files_together(accepted):
     _case, base, scope = accepted
     result = _run(scope, approved=base)
     root = result.paths[base.version]
-    for original in (*base.build.artifacts, *base.build.dependencies, *base.build.supporting_files):
+    for original in (*base.build.artifacts, *base.build.dependencies):
         relative = original.relative_to(base.build.receipt_path.parent)
         assert (root / relative).read_bytes() == original.read_bytes()
     assert base.build.recorded_acceptance["identity"]

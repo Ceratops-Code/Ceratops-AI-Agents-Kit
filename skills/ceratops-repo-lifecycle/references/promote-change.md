@@ -120,7 +120,6 @@ Add `--report-directory TASK_TEMP` to the promotion command. TASK_TEMP is
 `TASK_TEMP/_operation-reports/promote/failures.json`. Separate top-level Ship
 reports use their own operation directory; composed Ship retains the original
 request's directory and operation. Retries replace the same report.
-`--result-file PATH` is a separate explicit export outside `_operation-reports`.
 
 The direct workflow and both operation execution functions forward TASK_TEMP.
 `command.py` atomically writes complete secret-redacted failure details before
@@ -254,21 +253,16 @@ evidence identifies that branch. Combined failures and merge conflicts remain
 with the promoting chat. A fresh call incorporates corrections and current
 release. Installation uses repository-declared operations, never a guessed script.
 
-Use `--result-file PATH` outside the repository to atomically retain the
-JSON outcome, operation receipts and phase durations. The
-helper records successful and failed attempts without replaying operations.
+Promote returns the outcome to its caller. Its existing branch record at
+`<git-common-dir>/codex/repository-lifecycle/promotions/sha256-<branch-hash>.json`
+keeps the elapsed seconds for checks and builds, deployment when requested, and
+the total. Older records work with any or all of those measurements absent.
 
-With `--report-directory`, the writer also saves the operation outcome in its
-dedicated directory. Successful outcomes replace `result.json`. Unfinished
-outcomes use `result-<operation-set-digest>.json`, so another attempt for the same
-work replaces that file. No ownership marker or scan of other task files is used.
-Normal successful SDLC operations remove matching unsuccessful reports from
-`_operation-reports` only. Partial completion updates `unresolved_operations`
-and preserves the original error. The writer removes abandoned staging files
-after writers stop. Accepted test/build records remain in their own stores.
-Explicit `--result-file` exports are never included in this automatic cleanup,
-regardless of the temporary-folder setting; their explicit finalizer is unchanged.
-Cleanup never substitutes a model judgment or replays an effect.
+With `--report-directory TASK_TEMP`, unfinished work goes in
+`TASK_TEMP/_operation-reports/promote/failures.json`. Matching successful
+operations clear their own errors and pending work. A partial retry keeps the
+original cause for work still outstanding. The last success removes the file
+and empty report directories. Promote returns success directly.
 
 For a skill or MCP installation declared with `handoff`, Promote calls the
 installer and receives its result directly. If the installer fails or cannot
@@ -278,35 +272,6 @@ The remaining operations in `pending_operations` still need to run.
 A successful Install automatically
 clears matching pending and failed reports. An independently run installer
 returns its result to its own caller.
-
-Validate completed operations and their recorded steps. Steps without structured
-output use the recorded command completion evidence.
-
-Finalize a saved result with `--finalize-result --result-file PATH
---task-temp-root ROOT --expected-commit COMMIT --verified-result-sha256 SHA256`.
-ROOT must be one task directory under `<repo-parent>/tmp/<repo-name>/`.
-The digest binds cleanup to the exact saved bytes. Ordinary command receipts
-still require caller validation against their producer contracts.
-
-For a promotion run with `--no-run-operation`, add `--promotion-only` and supply
-the verified digest. Validate the saved promotion status, release head, selected
-branches, and pending-work scope before finalization. The helper requires a
-ready result for the expected commit with no deployment operations or evidence.
-Without `--promotion-only`, deployment completion checks still apply.
-
-The operation runner records the result returned by each requested installation.
-Installers receive installation inputs only; they do not read this report, bind
-its path/hash/file identity, or invoke the repo finalizer. Completion consumes
-those recorded actual outcomes without another promotion-matching stage. A
-pending or failed installation keeps the needed report; no external receipt can
-turn a pending handoff into completion. Use the repo cleanup command above after
-all requested work completes, without reinstalling or replaying promotion.
-Repeating cleanup after the owned report is already absent succeeds without effects.
-
-Finalization deletes only the named promotion record. It preserves failed,
-incomplete, mismatched, changed, linked, and out-of-scope records, other task
-artifacts, and pending-work state. Success prints `OK`; failure reports
-`replay_required: false`. Finalization never executes lifecycle operations.
 
 ## Done When
 

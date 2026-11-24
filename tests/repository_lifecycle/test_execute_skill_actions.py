@@ -653,26 +653,7 @@ def test_typed_registered_skill_handoff_preserves_selection_prerequisites_and_re
         assert result["step_results"][-1]["step"] == 1
         receipt = result["step_results"][-1]["result"]
         assert receipt["deployed"] == ["claims-catalog-invoice"]
-        # The public finalizer must recognize the same completion protocol.
-        import runpy
 
-        from tests.repository_lifecycle.support import PROMOTE_REPOSITORY
-
-        promote = runpy.run_path(str(PROMOTE_REPOSITORY))
-        promote["_completed_deployment"](
-            {
-                "status": "ready",
-                "head": prepared.commit,
-                "operations": {
-                    "status": "completed",
-                    "pending_operations": [],
-                    "completed_operations": [location],
-                    "results": [result],
-                },
-            },
-            prepared.commit,
-            repo_root=repo,
-        )
 
 @pytest.mark.parametrize(
     "problem",

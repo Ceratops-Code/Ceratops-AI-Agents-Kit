@@ -1354,7 +1354,8 @@ def finish_operation_request(args, result) -> int:
                 args.report_directory, result, repo_root=args.diagnostic_repo_root or args.repo_root,
                 action=args.diagnostic_action, pending_operations=tuple(args.operation),
             )
-            result["operation_report"] = str(report)
+            if report is not None:
+                result["operation_report"] = str(report)
         except (OSError, ValueError, CommandError) as exc:
             result["report_write_error"] = str(exc)
     if args.evidence_file:

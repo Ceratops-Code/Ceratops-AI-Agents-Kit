@@ -1065,6 +1065,7 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
         repo_root: pathlib.Path,
         *,
         target_commit: str,
+        timings: dict[str, float],
     ) -> dict[str, object]:
         captured_handoff.update(
             {
@@ -1074,7 +1075,7 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
         return original_ship_after_promotion(
             args,
             repo_root,
-            target_commit=target_commit,
+            target_commit=target_commit, timings=timings,
         )
 
     promote = loaded["promote"]
