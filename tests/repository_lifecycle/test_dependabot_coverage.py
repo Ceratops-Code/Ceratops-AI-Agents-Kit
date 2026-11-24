@@ -295,7 +295,7 @@ class DependabotCoverageTests(unittest.TestCase):
                 {"depType": "engines", "depName": "node", "currentValue": ">=24 <25", "datasource": "node-version"},
             ]}]}},
         ]
-        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {"RENOVATE_GITHUB_COM_TOKEN": "fixture-preset-token"}):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(os, "environ", {**os.environ, "RENOVATE_GITHUB_COM_TOKEN": "fixture-preset-token"}):
             root = pathlib.Path(temporary)
             config = root / "renovate.json5"
             config.write_text('// JSON5 belongs to Renovate\n{extends: ["github>owner/policy"],}', encoding="utf-8")
@@ -317,7 +317,7 @@ class DependabotCoverageTests(unittest.TestCase):
             self.assertEqual(command.call_args.kwargs["env"]["RENOVATE_BINARY_SOURCE"], "global")
             self.assertEqual(command.call_args.kwargs["env"]["RENOVATE_GITHUB_COM_TOKEN"], "fixture-preset-token")
             self.assertNotIn("fixture-preset-token", json.dumps(first))
-            with patch.dict(os.environ, {"RENOVATE_GITHUB_COM_TOKEN": "", "GH_TOKEN": "", "GITHUB_TOKEN": ""}), \
+            with patch.object(os, "environ", {**os.environ, "RENOVATE_GITHUB_COM_TOKEN": "", "GH_TOKEN": "", "GITHUB_TOKEN": ""}), \
                     patch(module + ".shutil.which", return_value="tool"), \
                     patch(module + ".subprocess.run", side_effect=[cache,
                         subprocess.CompletedProcess(["gh"], 0, "private-preset-token\n", ""), successful] * 2) as authenticated:

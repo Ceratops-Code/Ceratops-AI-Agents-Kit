@@ -162,7 +162,7 @@ class RepositoryHealthTests(unittest.TestCase):
         self.assertEqual(compact["repo_count"], 0)
 
     def test_skill_runner_uses_its_own_bundle(self) -> None:
-        with mock.patch.dict(os.environ, {"CODEX_HOME": "unrelated-location"}):
+        with mock.patch.object(os, "environ", {**os.environ, "CODEX_HOME": "unrelated-location"}):
             self.assertEqual(health_targets.health_scripts_dir(), HEALTH_TARGETS_PATH.parent)
 
     def test_scope_queue_preserves_archive_exclusions_and_checkout_blockers(self) -> None:
