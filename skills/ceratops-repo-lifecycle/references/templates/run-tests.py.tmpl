@@ -965,6 +965,9 @@ def run_recorded_check(
         return 2
 
 
+# End of repository check runner interface
+
+
 def _scratch_entry(path: pathlib.Path) -> os.stat_result | None:
     try:
         entry = path.lstat()

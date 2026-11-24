@@ -146,9 +146,11 @@ def record_generated_runner(
         if destination.is_symlink() or destination.is_junction():
             raise RuntimeError(f"generated result module must not be a link: {destination}")
         runner = template_path("python_test_runner").read_text(encoding="utf-8")
-        interface = runner.split("# Repository check runner interface\n", 1)[1].split(
-            "# A lease is registered before its directory exists.", 1,
-        )[0]
+        # Both boundaries belong to the result writer. Changes to pytest
+        # scratch or the launcher cannot accidentally enter custom repositories.
+        start = runner.index("# Repository check runner interface\n")
+        end = runner.index("# End of repository check runner interface\n", start)
+        interface = runner[start:end].rstrip()
         planned[destination] = (
             '"""Record check and test outcomes for repository-owned commands.\n\n'
             'Generated from the shared runner template; refresh through repository update.\n'
@@ -157,7 +159,7 @@ def record_generated_runner(
             'import json\nimport os\nimport pathlib\nimport platform\nimport re\nimport runpy\n'
             'import shutil\nimport subprocess\nimport sys\nimport time\n'
             'from collections.abc import Callable, Mapping\nfrom typing import Any\n\n'
-            '# Repository check runner interface\n' + interface.rstrip() + '\n'
+            + interface + '\n'
         )
     for name in ("select_test_groups.py", "reuse_test_results.py"):
         destination = root / "scripts/testing" / name
