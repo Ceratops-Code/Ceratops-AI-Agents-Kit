@@ -24,9 +24,9 @@ def check_deployment_receipt(
 ) -> None:
     """Check closed completion evidence without scanning or deploying installed files.
 
-    Callers supply the actual installer's returned result. The return receiver
-    checks the current registered operation before consuming its temporary
-    input. The caller owns its error class and destination-path guard.
+    The promotion finalizer reads the installation result inside its own
+    saved export. It supplies the selected operation, commit and checkout,
+    its error class and its destination-path guard.
     """
     fields = {
         "schema",

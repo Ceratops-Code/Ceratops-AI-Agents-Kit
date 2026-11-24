@@ -12,6 +12,7 @@ import pytest
 
 from tests.repository_lifecycle.support import (
     PROMOTE_REPOSITORY,
+    fixture_with_tools,
     prepare_divergent_promotion_repo,
     prepare_repository_lifecycle_repo,
 )
@@ -255,6 +256,8 @@ def test_promote_repository_requires_an_explicit_deployment_choice(
         assert summary["status"] == failure["status"]
         assert failure["status"] == "handoff_required"
         assert failure["phase"] == "deployment"
+        assert summary["next_command"] == failure["next_command"]
+        assert summary["pending_operations"] == failure["pending_operations"]
         assert failure["completed_operations"] == []
         assert failure["pending_operations"] == [
             "deliverables.apps.sample.actions.install"
@@ -933,10 +936,8 @@ def test_composed_shipping_preserves_caller_identity_at_delegation(tmp_path, mon
         assert run_git(workspace, "branch", "--show-current").stdout.strip() == original_branch
 
 
-def _prepare_standalone_handoff_reports(
-    tmp_path, monkeypatch, outer_result=None, source_checkout="primary",
-):
-    """Produce a pending report, then call the selected installer separately."""
+def _prepare_failed_install(tmp_path, monkeypatch, *, linked=False, action="promote"):
+    """Produce the pending report through the production executor with an unavailable installer."""
     import importlib
 
     from tests.repository_lifecycle.test_execute_skill_actions import (
@@ -946,199 +947,141 @@ def _prepare_standalone_handoff_reports(
 
     runner = importlib.import_module("repository_operation")
     command = importlib.import_module("github_pr_workflow.command")
-    actions = importlib.import_module("execute_skill_actions")
-    repo = _registered_skill_fixture(tmp_path, monkeypatch)
-    source = repo
-    if source_checkout != "primary":
-        source = tmp_path / "worktrees" / repo.name / "installer-source"
-        assert run_git(repo, "worktree", "add", "-b", "installer-source", str(source)).returncode == 0
-        _typed_contract(source)
-        if source_checkout == "worktree-primary-changed":
-            contract_path = repo / ".ceratops/sdlc/sdlc.yml"
-            contract = json.loads(contract_path.read_text())
-            del contract["deliverables"]["skills"]["claims-catalog-invoice"]["actions"]["install"]
-            contract_path.write_text(json.dumps(contract))
-            assert run_git(repo, "add", ".ceratops/sdlc/sdlc.yml").returncode == 0
-            assert run_git(repo, "commit", "-m", "Change only the primary installation contract").returncode == 0
+    primary = _registered_skill_fixture(tmp_path, monkeypatch)
+    contract = primary / ".ceratops/sdlc/sdlc.yml"
+    data = fixture_with_tools(json.loads(contract.read_bytes()))
+    data["version"] = 5
+    skill = data["deliverables"]["skills"]["claims-catalog-invoice"]
+    skill["build-after"] = []
+    del skill["actions"]["install"]["steps"][0]["handoff"]["inputs"]["prerequisite-packages"]
+    config_path = ".ceratops/sdlc/sdlc.yml"
+    del skill["actions"]["pre-build-checks"]["check-groups"]["source"]["steps"][0]["handoff"]["inputs"]["prerequisite-packages"]
+    data["repository"]["actions"]["pre-build-checks"]["check-groups"]["source"] = {
+        "requires": {"tools": []},
+        "steps": [{"run": [sys.executable, "-c",
+                           "from pathlib import Path; p = Path('ran.txt'); p.write_text(p.read_text() + 'x' if p.exists() else 'x')"]}],
+        "check-results": {"result-owner": "operation", "product-inputs": [config_path],
+                          "check-inputs": [config_path], "tools": []},
+    }
+    contract.write_text(json.dumps(data))
+    assert run_git(primary, "commit", "-am", "Use a standalone skill installer").returncode == 0
+    source = primary
+    if linked:
+        source = tmp_path / "worktrees" / primary.name / "installer-source"
+        assert run_git(primary, "worktree", "add", "-b", "installer-source", str(source)).returncode == 0
+        _typed_contract(source)  # Git omits empty fixture directories.
+        del skill["actions"]["install"]
+        contract.write_text(json.dumps(data))
+        assert run_git(primary, "commit", "-am", "Change the primary checkout only").returncode == 0
+
     operation = "deliverables.skills.claims-catalog-invoice.actions.install"
-    prepared = runner.prepare_operations(source, [runner.OperationRequest(operation)], context="return")[0]
-    pending = runner.execute_prepared_operation(prepared)
-    assert pending["status"] == "handoff_required"
-    assert pending["report_completion"]["answer_schema"]["required"] == ["actual_completion_file"]
-    assert not (source / "calls.jsonl").exists()
-    if outer_result:
-        pending = {"status": "shipped" if outer_result == "deployment" else "ready",
-                   outer_result: {"status": "handoff_required", "pending_operations": [operation],
-                                  "completed_operations": [], "results": [pending]}}
-    task = repo.parent / "tmp" / repo.name / "standalone-return"
+    task = tmp_path / "tmp" / primary.name / source.name
     task.mkdir(parents=True)
-    previous = command.write_operation_report(task, pending, repo_root=repo, action="promote")
+    monkeypatch.setenv("CERATOPS_TASK_TEMP_ROOT", str(tmp_path / "tmp"))
+    binding = tmp_path / "codex/skills/ceratops-skill-lifecycle/references/action-executors.json"
+    registry = json.loads(binding.read_bytes())
+    # The subprocess check and in-process installer share this test interpreter.
+    registry["actions"]["source-validate"]["selected-skill"]["run"][0] = sys.executable
+    original = json.dumps(registry).encode()
+    check = runner.OperationRequest("repository.actions.pre-build-checks.check-groups.source")
+    qualified = runner.execute_prepared_operations(runner.prepare_operations(source, [check]))
+    assert qualified["status"] == "completed", qualified
+    assert (source / "ran.txt").read_text() == "x"
+    binding.unlink()
+    prepared = runner.prepare_operations(source, [runner.OperationRequest(operation)])
+    failed = runner.execute_prepared_operations(prepared, report_directory=task, diagnostic_owner=(source, action))
+    assert failed["status"] == "handoff_required" and "no executor binding" in failed["message"]
+    assert failed["pending_operations"] == [operation]
+    assert not (source / "calls.jsonl").exists()
+    report = command.write_operation_report(task, failed, repo_root=source, action=action)
     unrelated = command.write_operation_report(task, {
         "status": "operation_failed", "operation": "deliverables.skills.other.actions.install",
-    }, repo_root=repo, action="operation")
-    step = prepared.steps[0]
-    outcome = actions.execute_handoff(
-        step.handoff["lifecycle"] + "/" + step.handoff["action"], source,
-        inputs=step.handoff["inputs"],
-    )
-    assert outcome["status"] == "completed", outcome
-    actual = json.dumps(outcome["step_results"][-1]["result"]).encode()
-    completion = task / "_actual-completion.json"
-    completion.write_bytes(actual)
-    accepted = task / "accepted-result.json"
-    accepted.write_bytes(actual)
-    assert previous.exists()  # The standalone installer has no repository callback.
-    module = runpy.run_path(str(PROMOTE_REPOSITORY))
-    summary = module["_result_summary"](
-        pending, previous, hashlib.sha256(previous.read_bytes()).hexdigest(), failed=False,
-    )
-    assert len(summary["report_completions"]) == 1
-    arguments = [value.replace("{actual_completion_file}", str(completion))
-                 for value in summary["report_completions"][0]["arguments"]]
-    assert arguments[arguments.index("--repo-root") + 1] == str(source)
-    return runner, source, previous, completion, unrelated, accepted, arguments
+    }, repo_root=source, action=action)
+    assert report != unrelated
+    binding.write_bytes(original)
+    return runner, source, operation, report, unrelated, failed["next_command"]
 
 
-@pytest.mark.parametrize("outer_result,source_checkout", [
-    (None, "primary"), ("operations", "primary"), ("deployment", "primary"),
-    ("release_publication", "primary"), (None, "worktree"), (None, "worktree-primary-changed"),
-])
-@pytest.mark.parametrize("interruption", [None, "before-report", "after-report", "before-input", "after-input"])
-def test_standalone_handoff_return_retires_reports_without_reinstalling(
-    tmp_path, monkeypatch, interruption, outer_result, source_checkout,
-):
-    runner, repo, previous, completion, unrelated, accepted, arguments = _prepare_standalone_handoff_reports(
-        tmp_path, monkeypatch, outer_result, source_checkout,
-    )
-    evidence = completion.with_name("failure-export.json")
-    evidence.write_text(json.dumps({"status": "error", "message": "previous return failed"}))
-    arguments.extend(("--evidence-file", str(evidence)))
-    calls = (repo / "calls.jsonl").read_bytes()
-    retained = {path: path.read_bytes() for path in (unrelated, accepted)}
+@pytest.mark.parametrize("interruption", [None, "before", "after"])
+def test_install_removes_only_its_resolved_report(tmp_path, monkeypatch, interruption):
+    runner, source, operation, report, unrelated, _ = _prepare_failed_install(tmp_path, monkeypatch)
+    task = report.parents[2]
+    retained = unrelated.read_bytes()
     original_unlink = pathlib.Path.unlink
-    target = previous if interruption and interruption.endswith("report") else completion
     interrupted = False
 
     def unlink(path, *args, **kwargs):
         nonlocal interrupted
-        if interruption and path == target and not interrupted:
+        if interruption and path == report and not interrupted:
             interrupted = True
-            if interruption.startswith("after"):
+            if interruption == "after":
                 original_unlink(path, *args, **kwargs)
-            raise KeyboardInterrupt("interrupted report retirement")
+            raise KeyboardInterrupt("interrupted report removal")
         return original_unlink(path, *args, **kwargs)
 
+    prepared = runner.prepare_operations(source, [runner.OperationRequest(operation)])
     if interruption:
         with monkeypatch.context() as scoped:
             scoped.setattr(pathlib.Path, "unlink", unlink)
             with pytest.raises(KeyboardInterrupt):
-                runner.main(arguments)
+                runner.execute_prepared_operations(prepared, report_directory=task, diagnostic_owner=(source, "promote"))
         assert interrupted
-    for _ in range(2):
-        assert runner.main(arguments) == 0
-        assert not previous.exists()
-        assert not completion.exists()
-        assert not evidence.exists()
-        assert (repo / "calls.jsonl").read_bytes() == calls
-        assert all(path.read_bytes() == content for path, content in retained.items())
+    result = runner.execute_prepared_operations(prepared, report_directory=task, diagnostic_owner=(source, "promote"))
+    assert result["status"] == "completed", result
+    assert result["results"][0]["handoff_completed"]
+    assert not report.exists()
+    assert unrelated.read_bytes() == retained
 
 
-@pytest.mark.parametrize("source_checkout", ["worktree", "worktree-primary-changed"])
-def test_standalone_handoff_return_cli_uses_installation_worktree(tmp_path, monkeypatch, source_checkout):
-    runner, source, previous, completion, unrelated, accepted, arguments = _prepare_standalone_handoff_reports(
-        tmp_path, monkeypatch, source_checkout=source_checkout,
-    )
-    retained = {path: path.read_bytes() for path in (unrelated, accepted, source / "calls.jsonl")}
-    for _ in range(2):
-        result = subprocess.run(
-            [sys.executable, runner.__file__, *arguments], cwd=source,
-            capture_output=True, text=True, check=False,
-        )
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.strip() == "OK"
-        assert not previous.exists()
-        assert not completion.exists()
-        assert all(path.read_bytes() == content for path, content in retained.items())
+@pytest.mark.parametrize("linked,action", [(False, "promote"), (True, "ship")])
+def test_install_retry_uses_its_checkout_and_reporting_scope(tmp_path, monkeypatch, linked, action):
+    _, source, operation, report, unrelated, retry = _prepare_failed_install(tmp_path, monkeypatch, linked=linked, action=action)
+    retained = unrelated.read_bytes()
+    assert retry[retry.index("--repo-root") + 1] == str(source)
+    assert retry[retry.index("--operation") + 1] == operation
+    result = subprocess.run(retry, cwd=source, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    result_data = json.loads(result.stdout.splitlines()[-1])
+    assert result_data["status"] == "completed", result_data
+    calls = [json.loads(line) for line in (source / "calls.jsonl").read_text().splitlines()]
+    assert calls == [{"mode": "skill", "skill": "claims-catalog-invoice"},
+                     {"mode": None, "skill": "claims-catalog-invoice"}]
+    assert (source / "ran.txt").read_text() == "x"
+    assert not report.exists()
+    assert unrelated.read_bytes() == retained
+
+    assert run_git(source, "commit", "--allow-empty", "-m", "Advance the installation source").returncode == 0
+    calls_before = (source / "calls.jsonl").read_bytes()
+    stale = subprocess.run(retry, cwd=source, capture_output=True, text=True, check=False)
+    assert stale.returncode == 1
+    assert (source / "calls.jsonl").read_bytes() == calls_before
+    assert unrelated.read_bytes() == retained
 
 
-@pytest.mark.parametrize("problem", ["failed", "wrong-commit", "wrong-repo", "wrong-producer",
-                                     "wrong-target", "cleanup-debt", "missing-input", "missing-source-commit", "extra-check"])
-def test_standalone_handoff_return_preserves_reports_until_actual_completion_matches(
-    tmp_path, monkeypatch, capsys, problem,
-):
-    runner, repo, previous, completion, unrelated, accepted, arguments = _prepare_standalone_handoff_reports(
-        tmp_path, monkeypatch,
-    )
-    actual = completion.read_bytes()
-    read_source_commit = runner.repository_commit
-    receipt = json.loads(actual)
-    if problem == "failed":
-        receipt["status"] = "failed"
-    elif problem == "wrong-commit":
-        receipt["commit"] = "b" * 40
-    elif problem == "wrong-repo":
-        receipt["repo_root"] = str(repo.parent / "another")
-    elif problem == "wrong-producer":
-        receipt["producer"] = "ceratops-mcp-server-lifecycle/install"
-    elif problem == "wrong-target":
-        receipt["deployed"] = ["another-skill"]
-    elif problem == "cleanup-debt":
-        receipt["cleanup_debt"] = ["busy retired directory"]
-    elif problem == "missing-source-commit":
-        monkeypatch.setattr(runner, "repository_commit", lambda _root: None)
-    elif problem == "extra-check":
-        arguments += ["--validation-operation", "repository.actions.pre-build-checks"]
-    if problem == "missing-input":
-        completion.unlink()
-    else:
-        completion.write_text(json.dumps(receipt))
-    retained = {path: path.read_bytes() for path in (previous, unrelated, accepted)}
-    input_bytes = completion.read_bytes() if completion.exists() else None
-    calls = (repo / "calls.jsonl").read_bytes()
-    error_report = completion.parent / "_return-error.json"
-    arguments += ["--evidence-file", str(error_report)]
-    for _ in range(2):
-        assert runner.main(arguments) == 1
-        failure = json.loads(capsys.readouterr().err)
-        assert failure["operation"].startswith("retire-handoff-reports:")
-        assert failure["target"] == str(completion)
-        if problem == "missing-source-commit":
-            assert "source Git commit" in failure["message"]
-        assert all(path.read_bytes() == content for path, content in retained.items())
-        assert (completion.read_bytes() if completion.exists() else None) == input_bytes
-        assert (repo / "calls.jsonl").read_bytes() == calls
-        assert error_report.exists()
-    monkeypatch.setattr(runner, "repository_commit", read_source_commit)
-    if problem == "extra-check":
-        start = arguments.index("--validation-operation")
-        del arguments[start:start + 2]
-    completion.write_bytes(actual)
-    for _ in range(2):
-        assert runner.main(arguments) == 0
-        assert not previous.exists()
-        assert not completion.exists()
-        assert not error_report.exists()
-        assert (repo / "calls.jsonl").read_bytes() == calls
-        assert unrelated.read_bytes() == retained[unrelated]
-        assert accepted.read_bytes() == retained[accepted]
-
-
-def test_non_deployment_handoff_does_not_offer_installer_receipt_return(tmp_path, monkeypatch):
+def test_standalone_success_cannot_clear_a_later_install_failure(tmp_path, monkeypatch):
     import importlib
 
-    from tests.repository_lifecycle.test_execute_skill_actions import (
-        _registered_skill_fixture,
-    )
-
-    runner = importlib.import_module("repository_operation")
-    repo = _registered_skill_fixture(tmp_path, monkeypatch)
-    operation = "deliverables.skills.claims-catalog-invoice.actions.pre-build-checks.check-groups.source"
-    prepared = runner.prepare_operations(repo, [runner.OperationRequest(operation)], context="return")[0]
-    pending = runner.execute_prepared_operation(prepared)
-    assert pending["status"] == "handoff_required"
-    assert "report_completion" not in pending
-    assert not (repo / "calls.jsonl").exists()
-
+    runner, source, operation, report, unrelated, _ = _prepare_failed_install(tmp_path, monkeypatch)
+    prepared = runner.prepare_operations(source, [runner.OperationRequest(operation)])[0]
+    step = prepared.steps[-1].handoff
+    actions = importlib.import_module("execute_skill_actions")
+    original = actions.execute_handoff(step["lifecycle"] + "/" + step["action"], source, inputs=step["inputs"])
+    assert original["status"] == "completed"
+    assert report.exists()
+    retained = unrelated.read_bytes()
+    task = report.parents[2]
+    target = source / "calls.jsonl"
+    target.unlink()
+    target.mkdir()
+    failed = runner.execute_prepared_operation(prepared, report_directory=task, diagnostic_owner=(source, "promote"))
+    assert failed["status"] == "operation_failed", failed
+    failures = report.with_name("failures.json")
+    assert failures.exists() and report.exists()
+    target.rmdir()
+    result = runner.execute_prepared_operation(prepared, report_directory=task, diagnostic_owner=(source, "promote"))
+    assert result["status"] == "completed", result
+    assert not failures.exists() and not report.exists()
+    assert unrelated.read_bytes() == retained
 
 
 def test_promotion_passes_accepted_package_to_install(tmp_path, monkeypatch):

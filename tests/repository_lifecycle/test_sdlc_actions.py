@@ -206,7 +206,7 @@ def test_compatibility_preserves_custom_unittest_runner_without_pytest(
     )
 
 
-@pytest.mark.parametrize("mode", ["ci", "skill", "return"])
+@pytest.mark.parametrize("mode", ["ci", "skill"])
 def test_typed_tests_gate_mutations_and_ci_never_dispatches_handoffs(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -285,7 +285,6 @@ def test_typed_tests_gate_mutations_and_ci_never_dispatches_handoffs(
         == {
             "ci": "deferred_handoff",
             "skill": "completed",
-            "return": "handoff_required",
         }[mode]
     )
     prepared = runner.prepare_operations(
@@ -295,9 +294,7 @@ def test_typed_tests_gate_mutations_and_ci_never_dispatches_handoffs(
         context=mode,
     )
     failed = runner.execute_prepared_operations(prepared)
-    assert failed["status"] == (
-        "handoff_required" if mode == "return" else "validation_failed"
-    )
+    assert failed["status"] == "validation_failed"
     assert location in failed["pending_operations"]
     assert location not in failed["completed_operations"]
 
@@ -738,7 +735,7 @@ def test_typed_invalid_required_result_retains_completed_side_effect(
     assert (tmp_path / "installed.txt").read_text() == "done"
 
 
-@pytest.mark.parametrize("mode", ["skill", "ci", "return"])
+@pytest.mark.parametrize("mode", ["skill", "ci"])
 def test_typed_runs_commands_then_returns_structured_handoff(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,

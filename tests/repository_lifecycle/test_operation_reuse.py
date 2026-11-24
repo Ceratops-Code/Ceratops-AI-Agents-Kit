@@ -1220,7 +1220,11 @@ def test_path_folder_change_reuses_original_pass_without_rewriting_it(tmp_path, 
     # replacing installed runtimes or rewriting the accepted record.
     import copy
 
-    from retain_check_results import check_inputs_match_for_reuse, fingerprint, read_check_result
+    from retain_check_results import (
+        check_inputs_match_for_reuse,
+        fingerprint,
+        read_check_result,
+    )
 
     old_inputs = read_check_result(path, reference["result_id"])["inputs"]
     changed_inputs = copy.deepcopy(old_inputs)
@@ -1339,7 +1343,7 @@ BUILD_OPERATION = "deliverables.packages.sample.actions.build"
 
 
 def _native_build(root: pathlib.Path, capsys):
-    code = runner.main(["--repo-root", str(root), "--return-handoffs", "--operation", BUILD_OPERATION])
+    code = runner.main(["--repo-root", str(root), "--operation", BUILD_OPERATION])
     output = capsys.readouterr()
     return code, json.loads(output.out if code == 0 else output.err)
 

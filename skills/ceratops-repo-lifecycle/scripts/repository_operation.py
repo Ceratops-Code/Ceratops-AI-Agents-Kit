@@ -47,13 +47,11 @@ from github_pr_workflow.command import (
     CommandError,
     completed_operation_report_ids,
     failure_excerpt,
-    handoff_report_completion,
     project_task_temp_root,
     release_lock_module,
     remove_resolved_failures,
     report_failure,
     report_phase,
-    retire_handoff_reports_cli,
     run_progress_command,
     update_failure_export,
     write_operation_report,
@@ -351,7 +349,7 @@ def prepare_operations(
     Results and JUnit keep their independently declared output locations.
     """
 
-    if context not in {"skill", "ci", "return"}:
+    if context not in {"skill", "ci"}:
         raise OperationError("Unknown SDLC execution context")
     root = repo_root.expanduser().resolve(strict=True)
     contract = read_repository_contract(root, contract_path)
@@ -719,16 +717,12 @@ def execute_prepared_operation(
                             "status": "state_changed",
                             "message": str(exc),
                         }, **report_options)
-                if prepared.handoff_mode != "skill":
+                if prepared.handoff_mode == "ci":
                     return {
                         **base,
                         "steps": completed,
-                        "status": "deferred_handoff"
-                        if prepared.handoff_mode == "ci"
-                        else "handoff_required",
+                        "status": "deferred_handoff",
                         "handoff": dict(step.handoff),
-                        **(handoff_report_completion(prepared)
-                           if prepared.handoff_mode == "return" else {}),
                     }
                 route = f"{step.handoff['lifecycle']}/{step.handoff['action']}"
                 inputs = dict(step.handoff.get("inputs", {}))
@@ -780,8 +774,6 @@ def execute_prepared_operation(
                 }
                 if receipts:
                     handoff_result["step_results"] = receipts
-                if outcome["status"] == "handoff_required":
-                    handoff_result.update(handoff_report_completion(prepared))
                 if outcome["status"] == "completed":
                     handoff_result["handoff_completed"] = True
                 if repository_commit(prepared.repo_root) != prepared.commit:
@@ -789,6 +781,28 @@ def execute_prepared_operation(
                         status="state_changed",
                         message="HEAD changed during the skill action.",
                     )
+                if prepared.category == "deploy-local" and handoff_result["status"] in {"operation_failed", "handoff_required"}:
+                    # Retry just this Install in its original checkout and report directory.
+                    # A package selected by promotion must remain pinned on a standalone retry.
+                    retry = [sys.executable, str(pathlib.Path(__file__).resolve()),
+                             "--repo-root", str(prepared.repo_root), "--operation", prepared.operation,
+                             "--qualification-level", prepared.qualification_level]
+                    if prepared.commit:
+                        retry.extend(("--commit", prepared.commit))
+                    if prepared.contract_path:
+                        retry.extend(("--sdlc-contract", str(prepared.contract_path)))
+                    for name, value in prepared.parameters:
+                        retry.extend(("--parameter", f"{name}={value}"))
+                    if prepared.installation and not {"version", "tag"}.intersection(dict(prepared.parameters)):
+                        retry.extend(("--parameter-if-declared", f"tag={prepared.installation['tag']}",
+                                      "--parameter-if-declared", f"version={prepared.installation['version']}"))
+                    if prepared.selected_artifacts:
+                        retry.extend(("--artifacts", json.dumps(dict(prepared.selected_artifacts))))
+                    if report_directory is not None:
+                        retry.extend(("--report-directory", str(report_directory)))
+                    if diagnostic_owner is not None:
+                        retry.extend(("--diagnostic-repo-root", str(owner_root), "--diagnostic-action", action))
+                    handoff_result["next_command"] = retry
                 if handoff_result["status"] in FAILED_STATUSES - {"handoff_required"}:
                     return report_failure(handoff_result, **report_options)
                 remove_operation_failures(
@@ -1207,16 +1221,10 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["promotion"],
         help="Bind promotion test context to the required clean commit and current branch.",
     )
-    parser.add_argument(
-        "--return-handoffs",
-        action="store_true",
-        help="Return pending skill routes without dispatch.",
-    )
     parser.add_argument("--qualification-level", choices=["alpha", "beta", "rc", "final"],
                         help="Required qualification of newly executed or reused checks; default alpha, beta for promotion tests.")
     parser.add_argument("--confirm-previous-commands-stopped", action="store_true")
     parser.add_argument("--evidence-file", type=pathlib.Path)
-    parser.add_argument("--retire-handoff-reports", type=pathlib.Path, help="Consume completed installer JSON and retire obsolete reports without executing the operation.")
     parser.add_argument("--report-directory", type=pathlib.Path)
     parser.add_argument("--diagnostic-repo-root", type=pathlib.Path)
     parser.add_argument("--diagnostic-action", default="operation")
@@ -1248,13 +1256,11 @@ def require_release_source_for_ci() -> None:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     args.command_arguments = list(argv if argv is not None else sys.argv[1:])
-    if args.retire_handoff_reports is not None:
-        return retire_handoff_reports_cli(args)
     try:
         root = args.repo_root.expanduser().resolve(strict=True)
         if args.ci:
             require_release_source_for_ci()
-        context = "ci" if args.ci else "return" if args.return_handoffs else "skill"
+        context = "ci" if args.ci else "skill"
         parameters = parse_parameters(args.parameter)
         artifacts = json.loads(args.artifacts) if args.artifacts else {}
         conditional = parse_parameters(args.parameter_if_declared)

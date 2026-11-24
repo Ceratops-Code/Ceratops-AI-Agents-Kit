@@ -1511,10 +1511,9 @@ Repeat `--operation LOCATION` to name a whole phase or one group, such as
 groups run; group names do not imply scan or test behavior. A build or delivery
 request still brings in its required checks and prerequisite builds. Promote
 requests its check groups explicitly. Ship uses the PR's required GitHub checks.
-CI's `operations` input takes those same locations, one per line.
-`--return-handoffs` exposes unresolved routes to a skill caller.
-When resolving a published CI action, compatibility setup checks that it declares
-the required inputs before writing a new workflow.
+Repository Install calls the installer named by its YAML step. If that installer
+cannot run, Install reports the cause and the command to retry the installation.
+The repository's pull-request workflow runs its own checks.
 New repository validators never select test runners. Conventional Python tests
 or pytest configuration generate `scripts/run-tests.py` from its template when
 absent, using `generate_test_script.py`. Setup records
@@ -1758,18 +1757,11 @@ Explicit `--result-file` exports retain their original payload and remain outsid
 automatic deletion regardless of the temp-folder setting. The operation CLI's
 `--evidence-file` is likewise an explicit export, replaced on failure and removed
 by that CLI on success. Neither export carries an ownership marker.
-For a single-step installation handed back to the caller, `report_completion`
-provides the normal helper call and answer schema. Compact promotion/shipping
-responses keep these calls in `report_completions`, including nested deployment
-and publication results. Its
-`--retire-handoff-reports PATH` mode consumes the actual installer's completion
-JSON from the same task temp tree. It checks the current registered operation,
-source commit, producer and selected target, retires obsolete unsuccessful
-reports and removes the consumed temporary input without installing again.
-The operation, source commit and receipt's checkout path come from the original
-`--repo-root`, including a linked worktree. The primary checkout identifies shared
-report storage only; its code and SDLC declaration do not replace the source's.
-An interrupted return call can be repeated through the same public entry point.
+Install uses the result returned by the installer it called. A successful
+installation clears matching pending and failed reports in the requesting task.
+If installation fails after promotion, fix the reported cause and run the returned
+Install command. It identifies the checkout, operation and reporting scope.
+A separately invoked installer manages only its own files.
 
 The compatibility review `ND.COMPATIBILITY.TEST_RESULT_REUSE` checks observed
 reuse and interruption behavior. It accepts different storage formats and asks

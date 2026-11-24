@@ -270,15 +270,14 @@ Explicit `--result-file` exports are never included in this automatic cleanup,
 regardless of the temporary-folder setting; their explicit finalizer is unchanged.
 Cleanup never substitutes a model judgment or replays an effect.
 
-When a single-step installation is handed back to the caller, the result's
-`report_completion` descriptor supplies its normal return command and answer
-schema; compact promotion/shipping responses include these in
-`report_completions`. `repository_operation.py --repo-root REPO --operation OPERATION
---retire-handoff-reports PATH` consumes the actual installer's completion JSON
-inside this task's temp tree. It checks the current operation, source commit,
-producer and selected target before retiring obsolete unsuccessful reports and
-the consumed temporary input. It never installs again; an interrupted return
-can use the same call. Other handoff types do not advertise this receiver.
+For a skill or MCP installation declared with `handoff`, Promote calls the
+installer and receives its result directly. If the installer fails or cannot
+start, fix the reported cause and run the Install command in `next_command`.
+It uses the original checkout, commit, installation inputs and report directory.
+The remaining operations in `pending_operations` still need to run.
+A successful Install automatically
+clears matching pending and failed reports. An independently run installer
+returns its result to its own caller.
 
 Validate completed operations and their recorded steps. Steps without structured
 output use the recorded command completion evidence.

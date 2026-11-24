@@ -611,7 +611,7 @@ if __name__ == '__main__':
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
     return repo
 
-@pytest.mark.parametrize("mode", ["skill", "ci", "return"])
+@pytest.mark.parametrize("mode", ["skill", "ci"])
 @pytest.mark.parametrize("action", ["pre-build-checks.check-groups.source", "install"])
 def test_typed_registered_skill_handoff_preserves_selection_prerequisites_and_receipt(
     tmp_path: pathlib.Path,
@@ -628,10 +628,8 @@ def test_typed_registered_skill_handoff_preserves_selection_prerequisites_and_re
     )[0]
     result = runner.execute_prepared_operation(prepared)
     assert list(result["prerequisites"]["deliverables"]) == ["deliverables.packages.core", "deliverables.packages.claims"]
-    if mode != "skill":
-        assert result["status"] == (
-            "deferred_handoff" if mode == "ci" else "handoff_required"
-        )
+    if mode == "ci":
+        assert result["status"] == "deferred_handoff"
         assert not (repo / "calls.jsonl").exists()
         return
     assert result["status"] == "completed", result

@@ -524,21 +524,6 @@ def completed_operation_report_ids(result: dict[str, Any]) -> tuple[str, ...]:
     return tuple(_operation_report_work(result, pending=False))
 
 
-def handoff_report_completions(result: Any) -> list[dict[str, Any]]:
-    """Keep pending return calls visible when an outer workflow prints a summary."""
-    if not isinstance(result, dict):
-        return []
-    completion = result.get("report_completion")
-    found = [completion] if isinstance(completion, dict) else []
-    for key in _OPERATION_REPORT_CONTAINERS:
-        child = result.get(key)
-        for item in child if isinstance(child, list) else [child]:
-            for value in handoff_report_completions(item):
-                if value not in found:
-                    found.append(value)
-    return found
-
-
 def _remove_report_staging(path: pathlib.Path) -> None:
     """Remove only this output's reserved staging file after writers stop."""
     # The selected report owns this reserved staging name. A fresh call may
@@ -607,20 +592,6 @@ def operation_report_root(repo_root: pathlib.Path) -> pathlib.Path:
             if common.name == ".git":
                 return common.parent
     return root
-
-
-def _task_file_path(
-    path: pathlib.Path, primary_repo_root: pathlib.Path,
-) -> tuple[pathlib.Path, pathlib.Path]:
-    """Locate a caller-supplied completion receipt inside its task temp folder."""
-    project = project_task_temp_root(primary_repo_root)
-    selected = path.expanduser().absolute()
-    if not selected.is_relative_to(project) or len(selected.relative_to(project).parts) < 2:
-        raise ValueError(f"Completion file must be inside {project}/<task>.")
-    if (selected.resolve() != selected or selected.is_symlink() or selected.is_junction()
-            or (selected.exists() and (not selected.is_file() or selected.stat().st_nlink != 1))):
-        raise ValueError(f"Completion file must be a regular unredirected file: {selected}")
-    return selected, project / selected.relative_to(project).parts[0]
 
 
 def _operation_report_files(task_root: pathlib.Path) -> list[pathlib.Path]:
@@ -748,148 +719,6 @@ def report_phase(phase: str, *, enabled: bool) -> None:
             "schema": "ceratops-lifecycle-progress.v1",
             "phase": _clip(sanitize_for_output(phase), 500),
         }, separators=(",", ":")), flush=True)
-
-
-def handoff_report_completion(prepared: Any) -> dict[str, Any]:
-    """Expose a receipt-return call only for the installer's whole operation."""
-    if len(prepared.steps) != 1 or not prepared.steps[0].handoff:
-        return {}
-    handoff = prepared.steps[0].handoff
-    if handoff["lifecycle"] + "/" + handoff["action"] not in {
-        "ceratops-mcp-server-lifecycle/install", "ceratops-skill-lifecycle/deploy",
-    }:
-        return {}
-    return {"report_completion": {
-            "entrypoint": str(pathlib.Path(__file__).resolve().parents[1] / "repository_operation.py"),
-            "arguments": ["--repo-root", str(prepared.repo_root), "--operation", prepared.operation,
-                          "--retire-handoff-reports", "{actual_completion_file}"],
-            "answer_schema": {"type": "object", "required": ["actual_completion_file"],
-                              "properties": {"actual_completion_file": {"type": "string",
-                                  "description": "Actual completed installer JSON in this task's temp directory."}},
-                              "additionalProperties": False}}}
-
-
-def _pending_report_actions(repo_root: pathlib.Path, selected: pathlib.Path, operation: str) -> set[str]:
-    """Find the operation's unresolved reports in its task's report directory."""
-    _, task_root = _task_file_path(selected, operation_report_root(repo_root))
-    operation_report_directory(task_root, repo_root, "operation")
-    actions: set[str] = set()
-    for path in _operation_report_files(task_root):
-        if path.suffix != ".json" or path.name == "result.json":
-            continue
-        document = json.loads(path.read_bytes())
-        keys = document.get("failures", {}) if path.name == "failures.json" else document.get("unresolved_operations", [])
-        if any(key == operation or key.startswith(operation + ":") for key in keys):
-            actions.add(path.parent.name)
-    return actions
-
-
-def _retire_handoff_reports(args: Any) -> None:
-    """Consume actual standalone completion; this never executes an operation.
-
-    Only a single-step registered install handoff can be completed from its
-    installer's receipt. Current source/SDLC identity, producer and selected
-    target are checked before deleting reports. The receipt is a temporary input;
-    removal follows successful consumption. Interrupted calls inspect current
-    files again, without reinstalling or restoring progress from an old report.
-    """
-    import repository_operation as runner
-    from check_deployment_receipts import check_deployment_receipt
-    from sdlc_results import StepResultError, _unique_result_object
-
-    if len(args.operation) != 1 or args.validation_operation or args.prepare_only or args.ci:
-        raise runner.OperationError("Report retirement requires one operation and cannot execute other work.")
-    source = pathlib.Path(args.repo_root).resolve()
-    primary = operation_report_root(source)
-    selected, task_root = _task_file_path(args.retire_handoff_reports, primary)
-    with release_lock_module().hold_release_source(primary):
-        if not release_lock_module().local_commands_stopped():
-            raise runner.OperationError("Report retirement requires stopped writers.")
-        # Reports share the primary repository's storage, but an installation
-        # belongs to the checkout whose code and contract the installer used.
-        prepared = runner.prepare_operations(source, [runner.OperationRequest(
-            args.operation[0], runner.parse_parameters(args.parameter),
-        )], args.sdlc_contract, context="return")[0]
-        if prepared.commit is None:
-            raise runner.OperationError("Report retirement requires a source Git commit.")
-        if len(prepared.steps) != 1 or not prepared.steps[0].handoff:
-            raise runner.OperationError("A standalone receipt requires a single registered handoff step.")
-        handoff = prepared.steps[0].handoff
-        route = handoff["lifecycle"] + "/" + handoff["action"]
-        if route not in {"ceratops-mcp-server-lifecycle/install", "ceratops-skill-lifecycle/deploy"}:
-            raise runner.OperationError("This handoff has no deployment completion receipt contract.")
-        actions = _pending_report_actions(primary, selected, args.operation[0])
-        if not selected.exists():
-            if actions:
-                raise runner.OperationError("An actual installer result is required while reports remain.")
-            return
-        identity = selected.stat()
-        if identity.st_size > 1_048_576:
-            raise runner.OperationError("Installer completion result exceeds 1 MiB.")
-        data = selected.read_bytes()
-        try:
-            receipt = json.loads(data, object_pairs_hook=_unique_result_object)
-        except (ValueError, StepResultError) as exc:
-            raise runner.OperationError(f"Cannot read installer completion result: {exc}") from exc
-
-        def destination(path: pathlib.Path) -> pathlib.Path:
-            if path.resolve() != path or any(item.is_symlink() or item.is_junction() for item in (path, *path.parents)):
-                raise runner.OperationError("Installation destination is redirected.")
-            return path
-
-        check_deployment_receipt(receipt, repo_root=source, commit=prepared.commit,
-                                 outcome={"handoff": route}, error_type=runner.OperationError,
-                                 check_destination_path=destination)
-        selector = handoff.get("inputs", {}).get("mcp-server", handoff.get("inputs", {}).get("skill"))
-        if selector not in [*receipt["deployed"], *receipt["removed"]]:
-            raise runner.OperationError("Installer result identifies another selected target.")
-        for action in actions:
-            result: dict[str, Any] = {}
-            remove_resolved_failures(result, report_directory=task_root, repo_root=primary,
-                                     action=action, resolved_failures=tuple(args.operation),
-                                     resolved_prefixes=(args.operation[0] + ":",))
-            if result.get("report_cleanup_error"):
-                raise runner.OperationError(result["report_cleanup_error"])
-        _task_file_path(selected, primary)
-        current = selected.stat()
-        if any(getattr(current, field) != getattr(identity, field) for field in (
-            "st_dev", "st_ino", "st_mtime_ns", "st_size", "st_nlink",
-        )) or selected.read_bytes() != data:
-            raise runner.OperationError("Installer result changed during report retirement.")
-        selected.unlink()
-
-
-def retire_handoff_reports_cli(args: Any) -> int:
-    """Run the cleanup-only public mode, including its own failure-report lifecycle."""
-    import repository_operation as runner
-
-    work = "retire-handoff-reports:" + ",".join(args.operation)
-    report_root = operation_report_root(args.repo_root)
-    try:
-        _, task_root = _task_file_path(args.retire_handoff_reports, report_root)
-        anchor = args.report_directory or task_root
-        _retire_handoff_reports(args)
-        result: dict[str, Any] = {"status": "completed", "operation": work}
-        remove_resolved_failures(result, report_directory=anchor, repo_root=report_root,
-                                 action=args.diagnostic_action, resolved_failures=(work,))
-        if result.get("report_cleanup_error"):
-            raise runner.OperationError(result["report_cleanup_error"])
-        if args.evidence_file:
-            update_failure_export(args.evidence_file, result, failed=False)
-    except (runner.OperationError, OSError, ValueError, CommandError, release_lock_module().WriteLockError) as exc:
-        result = report_failure({"status": "error", "operation": work,
-            "target": str(args.retire_handoff_reports), "message": str(exc)},
-            report_directory=args.report_directory, repo_root=report_root,
-            action=args.diagnostic_action, failure_id=work)
-        if args.evidence_file:
-            try:
-                update_failure_export(args.evidence_file, result, failed=True)
-            except (OSError, ValueError, CommandError) as output_error:
-                result["report_write_error"] = str(output_error)
-        print(json.dumps(result, separators=(",", ":")), file=sys.stderr)
-        return 1
-    print("OK")
-    return 0
 
 
 def _child_report_paths(value: Any, repo_root: pathlib.Path) -> list[str]:

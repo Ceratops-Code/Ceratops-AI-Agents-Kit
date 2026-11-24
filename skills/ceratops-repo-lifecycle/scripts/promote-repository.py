@@ -35,7 +35,6 @@ from github_pr_workflow.command import (
     capture_failure_report,
     describe_command_failure,
     failure_excerpt,
-    handoff_report_completions,
     project_task_temp_root,
     release_write_context,
     remove_resolved_failures,
@@ -451,39 +450,6 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
 
 
 
-def _pending_installation_results(
-    operations: dict[str, Any], prepared: list[PreparedOperation],
-) -> dict[str, Any]:
-    """Retain the frozen handoff selection without claiming its effects ran.
-
-    A later operation can be handed to its installer only when it consists
-    entirely of one handoff. Unexecuted repository commands remain incomplete.
-    """
-    outcomes = {item["operation"]: item for item in operations.get("results", [])}
-    for selected in prepared:
-        if selected.operation not in operations.get("pending_operations", []):
-            continue
-        observed = outcomes.get(selected.operation)
-        if not selected.steps or not selected.steps[-1].handoff:
-            continue
-        if observed is None and len(selected.steps) != 1:
-            continue
-        observed = dict(observed or {})
-        handoff = observed.get("handoff")
-        if not isinstance(handoff, dict):
-            handoff = dict(selected.steps[-1].handoff)
-        outcomes[selected.operation] = {
-            **observed, "operation": selected.operation, "commit": selected.commit,
-            "status": "handoff_required", "steps": observed.get("steps", []),
-            "handoff": f"{handoff['lifecycle']}/{handoff['action']}",
-            "handoff_inputs": observed.get("handoff_inputs", handoff.get("inputs", {})),
-        }
-    return {**operations, "results": [
-        outcomes[selected.operation] for selected in prepared
-        if selected.operation in outcomes
-    ]}
-
-
 def _deploy_completed_promotion(
     args: argparse.Namespace, accepted: CompletedPromotion,
     *, timings: dict[str, float] | None = None,
@@ -508,8 +474,6 @@ def _deploy_completed_promotion(
         except (OperationError, OSError, ValueError) as exc:
             operations = describe_command_failure(exc)
     if operations["status"] != "completed":
-        if operations["status"] == "handoff_required":
-            operations = _pending_installation_results(operations, prepared_operations)
         raise PromotionError(
             str(operations.get("message", "Deployment failed.")),
             {
@@ -592,17 +556,14 @@ def _result_summary(
         key: result[key] for key in (
             "status", "phase", "operation", "release_branch", "head", "commit",
             "replay_required", "remote_mutation", "timings_seconds",
-            "report_cleanup_error", "report_write_error", "operation_report",
+            "report_cleanup_error", "report_write_error", "operation_report", "next_command",
         ) if key in result
     }
-    completions = handoff_report_completions(result)
-    if completions:
-        summary["report_completions"] = completions
     if failed:
         # Keep producer-supplied identifiers and usable log paths without
         # reopening reports or interpreting their contents as execution state.
         summary.update({key: result[key] for key in
-                        ("check", "evidence_file", "diagnostic_output") if key in result})
+                        ("check", "evidence_file", "diagnostic_output", "pending_operations") if key in result})
     if result.get("message"):
         message = str(result["message"])
         # Child check names can follow the operation's first line. Reuse the

@@ -2238,41 +2238,26 @@ the compact `report_cleanup_error` message.
 
 Promotion's `--result-file` is an explicitly retained export, written without
 ownership metadata regardless of the configured temporary-folder base. It stays
-outside `_operation-reports` and automatic cleanup; the existing explicit result
-finalizer consumes it. `--evidence-file` similarly names the operation CLI's
+outside `_operation-reports`. Its caller can remove the export explicitly with
+`--finalize-result`. `--evidence-file` similarly names the operation CLI's
 explicit failure export, removed by that same CLI after success. Test results,
-accepted build receipts and installer completion inputs retain their own stores
+accepted build receipts and installer-owned records retain their own stores
 and lifetimes. They are never inferred to be temporary reports from their JSON.
 
-Single-step MCP installation and skill deployment handoffs expose a
-`report_completion` call descriptor with an `actual_completion_file` answer.
-Compact promotion/shipping responses expose these descriptors as
-`report_completions`, including calls nested in deployment/publication results.
-`repository_operation.py --retire-handoff-reports PATH` consumes that actual
-installer result under the release-source lock, using the current registered
-operation and clean source commit. The shared deployment-receipt checker also
-checks producer, destination, selected target and absence of cleanup debt.
-The original `--repo-root` supplies the installation's operation declaration,
-commit and receipt checkout path, even when it is a linked worktree. The primary
-checkout determines shared report storage, not which source installation ran.
-Only matching owned reports in the input's task temp tree are retired; accepted
-results and unrelated operations remain intact. The input is removed after its
-contents and file identity remain unchanged across consumption. A missing input
-with remaining pending reports fails; a repeated completed return succeeds.
-This mode never dispatches the operation or reads old reports as progress.
-Its own failed return reports are retired after a successful return as well.
-Other handoff types and multi-step operations do not advertise this receiver,
-because a child installer's receipt cannot prove the whole operation completed.
+Repository Install dispatches the skill or MCP installer named in the checkout's
+SDLC declaration. The installer returns its result to that call. A successful
+operation clears matching managed reports in the requesting task. If the
+installer is unavailable or fails, Install reports the cause and returns its
+normal command for the same source and inputs. After correcting the cause,
+run that command to finish the installation. A standalone installer has no
+authority over the repository's reports.
 
-Repo lifecycle records the result of its own requested installation, then removes
-its completed caller-selected promotion report through the existing
-`--finalize-result` command. The report's digest selects the exact file to remove;
-it is not passed to installers or attached to installation results. Pending,
-failed or cleanup-blocked installations keep needed evidence until the matching
-operations complete. Automatic retirement of an obsolete unsuccessful snapshot
-does not turn that saved attempt into completion. No external receipt can turn
-a saved pending handoff into completion. Cleanup never runs installation or
-replays promotion; repeating it after the exact report is absent succeeds.
+For an explicit promotion export, `--finalize-result` uses the caller's path,
+digest and expected commit to remove that exact completed report. An export
+requested for retention stays available. A pending or failed installation
+keeps its report until the matching operation finishes. Removing a report
+leaves the recorded installation outcome intact. Repeating the explicit cleanup
+after the exact file is gone succeeds without running Install or Promote again.
 Build receipts, successful results and unrelated files are excluded. An optional
 MCP `--evidence-output` is a caller-owned installation result, not a promotion
 record; its parent must exist and it cannot overwrite an installation input.
