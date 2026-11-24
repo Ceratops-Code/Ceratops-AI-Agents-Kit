@@ -93,7 +93,7 @@ def _remove_test_scratch(directory: pathlib.Path) -> None:
     entry = _scratch_entry(directory)
     if entry is None:
         return
-    if os.name != "nt" and (entry.st_uid != os.getuid() or entry.st_mode & 0o077):
+    if sys.platform != "win32" and (entry.st_uid != os.getuid() or entry.st_mode & 0o077):
         raise OSError(f"Test scratch must be private to the current user: {directory}")
     try:
         shutil.rmtree(directory, onexc=_remove_readonly_scratch)
@@ -115,10 +115,7 @@ def _owned_test_scratch(
     project_temp = configured_temp / project
     # SDLC can pass an already-qualified task directory. Always take the
     # checkout identity from the working tree, including on the release branch.
-    if parent == project_temp or parent.parent == project_temp:
-        base = configured_temp
-    else:
-        base = parent
+    base = configured_temp if parent == project_temp or parent.parent == project_temp else parent
     key = checkout.name
     configured_projects = environ.get("CERATOPS_PROJECTS_ROOT")
     if ((configured_projects and projects != pathlib.Path(configured_projects).resolve())

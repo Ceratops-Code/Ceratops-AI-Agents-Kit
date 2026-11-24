@@ -1336,8 +1336,12 @@ def test_sdlc_capabilities_reject_inline_requirements(
             "file": "tooling/package.json", "key": "engines.node",
         }
     errors = reader.validation_errors(_capability_contract(schema_version, {tool: capability}))
-    assert any(("repository.tools." if schema_version == 5 else "repository.capabilities.") + tool in error for error in errors)
-    assert any("Additional properties are not allowed" in error for error in errors)
+    collection = "tools" if schema_version == 5 else "capabilities"
+    location = f"repository.{collection}.{tool}"
+    if "version" in inline:
+        assert any(f"{location}.version" in error and "object" in error for error in errors), errors
+    else:
+        assert any(location in error and "channel" in error for error in errors), errors
 
 
 @pytest.mark.parametrize("schema_version", [4, 5])
