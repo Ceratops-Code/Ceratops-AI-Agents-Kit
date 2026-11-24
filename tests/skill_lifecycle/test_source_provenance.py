@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import pathlib
 import runpy
 import subprocess
 import sys
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -154,6 +157,28 @@ def test_worktree_install_records_primary_and_reads_exact_old_commit(tmp_path):
     assert not list(materialized.parent.glob("*.zip"))
     assert packet_call(repo, installed, output, cleanup=True).returncode == 0
 
+    # Linked worktrees share a Git repository. An independent clone with the
+    # very same object IDs must still have its own view.
+    assert run_git(repo, "worktree", "add", str(task), "task").returncode == 0
+    clone = tmp_path / "clone"
+    assert run_git(repo, "clone", "--local", str(repo), str(clone)).returncode == 0
+    (tmp_path / "sources").mkdir()
+    shared: dict[pathlib.Path, Any] = {}
+    provenance = builder["source_provenance"]
+    with patch.object(provenance, "read_commit_files", wraps=provenance.read_commit_files) as reads:
+        previous, _, _ = provenance.resolve_review_source(metadata, repo, output, shared_sources=shared)
+        same, _, _ = provenance.resolve_review_source(metadata, task, tmp_path / "beta.json", shared_sources=shared)
+        latest, _, _ = provenance.resolve_review_source(
+            {**metadata, "source_commit": run_git(repo, "rev-parse", "HEAD").stdout.strip()},
+            repo, output, shared_sources=shared,
+        )
+        independent, _, _ = provenance.resolve_review_source(metadata, clone, output, shared_sources=shared)
+        assert previous == same
+        assert len({previous, latest, independent}) == reads.call_count == 3
+        assert (previous / "skills/alpha-tool/SKILL.md").read_bytes() == old
+        assert (latest / "skills/alpha-tool/SKILL.md").read_bytes() == source.read_bytes()
+    assert run_git(repo, "worktree", "remove", str(task)).returncode == 0
+
 
 @pytest.mark.parametrize("damage", ["dirty", "missing-commit", "malformed"])
 def test_unavailable_git_source_blocks_comparison_without_using_head(tmp_path, damage):
@@ -228,13 +253,68 @@ def test_git_identity_publication_repeats_after_interruption(
     assert not list(tmp_path.rglob(".source-*.zip"))
 
 
+@pytest.mark.parametrize("scope", ["individual", "inventory"])
 @pytest.mark.parametrize("after_effect", [False, True])
-def test_git_comparison_repeats_after_interruption(tmp_path, monkeypatch, after_effect):
+def test_git_comparison_repeats_after_interruption(tmp_path, monkeypatch, after_effect, scope):
     repo = source_repo(tmp_path)
     builder = load_runtime_builder()
     provenance = builder["source_provenance"]
     destination = tmp_path / "profile/skills"
-    builder["install_transaction"](repo, destination, selected=["alpha-tool"])
+    builder["install_transaction"](repo, destination, selected=["alpha-tool", "beta-tool"])
+    if scope == "inventory":
+        inventory = load_runtime_installer()["runtime_inventory"](destination)
+        install_packet_checker(destination / "alpha-tool")
+        # A broken skill is reported independently; both valid skills are reviewed.
+        inventory["skills"].append({"skill": "missing-tool", "installed_path": str(destination / "missing-tool"),
+                                    "source_repository_root": str(repo)})
+        first, second = [tmp_path / f"_global-skills-consistency-review-{label}" for label in ("first", "second")]
+        for folder in (first, second):
+            folder.mkdir()
+            (folder / "_inventory.json").write_text(json.dumps(inventory), encoding="utf-8")
+        unrelated = first / "notes.json"
+        unrelated.write_text("caller-owned", encoding="utf-8")
+        arguments = [sys.executable, str(PACKET), "--inventory"]
+        with subprocess.Popen([*arguments, str(first / "_inventory.json")], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as first_run:
+            assert first_run.stdout is not None
+            line = first_run.stdout.readline()
+            assert line, first_run.communicate(timeout=15)[1]
+            ready = json.loads(line)
+            reports = [json.loads(pathlib.Path(path).read_bytes()) for path in ready["reports"]]
+            assert ready["status"] == "packets_ready"
+            assert ready["blocked_skills"] == ["missing-tool"], [report.get("blockers") for report in reports]
+            assert [pathlib.Path(path).name for path in ready["reports"]] == [
+                "alpha-tool.json", "beta-tool.json", "missing-tool.json",
+            ]
+            shared = pathlib.Path(reports[0]["identity"]["source_repository_root"])
+            assert shared == pathlib.Path(reports[1]["identity"]["source_repository_root"])
+            assert shared.is_relative_to(first / "sources")
+            assert reports[0]["surfaces"]["skill"] != reports[1]["surfaces"]["skill"]
+            assert [report["validator"]["status"] for report in reports[:2]] == ["passed", "passed"]
+            assert reports[2]["status"] == "blocked" and reports[2]["blockers"]
+            if after_effect:
+                first_run.kill()
+                first_run.wait(timeout=15)
+                assert shared.is_dir()
+
+            with subprocess.Popen([*arguments, str(second / "_inventory.json")], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as second_run:
+                assert second_run.stdout is not None
+                line = second_run.stdout.readline()
+                assert line, second_run.communicate(timeout=15)[1]
+                assert json.loads(line)["status"] == "packets_ready"
+                assert (shared / "skills/alpha-tool/SKILL.md").is_file() is (not after_effect)
+                assert (first / "alpha-tool.json").exists() is (not after_effect)
+                stdout, stderr = second_run.communicate("finish\n", timeout=20)
+                assert second_run.returncode == 0 and stdout.strip() == "OK", stderr
+            assert not second.exists()
+            if not after_effect:
+                stdout, stderr = first_run.communicate("", timeout=20)
+                assert first_run.returncode == 0 and stdout.strip() == "OK", stderr
+        assert {path.name for path in first.iterdir()} == {unrelated.name}
+        assert unrelated.read_text(encoding="utf-8") == "caller-owned"
+        return
+
     metadata = owner(destination / "alpha-tool")
     output = tmp_path / "packet.json"
     original = provenance.read_commit_files
@@ -258,48 +338,77 @@ def test_git_comparison_repeats_after_interruption(tmp_path, monkeypatch, after_
 
 
 @pytest.mark.parametrize("after_effect", [False, True])
-@pytest.mark.parametrize("boundary", ["write", "source-cleanup", "packet-cleanup"])
-def test_packet_and_cleanup_repeat_after_interruption(tmp_path, monkeypatch, after_effect, boundary):
+@pytest.mark.parametrize(("scope", "boundary"), [
+    ("individual", "write"), ("individual", "source-cleanup"), ("individual", "packet-cleanup"),
+    ("inventory", "create-sources"), ("inventory", "write"), ("inventory", "packet-cleanup"),
+    ("inventory", "source-cleanup"), ("inventory", "inventory-cleanup"),
+])
+def test_packet_and_cleanup_repeat_after_interruption(tmp_path, monkeypatch, after_effect, scope, boundary):
     repo = source_repo(tmp_path)
     builder = load_runtime_builder()
     destination = tmp_path / "profile/skills"
     builder["install_transaction"](repo, destination, selected=["alpha-tool"])
     install_packet_checker(destination / "alpha-tool")
     module = runpy.run_path(str(PACKET))
-    output = tmp_path / "packet.json"
-    arguments = ["--skill", "alpha-tool", "--repo-root", str(repo), "--installed-skill",
-                 str(destination / "alpha-tool"), "--output", str(output)]
-    if boundary != "write":
-        assert module["main"](arguments) == 0
-    original = (pathlib.Path.write_text if boundary == "write" else
-                pathlib.Path.unlink if boundary == "packet-cleanup" else
-                module["source_provenance"].remove_review_source)
+    provenance = module["source_provenance"]
+    if scope == "inventory":
+        workspace = tmp_path / "_global-skills-consistency-review-test"
+        workspace.mkdir()
+        inventory_file = workspace / "_inventory.json"
+        inventory = json.dumps(load_runtime_installer()["runtime_inventory"](destination))
+        inventory_file.write_text(inventory, encoding="utf-8")
+        output = workspace / "alpha-tool.json"
+        arguments = ["--inventory", str(inventory_file)]
+        monkeypatch.setattr(sys, "stdin", io.StringIO("finish\n"))
+    else:
+        output = tmp_path / "packet.json"
+        arguments = ["--skill", "alpha-tool", "--repo-root", str(repo), "--installed-skill",
+                     str(destination / "alpha-tool"), "--output", str(output)]
+        if boundary != "write":
+            assert module["main"](arguments) == 0
+
+    change: tuple[Any, str, pathlib.Path]
+    if boundary == "create-sources":
+        change = (pathlib.Path, "mkdir", workspace / "sources")
+    elif boundary == "write":
+        change = (pathlib.Path, "write_text", output)
+    elif boundary == "source-cleanup":
+        change = ((provenance, "_remove_owned", workspace / "sources") if scope == "inventory" else
+                  (provenance, "remove_review_source", output))
+    else:
+        change = (pathlib.Path, "unlink", inventory_file if boundary == "inventory-cleanup" else output)
+    subject, method, affected = change
+    original = getattr(subject, method)
     triggered = False
 
     def interrupted(target, *args, **kwargs):
         nonlocal triggered
-        if target != output or triggered:
+        if target != affected or triggered:
             return original(target, *args, **kwargs)
         triggered = True
         if after_effect:
             original(target, *args, **kwargs)
         raise LostWorker()
 
+    cleanup = ["--cleanup-output", str(output)]
     with monkeypatch.context() as patch:
-        if boundary == "write":
-            patch.setattr(pathlib.Path, "write_text", interrupted)
-        elif boundary == "packet-cleanup":
-            patch.setattr(pathlib.Path, "unlink", interrupted)
-        else:
-            patch.setattr(module["source_provenance"], "remove_review_source", interrupted)
+        patch.setattr(subject, method, interrupted)
         with pytest.raises(LostWorker):
-            module["main"](arguments if boundary == "write" else ["--cleanup-output", str(output)])
+            module["main"](arguments if scope == "inventory" or boundary == "write" else cleanup)
     assert triggered
-    if boundary == "write":
-        assert module["main"](arguments) == 0
-    for _ in range(2):
-        assert module["main"](["--cleanup-output", str(output)]) == 0
-    assert not output.exists() and not (tmp_path / ".packet.json.source").exists()
+    if scope == "inventory":
+        # Start normally with the inventory supplied by the caller, including
+        # after interruption during final removal of the preceding inventory.
+        for _ in range(2):
+            workspace.mkdir(exist_ok=True)
+            inventory_file.write_text(inventory, encoding="utf-8")
+            assert module["main"](arguments) == 0 and not workspace.exists()
+    else:
+        if boundary == "write":
+            assert module["main"](arguments) == 0
+        for _ in range(2):
+            assert module["main"](cleanup) == 0
+        assert not output.exists() and not (tmp_path / ".packet.json.source").exists()
 
 
 @pytest.mark.parametrize("name", ["../outside.txt", "C:/outside.txt", "a/../../outside.txt"])

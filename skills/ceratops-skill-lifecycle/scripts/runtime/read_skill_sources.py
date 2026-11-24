@@ -1,13 +1,14 @@
 """Read installed source identity from Git and prepare a comparison view.
 
 Installers record a clean Git commit without retaining another source copy.
-A comparison reads that commit's blobs into the caller's disposable report
-directory. The report's existing cleanup call removes that view.
+Individual reviews own one view. An inventory review shares each exact Git
+revision across its reports until the caller finishes reading them.
 """
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
 import os
@@ -35,6 +36,11 @@ class SourceError(RuntimeError):
 
 class SourceBusy(SourceError):
     """An active owner still holds a source-view lock."""
+
+
+ReviewSource = tuple[pathlib.Path, list[str], str]
+ReviewRevisions = dict[str, ReviewSource | SourceError | OSError | ValueError]
+ReviewSources = dict[pathlib.Path, tuple[pathlib.Path, ReviewRevisions]]
 
 
 def _redact(value: str) -> str:
@@ -88,16 +94,30 @@ def git_command(
 
 
 @contextlib.contextmanager
-def source_lock(path: pathlib.Path, *, wait: bool = True) -> Iterator[None]:
+def source_lock(
+    path: pathlib.Path, *, wait: bool = True, retire_empty_directory: bool = False,
+) -> Iterator[None]:
     """Hold an OS lock; a dead worker releases it without a saved-progress file."""
 
+    if retire_empty_directory and (path.is_symlink() or path.is_junction()):
+        raise SourceError(f"Source lock cannot be a link: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
+    acquired = False
     try:
         with FileLock(str(path), timeout=30 if wait else 0):
+            acquired = True
             yield
     except Timeout as error:
         raise SourceBusy(f"Source view is in use: {path}",
                          details={"operation": "source_lock", "target": str(path)}) from error
+    finally:
+        if acquired and retire_empty_directory:
+            # rmdir can remove only an empty, retired run. Keep caller files.
+            try:
+                path.parent.rmdir()
+            except OSError as exc:
+                if exc.errno not in {errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST}:
+                    raise
 
 
 def _remove_owned(path: pathlib.Path, boundary: pathlib.Path) -> None:
@@ -212,8 +232,31 @@ def review_source_path(output: pathlib.Path) -> pathlib.Path:
     return output.parent / f".{output.name}.source"
 
 
-def remove_review_source(output: pathlib.Path) -> None:
-    """Remove only a packet's declared source view, never a supplied repo."""
+def remove_review_source(
+    output: pathlib.Path, *, packets: list[pathlib.Path] | None = None, retire_inventory: bool = False,
+) -> None:
+    """Remove a single report's view, or the inventory's reserved files under its run lock."""
+
+    if packets is not None:
+        directory = output.parent / "sources"
+        if directory.is_symlink() or directory.is_junction():
+            raise SourceError(f"Linked review source directory: {directory}")
+        if not directory.exists():
+            if retire_inventory:
+                output.unlink(missing_ok=True)
+            return
+        if not directory.is_dir():
+            raise SourceError(f"Expected a review source directory: {directory}")
+        for packet in packets:
+            if packet.parent != output.parent or packet == output or packet.suffix != ".json":
+                raise SourceError(f"Packet is outside the inventory's output scope: {packet}")
+            packet.unlink(missing_ok=True)
+        # Keep the inventory until its reports and source trees are gone, so
+        # a later run can finish even if recursive removal was interrupted.
+        _remove_owned(directory, output.parent)
+        if retire_inventory:
+            output.unlink(missing_ok=True)
+        return
 
     directory = review_source_path(output)
     if not directory.exists():
@@ -230,7 +273,8 @@ def remove_review_source(output: pathlib.Path) -> None:
 
 def resolve_review_source(
     runtime: Mapping[str, Any], requested: pathlib.Path, output: pathlib.Path,
-) -> tuple[pathlib.Path, list[str], str]:
+    *, shared_sources: ReviewSources | None = None,
+) -> ReviewSource:
     """Read the recorded clean Git commit; never substitute today's checkout."""
 
     errors = manifest_source_errors(runtime)
@@ -240,12 +284,39 @@ def resolve_review_source(
     if commit is None:
         raise SourceError("This installation has no recorded clean Git commit; exact source comparison is unavailable")
     requested = requested.resolve()
-    git_command(requested, "cat-file", "-e", f"{commit}^{{commit}}")
-    remove_review_source(output)
-    directory = review_source_path(output)
-    directory.mkdir()
-    (directory / OWNER_NAME).write_text(json.dumps(
-        {"schema": OWNER_SCHEMA, "packet": str(output.resolve())}), encoding="utf-8")
-    root = directory / "repository"
-    paths = read_commit_files(requested, commit, root)
-    return root, paths, "git_commit"
+    revisions: ReviewRevisions | None = None
+    if shared_sources is not None:
+        common_path = git_command(requested, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        assert common_path is not None
+        common = pathlib.Path(common_path.rstrip("\r\n")).resolve(strict=True)
+        if common not in shared_sources:
+            # A short number keeps Windows process working directories usable.
+            # The full Git common directory is the in-memory repository identity.
+            directory = output.parent / "sources" / str(len(shared_sources) + 1)
+            shared_sources[common] = (directory, {})
+        directory, revisions = shared_sources[common]
+        saved = revisions.get(commit)
+        if isinstance(saved, Exception):
+            raise saved
+        if saved is not None:
+            return saved
+        root = directory / commit
+    else:
+        root = review_source_path(output) / "repository"
+    try:
+        git_command(requested, "cat-file", "-e", f"{commit}^{{commit}}")
+        if shared_sources is None:
+            remove_review_source(output)
+            root.parent.mkdir()
+            (root.parent / OWNER_NAME).write_text(json.dumps(
+                {"schema": OWNER_SCHEMA, "packet": str(output.resolve())}), encoding="utf-8")
+        else:
+            root.parent.mkdir(exist_ok=True)
+        result = (root, read_commit_files(requested, commit, root), "git_commit")
+    except (SourceError, OSError, ValueError) as exc:
+        if revisions is not None:
+            revisions[commit] = exc
+        raise
+    if revisions is not None:
+        revisions[commit] = result
+    return result

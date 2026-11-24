@@ -56,8 +56,23 @@ installed-runtime surface.
 
 ### Global Automation Caller
 
-- The `global-skills-consistency-review` automation runs the global inventory
-  helper and invokes this action once per valid inventory entry.
+- Use the existing review temp directory under
+  `CERATOPS_TASK_TEMP_ROOT/GlobalMaintenance/_global-skills-consistency-review-<run>`.
+  Use the automation run's unique ID for `<run>`. Give each run its own
+  directory beside the others so active reviews can overlap.
+- (D) From the installed skill root, generate the inventory once with
+  `python scripts/runtime/install-managed-skills.py --inventory-output
+  <review-temp>/_inventory.json` using the skill's required `uv` invocation.
+- (D) In a foreground session with standard input open, run
+  `python scripts/skills-consistency-review-packet.py --inventory
+  <review-temp>/_inventory.json [--automation-root <path>]` through the
+  same runtime. Supply the caller's automation roots as in an individual review.
+  In Codex, start the command with `exec_command` and `tty: true`. Keep its
+  session ID while reading the reports.
+- When the helper prints `packets_ready`, use the listed `<skill>.json`
+  for that skill's review in step 1. Report `inventory_blockers` and each
+  blocked report's cause. Skills installed from the same repository and
+  commit share one source directory. Each still gets its own checks and review.
 - The automation may aggregate results, but it must not deduplicate skills that
   share a source repository or make this action perform global discovery.
 - Report an unreadable direct runtime manifest as a blocker for that installed
@@ -118,7 +133,8 @@ installed-runtime surface.
 
 ### 1. Resolve the selected skill surface
 
-- (D) Run `python scripts/skills-consistency-review-packet.py --skill
+- (D) For an individual review, run
+  `python scripts/skills-consistency-review-packet.py --skill
   <skill-name> --repo-root <repo-root> --installed-skill <path> --output
   <evidence-file> [--automation-root <path>]` through the skill's required `uv`
   invocation.
@@ -183,9 +199,15 @@ installed-runtime surface.
   surfaces.
 - Account for every deterministic and non-deterministic contract check for the
   selected skill before completion.
-- (D) After review, run `python scripts/skills-consistency-review-packet.py
-  --cleanup-output <evidence-file>` through the skill's required `uv`
-  invocation; `<evidence-file>` is the packet path from step 1.
+- (D) After an individual review, run
+  `python scripts/skills-consistency-review-packet.py --cleanup-output
+  <evidence-file>` through the skill's required `uv` invocation.
+- For the global run, send `finish` followed by a newline to the open
+  session after the last review reads its files. In Codex, use `write_stdin`
+  with that session ID. Closing standard input also
+  finishes the run. The helper removes its reports, shared sources and temporary
+  inventory, then removes the directory if empty. On cancellation, close the
+  session. The next global run reclaims abandoned files and skips live reviews.
 
 ## Done When
 

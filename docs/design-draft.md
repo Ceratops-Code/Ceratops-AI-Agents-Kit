@@ -92,10 +92,15 @@ installation. No installer creates a retained source copy.
 
 `read_skill_sources.py` prepares comparisons from the recorded Git commit using
 one batch of blob reads. It changes no branch, index or repository configuration
-and creates no archive. The temporary files belong to the caller's report at
-`.<packet-name>.source`; the report's cleanup call removes them. A missing commit
-or source that was installed with local changes cannot produce an exact Git
-comparison. The current checkout is never used as a substitute.
+and creates no archive. An individual review owns `.<packet-name>.source`
+until its report is consumed. During a global review the packet helper holds
+the run directory's OS lock while the model reads the reports. It uses the Git
+common directory and recorded commit to select one source tree per revision.
+Linked worktrees share this identity. Independent repositories have separate
+trees even when their commit IDs match. Each installed skill gets a separate
+JSON file in the run directory. The original inventory identifies those files
+during interrupted cleanup. A missing commit or source installed with local
+changes blocks that skill's exact comparison.
 
 One environment does not need both requirements files and a pyproject dependency
 list. The thread selected pyproject plus its lockfile and removal of the root

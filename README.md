@@ -1895,8 +1895,13 @@ can still be installed, but has no exact commit for later source comparison.
 
 `read_skill_sources.py` reads the recorded commit from the repository named by
 the comparison request. It reads Git blobs directly without changing the branch
-or index. Its temporary comparison files live beside the caller's report at
-`.<packet-name>.source` and are removed by `--cleanup-output <packet>`.
+or index. An individual review keeps its source beside the report at
+`.<packet-name>.source` until `--cleanup-output <packet>`. In a global
+review, the action reads the caller's inventory and writes each skill's JSON
+directly in the existing review temp directory. Within that run each repository
+gets a number. Skills from its first repository at the same commit share
+`sources/1/<commit>/` until the last review finishes. The next global
+review clears files abandoned by a stopped helper and leaves live reviews alone.
 An unavailable commit or an installation with no recorded clean commit blocks
 exact comparison; the current checkout never substitutes for the installed
 source. Installers create no source archives or additional source-history store.
