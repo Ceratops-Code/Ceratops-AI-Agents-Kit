@@ -1014,12 +1014,7 @@ def execute_sdlc_operations(
                     results.append({"operation": item.operation, "status": "no_op",
                                     "no_op": "no_deliverable_change", "steps": []})
                     continue
-            references = build_dependencies(item) | {reference}
-            files = {
-                **(item.with_artifacts(available).selected_artifacts or {}),
-                **{key: available[key] for key in references if key in available},
-            }
-            if run(replace(item, selected_artifacts=files or item.selected_artifacts))["status"] in operations.FAILED_STATUSES:
+            if run(item.with_artifacts(available))["status"] in operations.FAILED_STATUSES:
                 break
     # An operation can finish only by returning its outcome. Missing outcomes
     # must not turn an incomplete batch into an accepted source commit.

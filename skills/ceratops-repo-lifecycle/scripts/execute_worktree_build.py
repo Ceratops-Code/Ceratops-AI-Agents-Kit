@@ -1115,7 +1115,6 @@ def execute_build(
                                 if_declared=item.no_op_reason == "operation_not_declared")
                                    for item in installs], contract_path, context=context,
                             artifacts=built["artifacts"], accepted_builds=result["accepted_builds"])
-                        refreshed = [replace(item, selected_artifacts=built["artifacts"]) for item in refreshed]
                         delivered = execute_sdlc_operations(
                             refreshed, report_directory=report_directory, diagnostic_owner=diagnostic_owner,
                             successful_results=finished, delivery_baseline=delivery_baseline)

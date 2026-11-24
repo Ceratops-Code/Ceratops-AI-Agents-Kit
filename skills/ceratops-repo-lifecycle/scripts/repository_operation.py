@@ -181,12 +181,17 @@ class PreparedOperation:
         return packages
 
     def with_artifacts(self, available: Mapping[str, list[str]]) -> PreparedOperation:
-        """Give each command and each internal check just the files it declared."""
-        references = (*self.artifact_references,
-                      *(f"deliverables.packages.{name}" for name in self.mcp_package_records()))
+        """Bind the accepted files this command can use, including its installation packages."""
+        references = set(self.artifact_references)
+        references.update(f"deliverables.packages.{name}" for name in self.mcp_package_records())
+        if self.category in {"deploy-local", "publish", "verify-publish"}:
+            # Delivery commands can consume their own outputs and the packages
+            # prepared for them. Build and check inputs keep their declared scope.
+            references.add(self.operation.rsplit(".actions.", 1)[0])
+            references.update(self.prerequisites.get("build-after", ()))
         return replace(
             self,
-            selected_artifacts={ref: available[ref] for ref in references if ref in available},
+            selected_artifacts={ref: available[ref] for ref in sorted(references) if ref in available},
             build_check_artifacts={
                 group: {ref: available[ref] for ref in refs if ref in available}
                 for group, refs in self.build_check_references.items()

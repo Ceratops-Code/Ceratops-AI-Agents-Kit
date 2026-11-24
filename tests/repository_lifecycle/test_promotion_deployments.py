@@ -1167,6 +1167,25 @@ def test_promotion_passes_accepted_package_to_install(tmp_path, monkeypatch):
         "parameters": ["target", "destination"], "result-schema": "ceratops-deployment-result.v1",
         "steps": [{"run": [sys.executable, "scripts/install.py", "file", "{install_input_file}"]}],
     }
+    app_install = "deliverables.apps.viewer.actions.install"
+    contract["deliverables"].setdefault("apps", {})["viewer"] = {
+        "root-dir": "src", "manifest": "pyproject.toml",
+        "build-after": ["deliverables.packages.claims"],
+        "actions": {
+            "pre-build-checks": {"check-groups": {
+                "source": {"requires": {"tools": []}, "no-op": "The package build checks the source."}}},
+            "install": {
+                "requires": {"tools": []}, "parameters": ["target", "destination"],
+                "steps": [{"run": [sys.executable, "-c",
+                    "import json,pathlib,sys\n"
+                    "files=json.loads(sys.argv[1])\n"
+                    "inputs=json.loads((pathlib.Path(sys.argv[2])/'inputs.json').read_text())\n"
+                    "assert files == {'deliverables.packages.claims': [inputs['package_file']]}, files\n"
+                    "assert pathlib.Path(inputs['package_file']).is_file()",
+                    "{artifacts}", "{destination}"]}],
+            },
+        },
+    }
     contract_path.write_text(json.dumps(contract), encoding="utf-8")
     assert run_git(repo, "add", ".").returncode == 0
     assert run_git(repo, "commit", "-m", "package Install").returncode == 0
@@ -1190,11 +1209,20 @@ def test_promotion_passes_accepted_package_to_install(tmp_path, monkeypatch):
     assert plain.returncode == 0, plain.stderr
     assert json.loads(plain.stdout)["operations"] is None
     assert not (task / ".build-count").exists()
-    promoted = subprocess.run([*command, "--run-operation", operation, *parameters], capture_output=True, text=True, check=False)
+    both_installs = ["--run-operation", operation, "--run-operation", app_install]
+    promoted = subprocess.run([*command, *both_installs, *parameters], capture_output=True, text=True, check=False)
     assert promoted.returncode == 0, promoted.stderr
     payload = json.loads(promoted.stdout)
     assert payload["status"] == "ready"
+    assert app_install in payload["operations"]["completed_operations"]
     expected = json.loads((destination / "inputs.json").read_text())
+    installer_files = ["installer.exe", "installer-manifest.json"]
+    prepared_app, = runner.prepare_operations(task, [runner.OperationRequest(
+        app_install, {"target": "native", "destination": str(destination)})], artifacts={
+        "deliverables.packages.claims": installer_files,
+        "deliverables.packages.unrelated": ["other.exe"],
+    })
+    assert prepared_app.selected_artifacts == {"deliverables.packages.claims": installer_files}
     assert expected["version"] == "1.2.19b1"
     assert (task / ".build-count").read_text() == "x"
     assert (destination / "effects").read_text() == "x"

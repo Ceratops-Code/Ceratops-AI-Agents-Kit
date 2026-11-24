@@ -438,11 +438,6 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
             }) from exc
         prepared_operations = [replace(item, qualification_level="beta") for item in prepared_operations
                                if item.category in {"deploy-local", "publish", "verify-publish"}]
-        for index, item in enumerate(prepared_operations):
-            reference = item.operation.rsplit(".actions.", 1)[0]
-            if reference in validation.get("artifacts", {}):
-                prepared_operations[index] = replace(item, selected_artifacts={
-                    **(item.selected_artifacts or {}), reference: validation["artifacts"][reference]})
         remove_operation_failures(
             validation, report_directory=getattr(args, "report_directory", None),
             diagnostic_owner=(args.repo_root, "promote"),
