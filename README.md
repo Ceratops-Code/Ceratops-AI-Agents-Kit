@@ -994,9 +994,10 @@ See [test reuse and affected checks](docs/design-draft.md#acceptance-reuse-and-a
 and [completion cleanup](docs/design-draft.md#shipped-task-work-and-planned-abandoned-work-cleanup).
 Promote runs the declared source checks and accepts the required builds.
 It commits reusable repository checks and tests to
-`.ceratops/check_summary.json` before moving `release/local`. Ship merges the current tip of that branch into GitHub main,
-including any later commits made directly on it. Worktrees read matching passes in their
-own Git history, including completed-build tags they already contain. The
+`.ceratops/check_summary.json` before moving `release/local`. Ship merges the
+current tip of that branch into GitHub main, including any later commits made
+directly on it. Worktrees read matching passes in their own Git history,
+including completed-build tags they already contain. The
 repository summary is excluded from check and build sources.
 
 Start Release in GitHub Actions for a final version and a commit on main.
@@ -1088,8 +1089,9 @@ Before Git removal, exact matching promotion sources become `deleting`; after
 their branch is gone, cleanup retires those entries through the promotion owner.
 Unrelated entries stay intact. Cleanup drops saved names of branches already removed.
 If a selected source head has moved since promotion, scoped cleanup retires
-its stale entry and preserves the branch. Standalone cleanup can assess its live head. An unfinished worktree cleanup record still
-blocks retirement of the stale entry.
+its stale entry and preserves the branch. Standalone cleanup can assess its live
+head. An unfinished worktree cleanup record still blocks retirement of the stale
+entry.
 
 ### Governance proposal construction
 
@@ -1499,9 +1501,9 @@ Repeat `--operation LOCATION` to name a whole phase or one group, such as
 `repository.actions.pre-build-checks.check-groups.source`. Only requested
 groups run; group names do not imply scan or test behavior. A build or delivery
 request still brings in its required checks and prerequisite builds. Promote
-requests its check groups explicitly. Ship uses the PR's required GitHub checks. CI's `operations`
-input takes those same locations, one per line. `--return-handoffs` exposes
-unresolved routes to a skill caller.
+requests its check groups explicitly. Ship uses the PR's required GitHub checks.
+CI's `operations` input takes those same locations, one per line.
+`--return-handoffs` exposes unresolved routes to a skill caller.
 When resolving a published CI action, compatibility setup checks that it declares
 the required inputs before writing a new workflow.
 New repository validators never select test runners. Conventional Python tests

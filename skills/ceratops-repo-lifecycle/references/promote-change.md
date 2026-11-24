@@ -213,8 +213,8 @@ abandonment/replacement and worktree removal rather than matching-work success.
    v4/v5 tests require declared commands, handoffs, or reasoned no-ops.
 4. For composed shipping, use `--ship-after-promotion` and optional repeated
    `--deploy-operation LOCATION` for requested installation after merge.
-   Promote passes the commit it just accepted to Ship. Ship uses the saved list of
-   promoted branches only for local cleanup after GitHub merges that commit.
+   Promote passes the commit it just accepted to Ship. Ship uses the saved list
+   of promoted branches only for local cleanup after GitHub merges that commit.
    Use the Release action for version publication from GitHub main.
 5. Let the SDLC engine execute registered deterministic skill actions for
    v4/v5 structured handoffs. Resolve any returned judgment-required route

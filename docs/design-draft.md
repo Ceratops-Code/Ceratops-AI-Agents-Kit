@@ -201,8 +201,9 @@ remains in `scripts/pyproject.toml`; Node's LTS requirement lives once in
 
 Supported SDLC v4 and v5 place tests in explicit actions. A deliverable may declare
 a no-op with a reason, including coverage by repository-wide tests. Different
-deliverables can name different test entrypoints. Promote runs the applicable checks and tests. Ship uses GitHub's required
-PR checks for the selected release tip.
+deliverables can name different test entrypoints. Promote runs the applicable
+checks and tests. Ship uses GitHub's required PR checks for the selected release
+tip.
 
 The reusable operation procedure belongs to the repository-lifecycle skill's
 `repository_operation.py`: read the selected repository's YAML, select the
@@ -639,9 +640,10 @@ Build reuse reads a committed receipt and its `check_summary.json` at an
 eligible completed-build tag reachable from the checkout's HEAD.
 Promote records portable repository check and test passes in the one tracked
 `.ceratops/check_summary.json` before advancing `release/local`. Ship merges
-the branch tip, which can also include direct commits. Release updates the same path with the Ubuntu results
-and tags the results commit. Each local runner reads this file's history on
-its own branch, so an Ubuntu snapshot does not discard earlier Windows passes.
+the branch tip, which can also include direct commits. Release updates the same
+path with the Ubuntu results and tags the results commit. Each local runner
+reads this file's history on its own branch, so an Ubuntu snapshot does not
+discard earlier Windows passes.
 The repository summary is excluded from check and build sources.
 An applicable current failure blocks an older committed pass. Local calls record
 alpha unless a declared level applies; `release/local` requests at least beta.

@@ -125,7 +125,8 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
   Preserve supplied fields exactly and existing PR fields without overrides.
 - Whether the head is reusable after merge.
 - Optional SDLC path and ordered complete YAML locations for installation.
-  Ship uses the GitHub checks required for the PR. Local source checks run during Promote.
+  Ship uses the GitHub checks required for the PR. Local source checks run
+  during Promote.
 
 ## Constraints
 
