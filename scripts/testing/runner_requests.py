@@ -36,7 +36,7 @@ def parse_request(argv: Sequence[str] | None) -> tuple[argparse.Namespace, str |
     parser.add_argument("--head")
     parser.add_argument("--diagnostic-output", type=pathlib.Path)
     parser.add_argument("--temporary-root", type=pathlib.Path,
-                        help="Parent of disposable pytest folders; defaults to PYTEST_DEBUG_TEMPROOT or system temp.")
+                        help="Temp base for checkout-scoped pytest scratch; SDLC may supply the checkout directory.")
     parser.add_argument("--select-only", action="store_true",
                         help="Validate diff/worktree selection without collecting or running tests.")
     parser.add_argument("--node-map", type=pathlib.Path)

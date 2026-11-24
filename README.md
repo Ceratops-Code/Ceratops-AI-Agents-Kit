@@ -1607,13 +1607,18 @@ Python runner to the target. A synthetic worker keeps its scratch after the
 launcher is killed. A fresh invocation reclaims that scratch after the worker
 exits and preserves the caller's other files.
 
-The kit's test runner owns scratch under `.aa` in the selected pytest temp
-parent. The standard generated runner owns `.repo-tests` in the system temp
-parent. Outside Windows these namespaces include the user ID. Each namespace
-keeps one registry lock and one lease for each run with remaining scratch.
-The runner reclaims its idle leases at startup and retires its own scratch on
-exit. A still-running child holds its lease independently. Removal failures
-report the affected path and cause, and a later invocation can finish cleanup.
+The kit and generated test runners use
+`<temp-base>/<repository>/<checkout>/.pytest-scratch/` for pytest files and
+caches. In the managed layout the primary checkout uses the repository's name
+and a linked checkout uses its own directory name. Other same-named checkouts
+sharing a custom temp base get distinct path-derived names. SDLC can pass the
+checkout's temp directory directly. Nested commands use subdirectories.
+
+Start one top-level test command per checkout. It clears its previous scratch
+at startup and removes its own scratch after its workers exit, on success or
+failure. After a forced stop, let the old worker tree exit before starting
+the next command in that checkout. Result receipts and failure reports keep
+their existing storage and lifetimes.
 
 Result paths stay outside disposable operation checkpoints. 1e.3 defines this
 runner protocol; implemented plan 6A connects production selection, ownership

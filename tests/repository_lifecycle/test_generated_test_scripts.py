@@ -310,7 +310,7 @@ def test_generated_runner_requires_explicit_temporary_root(tmp_path, monkeypatch
         process_temp, nested_repo = map(pathlib.Path, json.loads(marker.read_text()))
         assert process_temp.is_relative_to(expected)
         assert not process_temp.is_relative_to(root)
-        assert process_temp != previous
+        assert process_temp == expected / ".pytest-scratch"
         assert not process_temp.exists() and not nested_repo.exists()
         assert unrelated.read_text() == "keep"
         previous = process_temp
@@ -699,38 +699,24 @@ def test_test_result_probe_accepts_generated_and_custom_compliant_runners(tmp_pa
     assert list(output.iterdir()) == [caller_file]
 
 
-def test_managed_runner_qualification_rejects_scratch_cleanup_while_worker_is_live(tmp_path):
+def test_managed_runner_qualification_rejects_failure_to_reclaim_checkout_scratch(tmp_path):
     root, runner, output = _result_runner(tmp_path)
     original = runner.with_name("original_runner.py")
     runner.rename(original)
-    # Windows keeps a launcher's working directory busy until that launcher
-    # exits, even when the worker it started has already exited.
-    windows_launcher = (
-        "import os, pathlib, subprocess, sys, time\n"
-        "os.chdir(pathlib.Path(os.environ['PYTHONPYCACHEPREFIX']).parent)\n"
-        "result = subprocess.run(sys.argv[1:], check=False)\n"
-        "time.sleep(.5)\n"
-        "raise SystemExit(result.returncode)\n"
-    )
+    # A runner that selects a new directory on retry leaves the stopped
+    # worker's files behind. Only the scratch-specific probe should reject it.
     runner.write_text(
-        "from contextlib import nullcontext\n"
-        "import json, runpy, sys\n"
-        "if sys.platform == 'win32' and 'scratch-interrupted' in sys.argv:\n"
-        "    index = sys.argv.index('--probe-command') + 1\n"
-        "    worker = json.loads(sys.argv[index])\n"
-        f"    sys.argv[index] = json.dumps([sys.executable, '-c', {windows_launcher!r}, *worker])\n"
-        f"main = runpy.run_path({str(original)!r})['main']\n"
-        "main.__globals__['_TestScratch'].child_options = lambda self: nullcontext({})\n"
-        "raise SystemExit(main())\n",
-        encoding="utf-8",
+        "import pathlib, runpy, sys\n"
+        "if 'scratch-worker-exited' in sys.argv:\n"
+        "    index = sys.argv.index('--temporary-root') + 1\n"
+        "    sys.argv[index] = str(pathlib.Path(sys.argv[index]) / 'new-base')\n"
+        f"raise SystemExit(runpy.run_path({str(original)!r})['main']())\n", encoding="utf-8",
     )
     module = importlib.import_module("ceratops_repo_compatibility_engine.validate_ceratops_compatibility")
     command = [sys.executable, str(runner), "--temporary-root", ".test-tmp"]
     assert module.probe_test_results(root, command, output, qualify_scratch=False) == []
     errors = module.probe_test_results(root, command, output)
-    assert len(errors) == 1 and any(message in errors[0] for message in (
-        "removed scratch still in use", "failed while the earlier worker was live",
-    )), errors
+    assert len(errors) == 1 and "after worker exit" in errors[0], errors
     assert not list(output.iterdir())
 
 

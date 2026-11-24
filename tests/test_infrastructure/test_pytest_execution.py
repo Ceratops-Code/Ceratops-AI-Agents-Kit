@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
+import psutil
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -49,47 +50,40 @@ def test_pytest_environment_isolates_peers_and_nested_runs_and_cleans_up(
     environment = test_runner_module.pytest_environment
     sentinel = tmp_path / "keep.txt"
     sentinel.write_text("caller-owned", encoding="utf-8")
-    caller = {**os.environ, "PYTEST_DEBUG_TEMPROOT": str(tmp_path)}
+    projects = tmp_path / "projects"
+    primary = projects / "sample"
+    task = projects / "worktrees/sample/topic"
+    primary.mkdir(parents=True)
+    task.mkdir(parents=True)
+    caller = {**os.environ, "PYTEST_DEBUG_TEMPROOT": str(tmp_path), "CERATOPS_PROJECTS_ROOT": str(projects)}
     before = caller.copy()
     process_before = dict(os.environ)
-    with environment.isolated_environment(
-        tmp_path, environ=caller, windows=False
-    ) as first:
+    with environment.isolated_environment(primary, environ=caller, windows=False) as first:
         root = pathlib.Path(first["TMP"])
-        assert root.parent.parent == tmp_path
-        assert all(
-            first[key] == str(root)
-            for key in ("TEMP", "TMPDIR", "PYTEST_DEBUG_TEMPROOT")
-        )
+        assert root == tmp_path / "sample/sample/.pytest-scratch"
+        assert all(first[key] == str(root) for key in ("TEMP", "TMPDIR", "PYTEST_DEBUG_TEMPROOT"))
         readonly = root / "readonly"
         readonly.write_text("git object", encoding="utf-8")
         readonly.chmod(stat.S_IREAD)
-        with environment.isolated_environment(
-            tmp_path, environ=caller, windows=False
-        ) as peer:
+        with environment.isolated_environment(task, environ=caller, windows=False) as peer:
             peer_root = pathlib.Path(peer["TMP"])
-            assert peer_root != root and peer_root.parent == root.parent
+            assert peer_root == tmp_path / "sample/topic/.pytest-scratch"
+            assert readonly.is_file()
         assert not peer_root.exists() and root.is_dir()
         with (
             pytest.raises(RuntimeError, match="interrupted work"),
-            environment.isolated_environment(
-                tmp_path, environ=first, windows=False
-            ) as nested,
+            environment.isolated_environment(primary, environ=first, windows=False) as nested,
         ):
             nested_root = pathlib.Path(nested["TMP"])
-            assert nested_root != root and nested_root.parent == root.parent
+            assert nested_root.parent == root
             raise RuntimeError("interrupted work")
         assert not nested_root.exists() and root.is_dir()
-    assert not root.exists()
-    assert set(tmp_path.iterdir()) == {sentinel, root.parent}
-    assert [path.name for path in root.parent.iterdir()] == [".registry"]
-    assert caller == before and dict(os.environ) == process_before
+    assert not root.exists() and sentinel.read_text(encoding="utf-8") == "caller-owned"
     explicit = tmp_path / "selected-parent"
     for _ in range(2):
-        with environment.isolated_environment(tmp_path, environ=caller, windows=False,
-                                              temporary_root=explicit) as selected:
+        with environment.isolated_environment(primary, environ=caller, windows=False, temporary_root=explicit) as selected:
             selected_root = pathlib.Path(selected["TMP"])
-            assert selected_root.is_relative_to(explicit)
+            assert selected_root == explicit / "sample/sample/.pytest-scratch"
         assert not selected_root.exists()
     assert caller == before and dict(os.environ) == process_before
 
@@ -138,50 +132,41 @@ def test_test_runner_reclaims_abandoned_scratch_after_its_worker_exits(
                 _, stderr = process.communicate(timeout=5)
                 pytest.fail(f"synthetic pytest did not reach its scratch directory: {stderr}")
             abandoned = pathlib.Path(ready.read_text(encoding="utf-8"))
-            assert abandoned.parent.parent == parent and abandoned.is_dir()
+            assert abandoned.name == ".pytest-scratch" and abandoned.is_relative_to(parent)
+            marker = abandoned / "worker-data"
+            marker.touch()
+            workers = psutil.Process(process.pid).children(recursive=True)
+            assert workers
             process.kill()
             process.wait(timeout=5)
-            with scratch_module.isolated_environment(ROOT, environ=environment, windows=False):
-                assert abandoned.is_dir()
         finally:
             release.touch()
             if process.poll() is None:
                 process.kill()
             process.wait(timeout=5)
-    record = abandoned.with_suffix(".lease")
-    deadline = time.monotonic() + 10
-    while (lease := scratch_module._acquire_scratch_lease(record)) is None:
-        assert time.monotonic() < deadline, "synthetic pytest still holds its lease"
-        time.sleep(0.02)
-    os.close(lease)
-    with scratch_module.isolated_environment(ROOT, environ=environment, windows=False):
-        assert not abandoned.exists() and not record.exists()
+    _, active = psutil.wait_procs(workers, timeout=10)
+    assert all(worker.status() == psutil.STATUS_ZOMBIE for worker in active)
+    assert marker.exists()
+    with scratch_module.isolated_environment(ROOT, environ=environment, windows=False) as child:
+        assert pathlib.Path(child["TMP"]) == abandoned and not marker.exists()
+    assert not abandoned.exists()
 
 
-def test_test_scratch_startup_finishes_interrupted_registration_and_retirement(
+def test_test_scratch_startup_reclaims_only_this_checkouts_directory(
     test_runner_module: Any, tmp_path: pathlib.Path,
 ) -> None:
     module = test_runner_module.pytest_environment
     environment = {**os.environ, "PYTEST_DEBUG_TEMPROOT": str(tmp_path)}
     with module.isolated_environment(ROOT, environ=environment, windows=False) as child:
-        namespace = pathlib.Path(child["TMP"]).parent
-    incomplete = namespace / "00000001.lease"
-    registered = namespace / "00000002.lease"
-    abandoned = namespace / "00000003"
-    abandoned_record = abandoned.with_suffix(".lease")
-    foreign = namespace / "00000004"
-    foreign_record = foreign.with_suffix(".lease")
-    incomplete.touch()
-    for record in (registered, abandoned_record):
-        record.write_bytes(module._SCRATCH_SIGNATURE)
-    abandoned.mkdir()
-    (abandoned / "fixture").write_text("disposable", encoding="utf-8")
-    foreign.mkdir()
-    foreign_record.write_bytes(b"foreign")
+        scratch = pathlib.Path(child["TMP"])
+    sentinel = scratch.parent / "caller-owned.txt"
+    sentinel.write_bytes(b"keep")
     for _ in range(2):
-        with module.isolated_environment(ROOT, environ=environment, windows=False):
-            assert all(not path.exists() for path in (incomplete, registered, abandoned, abandoned_record))
-            assert foreign.is_dir() and foreign_record.read_bytes() == b"foreign"
+        scratch.mkdir(mode=0o700)
+        (scratch / "interrupted").touch()
+        with module.isolated_environment(ROOT, environ=environment, windows=False) as child:
+            assert pathlib.Path(child["TMP"]) == scratch and not (scratch / "interrupted").exists()
+        assert not scratch.exists() and sentinel.read_bytes() == b"keep"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows read-only hard links")
@@ -191,20 +176,17 @@ def test_test_scratch_reclaims_readonly_hardlink_and_preserves_other_link(
     module = test_runner_module.pytest_environment
     environment = {**os.environ, "PYTEST_DEBUG_TEMPROOT": str(tmp_path)}
     with module.isolated_environment(ROOT, environ=environment, windows=False) as child:
-        namespace = pathlib.Path(child["TMP"]).parent
+        abandoned = pathlib.Path(child["TMP"])
     external = tmp_path / "caller-owned-object"
     external.write_bytes(b"git object")
     external.chmod(stat.S_IREAD)
     original = external.stat()
-    abandoned = namespace / "00000001"
-    record = abandoned.with_suffix(".lease")
-    record.write_bytes(module._SCRATCH_SIGNATURE)
-    abandoned.mkdir()
+    abandoned.mkdir(mode=0o700)
     (abandoned / "linked-object").hardlink_to(external)
     try:
         for _ in range(2):
             with module.isolated_environment(ROOT, environ=environment, windows=False):
-                assert not abandoned.exists() and not record.exists()
+                assert not (abandoned / "linked-object").exists()
                 assert external.read_bytes() == b"git object"
                 assert external.stat().st_mode == original.st_mode
                 assert external.stat().st_nlink == 1
@@ -221,7 +203,8 @@ def test_test_scratch_reports_a_failed_removal_and_retries_on_the_next_run(
     with pytest.raises(OSError, match="controlled sharing failure") as failure, monkeypatch.context() as patch:
         with module.isolated_environment(ROOT, environ=environment, windows=False) as child:
             abandoned = pathlib.Path(child["TMP"])
-            record = abandoned.with_suffix(".lease")
+            marker = abandoned / "previous-run"
+            marker.touch()
 
             def remove(path, **options):
                 if path == abandoned:
@@ -230,9 +213,10 @@ def test_test_scratch_reports_a_failed_removal_and_retries_on_the_next_run(
 
             patch.setattr(module.shutil, "rmtree", remove)
     assert str(abandoned) in str(failure.value)
-    assert abandoned.is_dir() and record.is_file()
+    assert marker.is_file()
     with module.isolated_environment(ROOT, environ=environment, windows=False):
-        assert not abandoned.exists() and not record.exists()
+        assert not marker.exists()
+    assert not abandoned.exists()
 
 
 def test_non_windows_environment_keeps_git_and_explicit_pytest_options(
@@ -262,9 +246,7 @@ def test_non_windows_environment_keeps_git_and_explicit_pytest_options(
             "UNRELATED",
         ):
             assert child[key] == caller[key]
-    namespaces = list(tmp_path.iterdir())
-    assert len(namespaces) == 1
-    assert [path.name for path in namespaces[0].iterdir()] == [".registry"]
+    assert not list(tmp_path.rglob(".pytest-scratch"))
 
 
 @pytest.mark.parametrize("selection", ["environment", "configuration", "empty"])
@@ -484,9 +466,7 @@ def test_windows_environment_rejects_invalid_setup_and_cleans_owned_directory(
         environment.isolated_environment(tmp_path, environ=caller, windows=True),
     ):
         pytest.fail("invalid environment reached pytest")
-    namespaces = list(tmp_path.iterdir())
-    assert len(namespaces) == 1
-    assert [path.name for path in namespaces[0].iterdir()] == [".registry"]
+    assert not list(tmp_path.rglob(".pytest-scratch"))
 
 
 @pytest.mark.parametrize("failure", [False, True])

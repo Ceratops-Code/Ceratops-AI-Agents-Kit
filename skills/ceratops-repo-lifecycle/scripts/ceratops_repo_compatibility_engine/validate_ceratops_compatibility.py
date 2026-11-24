@@ -663,7 +663,7 @@ def _probe_test_scratch(root: pathlib.Path, probe: pathlib.Path, runner_relative
     ready, release = probe / "scratch-ready", probe / "scratch-release"
     environment = os.environ.copy()
     for name in ("CERATOPS_REPOSITORY_CHECK_CONTEXT", "CERATOPS_SDLC_TEST_CONTEXT",
-                 "CERATOPS_PYTEST_SCRATCH_ROOT", "CERATOPS_PYTEST_SCRATCH_PARENT"):
+                 "CERATOPS_PYTEST_SCRATCH_ROOT", "PYTEST_DEBUG_TEMPROOT"):
         environment.pop(name, None)
     environment.update({name: str(parent) for name in ("TMP", "TEMP", "TMPDIR")})
     # Use the generated entry point directly so the process handle belongs
@@ -691,20 +691,6 @@ def _probe_test_scratch(root: pathlib.Path, probe: pathlib.Path, runner_relative
             "--check-version", "1", "--probe-command", json.dumps(child),
         ]
 
-    def start_fresh(name: str, *, live_scratch: pathlib.Path | None = None) -> None:
-        result = subprocess.run(
-            invocation(name, [sys.executable, "-c", "pass"]), cwd=root,
-            env=environment, capture_output=True, text=True, check=False, timeout=15,
-        )
-        # Windows can report a busy directory after deleting part of its
-        # contents. Check the active worker's marker even if that launch fails.
-        if live_scratch is not None and not (live_scratch / "worker-active").is_file():
-            detail = ": " + _probe_command_evidence(root, result) if result.returncode else ""
-            raise ValueError(f"Managed runner removed scratch still in use: {live_scratch}{detail}")
-        if result.returncode:
-            boundary = " while the earlier worker was live" if live_scratch is not None else ""
-            raise ValueError(f"Fresh managed runner failed{boundary}: " + _probe_command_evidence(root, result))
-
     child = [sys.executable, "-c", worker, str(ready), str(release)]
     interrupted = invocation("scratch-interrupted", child)
     windows_children: list[psutil.Process] = []
@@ -731,11 +717,10 @@ def _probe_test_scratch(root: pathlib.Path, probe: pathlib.Path, runner_relative
                 raise ValueError("Managed runner did not reach scratch: " + _probe_command_evidence(root, result))
             path, pid = json.loads(ready.read_text(encoding="utf-8"))
             scratch = pathlib.Path(path).resolve()
-            if not scratch.is_relative_to(parent) or scratch == parent or not scratch.is_dir():
+            if not scratch.is_relative_to(parent) or scratch.name != ".pytest-scratch" or not scratch.is_dir():
                 raise ValueError(f"Managed runner used scratch outside its probe scope: {scratch}")
             launcher.kill()
             launcher.wait(timeout=5)
-            start_fresh("scratch-worker-live", live_scratch=scratch)
         finally:
             release.touch()
             if launcher.poll() is None:
@@ -743,9 +728,22 @@ def _probe_test_scratch(root: pathlib.Path, probe: pathlib.Path, runner_relative
             launcher.wait(timeout=5)
             worker_pid = json.loads(ready.read_text(encoding="utf-8"))[1] if ready.is_file() else None
             _wait_for_scratch_probe_processes(worker_pid, windows_children)
-    start_fresh("scratch-worker-exited")
-    if scratch.exists() or sentinel.read_text(encoding="utf-8") != "keep":
-        raise ValueError(f"Managed runner did not reclaim only abandoned scratch: {scratch}")
+    # This checkout may start again only after its previous worker tree exits.
+    # A neighbouring checkout's private files must survive that fresh run.
+    peer = scratch.parent.with_name(scratch.parent.name + "-peer") / ".pytest-scratch"
+    peer.mkdir(mode=0o700, parents=True)
+    peer_file = peer / sentinel.name
+    sentinel.replace(peer_file)
+    fresh = [sys.executable, "-c",
+             "import os, pathlib, sys; root=pathlib.Path(os.environ['PYTHONPYCACHEPREFIX']).parent; "
+             "assert root == pathlib.Path(sys.argv[1]) and not (root / 'worker-active').exists()",
+             str(scratch)]
+    result = subprocess.run(invocation("scratch-worker-exited", fresh), cwd=root, env=environment,
+                            capture_output=True, text=True, check=False, timeout=15)
+    if result.returncode:
+        raise ValueError("Fresh managed runner failed after worker exit: " + _probe_command_evidence(root, result))
+    if scratch.exists() or not peer_file.is_file() or peer_file.read_text(encoding="utf-8") != "keep":
+        raise ValueError(f"Managed runner did not reclaim only its checkout's scratch: {scratch}")
 
 
 def probe_test_results(

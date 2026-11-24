@@ -667,12 +667,9 @@ def test_custom_pytest_child_does_not_inherit_the_owning_check_context(
     monkeypatch.setenv("CERATOPS_REPOSITORY_CHECK_CONTEXT", "outer writer inputs")
     monkeypatch.setenv("CERATOPS_SDLC_TEST_CONTEXT", "outer promotion inputs")
     monkeypatch.setenv("UNRELATED_CALLER_INPUT", "keep")
-    class FixtureEnvironment(dict):
-        scratch = type("FixtureScratch", (), {"path": tmp_path / "scratch", "child_options": lambda _self: nullcontext({})})()
-
     monkeypatch.setattr(
         test_runner_module.pytest_environment, "isolated_environment",
-        lambda _root, **_options: nullcontext(FixtureEnvironment(os.environ)),
+        lambda _root, **_options: nullcontext({**os.environ, "TMP": str(tmp_path / "scratch")}),
     )
     observed = []
 

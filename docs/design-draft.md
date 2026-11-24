@@ -1045,12 +1045,12 @@ operation's check-context environment values before launching its own command;
 it does not read the repository's local result store. Both the generated runner
 and Ceratops's runner finish pending report deletion when they reuse a saved
 successful command, without running that command again.
-SDLC passes the task's temporary directory as `--temporary-root`. The runner
-owns a private namespace there and uses a separate directory per live
-run for pytest and subprocess temporary files. It deletes each finished run
-and reclaims abandoned directories on the next run. The compatibility checker
-flags missing or unsafe roots on SDLC commands that invoke the standard
-`scripts/run-tests.py` path. Pytest temporary directories never enter results.
+SDLC passes its checkout temp directory to the runner. The runner puts pytest
+files and caches in that checkout's `.pytest-scratch` directory. A nested run
+gets its own subdirectory. After its workers exit, the runner removes its
+scratch. The next run in that checkout clears leftovers from a forced stop.
+The compatibility checker flags missing or unsafe temp roots on SDLC commands
+that invoke `scripts/run-tests.py`.
 Collection snapshots and failure diagnostics remain regenerable reports, not
 acceptance records.
 
