@@ -152,10 +152,19 @@ names its dotted field when the file is a structured manifest. A single-value
 file needs no key. Here Python references `scripts/pyproject.toml` at
 `project.requires-python`; Node references `scripts/.nvmrc`, whose `lts/*`
 keeps the existing LTS requirement. An npm requirement would reference the
-owning `package.json` field `engines.node`. Inline `version` and `channel` are
-rejected for every tool. Omit `version-from` for an unversioned tool. These
-references report requirements without downloading, installing or choosing
-runtimes. Artifact, package and release versions are separate data.
+owning `package.json` field `engines.node`. Omit `version-from` when the
+repository has no version requirement.
+
+To read the installed version of a tool with a nonstandard version switch, set
+`repository.tools.<name>.version.read` to its read-only command. Build runs the
+command in the builder's environment and records the one version printed on
+stdout. For example, `version: {read: [my-compiler, --product-version]}`
+can accompany `version-from: {file: dependencies.json, key: compiler}`.
+If the file requires `6.7.3` and the command reports `6.7.2`, Build stops
+before compiling and reports both versions. Python comparison ranges and npm
+engine ranges use their native syntax. Symbolic channels such as `lts/*`
+remain repository policy. An explicit comparison needs a pin or a range that
+can be evaluated against the reported version. The repository owns installation.
 The repository-compatibility templates under
 `skills/ceratops-repo-lifecycle/references/templates/` are reusable skeletons
 to copy into other repositories, not live configuration.

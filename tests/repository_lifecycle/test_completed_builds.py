@@ -54,6 +54,21 @@ def test_declared_version_source_and_decision(tmp_path, capsys, mode, owner):
         assert flow.write_declared_version(root, declaration, "2.0.0b1", reference=owner) == []
         return
     assert flow.read_declared_version(root, declaration, reference=owner) == "1.2.3b1"
+    if mode == "command" and owner == "deliverables.packages.claims":
+        environment = importlib.import_module("read_check_environment")
+        for program, code in (("pass", 0), ("print('1.2.3'); print('2.0.0')", 0),
+                              ("import sys; print('read failed', file=sys.stderr); sys.exit(7)", 7)):
+            # Both public callers must reject the same unsuccessful or ambiguous read.
+            cmd = ["{python}", "-c", program]
+            rules = {"tools": ["compiler"], "tool-declarations": {"compiler": {
+                "executable": sys.executable, "version": {"read": cmd}}}}
+            tool = environment.read_environment(root, rules, runtime=False)["tools"]["compiler"]
+            assert tool["version"] is None and tool["exit_code"] == code
+            with pytest.raises(runner.OperationError) as caught:
+                flow.read_declared_version(root, {"version": {"read": cmd}}, reference=owner)
+            detail = caught.value.payload["command_failure"]
+            assert detail["command"] == tool["command"] and detail["returncode"] == code
+            assert detail["stdout"] == tool["stdout"] and detail["stderr"] == tool["stderr"]
     assert flow.write_declared_version(root, declaration, "2.0.0b1", reference=owner) == [path.name]
     first = path.read_bytes()
     flow.write_declared_version(root, declaration, "2.0.0b1", reference=owner)
@@ -416,10 +431,10 @@ def test_release_build_consumes_existing_tagged_receipt_without_starting_builder
 
 @pytest.mark.parametrize("failure", ["compiler", "decision", "changed-package", "changed-check",
                                       "malformed-answer", "rejected-answer", "repeated-decision", "decision-cli",
-                                      "missing-tool", "tool-version-failed"])
+                                      "missing-tool", "tool-version-failed", "wrong-installed-version"])
 def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path, failure):
     repository, options = _worktree_build_case(tmp_path)
-    if failure in {"missing-tool", "tool-version-failed"}:
+    if failure in {"missing-tool", "tool-version-failed", "wrong-installed-version"}:
         contract_path = repository / runner.DEFAULT_CONTRACT
         contract = json.loads(contract_path.read_text())
         executable = repository / "scripts" / ("version-tool.cmd" if os.name == "nt" else "version-tool")
@@ -428,28 +443,69 @@ def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path,
                                   if os.name == "nt" else
                                   "#!/bin/sh\necho probe output\necho probe failure >&2\nexit 7\n")
             executable.chmod(0o755)
-        contract["repository"]["tools"] = {"builder": {"executable": str(executable)}}
+        tool: dict[str, Any] = {"executable": str(executable)}
+        if failure == "wrong-installed-version":
+            tool = {"executable": sys.executable,
+                    "version": {"read": ["{python}", "-c", "print('6.7.2')"]},
+                    "version-from": {"file": "package.json", "key": "tools.compiler"}}
+            (repository / "package.json").write_text(json.dumps({"tools": {"compiler": "6.7.3"}}))
+        contract["repository"]["tools"] = {"builder": tool}
         contract["deliverables"]["packages"]["claims"]["actions"]["build"]["requires"]["tools"] = ["builder"]
         contract_path.write_text(json.dumps(contract))
         for _ in range(2):
             failed = runner.execute_build(repository, **options)
             assert failed["status"] in runner.FAILED_STATUSES, failed
-            assert "Cannot read required build tool builder" in failed["message"]
+            assert "builder" in failed["message"]
             assert run_git(repository, "tag", "--list").stdout == ""
             assert not list((repository / ".ceratops/build").glob("**/build_receipt.json"))
             details = failed["tool_failure"]
-            assert details["version"] is None and details["tool"] == "builder"
-            if failure == "tool-version-failed":
+            assert details["tool"] == "builder"
+            if failure == "wrong-installed-version":
+                assert details["version"] == "6.7.2" and details["required"] == "6.7.3"
+                assert "6.7.2" in failed["message"] and "6.7.3" in failed["message"]
+                assert not (repository / ".build-count").exists()
+            elif failure == "tool-version-failed":
+                assert details["version"] is None
                 assert details["exit_code"] == 7
                 assert details["command"] == [str(executable), "--version"]
                 assert "probe output" in details["stdout"] and "probe failure" in details["stderr"]
             else:
                 assert "not installed" in details["error"]
-        contract["repository"]["tools"]["builder"]["executable"] = sys.executable
+        tool["executable"] = sys.executable
+        if failure == "wrong-installed-version":
+            tool["version"]["read"][-1] = (
+                "from pathlib import Path; assert not Path('.build-count').exists(); print('6.7.3')")
         contract_path.write_text(json.dumps(contract))
         repaired = runner.execute_build(repository, **options)
         assert repaired["status"] == "completed", repaired
-        assert list((repository / ".ceratops/build").glob("**/build_receipt.json"))
+        receipt_path, = (repository / ".ceratops/build").glob("**/build_receipt.json")
+        if failure == "wrong-installed-version":
+            assert any(entry["version"] == "6.7.3" for entry in
+                       json.loads(receipt_path.read_text())["platformAndTools"]["tools"])
+            from run_build_operations import check_required_tool_version
+            project = repository / "pyproject.toml"
+            project.write_text('[project]\nrequires-python = ">=3.12, <4"\n')
+            source = {"file": project.name, "key": "project.requires-python"}
+            check_required_tool_version(repository, "python", source, "3.13.4")
+            with pytest.raises(runner.OperationError, match="3.11.9"):
+                check_required_tool_version(repository, "python", source, "3.11.9")
+            manifest = repository / "package.json"
+            manifest.write_text(json.dumps({"engines": {"node": "^22.4.0 || >=24 <25"}}))
+            source = {"file": manifest.name, "key": "engines.node"}
+            check_required_tool_version(repository, "node", source, "24.1.0")
+            with pytest.raises(runner.OperationError, match="23.0.0"):
+                check_required_tool_version(repository, "node", source, "23.0.0")
+            for filename, content, key in (
+                ("VERSION", "6.7.3\n", None),
+                ("tools.ini", "[compiler]\nversion=6.7.3\n", "compiler.version"),
+                ("tools.xml", '<project><compiler version="6.7.3"/></project>', "project.compiler.version"),
+                ("tools.yml", "compiler:\n  version: 6.7.3\n", "compiler.version"),
+            ):
+                (tmp_path / filename).write_text(content)
+                source = {"file": filename, **({"key": key} if key else {})}
+                check_required_tool_version(tmp_path, "compiler", source, "6.7.3")
+                with pytest.raises(runner.OperationError, match="6.7.2"):
+                    check_required_tool_version(tmp_path, "compiler", source, "6.7.2")
         return
     if failure != "compiler":
         check_path = repository / "scripts/review.py"

@@ -76,6 +76,16 @@ def test_custom_runner_keeps_behavior_and_can_select_generated_support(tmp_path,
         records["write_result"](result, {"status": "passed"}, exclusive=True)
         assert records["read_result"](result) == (True, {"status": "passed"})
         environment = runpy.run_path(str(scripts / "testing/read_check_environment.py"))
+        # The generated copy can observe a custom command using only its own interpreter.
+        command = ["{python}", "-c", "import os,sys; assert os.path.samefile('.', sys.argv[1]); print('6.7.3')",
+                   "{repo_root}"]
+        declaration = {"tools": ["compiler"], "tool-declarations": {"compiler": {
+            "executable": sys.executable, "version": {"read": command}}}}
+        isolated = subprocess.run([sys.executable, "-I", "-S", str(scripts / "testing/read_check_environment.py")],
+                                  input=json.dumps({"root": str(tmp_path), "declaration": declaration}),
+                                  cwd=tmp_path, capture_output=True, text=True, check=False)
+        assert isolated.returncode == 0, isolated.stderr
+        assert json.loads(isolated.stdout)["tools"]["compiler"] == {"version": "6.7.3"}
         compare = environment["environment_inputs_for_reuse"]
         before = {"tools": {"git": {"sha256": "a" * 64}, "uv": "uv 1.2.3"}, "runtime": {"python": "3.13.4"}}
         after = {"tools": {"uv": {"version": "1.2.99"}}, "runtime": {"python": "3.13.99"}}

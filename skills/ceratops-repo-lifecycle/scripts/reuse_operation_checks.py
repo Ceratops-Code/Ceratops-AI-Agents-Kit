@@ -132,6 +132,13 @@ def collect_check_inputs(prepared: Any, declaration: dict[str, Any]) -> dict[str
     dependencies = {name: _digest(root / name) for name in declaration.get("dependencies", [])}
     if any(value is None for value in dependencies.values()):
         raise ValueError("Declared check dependency is unavailable.")
+    # The repository runner reuses these rules when it observes the selected tools.
+    requirements = getattr(prepared, "prerequisites", {})
+    required_tools = requirements.get("tools", requirements.get("capabilities", {}))
+    observation_rules = {name: {"executable": tool["executable"], "version": tool["version"]}
+                         for name, tool in required_tools.items() if "version" in tool}
+    if observation_rules:
+        declaration = {**declaration, "tool-declarations": observation_rules}
     environment = _environment(root, argv, declaration)
     qualification = prepared.qualification_level
     context = {

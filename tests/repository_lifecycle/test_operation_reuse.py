@@ -624,13 +624,19 @@ p = pathlib.Path('native-attempts.txt')
 p.write_text((p.read_text() if p.exists() else '') + 'x')
 raise SystemExit(int(pathlib.Path('source.txt').read_text()))
 """
+    tool_name = sys.executable if exit_code == 4 else "scanner"
+    data["repository"]["tools"]["scanner"] = {"executable": sys.executable,
+        "version": {"read": ["{python}", "-c", "print('8.1.3')"]}}
     data["repository"]["actions"]["pre-build-checks"]["check-groups"] = {
-        "scan": {"requires": {"tools": []}, "steps": [{"run": [sys.executable, "-c", source]}],
+        "scan": {"requires": {"tools": ["scanner"]}, "steps": [{"run": [sys.executable, "-c", source]}],
                  "check-results": {"result-owner": "operation", "product-inputs": ["source.txt"],
-                                   "check-inputs": [".ceratops/sdlc/sdlc.yml"]}},
+                                   "check-inputs": [".ceratops/sdlc/sdlc.yml"], "tools": [tool_name]}},
     }
     path.write_text(json.dumps(fixture_with_tools(data) if data["version"] == 5 else data))
     request = runner.OperationRequest("repository.actions.pre-build-checks.check-groups.scan")
+    prepared, = runner.prepare_operations(tmp_path, [request])
+    check = reuse.collect_check_inputs(prepared, prepared.check_results)
+    assert check["environment"]["tools"][tool_name] == {"version": "8.1.3"}
     history = tmp_path / ".git/ceratops/results/test-history"
     history.mkdir(parents=True)
     expired = history / "source-00000000-0000-0000-0000-000000000001.xml"

@@ -23,7 +23,6 @@ import json
 import os
 import pathlib
 import platform
-import re
 import runpy
 import stat
 import subprocess
@@ -38,6 +37,7 @@ from typing import Any
 
 import pytest
 from packaging.requirements import Requirement
+from read_check_environment import redact_test_diagnostic
 from select_test_groups import (
     ImpactError,
     Suite,
@@ -56,22 +56,6 @@ CONTEXT_SCHEMA = "ceratops-pytest-inputs.v1"
 SUMMARY_SCHEMA = "ceratops-check-summary.v1"
 BUILD_REUSE_LEVEL: ContextVar[str | None] = ContextVar("build_reuse_level", default=None)
 CHECK_REQUEST_INPUTS: ContextVar[dict[str, Any] | None] = ContextVar("check_request_inputs", default=None)
-
-
-def redact_test_diagnostic(value: Any) -> Any:
-    """Preserve full diagnostic streams while removing supplied credential values."""
-    if isinstance(value, dict):
-        return {key: redact_test_diagnostic(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [redact_test_diagnostic(item) for item in value]
-    if not isinstance(value, str):
-        return value
-    for key, secret in os.environ.items():
-        if len(secret) >= 4 and re.search(r"TOKEN|PASSWORD|SECRET|API_KEY|CREDENTIAL", key, re.I):
-            value = value.replace(secret, "[REDACTED]")
-    value = re.sub(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@", r"\1[REDACTED]@", value)
-    return re.sub(r"(?i)((?:token|password|secret|api[_-]?key|authorization)[\s:=]+)(?:bearer\s+)?[^\s,;]+",
-                  r"\1[REDACTED]", value)
 
 
 def _failure_scope(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -412,6 +396,9 @@ def result_environment(
                 or owner.get("qualificationLevel") not in LEVELS):
             raise ValueError("pytest owner lacks an explicit supported qualification level")
         context["qualificationLevel"] = owner["qualificationLevel"]
+        tool_declarations = owner.get("scope", {}).get("inputRules", {}).get("tool-declarations")
+        if tool_declarations:
+            context["tool-declarations"] = tool_declarations
     elif level := BUILD_REUSE_LEVEL.get():
         context["qualificationLevel"] = level
     else:
@@ -494,7 +481,10 @@ class ResultStore:
         # A test may require a tool absent from every suite-level declaration.
         declared_tools.update(name for inputs in self.manifest.reuse_inputs.values()
                               for name in (inputs.get("tools") or ()))
-        observed_environment = environment_reader["read_environment"](root, {"tools": sorted(declared_tools)}, runtime=False)
+        observed_environment = environment_reader["read_environment"](
+            root, {"tools": sorted(declared_tools), "tool-declarations": context.get("tool-declarations", {})},
+            runtime=False,
+        )
         ignored = [pattern for item in self.manifest.ignored_paths for pattern in item.paths]
         names = _git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z").decode("utf-8").split("\0")
         self.files: dict[str, str | None] = {}

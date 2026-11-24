@@ -21,7 +21,9 @@ from dataclasses import dataclass
 from typing import Any
 
 import sdlc_results
-from ceratops_repo_compatibility_engine.sdlc_contract_validation import deliverable_source_files
+from ceratops_repo_compatibility_engine.sdlc_contract_validation import (
+    deliverable_source_files,
+)
 from sdlc_results import StepResultError
 from store_artifacts import (
     ArtifactVersionTransaction,
@@ -243,7 +245,6 @@ def prepare_versioned_build_receipt(
 
     _require_transaction_target(transaction, target)
     if prepared_operation is not None:
-        from run_build_operations import collect_build_details
         from store_artifacts import measure_build_file
         item = prepared_operation
         if command_result is None or command_result.get("status") != "completed":
@@ -361,7 +362,7 @@ def prepare_versioned_build_receipt(
             "installationArtifactPath": command_result["installationArtifactPath"],
             "requiredChecks": required, "sourceChecks": source_checks, "artifactTests": artifact_tests,
             "supportingFiles": [], "committedResultPaths": [transaction.receipt_path(target)],
-            **collect_build_details(item),
+            **item.build_details,
         }
     if receipt is None:
         raise OperationError("Receipt preparation requires completed build outputs.")

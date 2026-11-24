@@ -58,6 +58,7 @@ from github_pr_workflow.command import (
     update_failure_export,
     write_operation_report,
 )
+from read_check_environment import _substitute_command_parameters
 from retain_check_results import check_inputs_match_for_reuse
 from run_build_operations import build_operation_context as build_operation_context
 from run_build_operations import execute_sdlc_operations
@@ -71,7 +72,6 @@ RecoveryRequired = store_artifacts.RecoveryRequired
 
 DEFAULT_CONTRACT = pathlib.Path(".ceratops/sdlc/sdlc.yml")
 PARAMETER_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
-PLACEHOLDER_RE = re.compile(r"^\{(?P<name>[a-z][a-z0-9_]*)\}$")
 FAILURE_TAIL_LINES = 8
 FAILURE_TAIL_CHARS = 4096
 FAILED_STATUSES = frozenset(
@@ -138,6 +138,7 @@ class PreparedOperation:
     build_check_artifacts: Mapping[str, dict[str, list[str]]] | None = None
     build_source_files: tuple[str, ...] = ()
     build_target: str | None = None
+    build_details: Mapping[str, Any] | None = None
     automatic_check: bool = False
     current_version: str | None = None
     version_explicit: bool = False
@@ -276,24 +277,6 @@ def _collect_operation_parameters(
     return supplied
 
 
-def _substitute_command_parameters(
-    argv: Sequence[str], parameters: Mapping[str, str]
-) -> tuple[str, ...]:
-    """Substitute only whole-argument declared placeholders."""
-
-    expanded: list[str] = []
-    for value in argv:
-        match = PLACEHOLDER_RE.fullmatch(value)
-        if match is None:
-            expanded.append(value)
-            continue
-        name = match.group("name")
-        if name not in parameters:
-            raise OperationError(f"Missing SDLC parameter: {name}")
-        expanded.append(parameters[name])
-    return tuple(expanded)
-
-
 def _working_directory(repo_root: pathlib.Path, raw: str) -> pathlib.Path:
     cwd = (repo_root / raw).resolve(strict=True)
     if not cwd.is_dir() or not cwd.is_relative_to(repo_root):
@@ -313,7 +296,7 @@ def _prepared_step(
         return PreparedStep(position, None, repo_root, dict(step["handoff"]))
     return PreparedStep(
         step.get("id", position),
-        _substitute_command_parameters(step["run"], parameters),
+        _substitute_command_parameters(step["run"], parameters, error_type=OperationError),
         _working_directory(repo_root, step.get("cwd", ".")),
     )
 

@@ -23,6 +23,7 @@ import sdlc_results
 import store_artifacts
 import tomlkit
 from github_pr_workflow.command import release_lock_module
+from read_check_environment import _substitute_command_parameters, read_command_version
 
 
 def _git(root: pathlib.Path, *arguments: str, input: str | None = None):
@@ -65,14 +66,15 @@ def read_declared_version(root: pathlib.Path, declaration: Mapping[str, Any], *,
                 raise store_artifacts.OperationError(f"{reference}: missing version field {source['field']}.")
             value = value[part]
     else:
-        import repository_operation as operations
-
-        argv = operations._substitute_command_parameters(source['read'], {'python': sys.executable, 'repo_root': str(root)})
-        result = release_lock_module().run_protected_command(
-            argv, cwd=root, capture_output=True, text=True, check=False,
-        )
-        _require_command(result, root=root)
-        value = result.stdout.strip()
+        observation = read_command_version(root, source['read'], run=release_lock_module().run_protected_command)
+        if observation['version'] is not None:
+            return observation['version']
+        message = observation['error']
+        detail = {key: observation[key] for key in ('command', 'target', 'stdout', 'stderr')}
+        detail['returncode'] = observation['exit_code']
+        error = store_artifacts.OperationError(f'{reference}: {message}')
+        error.__dict__['payload'] = {'command_failure': {**detail, 'error': message}}
+        raise error
     # Native metadata may use an integer, four components or a vendor suffix.
     # Reading/writing the declaration must not impose the artifact allocator's
     # release numbering on repositories whose builders own another format.
@@ -134,11 +136,9 @@ def write_declared_version(root: pathlib.Path, declaration: Mapping[str, Any], v
                 temporary.unlink(missing_ok=True)
         paths = [source['file']]
     else:
-        import repository_operation as operations
-
-        argv = operations._substitute_command_parameters(source['write'], {
+        argv = _substitute_command_parameters(source['write'], {
             'version': version, 'python': sys.executable, 'repo_root': str(root),
-        })
+        }, error_type=store_artifacts.OperationError)
         result = release_lock_module().run_protected_command(argv, cwd=root, capture_output=True, text=True, check=False)
         _require_command(result, root=root)
         paths = list(source['files'])

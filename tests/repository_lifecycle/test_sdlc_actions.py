@@ -57,7 +57,15 @@ def test_deliverable_version_declarations(tmp_path, owner, source, schema_versio
     if owner == "member":
         product["actions"]["build"]["result-schema"] = "ceratops-builder-output"
     product["version"] = source
+    tool = {"executable": "compiler", "version": {"read": ["compiler", "--product-version"]}}
+    document["repository"][contracts.tools_key(schema_version)]["compiler"] = tool
     assert contracts.validation_errors(document) == []
+    invalid_tool_versions: tuple[dict[str, Any], ...] = (
+        {"read": []}, {"read": "compiler --version"}, {"read": ["compiler"], "write": ["upgrade"]})
+    for invalid_tool_version in invalid_tool_versions:
+        tool["version"] = invalid_tool_version
+        assert contracts.validation_errors(document), invalid_tool_version
+    tool["version"] = {"read": ["compiler", "--product-version"]}
     del product["version"]
     assert contracts.validation_errors(document)
     product["version"] = source

@@ -188,11 +188,13 @@ SDLC executable capabilities have one optional version requirement source:
 `version-from.file`, plus `version-from.key` for a field in a structured native
 manifest. JSON, TOML, YAML, XML and INI references require a nonempty dotted key;
 a native single-value file, such as `.nvmrc`, supplies its whole requirement.
-Supported schemas reject capability-level `version` and `channel`, malformed reference
-objects, and empty keys. The shared reader also rejects escaping paths. It
-passes references unchanged to operation preparation and compatibility planning;
-these annotation-only records do not read or enforce installed tool versions,
-fetch runtimes, or infer setup commands. Native tooling owns the requirement.
+Native tooling owns the requirement. To observe the installed version explicitly,
+a tool can declare `version.read` with the same command syntax as a deliverable.
+The executable must be available to the builder. The command runs in the repository
+root with the builder's environment, accepts whole-argument `{python}` and
+`{repo_root}` substitutions, and prints one version on stdout. A failed command
+or a mismatch with the declared requirement stops that build. Tools without a
+custom reader keep their existing executable probes. Installation remains separate.
 Existing target references survive generation; newly discovered tools remain
 unversioned unless the target already declares a requirement. No caller runtime
 version or template pin becomes a target requirement. The live Python requirement

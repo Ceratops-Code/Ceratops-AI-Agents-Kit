@@ -8,11 +8,15 @@ source copy or saved execution cursor is created here.
 
 from __future__ import annotations
 
+import configparser
 import hashlib
 import json
 import os
 import pathlib
+import re
 import subprocess
+import tomllib
+import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
@@ -22,6 +26,7 @@ from typing import Any
 import reuse_operation_checks
 import sdlc_results
 import store_artifacts
+import yaml
 from ceratops_repo_compatibility_engine.sdlc_contract_validation import (
     deliverable_source_files,
     load_contract,
@@ -31,6 +36,8 @@ from github_pr_workflow.command import (
     release_write_context,
     report_failure,
 )
+from packaging.specifiers import SpecifierSet
+from read_check_environment import PLACEHOLDER_RE
 
 
 @contextmanager
@@ -260,6 +267,89 @@ def _completed_checks(value: Any):
 
 
 
+def check_required_tool_version(
+    root: pathlib.Path, name: str, source: Mapping[str, str], installed: str,
+) -> None:
+    """Compare an explicitly observed tool with the repository's native requirement.
+
+    A pin, including a vendor-specific version, compares directly. Ordered
+    requirements use the native comparison grammar, including npm engine ranges.
+    A symbolic channel alone cannot identify a matching installed version.
+    """
+    path = root / source["file"]
+    key = source.get("key")
+    location = source["file"] + (f" ({key})" if key else "")
+    required = None
+    try:
+        if not path.resolve().is_relative_to(root.resolve()):
+            raise ValueError("the file resolves outside the repository")
+        text = path.read_text(encoding="utf-8-sig").strip()
+        value: Any = text
+        if key:
+            suffix = path.suffix.lower()
+            parts = key.split(".")
+            if suffix == ".xml":
+                node = ET.fromstring(text)
+                if parts[0] == node.tag.rsplit("}", 1)[-1]:
+                    parts = parts[1:]
+                for position, part in enumerate(parts):
+                    children = node.findall("{*}" + part)
+                    if not children and position == len(parts) - 1 and part.removeprefix("@") in node.attrib:
+                        value = node.attrib[part.removeprefix("@")]
+                        break
+                    if len(children) != 1:
+                        raise ValueError(f"expected one XML element for {part}")
+                    node = children[0]
+                else:
+                    value = node.text
+            elif suffix == ".ini":
+                document = configparser.ConfigParser(interpolation=None)
+                document.read_string(text)
+                section, _, option = key.rpartition(".")
+                value = document[section or document.default_section][option]
+            else:
+                if suffix == ".json":
+                    value = json.loads(text, parse_float=str)
+                elif suffix == ".toml":
+                    value = tomllib.loads(text, parse_float=str)
+                elif suffix in {".yaml", ".yml"}:
+                    value = yaml.load(text, Loader=yaml.BaseLoader)
+                else:
+                    raise ValueError(f"unsupported structured metadata format {suffix!r}")
+                for part in parts:
+                    if not isinstance(value, Mapping) or part not in value:
+                        raise ValueError(f"missing field {key}")
+                    value = value[part]
+        if isinstance(value, bool) or not isinstance(value, (str, int)) or not str(value).strip():
+            raise ValueError("expected a version or version range")
+        required = str(value).strip()
+        if required == installed:
+            return
+        npm_range = (path.name in {".nvmrc", ".node-version"}
+                     or (path.name == "package.json" and key is not None and key.startswith("engines.")))
+        if npm_range:
+            from semantic_version import NpmSpec
+            from semantic_version import Version as SemVer
+
+            try:
+                spec = NpmSpec(required)
+            except ValueError as exc:
+                raise ValueError(f"{required!r} does not identify a concrete version or npm range") from exc
+            if spec.match(SemVer(installed.removeprefix("v"))):
+                return
+        elif required.startswith(("<", ">", "=", "!", "~=")):
+            comparators = re.sub(r"(?<=[^,\s])\s+(?=[<>=!~])", ",", required)
+            if SpecifierSet(comparators).contains(installed):
+                return
+        message = f"Build tool {name} requires {required} from {location}; installed version is {installed}."
+    except (OSError, ValueError, KeyError, configparser.Error, ET.ParseError, yaml.YAMLError) as exc:
+        message = f"Cannot check build tool {name} against {location}: {exc}. Installed version is {installed}."
+    error = store_artifacts.OperationError(message)
+    error.__dict__["payload"] = {"tool_failure": {
+        "tool": name, "version": installed, "required": required, "version-from": dict(source), "error": message}}
+    raise error
+
+
 def collect_build_details(item):
     """Record the prepared builder and its effective tools, without running a build.
 
@@ -274,7 +364,8 @@ def collect_build_details(item):
     action = operation_entries(contract)[item.operation]
     required = item.prerequisites.get("tools", item.prerequisites.get("capabilities", {}))
     declaration = {
-        "tools": [tool["executable"] for tool in required.values()],
+        "tools": list(required),
+        "tool-declarations": required,
         "environment": action.get("environment-variables", []),
     }
     settings = {
@@ -286,17 +377,18 @@ def collect_build_details(item):
         "environment": {},
     }
     runtimes, tools = [], []
-    platform = None
-    for index, step in enumerate(item.steps):
-        argv = step.argv
-        if argv is None:
-            continue
-        observation = reuse_operation_checks._environment(item.repo_root, argv, declaration)
-        # A direct Python builder must be observed inside that Python, too.
-        if pathlib.Path(argv[0]).stem.lower().startswith("python"):
+    executable_steps = [(f"step-{i + 1}", step) for i, step in enumerate(item.steps) if step.argv is not None]
+    for prefix, step in executable_steps or [("build", None)]:
+        # A handoff has no local command. Only explicitly declared observers
+        # supply tool versions for that build in the calling environment.
+        if step is None:
+            names = [name for name, tool in required.items() if "version" in tool]
+            observation = reuse_operation_checks.read_environment(
+                item.repo_root, {**declaration, "tools": names}, runtime=False)
+        elif pathlib.Path(step.argv[0]).stem.lower().startswith("python"):
             reader = pathlib.Path(__file__).with_name("read_check_environment.py")
             result = run_protected_command(
-                [argv[0], str(reader)], cwd=step.cwd, capture_output=True, text=True, check=False,
+                [step.argv[0], str(reader)], cwd=step.cwd, capture_output=True, text=True, check=False,
                 input=json.dumps({"root": str(item.repo_root), "declaration": declaration}),
                 env=dict(os.environ),
             )
@@ -310,30 +402,31 @@ def collect_build_details(item):
                 error = operations.OperationError("Builder environment reader returned malformed output.")
                 error.__dict__["payload"] = {"command_failure": command_failure_details(result, target=item.operation)}
                 raise error from exc
+        else:
+            observation = reuse_operation_checks._environment(item.repo_root, step.argv, declaration)
         platform = observation
         settings["environment"] = observation["variables"]
-        for name, executable in required.items():
-            tool = observation["tools"].get(executable["executable"])
+        for name, declaration_entry in required.items():
+            tool = observation["tools"].get(name)
             if tool is None:
-                # The shared reader deliberately omits Git from execution inputs.
+                # Git and tools outside this observation have no entry.
                 continue
             if tool["version"] is None:
                 error = operations.OperationError(
                     f"Cannot read required build tool {name} for {item.operation}: {tool['error']}")
                 error.__dict__["payload"] = {"tool_failure": {"tool": name, **tool}}
                 raise error
-            tools.append({"id": f"step-{index + 1}-tool-{name}", "version": tool["version"]})
+            if "version" in declaration_entry and (source := declaration_entry.get("version-from")):
+                check_required_tool_version(item.repo_root, name, source, tool["version"])
+            tools.append({"id": f"{prefix}-tool-{name}", "version": tool["version"]})
         runtime = observation.get("runtime", {})
         if runtime:
             runtimes.extend([
-                {"id": f"step-{index + 1}-python", "version": runtime["python"]},
-                {"id": f"step-{index + 1}-python-environment",
+                {"id": f"{prefix}-python", "version": runtime["python"]},
+                {"id": f"{prefix}-python-environment",
                  "version": "sha256:" + hashlib.sha256(
                      json.dumps(runtime, sort_keys=True, separators=(",", ":")).encode()).hexdigest()},
             ])
-    if platform is None:
-        platform = reuse_operation_checks.read_environment(item.repo_root, declaration, runtime=False)
-        settings["environment"] = platform["variables"]
     return {
         "commandsAndSettings": settings,
         "platformAndTools": {
@@ -396,6 +489,7 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
         except (OSError, ValueError, KeyError, store_artifacts.OperationError):
             matches = False
         if matches:
+            decision["build_details"] = waiting["inputs"]
             decision["result"] = {**waiting["result"], "pending_acceptance": True,
                                   "source_commit": waiting["source_commit"],
                                   "source_definition": waiting["source_definition"],
@@ -426,11 +520,8 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
                 declaration = contract["deliverables"][parts[1]][parts[2]]
                 sources.update(deliverable_source_files(item.repo_root, declaration, include_deleted=True))
                 needed.extend(declaration.get("actions", {}).get("build", {}).get("uses-artifacts", []))
-            required = item.prerequisites.get("tools", {})
-            for name in required:
-                version_source = contract.get("repository", {}).get("tools", {}).get(name, {}).get("version-from")
-                if version_source:
-                    sources.add(version_source["file"])
+            required = item.prerequisites.get("tools", item.prerequisites.get("capabilities", {}))
+            sources.update(tool["version-from"]["file"] for tool in required.values() if "version-from" in tool)
             changes = set(reuse_operation_checks._git(
                 item.repo_root, "diff", "--name-only", "--no-renames", "-z", source_base, "--").split("\0"))
             changes.update(reuse_operation_checks._git(
@@ -454,9 +545,9 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
             if (old_product.get("actions", {}).get("build") != product["actions"]["build"]
                     or old_product.get("build-after", []) != product.get("build-after", [])):
                 reasons.append("Changed declared build command or settings.")
-            old_tools = previous.get("repository", {}).get("tools", {})
-            new_tools = contract.get("repository", {}).get("tools", {})
-            if any(old_tools.get(name) != new_tools.get(name) for name in required):
+            old_repository = previous.get("repository", {})
+            old_tools = old_repository.get("tools", old_repository.get("capabilities", {}))
+            if any(old_tools.get(name) != tool for name, tool in required.items()):
                 reasons.append("Changed declared build tools.")
             decision["build_needed"] = bool(reasons)
             return decision
@@ -631,7 +722,7 @@ def execute_sdlc_operations(
                     record = current._expand(entry["record"], current.value["inputGroups"])
                     arguments = record.get("inputs", {}).get("arguments", [])
                     if any(len(argv) == len(arguments) and all(
-                        token == old or operations.PLACEHOLDER_RE.fullmatch(token)
+                        token == old or PLACEHOLDER_RE.fullmatch(token)
                         for token, old in zip(argv, arguments, strict=True)
                     ) for argv in commands_now):
                         continue  # A moved command retains its original pass.
@@ -821,7 +912,8 @@ def execute_sdlc_operations(
                 ], item.contract_path, context=item.handoff_mode, artifacts=available)[0]
                 refreshed = replace(refreshed, qualification_level=item.qualification_level, build_target=target,
                     source_input_paths=transaction.declared_input_paths, current_version=transaction.version,
-                    check_answers=item.check_answers, test_context=item.test_context)
+                    check_answers=item.check_answers, test_context=item.test_context,
+                    build_details=comparison["build_details"])
                 commands[item.operation] = refreshed
                 by_reference[reference] = refreshed
                 build_context["transactions"][key] = transaction
@@ -935,6 +1027,14 @@ def execute_sdlc_operations(
                     result = {**original, "build_decision": "reused"}
                     results.append(result)
                 else:
+                    target_key = (reference, item.build_target or dict(item.parameters).get("target", "native"))
+                    records_receipt = build_context is not None and target_key in build_context["prepared"]
+                    required_tools = item.prerequisites.get("tools", item.prerequisites.get("capabilities", {}))
+                    if records_receipt or any("version" in tool for tool in required_tools.values()):
+                        # Bind the measured compiler to this attempt before it produces files.
+                        item = replace(item, build_details=collect_build_details(item))
+                        if records_receipt:
+                            build_context["prepared"][target_key] = item
                     result = run(item)
                     if comparison is not None:
                         result["rebuild_reasons"] = comparison["rebuild_reasons"]
@@ -972,7 +1072,7 @@ def execute_sdlc_operations(
                                 },
                                 **({"completed_checks": result["completed_checks"]}
                                    if "completed_checks" in result else {}),
-                                "inputs": collect_build_details(item), "dependencies": inputs,
+                                "inputs": item.build_details, "dependencies": inputs,
                                 "files": reuse_operation_checks.artifact_inputs(item.repo_root, produced),
                                 "result": result,
                             })
