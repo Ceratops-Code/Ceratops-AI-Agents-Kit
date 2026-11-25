@@ -328,6 +328,9 @@ A failed check or pending decision leaves release unchanged. Checks reuse
 applicable passing results; accepted packages keep their original acceptance.
 Promotion compares build sources before asking for builder-only parameters,
 so a workflow-only edit does not require an unrelated installer build.
+When a package's declared inputs are narrowed, promotion compares the retained
+inputs at the previous build or release commit. Automatic artifact checks ask
+for their parameters only when their artifact is in scope.
 Explicit installation requests still require the corresponding package.
 `promote-and-deploy` installs the requested accepted outputs after promotion.
 Ship sends the tip of `release/local` through the GitHub PR gates. Release

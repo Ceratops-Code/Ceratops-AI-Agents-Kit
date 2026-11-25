@@ -101,7 +101,7 @@ def prepare_build_operations(root, requests, contract_path=None, *, context="ski
                         for name in requested)
     pending = list(requested.values())
     prepared: dict[str, list[Any]] = {}
-    checked: set[tuple[str, str | None]] = set()
+    checked: set[str] = set()
     while pending:
         request = pending.pop(0)
         action = entries.get(request.operation, {})
@@ -179,23 +179,37 @@ def prepare_build_operations(root, requests, contract_path=None, *, context="ski
             for name in operations.validation_operations(root, list(requested), validation_operations, contract_path):
                 if name in requested:
                     continue
+                category = operations.operation_category(name)
+                explicit = name in (validation_operations or ())
                 # A direct check of supplied files needs no sibling checks.
                 # Newly required builds still bring their pre-build checks.
-                if direct_checks and name not in (validation_operations or ()):
+                if direct_checks and not explicit:
                     owner = name.rsplit(".actions.", 1)[0]
-                    if (not build_owners or operations.operation_category(name) == "post-build-checks"
+                    if (not build_owners or category == "post-build-checks"
                             or (owner != "repository" and owner not in build_owners)):
                         continue
+                locations = [location for location in entries
+                             if location == name or location.startswith(name + ".check-groups.")]
+                if not locations:
+                    raise operations.OperationError(f"SDLC operation is not declared: {name}")
                 parameters = {**(request.parameters_if_declared or {}), **(request.parameters or {})}
-                check_request = operations.OperationRequest(name, parameters_if_declared=parameters)
-                checks = operations.prepare_operations(root, [check_request], contract_path, context=context, artifacts=artifacts)
-                if not checks:
-                    raise operations.OperationError(f"Required check was not prepared: {name}")
-                members = {name.rsplit(".actions.", 1)[0] for name in requested}
-                checks = [item for item in checks if (name, item.check_group) not in checked
-                          and (item.category == "pre-build-checks" or not item.artifact_references
-                               or set(item.artifact_references) & members)]
-                checked.update((name, item.check_group) for item in checks)
+                check_requests = []
+                for location in locations:
+                    if location in checked:
+                        continue
+                    # Decide applicability before resolving command parameters.
+                    # Unselected artifact checks may require builder-only inputs.
+                    if category == "post-build-checks" and not explicit:
+                        prerequisites = operations.operation_prerequisites(contract, location)
+                        references = prerequisites["post-build-checks-uses-artifacts"][location]
+                        members = {operation.rsplit(".actions.", 1)[0] for operation in requested}
+                        if references and members.isdisjoint(references):
+                            continue
+                    check_requests.append(operations.OperationRequest(location, parameters_if_declared=parameters))
+                if not check_requests:
+                    continue
+                checks = operations.prepare_operations(root, check_requests, contract_path, context=context, artifacts=artifacts)
+                checked.update(item.operation for item in checks)
                 prepared.setdefault(name, []).extend(replace(item, qualification_level=qualification_level, automatic_check=True) for item in checks)
                 for item in checks:
                     for reference in item.artifact_references:
@@ -537,10 +551,18 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
             old_path = relative if relative in historical else next(iter(historical), None)
             previous = load_contract(item.repo_root / old_path, repo_root=item.repo_root, commit=source_base) if old_path else {}
             old_product = previous.get("deliverables", {}).get(owner[1], {}).get(owner[2], {})
-            if any(old_product.get(key) != product.get(key) for key in ("root-dir", "additional-source-files", "version")):
-                reasons.append("Changed declared build source scope.")
+            if old_product.get("version") != product.get("version"):
+                reasons.append("Changed declared build version.")
             if "root-dir" in old_product:
                 old_sources = set(deliverable_source_files(item.repo_root, old_product, commit=source_base))
+                if any(old_product.get(key) != product.get(key) for key in ("root-dir", "additional-source-files")):
+                    retained = set(deliverable_source_files(item.repo_root, product, commit=source_base))
+                    if retained and retained < old_sources:
+                        # The new declaration excludes paths that never belonged in
+                        # this product. Keep tracking deletions of retained inputs.
+                        old_sources = retained
+                    else:
+                        reasons.append("Changed declared build source scope.")
                 reasons.extend("Changed previous build source: " + name for name in sorted((old_sources - sources) & changes))
             if (old_product.get("actions", {}).get("build") != product["actions"]["build"]
                     or old_product.get("build-after", []) != product.get("build-after", [])):
@@ -576,9 +598,19 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
                                      repo_root=item.repo_root, commit=receipt["preTestCommit"])
         old_declaration = old_contract["deliverables"][owner[1]][owner[2]]
         previous_sources = set(deliverable_source_files(item.repo_root, old_declaration, commit=receipt["preTestCommit"]))
-        if any(old_declaration.get(key) != declaration.get(key)
-               for key in ("root-dir", "additional-source-files", "version")):
-            reasons.append("Changed declared build source scope.")
+        if old_declaration.get("version") != declaration.get("version"):
+            reasons.append("Changed declared build version.")
+        if any(old_declaration.get(key) != declaration.get(key) for key in ("root-dir", "additional-source-files")):
+            if not require_artifacts:
+                # Optional promotion comparisons may adopt a narrower declared
+                # scope without changing the identity of any accepted build.
+                retained = set(deliverable_source_files(item.repo_root, declaration, commit=receipt["preTestCommit"]))
+                if retained and retained < previous_sources:
+                    previous_sources = retained
+                else:
+                    reasons.append("Changed declared build source scope.")
+            else:
+                reasons.append("Changed declared build source scope.")
     else:
         # Original accepted receipts remain unchanged; their saved paths still
         # define their source scope. New builds record only the Git reference.

@@ -1521,7 +1521,8 @@ def test_explicit_phase_and_group_cli_requests_do_not_guess_group_kind(tmp_path,
 
 @pytest.mark.parametrize("change", ["committed", "staged", "unstaged", "new", "deleted", "renamed",
                                    "covered-readme", "uncovered-readme", "checks-only", "scope", "unrelated-commit",
-                                   "argument", "environment", "preparation"])
+                                   "argument", "environment", "preparation", "promotion-accepted", "promotion-unbuilt",
+                                   "promotion-source", "promotion-deleted", "promotion-expanded"])
 def test_build_comparison_and_exact_artifact_groups(tmp_path, monkeypatch, change):
     from run_build_operations import prepare_build_operations, recorded_build
 
@@ -1529,8 +1530,19 @@ def test_build_comparison_and_exact_artifact_groups(tmp_path, monkeypatch, chang
     repository, options = _worktree_build_case(tmp_path)
     path = repository / runner.DEFAULT_CONTRACT
     declaration = json.loads(path.read_text())
-    action = declaration["deliverables"]["packages"]["claims"]["actions"]["build"]
+    package = declaration["deliverables"]["packages"]["claims"]
+    action = package["actions"]["build"]
     action["environment-variables"] = ["BUILD_TEST_SETTING"]
+    promotion = change.startswith("promotion-")
+    if promotion:
+        if change != "promotion-expanded":
+            package["root-dir"] = "."
+        workflow = repository / ".github/workflows/check.yml"
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text("name: Check\n", encoding="utf-8")
+        relative_workflow = workflow.relative_to(repository).as_posix()
+        assert run_git(repository, "add", relative_workflow).returncode == 0
+        assert run_git(repository, "commit", "--only", "-m", "existing workflow", "--", relative_workflow).returncode == 0
     if change == "preparation":
         (repository / "src/package.json").write_text('{"name":"other","version":"1.0.0b1"}')
         declaration["deliverables"]["packages"]["other"] = {
@@ -1553,10 +1565,52 @@ def test_build_comparison_and_exact_artifact_groups(tmp_path, monkeypatch, chang
     path.write_text(json.dumps(declaration))
     assert run_git(repository, "add", ".ceratops/sdlc/sdlc.yml").returncode == 0
     assert run_git(repository, "commit", "--only", "-m", "builder environment", "--", ".ceratops/sdlc/sdlc.yml").returncode == 0
-    first = runner.execute_build(repository, **options)
-    assert first["status"] == "completed", first
-    previous_tag = first["tag"]
+    if change != "promotion-unbuilt":
+        first = runner.execute_build(repository, **options)
+        assert first["status"] == "completed", first
+        previous_tag = first["tag"]
     source = repository / "src/claims.py"
+    if promotion:
+        source_base = run_git(repository, "rev-parse", "HEAD").stdout.strip()
+        package["root-dir"] = "src"
+        if change == "promotion-expanded":
+            package["additional-source-files"].append("unrelated.txt")
+        else:
+            workflow.unlink()
+        contents = package["actions"]["post-build-checks"]["check-groups"]["contents"]
+        contents["parameters"] = ["app_config"]
+        contents["steps"][0]["run"].append("{app_config}")
+        path.write_text(json.dumps(declaration))
+        if change == "promotion-source":
+            source.write_text("VALUE = 'changed'\n")
+        if change == "promotion-deleted":
+            source.unlink()
+
+        request = options["requests"][0]
+        check = "deliverables.packages.claims.actions.post-build-checks.check-groups.contents"
+        repository_check = "repository.actions.pre-build-checks.check-groups.source"
+        decisions = {}
+        comparison = {"qualification_level": "beta", "source_base": source_base,
+                      "optional_builds": [request.operation], "build_decisions": decisions}
+        if change in {"promotion-accepted", "promotion-unbuilt"}:
+            prepared = prepare_build_operations(repository, [request], **comparison)
+            assert [item.operation for item in prepared] == [repository_check]
+            assert decisions[request.operation]["needed"] is False
+            with pytest.raises(runner.OperationError, match="missing app_config"):
+                prepare_build_operations(repository, [request], validation_operations=[check], **comparison)
+        else:
+            with pytest.raises(runner.OperationError, match="missing app_config"):
+                prepare_build_operations(repository, [request], **comparison)
+            assert decisions[request.operation]["needed"] is True
+            supplied = runner.OperationRequest(request.operation, request.parameters,
+                                               parameters_if_declared={"app_config": "native-config.json"})
+            prepared = prepare_build_operations(repository, [supplied], **comparison)
+            assert {item.operation for item in prepared} == {request.operation, repository_check, check}
+        assert (repository / ".build-count").exists() is (change != "promotion-unbuilt")
+        if change != "promotion-unbuilt":
+            assert (repository / ".build-count").read_text() == "x"
+            assert run_git(repository, "rev-parse", "--verify", f"refs/tags/{previous_tag}").returncode == 0
+        return
     if change == "preparation":
         target = options["requests"][0].parameters["target"]
         result = runner.execute_build(repository, [
