@@ -3234,12 +3234,10 @@ class GHContractStateEngineTests(unittest.TestCase):
             *,
             expected_head,
             readiness_summary,
-            recover_checkpoints,
         ):
             trace.append("merge")
             self.assertEqual(expected_head, head)
             self.assertEqual(readiness_summary["head_oid"], head)
-            self.assertFalse(recover_checkpoints)
             return {"status": "merged", "head": expected_head}
 
         args = argparse.Namespace(

@@ -1087,7 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
                 "validator_environment": runtime["environment"],
                 "markers_removed": plan.updated_markers,
                 "rollback": "not_needed",
-                "runtime_source_id": source_id,
+                "runtime_source_id": plan.manifest.get("runtime_source_id") if plan.manifest else None,
                 "skill_manifest": (
                     "applied" if plan.manifest is not None else "not_configured"
                 ),

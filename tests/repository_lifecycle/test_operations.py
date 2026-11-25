@@ -761,19 +761,23 @@ def test_execute_prepared_operations_stops_after_failure_with_a_ledger(
     assert evidence["diagnostic"]["exit_code"] == 7
     assert evidence["steps"] == [1]
     assert evidence["step_results"] == [{"step": 1, "result": RECEIPT}]
+    report_path = pathlib.Path(evidence["diagnostic_output"])
+    assert report_path == tmp_path / ".git/ceratops/_operation-reports/primary/deploy/failures.json"
+    failures = json.loads(report_path.read_text())["failures"]
+    detail = failures[f"{evidence['operation']}:2"]["diagnostic"]
     if structured:
-        assert evidence["diagnostic"]["child_results"] == {
+        assert detail["child_results"] == {
             "stdout": {"result": failure_stdout},
             "stderr": {"result": failure_stderr},
         }
-        assert "Required configuration is missing" in evidence["diagnostic"]["message"]
-        assert "failure.log" in evidence["diagnostic"]["message"]
+        assert "Required configuration is missing" in detail["message"]
+        assert "failure.log" in detail["message"]
     else:
-        assert evidence["diagnostic"]["stderr_tail"] == [
+        assert detail["stderr_tail"] == [
             f"line-{i}" for i in range(4, 12)
         ]
-        assert "child_results" not in evidence["diagnostic"]
-    assert len("".join(evidence["diagnostic"]["stdout_tail"])) <= 4096
+        assert "child_results" not in detail
+    assert len("".join(detail["stdout_tail"])) <= 4096
     assert not (tmp_path / "deployed").exists()
     (tmp_path / "fixed").touch()
     assert run_git(tmp_path, "add", "fixed").returncode == 0

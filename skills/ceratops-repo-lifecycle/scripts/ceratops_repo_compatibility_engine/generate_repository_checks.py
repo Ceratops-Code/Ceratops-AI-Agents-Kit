@@ -476,7 +476,7 @@ def repository_workflow(
             else:
                 for step, node in zip(existing_steps, steps_node.value, strict=True):
                     if (step.get("id") == "renovate_node" or
-                            step.get("name") == renovate_steps[1] and step.get("if") == "existing_steps.renovate_node.outcome == 'success'"):
+                            step.get("name") == renovate_steps[1] and step.get("if") == "steps.renovate_node.outcome == 'success'"):
                         spans.append((node.start_mark.line, node.end_mark.line))
         lines = previous.splitlines(keepends=True)
         for start, stop in sorted(spans, reverse=True):

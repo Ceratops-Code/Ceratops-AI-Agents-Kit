@@ -551,7 +551,12 @@ def test_promote_preserves_structured_operation_failure_evidence(
     assert result["operation"] == "deliverables.apps.sample.actions.install"
     assert result["commit"] == target_commit
     assert result["failed_step"] == 1
-    assert result["diagnostic"] == {
+    assert result["diagnostic"]["exit_code"] == 6
+    assert "failure-11" in result["message"]
+    report_path = pathlib.Path(result["diagnostic_output"])
+    assert report_path == repo / ".git/ceratops/_operation-reports/worktree-task/deploy/failures.json"
+    recorded = json.loads(report_path.read_text())["failures"]
+    assert recorded[f"{result['operation']}:1"]["diagnostic"] == {
         "exit_code": 6,
         "message": "\n".join(f"failure-{index}" for index in range(4, 12)),
         "stdout_tail": [],
