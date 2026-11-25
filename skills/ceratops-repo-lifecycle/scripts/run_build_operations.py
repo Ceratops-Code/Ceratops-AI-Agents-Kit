@@ -176,15 +176,20 @@ def prepare_build_operations(root, requests, contract_path=None, *, context="ski
         if include_checks and not pending:
             build_owners = {name.rsplit(".actions.", 1)[0] for name in requested
                             if operations.operation_category(name) == "build"}
+            skipped_owners = {name.rsplit(".actions.", 1)[0] for name in optional
+                              if name in prepared and name not in requested}
             for name in operations.validation_operations(root, list(requested), validation_operations, contract_path):
                 if name in requested:
                     continue
                 category = operations.operation_category(name)
                 explicit = name in (validation_operations or ())
+                owner = name.rsplit(".actions.", 1)[0]
+                if category == "pre-build-checks" and not explicit and owner in skipped_owners:
+                    # An unchanged package doesn't need its build prerequisites.
+                    continue
                 # A direct check of supplied files needs no sibling checks.
                 # Newly required builds still bring their pre-build checks.
                 if direct_checks and not explicit:
-                    owner = name.rsplit(".actions.", 1)[0]
                     if (not build_owners or category == "post-build-checks"
                             or (owner != "repository" and owner not in build_owners)):
                         continue
@@ -471,6 +476,61 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
     if not item.commit:
         reasons.append("No Git source commit is available for recorded build reuse.")
         return decision
+    if not require_artifacts and source_base is not None:
+        # Promotion selects products changed by the submitted work. Checking
+        # cached packages and supplier bytes belongs to a requested build.
+        root = item.repo_root
+        relative = (root / (item.contract_path or operations.DEFAULT_CONTRACT)).resolve().relative_to(root).as_posix()
+        historical = sdlc_results._result_git(
+            root, "ls-tree", "-r", "--name-only", source_base, "--", relative, "sdlc/sdlc.yml",
+        ).decode().splitlines()
+        old_path = relative if relative in historical else next(iter(historical), None)
+        previous = load_contract(root / old_path, repo_root=root, commit=source_base) if old_path else {}
+        old_repository = previous.get("repository", {})
+        old_tools = old_repository.get("tools", old_repository.get("capabilities", {}))
+        changes = set(reuse_operation_checks._git(
+            root, "diff", "--name-only", "--no-renames", "-z", source_base, "--",
+        ).split("\0"))
+        changes.update(reuse_operation_checks._git(
+            root, "ls-files", "--others", "--exclude-standard", "-z",
+        ).split("\0"))
+
+        pending_sources = [reference]
+        compared: set[str] = set()
+        changed_sources: set[str] = set()
+        while pending_sources:
+            provider = pending_sources.pop()
+            if provider in compared:
+                continue
+            compared.add(provider)
+            _, kind, name = provider.split(".")
+            product = contract["deliverables"][kind][name]
+            old_product = previous.get("deliverables", {}).get(kind, {}).get(name, {})
+            build = product.get("actions", {}).get("build", {})
+            pending_sources.extend(build.get("uses-artifacts", []))
+            prerequisites = operations.operation_prerequisites(contract, provider + ".actions.build")
+            required = prerequisites.get("tools", prerequisites.get("capabilities", {}))
+            sources = set(deliverable_source_files(root, product, include_deleted=True))
+            sources.update(tool["version-from"]["file"] for tool in required.values() if "version-from" in tool)
+            if "root-dir" in old_product:
+                old_sources = set(deliverable_source_files(root, old_product, commit=source_base))
+                if any(old_product.get(key) != product.get(key) for key in ("root-dir", "additional-source-files")):
+                    retained = set(deliverable_source_files(root, product, commit=source_base))
+                    if retained and retained < old_sources:
+                        old_sources = retained
+                    else:
+                        reasons.append("Changed declared build source scope: " + provider)
+                sources.update(old_sources)
+            changed_sources.update(sources & changes)
+            if (old_product.get("actions", {}).get("build", {}) != build
+                    or old_product.get("build-after", []) != product.get("build-after", [])
+                    or old_product.get("version") != product.get("version")):
+                reasons.append("Changed declared build command or settings: " + provider)
+            if any(old_tools.get(tool_name) != tool for tool_name, tool in required.items()):
+                reasons.append("Changed declared build tools: " + provider)
+        reasons.extend("Changed build source: " + name for name in sorted(changed_sources))
+        decision["build_needed"] = bool(reasons)
+        return decision
     current_results = reuse_operation_checks.CheckResultStore(item.repo_root).current
     waiting = next((record for record in current_results.records("pending-build", target={"target": target})
                     if record["operation"] == item.operation), None)
@@ -519,60 +579,6 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
         if build["receipt"].get("commandsAndSettings", {}).get("operation") == item.operation
     ]
     if not candidates:
-        if not require_artifacts and source_base is not None:
-            owner = reference.split(".")
-            product = contract["deliverables"][owner[1]][owner[2]]
-            sources = set(deliverable_source_files(item.repo_root, product, include_deleted=True))
-            needed = list(item.artifact_references)
-            covered: set[str] = set()
-            while needed:
-                dependency = needed.pop()
-                if dependency in covered:
-                    continue
-                covered.add(dependency)
-                parts = dependency.split(".")
-                declaration = contract["deliverables"][parts[1]][parts[2]]
-                sources.update(deliverable_source_files(item.repo_root, declaration, include_deleted=True))
-                needed.extend(declaration.get("actions", {}).get("build", {}).get("uses-artifacts", []))
-            required = item.prerequisites.get("tools", item.prerequisites.get("capabilities", {}))
-            sources.update(tool["version-from"]["file"] for tool in required.values() if "version-from" in tool)
-            changes = set(reuse_operation_checks._git(
-                item.repo_root, "diff", "--name-only", "--no-renames", "-z", source_base, "--").split("\0"))
-            changes.update(reuse_operation_checks._git(
-                item.repo_root, "ls-files", "--others", "--exclude-standard", "-z").split("\0"))
-            reasons.extend("Changed build source: " + name for name in sorted(sources & changes))
-            # Compare the build declaration at the release commit, independently
-            # of checks and repository metadata. This is a Git history read, not
-            # a fallback for the current configuration location.
-            relative = (item.repo_root / (item.contract_path or operations.DEFAULT_CONTRACT)).resolve().relative_to(item.repo_root).as_posix()
-            historical = sdlc_results._result_git(
-                item.repo_root, "ls-tree", "-r", "--name-only", source_base, "--",
-                relative, "sdlc/sdlc.yml").decode().splitlines()
-            old_path = relative if relative in historical else next(iter(historical), None)
-            previous = load_contract(item.repo_root / old_path, repo_root=item.repo_root, commit=source_base) if old_path else {}
-            old_product = previous.get("deliverables", {}).get(owner[1], {}).get(owner[2], {})
-            if old_product.get("version") != product.get("version"):
-                reasons.append("Changed declared build version.")
-            if "root-dir" in old_product:
-                old_sources = set(deliverable_source_files(item.repo_root, old_product, commit=source_base))
-                if any(old_product.get(key) != product.get(key) for key in ("root-dir", "additional-source-files")):
-                    retained = set(deliverable_source_files(item.repo_root, product, commit=source_base))
-                    if retained and retained < old_sources:
-                        # The new declaration excludes paths that never belonged in
-                        # this product. Keep tracking deletions of retained inputs.
-                        old_sources = retained
-                    else:
-                        reasons.append("Changed declared build source scope.")
-                reasons.extend("Changed previous build source: " + name for name in sorted((old_sources - sources) & changes))
-            if (old_product.get("actions", {}).get("build") != product["actions"]["build"]
-                    or old_product.get("build-after", []) != product.get("build-after", [])):
-                reasons.append("Changed declared build command or settings.")
-            old_repository = previous.get("repository", {})
-            old_tools = old_repository.get("tools", old_repository.get("capabilities", {}))
-            if any(old_tools.get(name) != tool for name, tool in required.items()):
-                reasons.append("Changed declared build tools.")
-            decision["build_needed"] = bool(reasons)
-            return decision
         reasons.append("No completed build with the required format, target and level in this worktree.")
         return decision
     # Each producer has one current history key. During adoption an earlier
@@ -598,19 +604,9 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
                                      repo_root=item.repo_root, commit=receipt["preTestCommit"])
         old_declaration = old_contract["deliverables"][owner[1]][owner[2]]
         previous_sources = set(deliverable_source_files(item.repo_root, old_declaration, commit=receipt["preTestCommit"]))
-        if old_declaration.get("version") != declaration.get("version"):
-            reasons.append("Changed declared build version.")
-        if any(old_declaration.get(key) != declaration.get(key) for key in ("root-dir", "additional-source-files")):
-            if not require_artifacts:
-                # Optional promotion comparisons may adopt a narrower declared
-                # scope without changing the identity of any accepted build.
-                retained = set(deliverable_source_files(item.repo_root, declaration, commit=receipt["preTestCommit"]))
-                if retained and retained < previous_sources:
-                    previous_sources = retained
-                else:
-                    reasons.append("Changed declared build source scope.")
-            else:
-                reasons.append("Changed declared build source scope.")
+        if any(old_declaration.get(key) != declaration.get(key)
+               for key in ("root-dir", "additional-source-files", "version")):
+            reasons.append("Changed declared build source scope.")
     else:
         # Original accepted receipts remain unchanged; their saved paths still
         # define their source scope. New builds record only the Git reference.

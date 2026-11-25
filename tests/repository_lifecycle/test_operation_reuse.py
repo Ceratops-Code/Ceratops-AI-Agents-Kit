@@ -233,6 +233,8 @@ def test_release_builds_keep_different_target_outputs_separate(tmp_path, monkeyp
 
 
 def test_release_builds_preserve_accepted_bytes_receipts_and_original_results(tmp_path, monkeypatch):
+    from run_build_operations import prepare_build_operations
+
     references = _release_build_graph(tmp_path, monkeypatch)
     request = runner.OperationRequest(references["desktop"] + ".actions.build", {"target": "one"})
     first = runner.execute_build(tmp_path, [request], qualification_level="beta")
@@ -260,6 +262,21 @@ def test_release_builds_preserve_accepted_bytes_receipts_and_original_results(tm
             assert counterpart == original or counterpart.get("no_op") == "accepted_artifact_unchanged"
     order = (tmp_path / ".order").read_text().splitlines()
     assert sum(line.startswith("build:") for line in order) == 5
+
+    # An unchanged candidate needs no supplier files to decide whether to
+    # build. A change to the supplier's recipe still selects the consumer.
+    consumer = runner.OperationRequest(references["core"] + ".actions.build", {"target": "one"})
+    comparison = {"qualification_level": "beta", "include_checks": False,
+                  "optional_builds": [consumer.operation], "source_base": runner.repository_commit(tmp_path)}
+    assert not prepare_build_operations(tmp_path, [consumer], **comparison)
+    path = tmp_path / runner.DEFAULT_CONTRACT
+    declaration = json.loads(path.read_text())
+    engine = declaration["deliverables"]["packages"]["engine"]["actions"]["build"]
+    engine["steps"][0]["run"].append("--different-supplier-option")
+    path.write_text(json.dumps(declaration))
+    prepared = prepare_build_operations(tmp_path, [consumer], **comparison)
+    assert {item.operation for item in prepared} == {consumer.operation, references["engine"] + ".actions.build"}
+    assert (tmp_path / ".order").read_text().splitlines() == order
 
 
 def _fixture(root: pathlib.Path):
@@ -1574,13 +1591,19 @@ def test_build_comparison_and_exact_artifact_groups(tmp_path, monkeypatch, chang
         source_base = run_git(repository, "rev-parse", "HEAD").stdout.strip()
         package["root-dir"] = "src"
         if change == "promotion-expanded":
+            assert run_git(repository, "restore", "--staged", "--worktree", "--", "unrelated.txt").returncode == 0
             package["additional-source-files"].append("unrelated.txt")
         else:
             workflow.unlink()
         contents = package["actions"]["post-build-checks"]["check-groups"]["contents"]
         contents["parameters"] = ["app_config"]
         contents["steps"][0]["run"].append("{app_config}")
+        package["actions"]["pre-build-checks"] = {"check-groups": {"package": {
+            "requires": {"tools": []}, "no-op": "Package prerequisites are available.",
+        }}}
         path.write_text(json.dumps(declaration))
+        if change == "promotion-accepted":
+            monkeypatch.setenv("BUILD_TEST_SETTING", "different local setting")
         if change == "promotion-source":
             source.write_text("VALUE = 'changed'\n")
         if change == "promotion-deleted":
@@ -1588,6 +1611,7 @@ def test_build_comparison_and_exact_artifact_groups(tmp_path, monkeypatch, chang
 
         request = options["requests"][0]
         check = "deliverables.packages.claims.actions.post-build-checks.check-groups.contents"
+        package_check = "deliverables.packages.claims.actions.pre-build-checks.check-groups.package"
         repository_check = "repository.actions.pre-build-checks.check-groups.source"
         decisions = {}
         comparison = {"qualification_level": "beta", "source_base": source_base,
@@ -1596,6 +1620,8 @@ def test_build_comparison_and_exact_artifact_groups(tmp_path, monkeypatch, chang
             prepared = prepare_build_operations(repository, [request], **comparison)
             assert [item.operation for item in prepared] == [repository_check]
             assert decisions[request.operation]["needed"] is False
+            explicit = prepare_build_operations(repository, [request], validation_operations=[package_check], **comparison)
+            assert {item.operation for item in explicit} == {repository_check, package_check}
             with pytest.raises(runner.OperationError, match="missing app_config"):
                 prepare_build_operations(repository, [request], validation_operations=[check], **comparison)
         else:
@@ -1605,7 +1631,7 @@ def test_build_comparison_and_exact_artifact_groups(tmp_path, monkeypatch, chang
             supplied = runner.OperationRequest(request.operation, request.parameters,
                                                parameters_if_declared={"app_config": "native-config.json"})
             prepared = prepare_build_operations(repository, [supplied], **comparison)
-            assert {item.operation for item in prepared} == {request.operation, repository_check, check}
+            assert {item.operation for item in prepared} == {request.operation, repository_check, package_check, check}
         assert (repository / ".build-count").exists() is (change != "promotion-unbuilt")
         if change != "promotion-unbuilt":
             assert (repository / ".build-count").read_text() == "x"
