@@ -192,7 +192,7 @@ def _operation_checkpoint_directory(repo_root: pathlib.Path) -> pathlib.Path:
     common_dir = pathlib.Path(lines[0])
     if not common_dir.is_absolute():
         common_dir = repo_root / common_dir
-    return common_dir.resolve() / "codex" / "repository-lifecycle" / "operations"
+    return common_dir.resolve() / "ceratops" / "repository-lifecycle" / "operations"
 
 
 def _operation_checkpoint_path(

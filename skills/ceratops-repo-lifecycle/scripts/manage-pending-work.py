@@ -83,7 +83,7 @@ def _scope_path(repo_root: pathlib.Path, target_branch: str) -> pathlib.Path:
     digest = hashlib.sha256(target_branch.encode("utf-8")).hexdigest()
     return (
         _common_git_dir(repo_root)
-        / "codex"
+        / "ceratops"
         / "repository-lifecycle"
         / "promotions"
         / f"sha256-{digest}.json"

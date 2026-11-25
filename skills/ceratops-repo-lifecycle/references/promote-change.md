@@ -115,35 +115,22 @@ does not change this action's current installation route.
 
 ### Complete failure details
 
-Add `--report-directory TASK_TEMP` to the promotion command. TASK_TEMP is
-`<repo-parent>/tmp/<repo-name>/<calling-worktree-name>/`. The writer chooses
-`TASK_TEMP/_operation-reports/promote/failures.json`. Separate top-level Ship
-reports use their own operation directory; composed Ship retains the original
-request's directory and operation. Retries replace the same report.
+Promote and Deploy each save failures for the checkout that started the command,
+including when the installer runs in the primary checkout. The path is
+`<common-git-dir>/ceratops/_operation-reports/<checkout>/<action>/failures.json`.
+The primary checkout uses `primary`. A linked checkout uses `worktree-` followed
+by its Git registration name. The action is `promote` or `deploy`.
 
-The direct workflow and both operation execution functions forward TASK_TEMP.
-`command.py` atomically writes complete secret-redacted failure details before
-returning a short error and `diagnostic_output`. Successful test/build result
-files are referenced, never copied or deleted by report cleanup. Existing
-complete child reports are referenced unchanged; the child's helper owns their
-deletion. Without a selected path, or after a write error, diagnostics remain
-complete in the returned failure. Report-enabled commands flush phase JSON lines
-to stdout before the terminal result; phase events do not signal completion.
+Each report holds the original redacted errors and references to existing test
+and build results. Promote clears its report as soon as it accepts the release
+commit. Successful deployment, including a standalone repository Install,
+clears that checkout's deployment report even if another package failed earlier.
+Passing individual checks and requests for a version or runtime leave the
+reports in place. Empty report directories are removed. Ship retires both
+reports when the checkout's Git registration has gone.
 
-The requesting workflow decides from matching successful results when every
-failure in a report is resolved; the writing helper removes its exact managed
-file after commands stop. Tests passing can resolve their report before the
-whole promotion finishes. Partial success retains the report; same-work
-replacement carries other unresolved failures forward. Restart, phase advance
-and unlock alone remove nothing. Successful/mixed results, receipts, acceptance
-logs, other actions' reports and unmanaged retained files are excluded.
-4B connects those calls after successful commands, exact reused checks and
-completed operations, before later promotion work. The helper matches
-command/check IDs, not individual error messages. Partial success rewrites only
-the same report, retaining the other failures and successful-result paths.
-Cleanup errors are reported without changing an accepted result into failure.
-6D handles child test-runner reports; 20C/21 connect explicit request
-abandonment/replacement and worktree removal rather than matching-work success.
+The command returns the report path. `--report-directory` enables progress
+output and supplies the task folder for other requested operations.
 
 ### Inputs To Capture
 
@@ -254,23 +241,16 @@ with the promoting chat. A fresh call incorporates corrections and current
 release. Installation uses repository-declared operations, never a guessed script.
 
 Promote returns the outcome to its caller. Its existing branch record at
-`<git-common-dir>/codex/repository-lifecycle/promotions/sha256-<branch-hash>.json`
+`<git-common-dir>/ceratops/repository-lifecycle/promotions/sha256-<branch-hash>.json`
 keeps the elapsed seconds for checks and builds, deployment when requested, and
 the total. Older records work with any or all of those measurements absent.
-
-With `--report-directory TASK_TEMP`, unfinished work goes in
-`TASK_TEMP/_operation-reports/promote/failures.json`. Matching successful
-operations clear their own errors and pending work. A partial retry keeps the
-original cause for work still outstanding. The last success removes the file
-and empty report directories. Promote returns success directly.
 
 For a skill or MCP installation declared with `handoff`, Promote calls the
 installer and receives its result directly. If the installer fails or cannot
 start, fix the reported cause and run the Install command in `next_command`.
-It uses the original checkout, commit, installation inputs and report directory.
+It uses the original checkout, commit and installation inputs.
 The remaining operations in `pending_operations` still need to run.
-A successful Install automatically
-clears matching pending and failed reports. An independently run installer
+A successful repository Install clears the deployment report for that checkout. An independently run installer
 returns its result to its own caller.
 
 ## Done When

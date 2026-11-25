@@ -1288,89 +1288,24 @@ It never switches execution type by filename.
 
 #### Failure-report storage and ownership (3B/4B)
 
-All three public parsers (`promote-repository.py`, `ship-repository.py`,
-and `python -m github_pr_workflow ship`) accept `--report-directory TASK_TEMP`.
-The directory is `<repo-parent>/tmp/<repo-name>/<calling-worktree-name>/`.
-`command.py::operation_report_directory()` chooses the exclusive
-`TASK_TEMP/_operation-reports/<action>/` directory. `write_failure_report()`
-always writes `failures.json` there. Reports contain failures and result
-references, without ownership labels; their location determines their producer.
-No task-wide search opens test fixtures, logs, exported results or other outputs.
+Promote and Deploy each save failures for the checkout that started the command,
+including when the installer runs in the primary checkout. The path is
+`<common-git-dir>/ceratops/_operation-reports/<checkout>/<action>/failures.json`.
+The primary checkout uses `primary`. A linked checkout uses `worktree-` followed
+by its Git registration name. The action is `promote` or `deploy`.
 
-The operation executors forward `report_directory`. When execution uses another
-checkout, `diagnostic_owner` carries the calling repository and action;
-`--diagnostic-repo-root` and `--diagnostic-action` pass those values to the
-operation CLI. Generated Ship retry arguments retain the same task directory.
-These values govern reporting only, never which operations execute.
-`capture_failure_report()` retains the original exception type and cause.
+Each report holds the original redacted errors and references to existing test
+and build results. Promote clears its report as soon as it accepts the release
+commit. Successful deployment, including a standalone repository Install,
+clears that checkout's deployment report even if another package failed earlier.
+Passing individual checks and requests for a version or runtime leave the
+reports in place. Empty report directories are removed. Ship retires both
+reports when the checkout's Git registration has gone.
 
-Before shortening an error, the helper writes complete captured output and
-structured causes atomically to its fixed report path, using the existing
-secret-redaction code. Existing successful result paths remain references, not
-copies. Child commands' explicit complete-report paths are returned unchanged,
-including the test runner's `pytest.diagnostic.path`; their files stay under
-their own helper's deletion authority. Expected decision payloads remain
-decisions, without a new failure report. Actual command failures retain their
-causes. No high-level failure receipt is produced. If a write fails or no path
-was supplied, full diagnostics remain in the response. An unreadable unresolved
-failure report is retained with the current failure returned in full.
-
-Retention is one current failure-only document per worktree/requested action.
-Named command/check failures replace only their same-work entries; other
-unresolved entries and accepted-result references survive replacement. The
-requesting workflow decides obsolescence from existing matching results.
-`remove_resolved_failures()` clears the completed IDs once commands stop and
-removes the file when its final entry is gone. For
-example, corrected tests passing can resolve their report before Ship finishes;
-one passing check cannot clear a report containing another unfixed failure.
-Unlock, restart, exception and phase advancement confer no deletion authority.
-Successful/mixed test results, build results, receipts, required acceptance logs,
-other worktrees/actions and unmanaged user-retained files are excluded.
-Report lookup stays inside the task's `_operation-reports` directory, without
-following redirected directories. No process discovery or repeat
-acceptance checks are added.
-
-4B connects success at the code that consumes each result. Promote and
-`ship_repository.py` pass successful SDLC results to
-`repository_operation.py::remove_operation_failures()`. The executor also calls
-it for an exact reused pass and completed operation, and reports individual
-successful command positions before starting the next command. Deferred/no-op
-work is not a pass. Skill-action failures use the requesting SDLC operation and
-step identity, so completing one selected skill cannot clear another's report.
-Ship's retained delivery results use this same path without repeating effects.
-
-`command.py::remove_resolved_failures()` compares the supplied command/check IDs
-with owned reports' keys, not their diagnostic prose. It handles earlier files
-in the same task tree as well as the currently selected path. Partial success
-keeps remaining failures and accepted-result references; complete resolution
-removes the obsolete managed report. Full-operation success covers all that
-operation's failed step IDs, including steps absent from the current contract;
-partial command success still resolves only its exact completed positions.
-It retains uncertain writers and files with different ownership or format.
-An I/O error is returned as `report_cleanup_error` on the successful result;
-it does not revoke that success or schedule another check/build/delivery.
-On the next normal call, an applicable saved success takes this same cleanup
-path without repeating its effect. An interruption before deletion leaves the
-report for that call; after deletion, absence is already success. Successful
-cleanup clears an earlier cleanup error. A newer failure that prevents result
-reuse, or an unresolved different check, keeps its diagnostics.
-No file is created unless the caller selected an output path and there is no
-existing complete child report to reference; without a selected path the complete
-error stays in the returned result.
-
-`ship.py::run_parallel_gates()` retires the selected repository/PR's CI failure
-after its existing exact-head check succeeds and the concurrent waits finish,
-including when review subsequently needs attention. CI waiting and blocker
-construction live in `wait_pr_checks.py`; polling and gate policy are unchanged.
-Other workflow-level errors clear only at that workflow's terminal success.
-No reader registry or per-error model review is involved. Test-runner-owned
-report cleanup remains 6E; explicit request abandonment/replacement and
-worktree-removal connections remain 20C/21.
-
-The cases in `tests/repository_lifecycle/test_failure_reports.py` cover matching
-success before later work, partial and reused passes, retained delivery results,
-wrong-owner and child-file preservation, and interruption around report writes
-and deletion. The GitHub workflow/shipping suites cover the moved check waiting.
+`command.py::operation_report_directory()` derives the paths from Git. Other
+operations use `--report-directory TASK_TEMP` for diagnostics. The operation
+CLI's `--evidence-file` selects a caller-owned export. Reports are replaced
+atomically. A storage error is returned with the operation outcome.
 
 `command.py::release_write_context()` waits through the existing synchronous
 calls in `run_command()` and `repository_operation.py`. `hold_write_lock.py`
@@ -2063,7 +1998,7 @@ remain protected. Current state is checked before removal, and expected-head Git
 transactions protect branch deletion.
 
 The helper owns one unfinished path/ref-bound record per target under
-`<common-git-dir>/codex/repository-lifecycle/shipped-cleanup/` and one reusable
+`<common-git-dir>/ceratops/repository-lifecycle/shipped-cleanup/` and one reusable
 native lock beside that directory. Startup resumes unfinished removals before
 discovering new candidates and removes orphaned owned atomic-write siblings.
 Success removes the exact record and sibling, then the empty record directory;
@@ -2220,28 +2155,16 @@ The MCP installer follows the same separation and also returns the manager's
 complete `maintenance` object (`removed`, `deferred`, `errors`).
 
 Promote keeps its elapsed seconds in the existing branch record at
-`<git-common-dir>/codex/repository-lifecycle/promotions/sha256-<branch-hash>.json`.
+`<git-common-dir>/ceratops/repository-lifecycle/promotions/sha256-<branch-hash>.json`.
 Only a live record for the accepted commit receives timings. Ship and source
 cleanup use the branch, commit and sources even when timings are absent.
 The public command returns the outcome directly.
 
-Promote and repository operations share one managed file per task and action,
-`TASK_TEMP/_operation-reports/<action>/failures.json`. It holds command errors,
-references to saved successful results, and original causes for outstanding
-operations. Matching completions retire those entries and empty report directories.
-Publication replaces the file atomically. An interruption preserves the previous
-complete report, and a later retry removes unpublished staging after writers stop.
-A cleanup failure identifies its path without revoking any completed operation.
-The operation CLI also accepts an explicit `--evidence-file` for a caller's
-failure export. Test results, build receipts and installer records have their own lifetimes.
-
-Repository Install dispatches the skill or MCP installer named in the checkout's
-SDLC declaration. The installer returns its result to that call. A successful
-operation clears matching managed reports in the requesting task. If the
-installer is unavailable or fails, Install reports the cause and returns its
-normal command for the same source and inputs. After correcting the cause,
-run that command to finish the installation. A standalone installer has no
-authority over the repository's reports.
+Repository Install dispatches the skill or MCP installer named by the SDLC
+declaration. A failed installation returns its cause and the command for the
+same checkout, commit and package. A completed Deploy or standalone repository
+Install retires that checkout's deployment failures. The installer owns the
+installed runtime and its own diagnostics.
 
 An optional MCP `--evidence-output` is a caller-owned installation result, not a promotion
 record; its parent must exist and it cannot overwrite an installation input.
@@ -2520,9 +2443,7 @@ Interrupted conversion can be called again. Unknown owners or missing original
 facts are reported and retained; normal calls do not perform this scan.
 Skill-update request cleanup first saves any remaining actual check observations;
 missing original check-code versions are stated and never treated as reusable passes.
-Failure reports are deleted only after the matching work's success is saved;
-repeating the call finishes missed deletion without repeating accepted checks.
-Unrelated reports remain. Git build summaries stay usable without local files.
+Each workflow retires its own report after success. Git build summaries stay usable without local files.
 Environment values are hashed,
 not copied into records. `--qualification-level` selects alpha/beta/rc/final eligibility;
 ordinary checks default to alpha and promotion tests to beta. Check-only changes
@@ -2572,23 +2493,24 @@ detected dependency files, and native errors. It does not implement another
 preset or package-version resolver, and it does not read hosted job logs.
 
 `collect_dependency_coverage()` extends the previous Dependabot collection. Setup,
-health and dependency review use the same root `renovate.json` ownership scope.
+health and dependency review honor the repository’s effective dependency scope. The compatibility contract limits updates to the files maintained locally in AuTopsy and the two imported Codex application repositories. A narrower Renovate scope narrows coverage further.
 Forks need explicit owned paths; upstream alerts remain visible as upstream
 maintenance. A Dependabot entry cannot narrow updates to one file inside a
 directory or exclude members of a workspace. Setup stops before changing such
 an entry when it would also update upstream-owned files. New entries cover the
 actual manifest/workspace directories and group minor/patch updates while
 preserving existing schedules and custom groups. Shared defaults and the native
-Renovate version live in the compatibility contract. New root Renovate configs
-reference the owner's preset; they do not copy that policy into every repository.
-The workflow generator also refreshes its two named native Renovate CI steps
-from the template, including the pinned tool version. Other workflow steps and
-comments remain repository-owned.
+Renovate version live in the compatibility contract. For the configured GitHub owners,
+Ceratops reads `renovate-config/org-inherited-config.json`. When `requireConfig` is
+`ignored`, the owner’s policy controls extraction, including `.python-version`.
+Setup omits the local preset file and its CI steps. A checkout that still contains
+an ignored local config reports incomplete coverage because the pinned CLI would read it. The shared preset repository
+keeps the CI checks for the policy it publishes. Other installations can still
+use a repository config. The GitHub alert and Dependabot settings keep their own scope.
 
 The compatibility command's `--dependency-policy-only` mode calls that same
 dependency collection and policy writer without preparing skills, SDLC,
-environments or test support. Its workflow update appends the configuration job
-from the maintained template, preserving existing application jobs. The command
+environments or test support. It updates the generated CI steps for the policy files the repository owns. The command
 uses the existing file snapshots and rollback on a caught write failure. Repeating
 the request preserves the current configuration and avoids duplicate CI jobs.
 

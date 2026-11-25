@@ -81,8 +81,7 @@ adapter now lives in `github_pr_workflow/ship_pull_request.py`.
 TASK_TEMP is `<repo-parent>/tmp/<repo-name>/<calling-worktree-name>/`.
 The writer chooses `_operation-reports/ship/failures.json` beneath it; the
 lower-level GitHub Ship uses the same `ship` directory for the same task.
-Retries replace those files. Composed Ship retains its requesting workflow's
-directory and operation. Cleanup stays inside `_operation-reports`.
+A composed Ship uses the same Ship directory for that task. Cleanup stays inside `_operation-reports`.
 
 Direct workflow calls and both operation execution functions forward TASK_TEMP.
 `command.py` atomically writes complete secret-redacted diagnostics
@@ -150,16 +149,12 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
    helper with `--review-replies-request REQUEST`. Its closed
    `ceratops-review-thread-replies.v1` request binds repository, PR, head,
    thread and top-comment identities to prepared replies; the helper pushes the
-   exact head, verifies, posts and resolves every reply, checkpoints the
-   handoff, consumes its canonical task-temp request, and continues the same
-   gate and ship workflow.
-2. Before automatically selecting an incomplete checkpoint to resume, the
-   GitHub workflow removes a matching checkpoint only when its phase is exactly
-   `prepared`, the local head branch has moved, a fresh fetch proves the commit
-   is contained in the remote base branch, and a paginated repository-wide PR
-   lookup proves no PR has that exact head. Missing or uncertain evidence
-   retains the checkpoint and resumes or blocks. This checkpoint logic receives
-   the exact commit already selected by the wrapper.
+   exact head and addresses the requested threads. GitHub records posted replies
+   and resolved threads. The helper removes the consumed request.
+2. Fetch the current base branch. For a commit already included there, look up
+   its merged PR on GitHub by repository, branch and commit, then finish local
+   synchronization. For a release tip still ahead, reuse its open PR or publish
+   it and open one. A fresh call reads the current PR and its checks.
 3. Use the selected release commit for the PR. Prepare any requested Install
    declarations before opening it.
 4. (D) The delegated GitHub workflow must resolve exact-head gates with bounded,
@@ -171,10 +166,7 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
 5. After those gates pass, fetch the current GitHub base. If main has changes
    outside the selected release commit, return the branches that need integration.
    Incorporate those changes in `release/local` and retry. Merge the exact PR head.
-   Integrated Ship delegates the exact-head merge to
-   `merge.merge_verified_pr(admin=True)`. It inherits the shared
-   merge action's checkpointed dedicated-endpoint bypass, restoration, read-back,
-   and critical recovery semantics; ship contains no independent toggle logic.
+   The shared merge command supplies the approved head to `gh pr merge --admin`.
 6. After merge, the helper synchronizes local main and restores a reusable
    integration branch when selected.
 7. After synchronization, run explicitly requested Install operations. Then look
@@ -183,7 +175,7 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
    Remove listed worktrees only while clean, unlocked, inside the repository's
    task-worktree directory and still at their recorded commits. Drop entries
    for branches already gone. Preserve advanced, dirty or protected work.
-   With no applicable record, cleanup is complete. A damaged record or removal
+   Ship also removes Promote and Deploy failure reports for worktrees Git no longer registers, including after a Ship with no promotion record. A damaged record or removal
    failure reports the completed merge and the remaining local cleanup.
    The separate `retire_shipped_work.py cleanup` command owns repository-wide
    worktree discovery and its unfinished removals.
@@ -198,8 +190,7 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
    directory; consumed review-reply input is excluded. A deployment failure
    blocks finalization.
    Terminal success also removes every exact helper-owned atomic-write `.tmp`
-   sibling for retired scopes, residual-cleanup records, operation checkpoints,
-   and PR checkpoints; it never scans for or removes unrelated temporary files.
+   sibling for retired scopes, residual-cleanup records and delivery records; it never scans for or removes unrelated temporary files.
    Every selected operation must remain retry-safe across interruption.
 9. Use returned advisory handoffs for requested domain work against synchronized
    main. They neither invoke another skill automatically nor require a receipt;

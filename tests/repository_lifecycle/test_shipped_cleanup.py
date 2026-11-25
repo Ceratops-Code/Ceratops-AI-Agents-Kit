@@ -10,7 +10,6 @@ from types import ModuleType, SimpleNamespace
 from typing import Any, Self
 
 import pytest
-from filelock import FileLock
 
 from tests.repository_lifecycle import test_shipping as shipping_cases
 from tests.repository_lifecycle.support import (
@@ -201,7 +200,7 @@ def test_repository_wide_cleanup_conditions(
     assert repository.is_dir()
     assert git(repository, "branch", "--show-current") == "main"
     assert not (
-        repository / ".git" / "codex" / "repository-lifecycle" / "shipped-cleanup"
+        repository / ".git" / "ceratops" / "repository-lifecycle" / "shipped-cleanup"
     ).exists()
     repeated = cleanup.retire_shipped_work(repository, "main", apply=True, **options)
     assert repeated["status"] == "completed" and not repeated["removed"]
@@ -327,7 +326,7 @@ def test_selected_worktree_preserves_unrelated_unfinished_removal(
     )
     assert first["status"] == "blocked" and not other.exists()
     monkeypatch.setattr(cleanup, "_remove_branch", original)
-    records = repository / ".git" / "codex" / "repository-lifecycle" / "shipped-cleanup"
+    records = repository / ".git" / "ceratops" / "repository-lifecycle" / "shipped-cleanup"
     record = next(records.glob("*.json"))
     before = record.read_bytes()
     orphan = records / ("a" * 64 + ".tmp")
@@ -599,7 +598,7 @@ def test_cleanup_resumes_after_worktree_removal_without_repeating_it(
     first = cleanup.retire_shipped_work(repository, "main", apply=True)
     assert first["status"] == "blocked"
     assert not worktree.exists()
-    records = repository / ".git" / "codex" / "repository-lifecycle" / "shipped-cleanup"
+    records = repository / ".git" / "ceratops" / "repository-lifecycle" / "shipped-cleanup"
     assert len(list(records.glob("*.json"))) == 1
     monkeypatch.setattr(cleanup, "_remove_branch", original)
     resumed = cleanup.retire_shipped_work(repository, "main", apply=True)
@@ -676,7 +675,7 @@ def test_task_temp_failure_keeps_removal_record_for_resume(
     assert first["status"] == "blocked"
     assert not worktree.exists()
     assert all(directory.exists() for directory in owned_temp)
-    records = repository / ".git" / "codex" / "repository-lifecycle" / "shipped-cleanup"
+    records = repository / ".git" / "ceratops" / "repository-lifecycle" / "shipped-cleanup"
     assert len(list(records.glob("*.json"))) == 1
     assert git(repository, "rev-parse", "codex/candidate") == git(
         repository, "rev-parse", "main"
@@ -751,20 +750,23 @@ def test_native_worktree_removal_residual_is_bound_to_original_directory(
     assert not worktree.exists()
 
 
-def test_cleanup_owner_busy_preserves_work(
+def test_cleanup_waits_for_release_and_repeated_removal_succeeds(
     cleanup: ModuleType,
     repository: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     worktree = task(repository)
     threads(cleanup, monkeypatch, [])
-    owner = repository / ".git" / "codex" / "repository-lifecycle"
-    owner.mkdir(parents=True)
-    with FileLock(str(owner / "shipped-cleanup.lock"), timeout=0):
-        result = cleanup.retire_shipped_work(repository, "main", apply=True)
-    assert result["status"] == "blocked"
-    assert result["errors"][0]["reason"] == "cleanup_busy"
-    assert worktree.exists()
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with cleanup.release_write_context(repository, operation="promotion"):
+            first = pool.submit(cleanup.retire_shipped_work, repository, "main", apply=True)
+            with pytest.raises(TimeoutError):
+                first.result(timeout=0.15)
+            assert worktree.exists()
+        assert first.result(timeout=15)["status"] == "completed"
+    assert not worktree.exists()
+    assert cleanup.retire_shipped_work(repository, "main", apply=True)["removed"] == []
 
 
 def test_atomic_branch_deletion_preserves_a_concurrently_advanced_ref(
@@ -867,7 +869,7 @@ def test_startup_removes_only_an_owned_orphan_atomic_sibling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     threads(cleanup, monkeypatch, [])
-    records = repository / ".git" / "codex" / "repository-lifecycle" / "shipped-cleanup"
+    records = repository / ".git" / "ceratops" / "repository-lifecycle" / "shipped-cleanup"
     records.mkdir(parents=True)
     atomic = records / ("a" * 64 + ".tmp")
     atomic.write_text("incomplete atomic write", encoding="utf-8")
@@ -1035,6 +1037,12 @@ def test_ship_finalization_removes_only_eligible_recorded_worktrees(
             source_branches=["codex/selected"],
         )
         scope = pathlib.Path(recorded["pending_work_scope"])
+    from github_pr_workflow.command import write_failure_report
+    orphan = task(repository, "vanished")
+    orphan_report = write_failure_report(None, repo_root=orphan, action="promote", failures={"old": "failed"})
+    git(repository, "worktree", "remove", str(orphan))
+    selected_report = write_failure_report(None, repo_root=selected, action="deploy", failures={"other": "failed"})
+    primary_report = write_failure_report(None, repo_root=repository, action="promote", failures={"primary": "failed"})
     result = cleanup.finalize_shipping(
         repository,
         scope,
@@ -1044,6 +1052,8 @@ def test_ship_finalization_removes_only_eligible_recorded_worktrees(
         current_commit=head,
     )
     assert result["status"] == "finalized"
+    assert not orphan_report.parent.parent.exists()
+    assert primary_report.exists() and selected_report.exists() == selected.exists()
     assert older.exists()
     assert selected.exists() is (not with_scope or condition == "locked")
     assert selected_results.exists() is selected.exists()
@@ -1203,7 +1213,7 @@ def test_cli_rejects_removed_worktree_retention_option_before_effects(
         assert result.returncode == 2, result.stderr
         assert "unrecognized arguments: --preserve-worktree" in result.stderr
         assert git(repository, "worktree", "list", "--porcelain") == before
-        assert not (repository / ".git" / "codex" / "repository-lifecycle").exists()
+        assert not (repository / ".git" / "ceratops" / "repository-lifecycle").exists()
 
 
 def test_shipping_requires_caller_outside_selected_worktree(
@@ -1256,7 +1266,7 @@ def test_callable_interfaces_reject_removed_worktree_retention_parameter(
                     current_branch="main", current_commit=head, preserve_worktrees=(repository,),
                 )
         assert git(repository, "rev-parse", "HEAD") == head
-        assert not (repository / ".git" / "codex" / "repository-lifecycle").exists()
+        assert not (repository / ".git" / "ceratops" / "repository-lifecycle").exists()
 
 
 @pytest.mark.parametrize("scope_present", [False, True])

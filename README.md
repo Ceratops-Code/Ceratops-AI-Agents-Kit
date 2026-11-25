@@ -271,7 +271,7 @@ without repository deduplication.
 | `skills/ceratops-governance-lifecycle/scripts/iteration_controller.py` | Opens structured candidates, invokes mechanical validation before recording, retains the exact validated champion, enforces stopping, and safely finalizes owned artifacts. |
 | `skills/ceratops-governance-lifecycle/scripts/rule_graph.py` | Parses canonical AGENTS rules and rejects structural syntax or rule-local explicit-user override escape clauses. |
 | `skills/ceratops-repo-lifecycle/scripts/github_contract_engine/` | Package CLI for compact local audit snapshots, contract evaluation, shared GitHub API access, sanitized evidence, and evidence-gated CodeQL disposition. |
-| `skills/ceratops-repo-lifecycle/scripts/github_pr_workflow/` | Package CLI for individual PR operations, opt-in scoped branch/stage/commit preparation and checked draft or fork PR publication in `ensure_pr.py`, bounded standalone review and CI inspectors with caller-owned evidence files, shared readiness-owned CI diagnostics, one-call retry-safe review replies and resolutions, decision-complete gate blockers, single-snapshot terminal Actions outage detection, exact-commit checkpointed shipping, four-proof obsolete-prepared-checkpoint cleanup before automatic resume, concurrent gates, integrated admin merge, reusable-branch restoration, and terminal cleanup. Dependency preflight reads exact-head CheckRun annotations even for successful jobs, counts notices separately, retains up to fifty warning/failure messages per PR in its current report, reports omitted-message counts, and blocks the affected PR when annotation reads are unavailable. Dependency release batches require merge commits so every approved update remains an ancestor of the published branch. |
+| `skills/ceratops-repo-lifecycle/scripts/github_pr_workflow/` | Package CLI for individual PR operations, opt-in scoped branch/stage/commit preparation and checked draft or fork PR publication in `ensure_pr.py`, bounded standalone review and CI inspectors with caller-owned evidence files, shared readiness-owned CI diagnostics, one-call retry-safe review replies and resolutions, decision-complete gate blockers, single-snapshot terminal Actions outage detection, shipping the selected release commit using the current GitHub pull request and branch state, concurrent gates, integrated admin merge, reusable-branch restoration, and terminal cleanup. Dependency preflight reads exact-head CheckRun annotations even for successful jobs, counts notices separately, retains up to fifty warning/failure messages per PR in its current report, reports omitted-message counts, and blocks the affected PR when annotation reads are unavailable. Dependency release batches require merge commits so every approved update remains an ancestor of the published branch. |
 | `skills/ceratops-repo-lifecycle/scripts/promote-repository.py` | Creates or reuses `release/local`, merges selected branches in the task worktree, runs checks and builds, and advances the release branch only after they pass. It can deploy or ship the accepted commit. It returns the outcome, saves durations in the active promotion record and keeps a report for unfinished work. |
 | `skills/ceratops-repo-lifecycle/scripts/git_branch_operations.py` | Imported local branch/worktree lookup, initial-checkout repair, task merges, guarded fast-forward and alignment functions shared by promotion, sync and Ship; no CLI or lock acquisition. |
 | `skills/ceratops-repo-lifecycle/scripts/manage-pending-work.py` | Records, checks, automatically resumes the retained target commit, and progressively finalizes the exact selected scope; preflight preserves and reports non-cleanup-eligible worktrees, while eligible residual-worktree and identity-matched task-temp cleanup delegates bounded removal to `pending-work-cleanup.py`. |
@@ -292,7 +292,7 @@ compact structured results. This repo keeps scripts only where they add
 reusable safety logic or bundle nontrivial evidence collection.
 
 Promote returns its outcome directly. The branch record in Git's shared
-`codex/repository-lifecycle/promotions/` directory keeps elapsed seconds for
+`ceratops/repository-lifecycle/promotions/` directory keeps elapsed seconds for
 checks and builds, deployment when requested, and the total. Its existing
 retirement also removes those measurements. Build receipts and check summaries
 already identify the accepted packages and their passing checks.
@@ -861,58 +861,24 @@ before the terminal result; the JSON command reader forwards those events.
 
 #### Complete failure reports and successful-work cleanup (3B/4B)
 
-`promote-repository.py`, `ship-repository.py` and
-`python -m github_pr_workflow ship` accept `--report-directory TASK_TEMP`.
-The caller supplies `<shared-temp-base>/<repo-name>/<calling-worktree-name>/`.
-The writer chooses `TASK_TEMP/_operation-reports/<action>/failures.json` and
-replaces it on retries. It owns that dedicated directory and needs no file
-ownership marker.
+Promote and Deploy each save failures for the checkout that started the command,
+including when the installer runs in the primary checkout. The path is
+`<common-git-dir>/ceratops/_operation-reports/<checkout>/<action>/failures.json`.
+The primary checkout uses `primary`. A linked checkout uses `worktree-` followed
+by its Git registration name. The action is `promote` or `deploy`.
 
-`CERATOPS_TASK_TEMP_ROOT` supplies the shared temporary base. Without it,
-`command.py::project_task_temp_root()` uses `<projects-root>/tmp`, where
-`CERATOPS_PROJECTS_ROOT` overrides the primary checkout's parent directory.
-Reports add the primary repository name and calling task's name. The supplied
-task directory stays the same when execution moves to the primary checkout or
-Ship removes the source worktree. Report cleanup looks only inside that task's
-`_operation-reports` directory and does not follow redirected paths. The
-environment does not carry task identity.
+Each report holds the original redacted errors and references to existing test
+and build results. Promote clears its report as soon as it accepts the release
+commit. Successful deployment, including a standalone repository Install,
+clears that checkout's deployment report even if another package failed earlier.
+Passing individual checks and requests for a version or runtime leave the
+reports in place. Empty report directories are removed. Ship retires both
+reports when the checkout's Git registration has gone.
 
-`command.py` atomically writes complete secret-redacted failures to that file
-before returning a short error with `diagnostic_output`. It references existing
-successful test/build result files without copying them. An existing complete
-child report is referenced unchanged and remains owned by that child's helper.
-Both `status` and `result` outcome fields identify successful evidence, including
-reused passes; an explicit failed `status` takes precedence over a conflicting
-passing `result`. A successful receipt cannot become a child's failure report.
-Without a selected path, or when writing it fails, the complete diagnostics
-remain in the returned error instead of being silently shortened.
-
-Promote and Ship now pass actual successful operation results to
-`repository_operation.py::remove_operation_failures()`. The executor also does
-this after each successful command or exact reused check, before starting later
-work. `command.py::remove_resolved_failures()` removes only those command/check
-IDs from the report; it does not interpret individual error messages. Remaining
-failures and successful-result paths stay in the same file. Once none remain,
-the reporting helper removes the file and empty report directories after commands stop.
-Thus corrected tests can clear their report while promotion is still unfinished.
-An unrelated pass, no-op, pending handoff, restart or phase change clears nothing.
-Successful or mixed test/build results, receipts, acceptance logs, other
-actions' files and user-retained files outside managed storage are not cleanup
-targets. A malformed existing file is retained; the current error stays complete
-in the response.
-
-The direct workflows and both operation execution functions forward the task
-directory. The unnecessary single-operation wrapper is removed. GitHub Ship's CLI
-adapter is now `github_pr_workflow/ship_pull_request.py`; its command is unchanged.
-GitHub check waiting now lives in `github_pr_workflow/wait_pr_checks.py`; its
-behavior is unchanged. Ship retires a matching PR's CI failure after its checks
-pass, even if review still needs attention. Saved successful delivery results
-also permit cleanup without executing publication or installation again.
-This includes completed release publication without local installation.
-Cleanup errors accompany the successful result without changing it into failure.
-Step 6E handles test-runner-owned reports; 20C/21 connect explicit request
-abandonment/replacement and worktree removal, which are separate cleanup triggers.
-No scheduled cleaner or additional acceptance checks are introduced.
+Standalone Ship and generic checks can export diagnostics under
+`TASK_TEMP/_operation-reports/<action>/failures.json` with `--report-directory`.
+The test runner owns its failure details. Cleanup errors accompany an otherwise
+successful operation.
 
 4C places installation after completed promotion, outside the code that can
 restore the previous release commit. Plain Promote unlocks after its local
@@ -1066,8 +1032,8 @@ cannot hold open a worktree selected for removal.
 The repository lifecycle helper `retire_shipped_work.py` optionally reads the
 existing Codex thread catalog without writing it, rechecks current Git and path
 conditions, and retains only unfinished removal records under
-`<common-git-dir>/codex/repository-lifecycle/shipped-cleanup/`. A persistent native
-lock serializes cleanup; successful removal deletes its record and atomic-write
+`<common-git-dir>/ceratops/repository-lifecycle/shipped-cleanup/`. Standalone cleanup and Ship share the release lock. A waiting cleanup
+calculates what remains after acquiring it; successful removal deletes its record and atomic-write
 sibling. Recovery never repeats completed publication or deployment.
 Worktree removal also clears matching task directories under
 `<repo-parent>/tmp/<repo-name>` by exact worktree name or a thread UUID proven by
@@ -1647,9 +1613,8 @@ execution history. For an older promotion scope, explicitly run the repo-lifecyc
 entrypoint `manage-pending-work.py --repo-root <worktree> discard-check-references
 --target-branch <branch>`;
 it removes only the old result-reference list, keeping source cleanup records.
-After matching requested checks succeed, their failure report is removed only
-after outcomes are saved. A fresh call can finish interrupted report deletion
-using that success. Reports for different requested checks remain untouched.
+The test runner records which checks passed. Promote and Deploy clear their own
+checkout reports when the corresponding action finishes.
 
 Generated Python runners receive `scripts/testing/select_test_groups.py` and
 `scripts/testing/reuse_test_results.py` from the corresponding repo-lifecycle

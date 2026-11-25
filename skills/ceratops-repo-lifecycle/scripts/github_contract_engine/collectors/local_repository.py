@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import fnmatch
 import json
 import os
@@ -27,6 +28,7 @@ from ceratops_repo_compatibility_engine.validate_ceratops_compatibility import (
     CompatibilityResult,
     validate_ceratops_compatibility,
 )
+from github_contract_engine.github_api import run_gh_api
 
 USES_RE = re.compile(r"^\s*uses:\s*([^@\s]+)@([^\s#]+)", re.MULTILINE)
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -372,27 +374,32 @@ def collect_dependency_coverage(
     effective = renovate.get("effective_settings", {})
     policy_errors = list(renovate.get("errors", []))
     declaration = renovate.get("declarations", {}).get("renovate.json", {})
-    scope = declaration.get("includePaths", [])
+    if renovate.get("inherited_policy"):
+        declaration = renovate.get("declared_ownership", effective)
+    maintenance_scope = renovate.get("owned_paths", [])
+    scope = declaration.get("includePaths") or maintenance_scope
     scope_valid = True
     if scope and (not isinstance(scope, list) or any(
         not isinstance(item, str) or not item or item.startswith(("!", "/"))
         or ".." in item.split("/") or any(char in item for char in "{}\\") for item in scope
     )):
-        policy_errors.append("Root renovate.json includePaths must use positive repository-relative paths or glob patterns")
+        policy_errors.append("Dependency ownership includePaths must use positive repository-relative paths or glob patterns")
         scope = []
         scope_valid = False
     if is_fork and policy["require_explicit_fork_scope"]:
         if declaration.get("forkProcessing") != "enabled" or not scope:
-            policy_errors.append("Maintained forks require root renovate.json with forkProcessing enabled and explicit owned includePaths")
+            policy_errors.append("Maintained forks require effective forkProcessing enabled and explicit owned includePaths")
     files = local.get("files", [])
-    owned_files = [name for name in files if not scope and not is_fork or any(
+    owned_files = [name for name in files if (not scope and not is_fork or any(
         pathlib.PurePosixPath(name).full_match(pattern, case_sensitive=True) for pattern in scope
-    )]
+    )) and (not maintenance_scope or maintenance_scope == scope or any(
+        pathlib.PurePosixPath(name).full_match(pattern, case_sensitive=True) for pattern in maintenance_scope
+    ))]
     metadata = local.get("dependabot", {})
     ecosystems = {name: [path for path in paths if path in owned_files]
                   for name, paths in metadata.get("ecosystems", {}).items()}
     ecosystems = {name: paths for name, paths in ecosystems.items() if paths}
-    if renovate.get("config_paths") and renovate.get("status") == "ok":
+    if (renovate.get("config_paths") or renovate.get("inherited_policy")) and renovate.get("status") == "ok":
         for key, expected in policy["renovate_expected_settings"].items():
             actual = effective.get(key)
             matches = (isinstance(actual, dict) and all(actual.get(k) == v for k, v in expected.items())
@@ -415,7 +422,8 @@ def collect_dependency_coverage(
         "renovate": renovate,
         "policy_errors": policy_errors,
         "owned_files": owned_files,
-        "ownership_known": scope_valid and renovate.get("status") not in {"blocked", "unavailable"} and (not is_fork or bool(scope) and declaration.get("forkProcessing") == "enabled"),
+        "owned_paths": scope,
+        "ownership_known": scope_valid and ("declared_ownership" in renovate or renovate.get("status") not in {"blocked", "unavailable"}) and (not is_fork or bool(scope) and declaration.get("forkProcessing") == "enabled"),
         "outside_owned_scope": sorted(set(files) - set(owned_files)),
         "uncovered_dependency_sources": missing_other_sources,
         "requires_dependabot": bool(ecosystems),
@@ -1358,7 +1366,7 @@ def _repository_validation_facts(
 
 
 def read_renovate_configuration(
-    root: pathlib.Path, *, lookup: bool = False,
+    root: pathlib.Path, *, lookup: bool = False, repository: str | None = None, is_fork: bool | None = None,
 ) -> dict[str, Any]:
     """Ask the pinned Renovate CLI for settings and dependency extraction.
 
@@ -1379,15 +1387,75 @@ def read_renovate_configuration(
         "presets": [], "dependency_files": [], "dependencies": [], "errors": [],
         "warnings": [], "status": "not_configured", "mode": "lookup" if lookup else "extract",
     }
-    if not paths:
+    policy = load_compatibility_contract()["dependency_maintenance"]
+    owner, _, name = (repository or "").partition("/")
+    inherited = {}
+    mode = "required"
+    if name and owner.casefold() in {item.casefold() for item in policy["renovate_inherited_owners"]}:
+        # The same owner policy feeds setup and bot coverage. The preset repository
+        # itself still owns its configuration and its CI checks.
+        preset = policy["renovate_preset_repository"]
+        response = run_gh_api("GET", f"/repos/{owner}/{preset}/contents/org-inherited-config.json", cwd=root)
+        try:
+            if not response.ok:
+                raise ValueError(response.message or "Could not read inherited Renovate policy")
+            inherited = json.loads(base64.b64decode(response.data["content"]))
+            if not isinstance(inherited, dict):
+                raise TypeError("Inherited Renovate policy must contain a JSON object")
+            mode = inherited.get("requireConfig", "required")
+            if mode not in {"required", "optional", "ignored"}:
+                raise ValueError(f"Unsupported inherited requireConfig value {mode!r}")
+        except (KeyError, TypeError, ValueError) as error:
+            result.update(status="blocked", errors=[str(error)])
+            return result
+        result.update(inherited_policy=f"{owner}/{preset}/org-inherited-config.json",
+                      require_config=mode, central_only=mode == "ignored" and name.casefold() != preset.casefold())
+        if mode == "ignored" and is_fork is None:
+            observed = run_gh_api("GET", f"/repos/{repository}", cwd=root)
+            if not observed.ok or not isinstance(observed.data, dict) or not isinstance(observed.data.get("fork"), bool):
+                result.update(status="blocked", errors=[f"Could not establish dependency ownership for {repository}"])
+                return result
+            is_fork = observed.data["fork"]
+        if is_fork is not None:
+            result["is_fork"] = is_fork
+    for identity, scope in policy["dependency_owned_paths"].items():
+        if identity.casefold() == (repository or "").casefold():
+            result["owned_paths"] = scope
+    if mode == "ignored":
+        # The pinned local platform forces optional configuration during startup.
+        # A local file would change the package selection even with the CLI flag.
+        ignored_files = [*paths, *(name for name in (
+            ".gitlab/renovate.json", ".gitlab/renovate.jsonc", ".gitlab/renovate.json5"
+        ) if (root / name).is_file())]
+        package = root / "package.json"
+        if package.is_symlink():
+            ignored_files.append("package.json")
+        elif package.is_file():
+            try:
+                manifest = json.loads(package.read_bytes())
+            except (ValueError, UnicodeError):
+                manifest = None  # Renovate also skips invalid JSON during config discovery.
+            if isinstance(manifest, dict) and manifest.get("renovate"):
+                ignored_files.append("package.json")
+        if ignored_files:
+            if not inherited.get("extends"):
+                # Setup can still maintain Dependabot's explicit ownership and
+                # remove obsolete CI. This is not native dependency coverage.
+                result["declared_ownership"] = {key: inherited[key] for key in ("includePaths", "forkProcessing") if key in inherited}
+            result.update(status="blocked", ignored_local_configs=ignored_files, errors=[
+                f"The hosted policy {result['inherited_policy']} ignores local settings. "
+                f"The local Renovate CLI would read {', '.join(ignored_files)}; "
+                "dependency extraction has not run."
+            ])
+            return result
+    if not paths and mode == "required":
         return result
     from hold_write_lock import command_failure_details
 
     result["status"] = "blocked"
-    if any((root / name).is_symlink() or not (root / name).resolve().is_relative_to(root) for name in paths):
+    if mode != "ignored" and any((root / name).is_symlink() or not (root / name).resolve().is_relative_to(root) for name in paths):
         result["errors"].append("Renovate configuration must be a regular file inside the checkout")
         return result
-    policy = load_compatibility_contract()["dependency_maintenance"]
     version = policy["renovate_version"]
     result["tool_version"] = version
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
@@ -1457,9 +1525,23 @@ def read_renovate_configuration(
         "RENOVATE_PERSIST_REPO_DATA": "false", "RENOVATE_ALLOW_SCRIPTS": "false",
         "RENOVATE_SKIP_INSTALLS": "true",
     })
+    fields = {
+        "extends", "enabled", "enabledManagers", "includePaths", "ignorePaths", "packageRules",
+        "automerge", "customManagers", "baseBranchPatterns", "baseBranches", "forkProcessing",
+        "vulnerabilityAlerts", "osvVulnerabilityAlerts", "dependencyDashboard",
+    }
+    if inherited:
+        # Reuse the bytes GitHub returned for this request. Only dependency
+        # options may enter the local CLI configuration; process permissions,
+        # credentials and script execution stay under the caller's control.
+        unsupported = set(inherited) - fields - {"$schema", "description", "onboarding", "requireConfig"}
+        if unsupported:
+            result["errors"].append("Unsupported inherited Renovate settings: " + ", ".join(sorted(unsupported)))
+            return result
+        environment["RENOVATE_CONFIG"] = json.dumps({key: value for key, value in inherited.items() if key in fields})
     command = [npm, "exec", "--yes", f"--package=renovate@{version}", "--", "renovate",
                "--platform=local", f"--dry-run={result['mode']}", "--allow-scripts=false",
-               "--skip-installs=true", "--onboarding=false", "--require-config=required"]
+               "--skip-installs=true", "--onboarding=false", f"--require-config={mode}"]
     from filelock import FileLock, Timeout
 
     try:
@@ -1511,11 +1593,6 @@ def read_renovate_configuration(
     except OSError as exc:
         result["errors"].append(f"Cannot prepare this checkout's Renovate cache: {exc}")
         return result
-    fields = {
-        "extends", "enabled", "enabledManagers", "includePaths", "ignorePaths", "packageRules",
-        "customManagers", "baseBranchPatterns", "baseBranches", "forkProcessing",
-        "vulnerabilityAlerts", "osvVulnerabilityAlerts", "dependencyDashboard",
-    }
     settings_seen = extraction_seen = False
     for line in completed.stdout.splitlines():
         try:
@@ -1526,8 +1603,8 @@ def read_renovate_configuration(
             continue
         message = str(event.get("msg", ""))
         config = event.get("config")
-        if message == "Repository config" and isinstance(config, dict):
-            result["declarations"][str(event.get("fileName", paths[0]))] = {
+        if mode != "ignored" and message == "Repository config" and isinstance(config, dict):
+            result["declarations"][str(event.get("fileName") or (paths[0] if paths else "renovate.json"))] = {
                 name: config[name] for name in fields if name in config
             }
         if message == "Resolved shallow config, without merging internal presets":
@@ -1566,7 +1643,7 @@ def read_renovate_configuration(
     # invalid/missing preset or cannot complete dependency extraction.
     if completed.returncode or not settings_seen or not extraction_seen:
         result["errors"].append("Renovate did not return complete settings and dependency extraction")
-    if not result["declarations"]:
+    if mode == "required" and not result["declarations"]:
         result["errors"].append(
             "Renovate did not read the repository configuration; add the configuration file to Git's index before checking it"
         )
@@ -1584,6 +1661,7 @@ def collect_local_repository(
     rules: list[dict[str, Any]],
     default_branch: str | None = None,
     repository_validation_evidence_file: str | None = None,
+    repository: str | None = None,
 ) -> dict[str, Any]:
     """Collect local paths, text-derived facts, configured scans, and git state."""
 
@@ -1617,7 +1695,7 @@ def collect_local_repository(
         or "/renovate/" in str(assertion.get("path", ""))
         for rule in rules for assertion in rule.get("assertions", [])
     )
-    renovate = (read_renovate_configuration(pathlib.Path(path)) if path else {
+    renovate = (read_renovate_configuration(pathlib.Path(path), repository=repository) if path else {
         "config_paths": [], "status": "unavailable", "errors": ["Local checkout is unavailable"],
     }) if read_dependencies else {"status": "not_requested", "config_paths": [], "errors": []}
     permission_names = ("id-token", "attestations", "artifact-metadata", "packages")

@@ -252,7 +252,7 @@ def test_promote_repository_requires_an_explicit_deployment_choice(
         assert failure["status"] == "handoff_required"
         assert failure["phase"] == "deployment"
         assert failure["next_command"]
-        assert pathlib.Path(failure["operation_report"]).name == "failures.json"
+        assert "operation_report" not in failure
         assert failure["completed_operations"] == []
         assert failure["pending_operations"] == [
             "deliverables.apps.sample.actions.install"
@@ -545,7 +545,7 @@ def test_composed_shipping_preserves_caller_identity_at_delegation(tmp_path, mon
     def ship(request):
         assert request.repo_root == repo
         assert request.commit == commit
-        assert request.diagnostic_owner == (requested, "promote")
+        assert request.diagnostic_owner == (requested, "ship")
         assert not hasattr(request, "preserve_worktree")
         with request.deployment_timer():
             assert request.deploy_operation == ["deliverables.apps.sample.actions.install"]
@@ -574,7 +574,7 @@ def test_composed_shipping_preserves_caller_identity_at_delegation(tmp_path, mon
         assert run_git(workspace, "branch", "--show-current").stdout.strip() == original_branch
 
 
-def _prepare_failed_install(tmp_path, monkeypatch, *, linked=False, action="promote"):
+def _prepare_failed_install(tmp_path, monkeypatch, *, linked=False, action="deploy"):
     """Produce the pending report through the production executor with an unavailable installer."""
     import importlib
 
@@ -631,19 +631,23 @@ def _prepare_failed_install(tmp_path, monkeypatch, *, linked=False, action="prom
     assert failed["status"] == "handoff_required" and "no executor binding" in failed["message"]
     assert failed["pending_operations"] == [operation]
     assert not (source / "calls.jsonl").exists()
-    report = command.write_operation_report(task, failed, repo_root=source, action=action)
+    assert command.write_operation_report(task, failed, repo_root=source, action=action) is None
+    report = command.write_operation_report(task, {
+        "status": "operation_failed", "operation": "deliverables.skills.previous.actions.install",
+        "message": "Earlier deployment failed",
+    }, repo_root=source, action=action)
     unrelated = command.write_operation_report(task, {
         "status": "operation_failed", "operation": "deliverables.skills.other.actions.install",
-    }, repo_root=source, action="unrelated-install")
+    }, repo_root=source, action="promote")
     assert report != unrelated
     binding.write_bytes(original)
     return runner, source, operation, report, unrelated, failed["next_command"]
 
 
 @pytest.mark.parametrize("interruption", [None, "before", "after"])
-def test_install_removes_only_its_resolved_report(tmp_path, monkeypatch, interruption):
+def test_install_clears_deployment_failures_only(tmp_path, monkeypatch, interruption):
     runner, source, operation, report, unrelated, _ = _prepare_failed_install(tmp_path, monkeypatch)
-    task = report.parents[2]
+    task = tmp_path / "tmp" / "install"
     retained = unrelated.read_bytes()
     original_unlink = pathlib.Path.unlink
     interrupted = False
@@ -657,21 +661,21 @@ def test_install_removes_only_its_resolved_report(tmp_path, monkeypatch, interru
             raise KeyboardInterrupt("interrupted report removal")
         return original_unlink(path, *args, **kwargs)
 
-    prepared = runner.prepare_operations(source, [runner.OperationRequest(operation)])
+    requests = [runner.OperationRequest(operation)]
     if interruption:
         with monkeypatch.context() as scoped:
             scoped.setattr(pathlib.Path, "unlink", unlink)
             with pytest.raises(KeyboardInterrupt):
-                runner.execute_prepared_operations(prepared, report_directory=task, diagnostic_owner=(source, "promote"))
+                runner.execute_build(source, requests, report_directory=task, diagnostic_owner=(source, "deploy"))
         assert interrupted
-    result = runner.execute_prepared_operations(prepared, report_directory=task, diagnostic_owner=(source, "promote"))
+    result = runner.execute_build(source, requests, report_directory=task, diagnostic_owner=(source, "deploy"))
     assert result["status"] == "completed", result
     assert result["results"][0]["handoff_completed"]
     assert not report.exists()
     assert unrelated.read_bytes() == retained
 
 
-@pytest.mark.parametrize("linked,action", [(False, "promote"), (True, "ship")])
+@pytest.mark.parametrize("linked,action", [(False, "deploy"), (True, "deploy")])
 def test_install_retry_uses_its_checkout_and_reporting_scope(tmp_path, monkeypatch, linked, action):
     _, source, operation, report, unrelated, retry = _prepare_failed_install(tmp_path, monkeypatch, linked=linked, action=action)
     retained = unrelated.read_bytes()
@@ -707,16 +711,16 @@ def test_standalone_success_cannot_clear_a_later_install_failure(tmp_path, monke
     assert original["status"] == "completed"
     assert report.exists()
     retained = unrelated.read_bytes()
-    task = report.parents[2]
+    task = tmp_path / "tmp" / "install"
     target = source / "calls.jsonl"
     target.unlink()
     target.mkdir()
-    failed = runner.execute_prepared_operation(prepared, report_directory=task, diagnostic_owner=(source, "promote"))
+    failed = runner.execute_build(source, [runner.OperationRequest(operation)], report_directory=task, diagnostic_owner=(source, "deploy"))
     assert failed["status"] == "operation_failed", failed
     failures = report.with_name("failures.json")
     assert failures.exists() and report.exists()
     target.rmdir()
-    result = runner.execute_prepared_operation(prepared, report_directory=task, diagnostic_owner=(source, "promote"))
+    result = runner.execute_build(source, [runner.OperationRequest(operation)], report_directory=task, diagnostic_owner=(source, "deploy"))
     assert result["status"] == "completed", result
     assert not failures.exists() and not report.exists()
     assert unrelated.read_bytes() == retained

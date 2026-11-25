@@ -407,6 +407,7 @@ def collect_observed_states(desired_state: dict[str, Any]) -> dict[str, Any]:
         rules,
         parameters.get("default_branch"),
         parameters.get("repository_validation_evidence_file"),
+        repository=f"{parameters['owner']}/{parameters['repo']}" if parameters.get("owner") and parameters.get("repo") else None,
     )
     raw_artifact_type_system: Any = next(
         (

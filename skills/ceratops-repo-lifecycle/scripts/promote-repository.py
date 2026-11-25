@@ -125,12 +125,12 @@ def _ship_after_promotion(
         deploy_operation=_operation_ids(args.deploy_operation, "deploy-local"),
         deployment_timer=partial(_timed_phase, timings, "deployment") if timings is not None and args.deploy_operation else None,
         report_directory=getattr(args, "report_directory", None),
-        diagnostic_owner=(args.repo_root, "promote"),
+        diagnostic_owner=(args.repo_root, "ship"),
     )
     try:
         shipped = repository_ship.ship_repository(request)
     except (repository_ship.RepositoryShipError, CommandError, OperationError, OSError, ValueError) as exc:
-        raise PromotionError(str(exc), describe_command_failure(exc)) from exc
+        raise PromotionError(str(exc), {"phase": "shipping", **describe_command_failure(exc)}) from exc
     if shipped.get("status") in {"version_decision_required", "decision_required"}:
         return shipped
     if shipped.get("status") == "pending_work":
@@ -396,6 +396,8 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
             "operations": None,
             "checks": validation.get("checks", []),
         }
+        remove_resolved_failures(result, report_directory=getattr(args, "report_directory", None),
+                                 repo_root=args.repo_root, action="promote", action_finished=True)
         accepted_record.update(path=pathlib.Path(record["pending_work_scope"]), commit=target_commit, outcome=result)
         try:
             prepared_operations = prepare_operations(
@@ -413,10 +415,6 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
             }) from exc
         prepared_operations = [replace(item, qualification_level="beta") for item in prepared_operations
                                if item.category in {"deploy-local", "publish", "verify-publish"}]
-        remove_operation_failures(
-            validation, report_directory=getattr(args, "report_directory", None),
-            diagnostic_owner=(args.repo_root, "promote"),
-        )
         if ship_after_promotion:
             # Shipping owns its resumable retained state and may already have made
             # remote changes, so the local promotion transaction ends at handoff.
@@ -436,8 +434,6 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
             result = _deploy_completed_promotion(args, CompletedPromotion(result, repo_root, prepared_operations, validation), timings=timings)
             accepted_record["outcome"] = result
             return result
-        remove_resolved_failures(result, report_directory=getattr(args, "report_directory", None),
-                                 repo_root=args.repo_root, action="promote", resolved_failures=("promote",))
         return result
 
 
@@ -458,7 +454,7 @@ def _deploy_completed_promotion(
             require_clean_commit(repo_root, target_commit)
             operations = execute_prepared_operations(
                 prepared_operations, report_directory=getattr(args, "report_directory", None),
-                diagnostic_owner=(args.repo_root, "promote"), successful_results=validation.get("results", []),
+                diagnostic_owner=(args.repo_root, "deploy"), successful_results=validation.get("results", []),
             )
             if validation_handoffs:
                 operations["validation_handoffs"] = validation_handoffs
@@ -506,8 +502,9 @@ def _deploy_completed_promotion(
             "remote_mutation": False,
         }) from exc
     result = {**accepted.result, "operations": operations}
-    remove_resolved_failures(result, report_directory=getattr(args, "report_directory", None),
-                            repo_root=args.repo_root, action="promote", resolved_failures=("promote",))
+    if any(item.get("status") == "completed" for item in operations["results"]):
+        remove_resolved_failures(result, report_directory=getattr(args, "report_directory", None),
+                                repo_root=args.repo_root, action="deploy", action_finished=True)
     return result
 
 
@@ -645,9 +642,10 @@ def main(argv: list[str] | None = None) -> int:
         )
     timings.setdefault("total", round(time.monotonic() - started, 6))
     result["timings_seconds"] = timings
-    if args.report_directory is not None and not (result.get("operation_report") or result.get("report_write_error")):
+    if failed and not (result.get("release_not_started") or result.get("operation_report") or result.get("report_write_error")):
         try:
-            report = write_operation_report(args.report_directory, result, repo_root=args.repo_root, action="promote")
+            action = {"deployment": "deploy", "shipping": "ship"}.get(result.get("phase"), "promote")
+            report = write_operation_report(args.report_directory, result, repo_root=args.repo_root, action=action) if action != "ship" or args.report_directory is not None else None
             if report is not None:
                 result["operation_report"] = str(report)
         except (OSError, ValueError, CommandError) as exc:

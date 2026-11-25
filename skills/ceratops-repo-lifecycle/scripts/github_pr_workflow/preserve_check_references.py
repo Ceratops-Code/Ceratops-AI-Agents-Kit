@@ -132,7 +132,7 @@ def common_git_dir(repo_root: pathlib.Path) -> pathlib.Path:
 def scope_path(repo_root: pathlib.Path, branch: str) -> pathlib.Path:
     """Use the existing branch-keyed pending-work owner, never a second store."""
     key = hashlib.sha256(branch.encode("utf-8")).hexdigest()
-    return common_git_dir(repo_root) / "codex/repository-lifecycle/promotions" / f"sha256-{key}.json"
+    return common_git_dir(repo_root) / "ceratops/repository-lifecycle/promotions" / f"sha256-{key}.json"
 
 
 def _plain(path: pathlib.Path) -> None:
@@ -145,8 +145,8 @@ def _plain(path: pathlib.Path) -> None:
 
 def write_scope(path: pathlib.Path, scope: dict[str, Any]) -> None:
     """Write the selected source cleanup scope under the existing release lock."""
-    # Every manager scope path is <common>/codex/repository-lifecycle/promotions/file.
-    if (path.parent.parts[-3:] != ("codex", "repository-lifecycle", "promotions")
+    # Every manager scope path is <common>/ceratops/repository-lifecycle/promotions/file.
+    if (path.parent.parts[-3:] != ("ceratops", "repository-lifecycle", "promotions")
             or path.name != "sha256-" + hashlib.sha256(str(scope["target_branch"]).encode()).hexdigest() + ".json"):
         raise PendingScopeError("Candidate scope changed its owner.")
     _plain(path)

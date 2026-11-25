@@ -440,6 +440,7 @@ def repository_workflow(
     markdown_files: Mapping[str, str],
     sdlc: Mapping[str, Any],
     dependency_policy_only: bool = False,
+    central_renovate: bool = False,
 ) -> str | None:
     """Render commands and their working directories as native GitHub steps.
 
@@ -449,11 +450,47 @@ def repository_workflow(
     """
     workflow = repo_root / surface_path("workflow")
     previous = workflow.read_bytes().decode("utf-8") if workflow.is_file() else None
+    original = previous
+    renovate_steps = ("Set up Node.js for Renovate configuration checks", "Check Renovate configuration")
+    if central_renovate and previous is not None:
+        # Use the YAML node positions so removal preserves unrelated steps,
+        # jobs, comments and line endings in repository-owned workflows.
+        document = yaml.compose(previous)
+        jobs_node = next((value for key, value in document.value if key.value == "jobs"), None)
+        spans = []
+        for name, job in (jobs_node.value if isinstance(jobs_node, yaml.MappingNode) else []):
+            if not isinstance(job, yaml.MappingNode):
+                continue
+            steps_node = next((value for key, value in job.value if key.value == "steps"), None)
+            if not isinstance(steps_node, yaml.SequenceNode):
+                continue
+            steps = [{key.value: value.value for key, value in step.value}
+                     if isinstance(step, yaml.MappingNode) else {} for step in steps_node.value]
+            if not any(step.get("id") == "renovate_node" for step in steps):
+                continue
+            if name.value == "dependency-configuration" and all(
+                step.get("name") in renovate_steps or str(step.get("uses", "")).startswith("actions/checkout@")
+                for step in steps
+            ):
+                spans.append((name.start_mark.line, job.end_mark.line))
+            else:
+                for step, node in zip(steps, steps_node.value, strict=True):
+                    if (step.get("id") == "renovate_node" or
+                            step.get("name") == renovate_steps[1] and step.get("if") == "steps.renovate_node.outcome == 'success'"):
+                        spans.append((node.start_mark.line, node.end_mark.line))
+        lines = previous.splitlines(keepends=True)
+        for start, stop in sorted(spans, reverse=True):
+            del lines[start:stop]
+        previous = "".join(lines)
+        if spans and not yaml.safe_load(previous).get("jobs"):
+            raise RuntimeError("Removing the generated dependency job would leave the workflow without any jobs")
     if dependency_policy_only:
         # This job owns only the policy files. Preserve the application's steps
         # and YAML bytes; an ambiguous jobs layout stops before any write.
         if previous is None:
             raise RuntimeError("Dependency refresh requires an existing repository workflow")
+        if central_renovate:
+            return previous if previous != original else None
         document = yaml.safe_load(previous)
         jobs = document.get("jobs") if isinstance(document, dict) else None
         if not isinstance(jobs, dict) or not jobs:
@@ -489,7 +526,7 @@ def repository_workflow(
     begin = "      # Begin generated repository steps"
     end = "      # End generated repository steps"
     if previous is not None and begin not in previous and end not in previous:
-        return None
+        return previous if previous != original else None
 
     commands: list[str] = []
     for check in checks:
@@ -606,6 +643,10 @@ def repository_workflow(
     runner = "windows-latest" if "{pwsh}" in commands else "ubuntu-latest"
     template = template_path("workflow").read_text(encoding="utf-8")
     template = template.replace("__RENOVATE_VERSION__", load_compatibility_contract()["dependency_maintenance"]["renovate_version"])
+    if central_renovate:
+        policy_start = template.index("      - name: " + renovate_steps[0])
+        policy_end = template.index("      - name: Upload validation evidence", policy_start)
+        template = template[:policy_start] + template[policy_end:]
     markers = ("__RUNNER__", "      # __SETUP_STEPS__", "      # __CHECK_STEPS__")
     if any(template.count(marker) != 1 for marker in markers):
         raise RuntimeError("CI workflow template markers are invalid")
@@ -629,7 +670,7 @@ def repository_workflow(
     # block. Refresh them in place, keeping unrelated workflow text and comments.
     # Missing steps are inserted immediately after the managed command block.
     rendered_lines = rendered.splitlines(keepends=True)
-    for name in reversed(("Set up Node.js for Renovate configuration checks", "Check Renovate configuration")):
+    for name in reversed(renovate_steps if not central_renovate else ()):
         header = "      - name: " + name
         source_start = next(index for index, line in enumerate(rendered_lines) if line.rstrip() == header)
         source_end = next((index for index in range(source_start + 1, len(rendered_lines))
@@ -649,7 +690,7 @@ def repository_workflow(
         else:
             position = updated.index(end + newline) + len(end + newline)
             updated = updated[:position] + newline + block + updated[position:]
-    return updated if updated != previous else None
+    return updated if updated != original else None
 
 
 def node_package_bootstrap(

@@ -1832,6 +1832,9 @@ def test_accepted_package_install_inputs(tmp_path, monkeypatch, input_mode, entr
                 runner.execute_prepared_operation(prepared)
         assert not prepared.install_input_file.exists() and not destination.exists()
 
+    from github_pr_workflow.command import write_failure_report
+    old_deploy = write_failure_report(None, repo_root=repo, action="deploy", failures={"other.install": "failed"})
+    promotion = write_failure_report(None, repo_root=repo, action="promote", failures={"unrelated": "failed"})
     for fault in ("before", "after", "report", "none", "none"):
         monkeypatch.setenv("CERATOPS_TEST_INSTALL_FAILURE", fault)
         if entrypoint == "cli":
@@ -1841,6 +1844,7 @@ def test_accepted_package_install_inputs(tmp_path, monkeypatch, input_mode, entr
             outcome = runner.execute_build(repo, [request])
         wanted = "completed" if fault == "none" else "result_invalid" if fault == "report" else "operation_failed"
         assert outcome["status"] == wanted, outcome
+        assert old_deploy.exists() == (fault != "none") and promotion.is_file()
         if fault == "before":
             assert not destination.exists()
         else:

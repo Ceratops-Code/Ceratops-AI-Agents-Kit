@@ -522,6 +522,13 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
     rendered = generator.repository_workflow(repo, [], markdown_files={}, sdlc=sdlc)
     assert rendered is not None
     workflow.write_text(rendered, encoding="utf-8", newline="")
+    central = generator.repository_workflow(repo, [], markdown_files={}, sdlc=sdlc, central_renovate=True)
+    assert central is not None and central.replace("\r\n", "\n").endswith(custom)
+    central_steps = yaml.safe_load(central)["jobs"]["repository-checks"]["steps"]
+    assert all(step.get("id") != "renovate_node" and step.get("name") != "Check Renovate configuration" for step in central_steps)
+    workflow.write_text(central, encoding="utf-8", newline="")
+    assert generator.repository_workflow(repo, [], markdown_files={}, sdlc=sdlc, dependency_policy_only=True, central_renovate=True) is None
+    workflow.write_text(rendered, encoding="utf-8", newline="")
     steps = yaml.safe_load(rendered)["jobs"]["repository-checks"]["steps"]
     generated = [step for step in steps if step.get("name") == "working-directories"]
     assert [step["working-directory"] for step in generated] == list(directories)
@@ -786,6 +793,15 @@ def test_tooling_plan_preserves_existing_project_bytes(
             "forkProcessing": "enabled", "includePaths": ["scripts/**"],
         }}})
     monkeypatch.setattr(collector, "read_renovate_configuration", native)
+    for local_paths in ([], ["renovate.json"]):
+        central = {"require_config": "ignored", "inherited_policy": "owner/renovate-config/org-inherited-config.json",
+                   "status": "ok", "config_paths": local_paths, "effective_settings": {}, "dependency_files": ["scripts/.nvmrc"]}
+        if local_paths:
+            central.update(status="blocked", ignored_local_configs=local_paths, declared_ownership={}, is_fork=False,
+                           errors=["Local dependency extraction did not run"])
+        planned = environment.runtime_files(repo, REPOSITORY_LIFECYCLE_SOURCE, contract, [custom_check], source_id="RomanOstr/example", renovate=central)
+        assert repo / "renovate.json" not in planned
+        assert repo / ".github/dependabot.yml" in planned
     scoped = environment.runtime_files(repo, REPOSITORY_LIFECYCLE_SOURCE, contract, [custom_check])
     updates = yaml.safe_load(scoped[repo / ".github/dependabot.yml"])["updates"]
     assert updates and all(item["directory"] == "/scripts" for item in updates)

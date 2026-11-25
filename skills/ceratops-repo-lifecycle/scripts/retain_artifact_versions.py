@@ -452,9 +452,15 @@ def retain_artifact_versions(
     copied: dict[str, dict[str, Any]] = {}
     for key, value in selected.items():
         try:
-            root, manifest = copy_retained_version(scope, value)
+            root = _copy_location(scope, value)
+            entry: dict[str, Any] = {"key": key, "path": root.relative_to(scope.group).as_posix()}
+            # Release Build publishes its original here. The copy inventory
+            # only exists for a transfer and is needed to repair interrupted copies.
+            if (scope.pool != "beta-stable" or root != value.build.receipt_path.parent
+                    or os.path.lexists(root / INVENTORY_FILE)):
+                root, entry["manifest"] = copy_retained_version(scope, value)
             result.paths[key] = root
-            copied[key] = {"key": key, "path": root.relative_to(scope.group).as_posix(), "manifest": manifest}
+            copied[key] = entry
         except (OSError, ValueError, TypeError, StepResultError) as exc:
             result.deferred[str(_copy_location(scope, value))] = str(exc)
     if len(copied) != len(selected):

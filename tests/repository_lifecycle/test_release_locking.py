@@ -597,7 +597,7 @@ def test_release_commands_refuse_busy_before_candidate_work(tmp_path, command):
         assert not log.exists()
         assert not result_path.exists()
         assert not result_path.parent.exists()
-        assert not (repo / ".git/codex/repository-lifecycle").exists()
+        assert not (repo / ".git/ceratops/repository-lifecycle").exists()
         owned.complete(commands_stopped=True)
     assert lock_path.read_bytes() == b"0"
 
@@ -657,7 +657,7 @@ def test_release_timeout_result_preserves_owner_and_wait(tmp_path):
 @pytest.mark.parametrize("owner", ["promotion", "ship", "github-ship", "sync", "pr", "fast-change"])
 def test_workflow_owns_lock_for_preconditions_and_releases_on_failure(tmp_path, monkeypatch, owner):
     repo, _, _, _ = prepare_repository_lifecycle_repo(tmp_path)
-    args = argparse.Namespace(repo_root=repo, head_branch="release/local", base_branch="main",
+    args = argparse.Namespace(repo_root=repo, repo=None, head_branch="release/local", base_branch="main",
                               main_branch="main", align_branch=["release/local"], patch="")
     if owner == "promotion":
         module = runpy.run_path(str(PROMOTE_REPOSITORY))
@@ -671,7 +671,7 @@ def test_workflow_owns_lock_for_preconditions_and_releases_on_failure(tmp_path, 
         call, target, boundary = ship_repository.ship_repository, ship_repository, "_local_branch_exists"
     elif owner == "github-ship":
         from github_pr_workflow import ship
-        call, target, boundary = ship.ship, ship.merge, "restore_unfinished_checkpoints"
+        call, target, boundary = ship.ship, ship.wait_pr_checks, "resolve_repository_name"
     elif owner == "sync":
         from github_pr_workflow import sync
         call, target, boundary = sync.sync_main, sync.git_branches, "_branch_worktrees"
@@ -884,7 +884,7 @@ def test_nested_ship_retains_outer_promotion_lock(tmp_path, monkeypatch):
     promote = module["promote"]
     args = module["build_parser"]().parse_args([
         "--repo-root", str(task), "--source-branch", "approved", "--no-run-operation"])
-    ship_args = argparse.Namespace(repo_root=task, head_branch="release/local", repo="example/repository")
+    ship_args = argparse.Namespace(repo_root=task, head_branch="release/local", repo="example/repository", base_branch="main", remote_name="origin", reusable_head=False)
 
     def github_body(*_args):
         _compete(repo)
@@ -895,13 +895,13 @@ def test_nested_ship_retains_outer_promotion_lock(tmp_path, monkeypatch):
         _compete(repo)
         return {"status": "completed", "accepted_commit": head, "results": []}
 
-    monkeypatch.setattr(ship.merge, "restore_unfinished_checkpoints", Mock())
     monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", Mock(return_value="example/repository"))
     monkeypatch.setattr(ship, "_resolve_commit", github_body)
-    monkeypatch.setattr(ship, "_load_or_create_checkpoint", Mock(return_value=(
-        task / ".ship-checkpoint", {"phase": "synchronized", "pr": 24})))
+    monkeypatch.setattr(ship, "_fresh_remote_base_head", Mock(return_value=head))
+    monkeypatch.setattr(ship.git_branches, "_is_ancestor", Mock(return_value=True))
+    monkeypatch.setattr(ship, "_find_merged_pull_request", Mock(return_value=None))
+    monkeypatch.setattr(ship.sync, "sync_main", Mock(return_value={"head": head}))
     monkeypatch.setattr(ship, "_address_review_replies", Mock(return_value=None))
-    monkeypatch.setattr(ship, "_remove_completed_pr_checkpoints", Mock(return_value=[]))
     monkeypatch.setitem(promote.__globals__, "execute_build", promotion_body)
     assert promote(args)["status"] == "ready"
     assert workflow_command.release_lock_module().release_lock_path(repo).read_bytes() == b"0"
@@ -1262,14 +1262,11 @@ def test_repository_ship_metadata_reaches_shared_pr_producer(
         )
         assert smoke.returncode == 0, smoke.stderr
     events: list[str] = []
-    monkeypatch.setattr(ship.merge, "restore_unfinished_checkpoints", lambda root: None)
     monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", lambda *args: "example/repository")
     monkeypatch.setattr(ship, "_resolve_commit", lambda *args: "a" * 40)
-    monkeypatch.setattr(
-        ship,
-        "_load_or_create_checkpoint",
-        lambda *args: (tmp_path / "checkpoint.json", {"phase": "prepared"}),
-    )
+    monkeypatch.setattr(ship, "_fresh_remote_base_head", lambda *args: "b"*40)
+    monkeypatch.setattr(ship.git_branches, "_is_ancestor", lambda *args: False)
+    monkeypatch.setattr(ship, "require_output", lambda argv, **kwargs: "release/local" if "--show-current" in argv else "a"*40)
     monkeypatch.setattr(
         ship,
         "_enforce_actions_availability",

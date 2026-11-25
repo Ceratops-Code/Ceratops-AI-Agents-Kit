@@ -29,7 +29,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--remote-name", default="origin")
     parser.add_argument("--confirm-previous-commands-stopped", action="store_true",
                         help="Recover an unfinished release run after confirming its commands stopped.")
-    parser.add_argument("--commit", help="full head SHA for exact checkpoint resume")
+    parser.add_argument("--commit", help="exact local source commit; defaults to the selected branch tip")
     parser.add_argument("--title")
     parser.add_argument("--body")
     parser.add_argument(

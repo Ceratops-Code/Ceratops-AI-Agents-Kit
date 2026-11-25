@@ -1073,6 +1073,8 @@ def remove_operation_failures(
     Ship's existing store. No-op, advisory, pending and failed results do not
     resolve work. A handoff must actually finish, not just be declared.
     """
+    if diagnostic_owner[1] in {"promote", "deploy"}:
+        return
     for item in result.get("results", []):
         remove_operation_failures(
             item, report_directory=report_directory,
@@ -1256,6 +1258,10 @@ def require_release_source_for_ci() -> None:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     args.command_arguments = list(argv if argv is not None else sys.argv[1:])
+    if args.diagnostic_action == "operation" and any(
+        operation_category(name) == "deploy-local" for name in args.operation
+    ):
+        args.diagnostic_action = "deploy"
     try:
         root = args.repo_root.expanduser().resolve(strict=True)
         if args.ci:
@@ -1348,7 +1354,7 @@ def finish_operation_request(args, result) -> int:
         result["next_command"] = [sys.executable, str(pathlib.Path(__file__).resolve()),
             *args.command_arguments,
             "--check-answers", json.dumps({result["decision_id"]: "<answer matching answer_schema>"})]
-    if args.report_directory is not None and failed:
+    if (args.report_directory is not None or args.diagnostic_action == "deploy") and failed:
         try:
             report = write_operation_report(
                 args.report_directory, result, repo_root=args.diagnostic_repo_root or args.repo_root,

@@ -457,6 +457,46 @@ class DependabotCoverageTests(unittest.TestCase):
                 self.assertEqual(failed["status"], "blocked")
                 self.assertTrue(failed["errors"])
 
+        # A central-only installation uses the owner policy whether a local
+        # config exists or not. An ignored local file may even be malformed.
+        import base64
+        from types import SimpleNamespace
+
+        shared = {"requireConfig": "ignored", "enabledManagers": ["pyenv"], "packageRules": [{"matchManagers": ["pyenv"], "enabled": True}]}
+        response = SimpleNamespace(ok=True, data={"content": base64.b64encode(json.dumps(shared).encode()).decode()})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            subprocess.run(["git", "init", "--quiet", str(root)], check=True)
+            (root / ".python-version").write_text("3.13.4")
+            subprocess.run(["git", "add", ".python-version"], cwd=root, check=True)
+            cache = run_git(root, *git_args)
+            central_events = [{"msg": "Full resolved config and hostRules including presets", "config": {**effective, **shared}},
+                              {"msg": "Extracted dependencies", "packageFiles": {"pyenv": [{"packageFile": ".python-version", "deps": []}]}}]
+            native_result = subprocess.CompletedProcess(["renovate"], 0, "\n".join(json.dumps(event) for event in central_events), "")
+            with patch(module + ".run_gh_api", return_value=response):
+                for local_present in (False, True):
+                    if local_present:
+                        (root / "renovate.json").write_text("this is deliberately invalid")
+                        subprocess.run(["git", "add", "renovate.json"], cwd=root, check=True)
+                    with patch.object(os, "environ", {**os.environ, "RENOVATE_GITHUB_COM_TOKEN": "fixture"}), patch(module + ".shutil.which", return_value="npm"), patch(module + ".subprocess.run", side_effect=[cache, native_result]) as probe:
+                        central = read_renovate_configuration(root, repository="RomanOstr/example", is_fork=False)
+                    if local_present:
+                        self.assertEqual(central["status"], "blocked")
+                        self.assertEqual(central["ignored_local_configs"], ["renovate.json"])
+                        self.assertEqual(central["declarations"], {})
+                        probe.assert_not_called()
+                        continue
+                    self.assertIn("--require-config=ignored", probe.call_args.args[0])
+                    self.assertEqual(json.loads(probe.call_args.kwargs["env"]["RENOVATE_CONFIG"])["enabledManagers"], ["pyenv"])
+                    self.assertTrue(central["central_only"])
+                    self.assertEqual(central["status"], "ok", central["errors"])
+                    self.assertEqual(central["declarations"], {})
+                    self.assertEqual(collect_dependency_coverage({"files": [".python-version"], "renovate": central})["uncovered_dependency_sources"], [])
+                    if os.environ.get("CERATOPS_RUN_NATIVE_RENOVATE") == "1":
+                        actual = read_renovate_configuration(root, repository="RomanOstr/example", is_fork=False)
+                        self.assertEqual(actual["status"], "ok", actual["errors"])
+                        self.assertIn(".python-version", actual["dependency_files"])
+
         version_entry = self.entry("pip", directory="/")
         security_entry = {**version_entry, "open-pull-requests-limit": 0}
         files = {"requirements.txt": "pytest"}

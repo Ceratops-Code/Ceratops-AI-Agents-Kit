@@ -1,18 +1,10 @@
-"""Resume-safe orchestration for publishing, gating, merging, and syncing one PR.
-
-Checkpoints live under the repository's Git metadata and are keyed by the
-GitHub repository plus the exact shipped commit. GitHub mutations retain their
-existing module owners; this module only sequences them and records completed
-state transitions.
-"""
+"""Ship the selected Git branch using the pull request and its live checks."""
 
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
 import hashlib
-import json
-import os
 import pathlib
 import re
 from collections.abc import Mapping
@@ -43,17 +35,11 @@ from .command import (
     run_command,
 )
 
-PHASES = ("prepared", "pr_ready", "gates_passed", "merged", "synchronized")
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _git(repo_root: pathlib.Path, *args: str) -> list[str]:
     return ["git", "-C", str(repo_root), *args]
-
-
-def _phase_at_least(state: dict[str, Any], phase: str) -> bool:
-    return PHASES.index(str(state["phase"])) >= PHASES.index(phase)
 
 
 def _require_api_data(result: Any, operation: str) -> Any:
@@ -85,108 +71,6 @@ def _enforce_actions_availability(repository: str, commit: str) -> None:
     )
 
 
-def _checkpoint_directory(repo_root: pathlib.Path, repository: str) -> pathlib.Path:
-    raw = require_output(
-        _git(repo_root, "rev-parse", "--git-common-dir"), cwd=repo_root
-    ).splitlines()[0]
-    common_dir = pathlib.Path(raw)
-    if not common_dir.is_absolute():
-        common_dir = repo_root / common_dir
-    repo_key = re.sub(r"[^A-Za-z0-9._-]+", "__", repository)
-    return (
-        common_dir.resolve()
-        / "codex"
-        / "github-pr-workflow"
-        / "ship"
-        / repo_key
-    )
-
-
-def _checkpoint_path(
-    repo_root: pathlib.Path, repository: str, commit: str
-) -> pathlib.Path:
-    return _checkpoint_directory(repo_root, repository) / f"{commit}.json"
-
-
-def _read_checkpoint(path: pathlib.Path) -> dict[str, Any]:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ShipError(f"Could not read ship checkpoint {path}: {exc}") from exc
-    if not isinstance(value, dict) or value.get("phase") not in PHASES:
-        raise ShipError(f"Ship checkpoint has an invalid state: {path}")
-    return value
-
-
-def _checkpoint_temporary_path(path: pathlib.Path) -> pathlib.Path:
-    """Return the exact helper-owned sibling used for one atomic checkpoint."""
-
-    return path.with_suffix(".tmp")
-
-
-def _write_checkpoint(path: pathlib.Path, state: dict[str, Any]) -> None:
-    """Atomically persist a compact checkpoint without touching tracked files."""
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = _checkpoint_temporary_path(path)
-    temporary.write_text(
-        json.dumps(state, separators=(",", ":"), sort_keys=True),
-        encoding="utf-8",
-    )
-    os.replace(temporary, path)
-
-
-def _remove_completed_checkpoint(path: pathlib.Path) -> bool:
-    """Remove one completed checkpoint and only its atomic-write sibling."""
-
-    temporary = _checkpoint_temporary_path(path)
-    existed = path.is_file()
-    try:
-        temporary.unlink(missing_ok=True)
-        path.unlink(missing_ok=True)
-    except OSError as exc:
-        raise ShipError(
-            f"Could not remove successful PR checkpoint {path}: {exc}"
-        ) from exc
-    if (
-        temporary.exists()
-        or temporary.is_symlink()
-        or path.exists()
-        or path.is_symlink()
-    ):
-        raise ShipError(f"Successful PR checkpoint cleanup left an artifact: {path}")
-    return existed
-
-
-def _remove_completed_pr_checkpoints(
-    current_checkpoint: pathlib.Path,
-    repository: str,
-    pr: int | str,
-) -> int:
-    """Remove only terminal checkpoints proven to belong to one completed PR."""
-
-    directory = current_checkpoint.parent
-    if not directory.is_dir():
-        return 0
-    removed = 0
-    for path in directory.glob("*.json"):
-        should_remove = path == current_checkpoint
-        if not should_remove:
-            try:
-                candidate = _read_checkpoint(path)
-            except ShipError:
-                continue
-            should_remove = (
-                candidate.get("repository") == repository
-                and candidate.get("pr") == pr
-            )
-        if not should_remove:
-            continue
-        if _remove_completed_checkpoint(path):
-            removed += 1
-    return removed
-
-
 def _fresh_remote_base_head(
     repo_root: pathlib.Path,
     remote_name: str,
@@ -215,163 +99,12 @@ def _fresh_remote_base_head(
     return lines[0]
 
 
-def _repository_has_exact_head_pr(
-    repo_root: pathlib.Path,
-    repository: str,
-    commit: str,
-) -> bool:
-    """Return whether any repository PR still has this exact head."""
-
-    result = run_gh_api(
-        "GET",
-        f"/repos/{repository}/pulls?state=all&per_page=100",
-        paginate=True,
-        cwd=repo_root,
-    )
-    data = _require_api_data(result, "repository PR lookup")
-    if not isinstance(data, list):
-        raise ShipError("GitHub returned an invalid repository PR list.")
-    for item in data:
-        head = item.get("head") if isinstance(item, dict) else None
-        head_sha = head.get("sha") if isinstance(head, dict) else None
-        if not isinstance(head_sha, str) or not FULL_SHA_RE.fullmatch(head_sha):
-            raise ShipError("GitHub returned an invalid repository PR head.")
-        if head_sha == commit:
-            return True
-    return False
-
-
-def _remove_obsolete_prepared_checkpoints(
-    repo_root: pathlib.Path,
-    repository: str,
-    head_branch: str,
-    base_branch: str,
-    remote_name: str,
-    checkpoints: list[tuple[pathlib.Path, dict[str, Any]]],
-) -> set[pathlib.Path]:
-    """Delete only prepared checkpoints proven obsolete by Git and GitHub."""
-
-    local_head = git_branches._local_branch_head(repo_root, head_branch)
-    if local_head is None:
-        return set()
-    eligible: list[tuple[pathlib.Path, dict[str, Any]]] = []
-    for path, state in checkpoints:
-        commit = state.get("commit")
-        if (
-            state.get("phase") == "prepared"
-            and state.get("base_branch") == base_branch
-            and isinstance(commit, str)
-            and FULL_SHA_RE.fullmatch(commit)
-            and path.name == f"{commit}.json"
-            and local_head != commit
-        ):
-            eligible.append((path, state))
-    if not eligible:
-        return set()
-
-    remote_base = _fresh_remote_base_head(repo_root, remote_name, base_branch)
-    removable: list[tuple[pathlib.Path, dict[str, Any]]] = []
-    for path, state in eligible:
-        commit = str(state["commit"])
-        ancestor = run_command(
-            _git(repo_root, "merge-base", "--is-ancestor", commit, remote_base),
-            cwd=repo_root,
-        )
-        if ancestor.returncode == 1:
-            continue
-        if ancestor.returncode:
-            raise ShipError(
-                f"Could not compare prepared checkpoint {commit} with fresh "
-                f"{remote_name}/{base_branch}."
-            )
-        if not _repository_has_exact_head_pr(repo_root, repository, commit):
-            removable.append((path, state))
-
-    for path, state in removable:
-        if path.is_symlink() or not path.is_file() or _read_checkpoint(path) != state:
-            raise ShipError(f"Prepared ship checkpoint changed before cleanup: {path}")
-    for path, _ in removable:
-        try:
-            path.unlink()
-        except OSError as exc:
-            raise ShipError(
-                f"Could not remove obsolete prepared checkpoint {path}: {exc}"
-            ) from exc
-    return {path for path, _ in removable}
-
-
-def _find_incomplete_commit(
-    repo_root: pathlib.Path,
-    repository: str,
-    head_branch: str,
-    base_branch: str,
-    remote_name: str,
-) -> str | None:
-    directory = _checkpoint_directory(repo_root, repository)
-    if not directory.is_dir():
-        return None
-    checkpoints: list[tuple[pathlib.Path, dict[str, Any]]] = []
-    for path in sorted(directory.glob("*.json")):
-        state = _read_checkpoint(path)
-        if (
-            state.get("repository") == repository
-            and state.get("head_branch") == head_branch
-            and state.get("phase") != "synchronized"
-            and isinstance(state.get("commit"), str)
-        ):
-            checkpoints.append((path, state))
-    removed = _remove_obsolete_prepared_checkpoints(
-        repo_root,
-        repository,
-        head_branch,
-        base_branch,
-        remote_name,
-        checkpoints,
-    )
-    candidates = [
-        str(state["commit"])
-        for path, state in checkpoints
-        if path not in removed
-    ]
-    if len(candidates) > 1:
-        raise ShipError(
-            "Multiple incomplete checkpoints exist for this branch; pass --commit."
-        )
-    return candidates[0] if candidates else None
-
-
-def _resolve_commit(
-    args: argparse.Namespace, repo_root: pathlib.Path, repository: str
-) -> str:
-    if args.commit:
-        commit = args.commit.lower()
-    else:
-        current_branch = require_output(
-            _git(repo_root, "branch", "--show-current"), cwd=repo_root
-        ).strip()
-        if current_branch == args.head_branch:
-            commit = require_output(
-                _git(repo_root, "rev-parse", "HEAD"), cwd=repo_root
-            ).splitlines()[0]
-        else:
-            commit = _find_incomplete_commit(
-                repo_root,
-                repository,
-                args.head_branch,
-                args.base_branch,
-                args.remote_name,
-            ) or ""
-            if not commit:
-                raise ShipError(
-                    f"Expected active branch {args.head_branch!r}; pass --commit "
-                    "only when resuming its existing checkpoint."
-                )
-    if not FULL_SHA_RE.fullmatch(commit):
+def _resolve_commit(args: argparse.Namespace, repo_root: pathlib.Path) -> str:
+    """Select the named branch tip, or the exact locally available requested commit."""
+    if args.commit and not FULL_SHA_RE.fullmatch(args.commit.lower()):
         raise ShipError("--commit must be a full 40-character Git commit SHA.")
-    require_success(
-        _git(repo_root, "cat-file", "-e", f"{commit}^{{commit}}"), cwd=repo_root
-    )
-    return commit
+    ref = args.commit or f"refs/heads/{args.head_branch}"
+    return require_output(_git(repo_root, "rev-parse", "--verify", f"{ref}^{{commit}}"), cwd=repo_root).strip()
 
 
 def _pending_work_findings(
@@ -482,147 +215,29 @@ def _pending_work_findings(
     return findings
 
 
-def _new_checkpoint(
-    args: argparse.Namespace,
-    repo_root: pathlib.Path,
-    repository: str,
-    commit: str,
-) -> dict[str, Any]:
-    current_branch = require_output(
-        _git(repo_root, "branch", "--show-current"), cwd=repo_root
-    ).strip()
-    current_head = require_output(
-        _git(repo_root, "rev-parse", "HEAD"), cwd=repo_root
-    ).splitlines()[0]
-    if current_branch != args.head_branch or current_head != commit:
-        raise ShipError(
-            "A new ship checkpoint requires the requested head branch at the "
-            "exact requested commit."
-        )
-    return {
-        "version": 1,
-        "repository": repository,
-        "commit": commit,
-        "head_branch": args.head_branch,
-        "base_branch": args.base_branch,
-        "phase": "prepared",
-    }
-
-
-def _merged_pr_checkpoint(
-    args: argparse.Namespace,
-    repo_root: pathlib.Path,
-    repository: str,
-    commit: str,
+def _find_merged_pull_request(
+    args: argparse.Namespace, repo_root: pathlib.Path, repository: str, commit: str,
 ) -> dict[str, Any] | None:
-    """Reconstruct completed state only from a merged PR at the exact head."""
-
-    result = run_json_command(
-        [
-            "gh",
-            "pr",
-            "list",
-            "--repo",
-            repository,
-            "--head",
-            args.head_branch,
-            "--base",
-            args.base_branch,
-            "--state",
-            "merged",
-            "--limit",
-            "100",
-            "--json",
-            "number,url,state,headRefOid,baseRefName,mergedAt,mergeCommit",
-        ],
-        "gh pr list merged",
-        cwd=repo_root,
-    )
-    data = _require_api_data(result, "merged PR reconciliation")
-    if not isinstance(data, list):
-        raise ShipError("GitHub returned an invalid merged PR list.")
-    matches = [
-        item
-        for item in data
-        if isinstance(item, dict)
-        and item.get("state") == "MERGED"
-        and item.get("headRefOid") == commit
-        and item.get("baseRefName") == args.base_branch
-    ]
-    if not matches:
-        return None
+    """Find this branch's exact source or merge commit after it reached the base."""
+    records = _require_api_data(run_gh_api(
+        "GET", f"/repos/{repository}/commits/{commit}/pulls?per_page=100",
+        paginate=True, cwd=repo_root,
+    ), "merged pull request lookup")
+    if not isinstance(records, list):
+        raise ShipError("GitHub returned an invalid pull request list.")
+    matches = []
+    for row in records:
+        if not isinstance(row, dict) or not row.get("merged_at"):
+            continue
+        head, base = row["head"], row["base"]
+        if (head.get("ref") == args.head_branch and base.get("ref") == args.base_branch
+                and (head.get("repo") or {}).get("full_name", "").casefold() == repository.casefold()
+                and (base.get("repo") or {}).get("full_name", "").casefold() == repository.casefold()
+                and commit in (head.get("sha"), row.get("merge_commit_sha"))):
+            matches.append(row)
     if len(matches) > 1:
-        raise ShipError("Multiple merged PRs match the exact shipped commit.")
-    pr = matches[0]
-    merge_commit = pr.get("mergeCommit")
-    merge_oid = (
-        merge_commit.get("oid") if isinstance(merge_commit, dict) else None
-    )
-    if (
-        not isinstance(pr.get("number"), int)
-        or not isinstance(pr.get("url"), str)
-        or not isinstance(pr.get("mergedAt"), str)
-        or not isinstance(merge_oid, str)
-        or not FULL_SHA_RE.fullmatch(merge_oid)
-    ):
-        raise ShipError("GitHub returned incomplete merged PR state.")
-    return {
-        "version": 1,
-        "repository": repository,
-        "commit": commit,
-        "head_branch": args.head_branch,
-        "base_branch": args.base_branch,
-        "phase": "merged",
-        "pr": pr["number"],
-        "url": pr["url"],
-        "merged_at": pr["mergedAt"],
-        "merge_commit": merge_oid,
-    }
-
-
-def _load_or_create_checkpoint(
-    args: argparse.Namespace,
-    repo_root: pathlib.Path,
-    repository: str,
-    commit: str,
-) -> tuple[pathlib.Path, dict[str, Any]]:
-    path = _checkpoint_path(repo_root, repository, commit)
-    if path.is_file():
-        state = _read_checkpoint(path)
-    else:
-        try:
-            state = _new_checkpoint(
-                args,
-                repo_root,
-                repository,
-                commit,
-            )
-        except ShipError:
-            merged_state = _merged_pr_checkpoint(
-                args,
-                repo_root,
-                repository,
-                commit,
-            )
-            if merged_state is None:
-                raise
-            state = merged_state
-    expected = {
-        "repository": repository,
-        "commit": commit,
-        "head_branch": args.head_branch,
-        "base_branch": args.base_branch,
-    }
-    drift = {
-        key: {"expected": value, "actual": state.get(key)}
-        for key, value in expected.items()
-        if state.get(key) != value
-    }
-    if drift:
-        raise ShipError(f"Ship checkpoint identity drift: {json.dumps(drift)}")
-    if not path.is_file():
-        _write_checkpoint(path, state)
-    return path, state
+        raise ShipError("Multiple merged pull requests match the selected branch and commit.")
+    return matches[0] if matches else None
 
 
 def _review_thread_ids(
@@ -931,22 +546,6 @@ def restore_reusable_branch(
     return {"branch": branch, "status": "aligned", "head": synchronized_head}
 
 
-REVIEW_HANDOFF_FIELDS = {
-    "status",
-    "path",
-    "task_temp_root",
-    "sha256",
-    "repository",
-    "pr",
-    "head_oid",
-    "reply_count",
-    "posted",
-    "resolved",
-    "already_addressed",
-    "cleanup",
-}
-
-
 def _review_request_scope(
     request_path: pathlib.Path,
     repo_root: pathlib.Path,
@@ -977,53 +576,11 @@ def _review_request_scope(
     return resolved, task_temp_root
 
 
-def _review_handoff_record(
-    raw: object,
-    *,
-    repo_root: pathlib.Path,
-    repository: str,
-    pr: str,
-    commit: str,
-) -> dict[str, Any]:
-    """Validate one persisted successful review-reply handoff."""
-
-    if not isinstance(raw, dict) or set(raw) != REVIEW_HANDOFF_FIELDS:
-        raise ShipError("Review-reply checkpoint is invalid.")
-    if (
-        raw.get("status") != "addressed"
-        or raw.get("repository") != repository
-        or str(raw.get("pr")) != pr
-        or raw.get("head_oid") != commit
-        or not isinstance(raw.get("sha256"), str)
-        or SHA256_RE.fullmatch(str(raw.get("sha256"))) is None
-        or any(
-            not isinstance(raw.get(field), int)
-            or isinstance(raw.get(field), bool)
-            or int(raw[field]) < 0
-            for field in ("reply_count", "posted", "resolved", "already_addressed")
-        )
-    ):
-        raise ShipError("Review-reply checkpoint identity is invalid.")
-    path, task_temp_root = _review_request_scope(
-        pathlib.Path(str(raw.get("path"))),
-        repo_root,
-        require_file=False,
-    )
-    if str(path) != raw.get("path") or str(task_temp_root) != raw.get(
-        "task_temp_root"
-    ):
-        raise ShipError("Review-reply checkpoint path changed.")
-    cleanup = raw.get("cleanup")
-    if cleanup not in {"pending", "removed", "retained_nonempty"}:
-        raise ShipError("Review-reply cleanup checkpoint is invalid.")
-    return dict(raw)
-
-
 def _consume_review_request(
     record: Mapping[str, Any],
     repo_root: pathlib.Path,
 ) -> str:
-    """Remove one checkpointed request and only its empty direct task root."""
+    """Remove one addressed request and only its empty direct task root."""
 
     path, task_temp_root = _review_request_scope(
         pathlib.Path(str(record["path"])),
@@ -1032,9 +589,9 @@ def _consume_review_request(
     )
     if path.exists():
         if path.is_symlink() or not path.is_file():
-            raise ShipError("Checkpointed review replies request changed type.")
+            raise ShipError("Addressed review replies request changed type.")
         if hashlib.sha256(path.read_bytes()).hexdigest() != record["sha256"]:
-            raise ShipError("Checkpointed review replies request changed content.")
+            raise ShipError("Addressed review replies request changed content.")
         path.unlink()
     if path.exists():
         raise ShipError("Review replies request cleanup did not remove the file.")
@@ -1053,82 +610,31 @@ def _consume_review_request(
 
 def _address_review_replies(
     args: argparse.Namespace,
-    *,
-    state: dict[str, Any],
-    checkpoint_path: pathlib.Path,
-    repo_root: pathlib.Path,
-    repository: str,
-    pr: str,
-    commit: str,
+    *, repo_root: pathlib.Path, repository: str, pr: str, commit: str,
 ) -> dict[str, Any] | None:
-    """Address, checkpoint, and consume one exact review-reply request."""
-
-    supplied: pathlib.Path | None = getattr(args, "review_replies_request", None)
-    raw_record = state.get("review_replies")
-    if raw_record is None and supplied is None:
+    """Address the selected PR's replies and retire the request that was used."""
+    supplied = getattr(args, "review_replies_request", None)
+    if supplied is None:
         return None
-    if raw_record is None:
-        assert supplied is not None
-        if _phase_at_least(state, "gates_passed"):
-            raise ShipError("Review replies cannot be introduced after gates passed.")
-        request_path, task_temp_root = _review_request_scope(
-            pathlib.Path(supplied),
-            repo_root,
-            require_file=True,
+    path, _ = _review_request_scope(pathlib.Path(supplied), repo_root, require_file=False)
+    if not path.exists():
+        # The previous attempt may have consumed this request before its local
+        # sync finished. GitHub owns the threads and their current resolutions.
+        discussion = codex_review.wait_for_codex_threads(
+            pr, repository, wait_seconds=0, interval_seconds=args.interval_seconds,
+            authors=codex_review.DEFAULT_CODEX_AUTHORS, cwd=repo_root,
         )
-        digest = hashlib.sha256(request_path.read_bytes()).hexdigest()
-        addressed = codex_review.address_request(request_path, cwd=repo_root)
-        if (
-            addressed.get("status") != "addressed"
-            or addressed.get("repo") != repository
-            or str(addressed.get("pr")) != pr
-            or addressed.get("head_oid") != commit
-        ):
-            raise ShipError("Review-reply handoff returned mismatched identity.")
-        raw_record = {
-            "status": "addressed",
-            "path": str(request_path),
-            "task_temp_root": str(task_temp_root),
-            "sha256": digest,
-            "repository": repository,
-            "pr": pr,
-            "head_oid": commit,
-            "reply_count": int(addressed.get("reply_count") or 0),
-            "posted": int(addressed.get("posted") or 0),
-            "resolved": int(addressed.get("resolved") or 0),
-            "already_addressed": int(addressed.get("already_addressed") or 0),
-            "cleanup": "pending",
-        }
-        state["review_replies"] = raw_record
-        _write_checkpoint(checkpoint_path, state)
-    record = _review_handoff_record(
-        raw_record,
-        repo_root=repo_root,
-        repository=repository,
-        pr=pr,
-        commit=commit,
-    )
-    if supplied is not None:
-        supplied_path, _ = _review_request_scope(
-            pathlib.Path(supplied),
-            repo_root,
-            require_file=False,
-        )
-        if str(supplied_path) != record["path"]:
-            raise ShipError("Supplied review replies request differs from checkpoint.")
-    cleanup = _consume_review_request(record, repo_root)
-    if record["cleanup"] != cleanup:
-        record["cleanup"] = cleanup
-        state["review_replies"] = record
-        _write_checkpoint(checkpoint_path, state)
-    return {
-        "status": record["status"],
-        "reply_count": record["reply_count"],
-        "posted": record["posted"],
-        "resolved": record["resolved"],
-        "already_addressed": record["already_addressed"],
-        "cleanup": cleanup,
-    }
+        if discussion.get("head_oid") != commit:
+            raise ShipError("The pull request head changed before checking the missing replies request.")
+        if discussion["active_codex_thread_count"] or discussion["unresolved_review_thread_count"]:
+            raise ShipError(f"Review replies are still required for PR {pr}; the supplied request is missing: {path}")
+        return None
+    if not path.is_file():
+        raise ShipError("Review replies request must be a regular file.")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    result = codex_review.address_request(path, cwd=repo_root, expected=(repository.casefold(), pr, commit))
+    cleanup = _consume_review_request({"path": str(path), "sha256": digest}, repo_root)
+    return {key: result[key] for key in ("status", "reply_count", "posted", "resolved", "already_addressed")} | {"cleanup": cleanup}
 
 
 def ship(args: argparse.Namespace) -> dict[str, Any]:
@@ -1149,210 +655,87 @@ def ship(args: argparse.Namespace) -> dict[str, Any]:
             if not repo_root.is_dir():
                 raise ShipError(f"Repository root is not a directory: {repo_root}")
             args.repo_root = repo_root
-            merge.restore_unfinished_checkpoints(repo_root)
             repository = wait_pr_checks.resolve_repository_name(repo_root, args.repo)
-            commit = _resolve_commit(args, repo_root, repository)
-            checkpoint_path, state = _load_or_create_checkpoint(
-                args,
-                repo_root,
-                repository,
-                commit,
-            )
+            commit = _resolve_commit(args, repo_root)
+            base = _fresh_remote_base_head(repo_root, args.remote_name, args.base_branch)
+            contained = git_branches._is_ancestor(repo_root, commit, base)
             changes: list[str] = []
-            availability_checked = False
-
-            if not _phase_at_least(state, "pr_ready"):
-                _enforce_actions_availability(repository, commit)
-                availability_checked = True
-
-                pr_result = ensure_pr.ensure_pr(
-                    argparse.Namespace(
-                        repo_root=repo_root,
-                        head_branch=args.head_branch,
-                        base_branch=args.base_branch,
-                        remote_name=args.remote_name,
-                        title=args.title,
-                        body=args.body,
+            gate_disposition = None
+            review_replies = None
+            pr_number = url = merge_commit = None
+            if contained:
+                merged = _find_merged_pull_request(args, repo_root, repository, commit)
+                if (merged is None and getattr(args, "commit", None) and
+                        commit != require_output(_git(repo_root, "rev-parse", f"refs/heads/{args.head_branch}"), cwd=repo_root).strip()):
+                    raise ShipError("The selected commit is neither the release branch tip nor an exact merged pull request.")
+                if merged is not None:
+                    pr_number, url = merged["number"], merged["html_url"]
+                    merge_commit = merged["merge_commit_sha"]
+                if getattr(args, "review_replies_request", None) is not None:
+                    if merged is None:
+                        raise ShipError("No merged pull request matches the review replies.")
+                    review_replies = _address_review_replies(
+                        args, repo_root=repo_root, repository=repository, pr=str(pr_number),
+                        commit=merged["head"]["sha"],
                     )
-                )
-                state.update(
-                    {
-                        "phase": "pr_ready",
-                        "pr": pr_result.get("pr"),
-                        "url": pr_result.get("url"),
-                    }
-                )
-                _write_checkpoint(checkpoint_path, state)
-                changes.append("pr_ready")
-
-            pr = str(state["pr"])
-            if not _phase_at_least(state, "merged"):
+            else:
+                if (require_output(_git(repo_root, "branch", "--show-current"), cwd=repo_root).strip() != args.head_branch
+                        or require_output(_git(repo_root, "rev-parse", "HEAD"), cwd=repo_root).strip() != commit):
+                    raise ShipError("Publishing requires the selected branch checked out at its current tip.")
+                _enforce_actions_availability(repository, commit)
+                published = ensure_pr.ensure_pr(argparse.Namespace(
+                    repo_root=repo_root, repo=repository, head_branch=args.head_branch, base_branch=args.base_branch,
+                    remote_name=args.remote_name, title=args.title, body=args.body,
+                ))
+                pr_number, url = published["pr"], published["url"]
+                pr = str(pr_number)
                 live = _live_pr(repo_root, repository, pr)
                 if live.get("headRefOid") != commit:
-                    raise ShipError("Live PR no longer points at the checkpointed commit.")
-                if live.get("state") == "MERGED":
-                    merge_commit = live.get("mergeCommit")
-                    state.update(
-                        {
-                            "phase": "merged",
-                            "merged_at": live.get("mergedAt"),
-                            "merge_commit": (
-                                merge_commit.get("oid")
-                                if isinstance(merge_commit, dict)
-                                else None
-                            ),
-                        }
-                    )
-                    _write_checkpoint(checkpoint_path, state)
-                    changes.append("merged_reconciled")
-                elif live.get("state") != "OPEN":
-                    raise ShipError(f"Live PR state is {live.get('state')!r}, not OPEN.")
-
-            if not _phase_at_least(state, "merged") and not availability_checked:
-                _enforce_actions_availability(repository, commit)
-
-            had_review_handoff = state.get("review_replies") is not None
-            review_replies = _address_review_replies(
-                args,
-                state=state,
-                checkpoint_path=checkpoint_path,
-                repo_root=repo_root,
-                repository=repository,
-                pr=pr,
-                commit=commit,
-            )
-            if review_replies is not None and not had_review_handoff:
-                changes.append("review_replies_addressed")
-
-            if not _phase_at_least(state, "merged"):
-                gate_result: dict[str, Any]
-                if not _phase_at_least(state, "gates_passed"):
-                    run_parallel_gates(
-                        args,
-                        pr,
-                        repository,
-                        commit,
-                        ci_wait_seconds=args.ci_wait_seconds,
-                        review_wait_seconds=args.review_wait_seconds,
-                    )
-                    # The two waits can finish at different times. Re-read both gates
-                    # immediately before recording permission to merge.
-                    gate_result = run_parallel_gates(
-                        args,
-                        pr,
-                        repository,
-                        commit,
-                        ci_wait_seconds=0,
-                        review_wait_seconds=0,
-                    )
-                    state.update(
-                        {
-                            "phase": "gates_passed",
-                            "gate_disposition": gate_result["disposition"],
-                        }
-                    )
-                    _write_checkpoint(checkpoint_path, state)
-                    changes.append("gates_passed")
-                else:
-                    gate_result = run_parallel_gates(
-                        args,
-                        pr,
-                        repository,
-                        commit,
-                        ci_wait_seconds=0,
-                        review_wait_seconds=0,
-                    )
-                    if state.get("gate_disposition") != gate_result["disposition"]:
-                        state["gate_disposition"] = gate_result["disposition"]
-                        _write_checkpoint(checkpoint_path, state)
-                        changes.append("gate_disposition")
-
-                if getattr(args, "require_base_in_source", False):
-                    base_head = _fresh_remote_base_head(repo_root, args.remote_name, args.base_branch)
-                    if not git_branches._is_ancestor(repo_root, base_head, commit):
-                        raise ShipError("GitHub main has changes outside the selected release commit. Integrate main into release/local before retrying Ship.")
-
-                merge_result = merge.merge_verified_pr(
-                    argparse.Namespace(
-                        pr=pr,
-                        repo_root=repo_root,
-                        repo=repository,
-                        merge_method=args.merge_method,
-                        admin=True,
-                        auto=False,
-                        delete_branch=args.delete_branch,
-                        wait_seconds=0,
+                    raise ShipError("The pull request head changed before Ship ran its checks.")
+                review_replies = _address_review_replies(
+                    args, repo_root=repo_root, repository=repository, pr=pr, commit=commit,
+                )
+                if live.get("state") == "OPEN":
+                    changes.append("pr_ready")
+                    if review_replies:
+                        changes.append("review_replies_addressed")
+                    run_parallel_gates(args, pr, repository, commit, ci_wait_seconds=args.ci_wait_seconds,
+                                       review_wait_seconds=args.review_wait_seconds)
+                    # The two independent waits may finish at different times.
+                    gates = run_parallel_gates(args, pr, repository, commit, ci_wait_seconds=0, review_wait_seconds=0)
+                    gate_disposition = gates["disposition"]
+                    if getattr(args, "require_base_in_source", False):
+                        latest_base = _fresh_remote_base_head(repo_root, args.remote_name, args.base_branch)
+                        if not git_branches._is_ancestor(repo_root, latest_base, commit):
+                            raise ShipError("GitHub main has changes outside the selected release commit. Integrate main into release/local before retrying Ship.")
+                    outcome = merge.merge_verified_pr(argparse.Namespace(
+                        pr=pr, repo_root=repo_root, repo=repository, merge_method=args.merge_method,
+                        admin=True, auto=False, delete_branch=args.delete_branch, wait_seconds=0,
                         interval_seconds=args.interval_seconds,
-                    ),
-                    expected_head=commit,
-                    readiness_summary=gate_result["ci"],
-                    recover_checkpoints=False,
-                )
-                if merge_result.get("status") != "merged":
-                    raise ShipError("Ship requires a verified immediate merge result.")
-                state.update(
-                    {
-                        "phase": "merged",
-                        "merged_at": merge_result.get("merged_at"),
-                        "merge_commit": merge_result.get("merge_commit"),
-                    }
-                )
-                _write_checkpoint(checkpoint_path, state)
-                changes.append("merged")
-
-            if not _phase_at_least(state, "synchronized"):
-                sync_result = sync.sync_main(
-                    argparse.Namespace(
-                        repo_root=repo_root,
-                        main_branch=args.base_branch,
-                        remote_name=args.remote_name,
-                        align_branch=[args.head_branch] if args.reusable_head else [],
-                    )
-                )
-                branch_result: dict[str, Any] | None = None
-                if args.reusable_head:
-                    branch_result = restore_reusable_branch(
-                        repo_root,
-                        remote_name=args.remote_name,
-                        branch=args.head_branch,
-                        shipped_commit=commit,
-                        synchronized_head=str(sync_result["head"]),
-                    )
-                    if branch_result["status"] in {"restored", "aligned"}:
-                        changes.append(f"reusable_branch_{branch_result['status']}")
-                state.update(
-                    {
-                        "phase": "synchronized",
-                        "synchronized_head": sync_result.get("head"),
-                        "reusable_branch": branch_result,
-                    }
-                )
-                _write_checkpoint(checkpoint_path, state)
-                changes.append("synchronized")
-
-            completed_pr = state.get("pr")
-            if not isinstance(completed_pr, (int, str)):
-                raise ShipError("Synchronized ship state is missing its PR identity.")
-            removed_checkpoints = _remove_completed_pr_checkpoints(
-                checkpoint_path,
-                repository,
-                completed_pr,
-            )
-
+                    ), expected_head=commit, readiness_summary=gates["ci"])
+                    if outcome.get("status") != "merged":
+                        raise ShipError("GitHub did not report the pull request as merged.")
+                    merge_commit = outcome.get("merge_commit")
+                    changes.extend(("gates_passed", "merged"))
+                elif live.get("state") == "MERGED":
+                    merge_commit = (live.get("mergeCommit") or {}).get("oid")
+                else:
+                    raise ShipError(f"Pull request {pr} is {live.get('state')!r}.")
+            synchronized = sync.sync_main(argparse.Namespace(
+                repo_root=repo_root, main_branch=args.base_branch, remote_name=args.remote_name,
+                align_branch=[args.head_branch] if args.reusable_head else [],
+            ))
+            if args.reusable_head:
+                restored = restore_reusable_branch(repo_root, remote_name=args.remote_name, branch=args.head_branch,
+                    shipped_commit=commit, synchronized_head=synchronized["head"])
+                if restored["status"] in {"restored", "aligned"}:
+                    changes.append(f"reusable_branch_{restored['status']}")
             completed_result = {
-                "status": "shipped" if changes else "already_shipped",
-                "phase": state["phase"],
-                "repository": repository,
-                "commit": commit,
-                "pr": state.get("pr"),
-                "url": state.get("url"),
-                "gate_disposition": state.get("gate_disposition", "reconciled"),
-                "authorization_required": False,
-                "merge_commit": state.get("merge_commit"),
-                "synchronized_head": state.get("synchronized_head"),
-                "removed_checkpoints": removed_checkpoints,
-                "review_replies": review_replies,
-                "changes": changes,
+                "status": "already_shipped" if contained else "shipped", "phase": "synchronized",
+                "repository": repository, "commit": commit, "pr": pr_number, "url": url,
+                "gate_disposition": gate_disposition or "already_merged", "authorization_required": False,
+                "merge_commit": merge_commit, "synchronized_head": synchronized["head"],
+                "review_replies": review_replies, "changes": [*changes, "synchronized"],
             }
             return completed_result
         finally:

@@ -640,6 +640,7 @@ def address_request(
     request_path: pathlib.Path,
     *,
     cwd: pathlib.Path | None = None,
+    expected: tuple[str, str, str] | None = None,
 ) -> dict[str, Any]:
     """Post prepared replies and resolve exact threads without CLI output."""
 
@@ -647,6 +648,8 @@ def address_request(
     repo = str(request["repo"])
     owner, name = repo.split("/", 1)
     pr = int(request["pr"])
+    if expected is not None and (repo.casefold(), str(pr), request["head_oid"]) != expected:
+        raise CommandError("Review replies belong to a different repository, pull request or commit.")
     current = fetch_pr(owner, name, pr, cwd=cwd)
     if current.get("headRefOid") != request["head_oid"]:
         raise CommandError(

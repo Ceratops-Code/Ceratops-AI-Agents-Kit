@@ -6,6 +6,7 @@ import json
 import pathlib
 import subprocess
 from typing import Any, Self
+from unittest.mock import Mock
 
 import pytest
 
@@ -368,7 +369,6 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
     repo.mkdir()
     assert run_git(repo, "init").returncode == 0
     head = "a" * 40
-    checkpoint = tmp_path / "ship-checkpoint.json"
     events: list[str] = []
     state = {
         "phase": "gates_passed",
@@ -384,22 +384,15 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
     }
 
     monkeypatch.setattr(
-        ship.merge,
-        "restore_unfinished_checkpoints",
-        lambda root: events.append("recover"),
-    )
-    monkeypatch.setattr(
         ship.actions_availability,
         "confirmed_actions_outage",
         lambda: None,
     )
     monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", lambda *args: "example/repository")
     monkeypatch.setattr(ship, "_resolve_commit", lambda *args: head)
-    monkeypatch.setattr(
-        ship,
-        "_load_or_create_checkpoint",
-        lambda *args: (checkpoint, state),
-    )
+    monkeypatch.setattr(ship, "_fresh_remote_base_head", lambda *args: "b"*40)
+    monkeypatch.setattr(ship.git_branches, "_is_ancestor", lambda *args: False)
+    monkeypatch.setattr(ship, "require_output", lambda argv, **kwargs: "release/local" if "--show-current" in argv else head)
     monkeypatch.setattr(
         ship,
         "_live_pr",
@@ -414,29 +407,26 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
             "codex": {"active_threads": 0, "unresolved_threads": 0},
         },
     )
-    monkeypatch.setattr(ship, "_write_checkpoint", lambda *args: None)
     monkeypatch.setattr(ship.sync, "sync_main", lambda args: {"head": "b" * 40})
-    monkeypatch.setattr(ship, "_remove_completed_pr_checkpoints", lambda *args: [])
 
     def delegated(
         args: argparse.Namespace,
         *,
         expected_head: str,
         readiness_summary: dict[str, object],
-        recover_checkpoints: bool,
     ) -> dict[str, Any]:
         events.append("merge")
         assert args.admin is True
         assert args.auto is False
         assert expected_head == head
         assert readiness_summary is ci
-        assert recover_checkpoints is False
         return {
             "status": "merged",
             "merged_at": "2026-08-01T00:00:00Z",
             "merge_commit": "c" * 40,
         }
 
+    monkeypatch.setattr(ship.ensure_pr, "ensure_pr", lambda *args: {"pr": 24, "url": state["url"]})
     monkeypatch.setattr(ship.merge, "merge_verified_pr", delegated)
     result = ship.ship(
         argparse.Namespace(
@@ -458,25 +448,20 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
     )
 
     assert result["status"] == "shipped"
-    assert events == ["recover", "merge"]
+    assert events == ["merge"]
 
     review_task_root = tmp_path / "tmp" / repo.name / "review-fix"
     review_task_root.mkdir(parents=True)
     review_request = review_task_root / "replies.json"
     review_request.write_text("{}\n", encoding="utf-8", newline="\n")
-    review_state: dict[str, Any] = {
-        "phase": "pr_ready",
-        "pr": 24,
-        "url": "https://example.invalid/pull/24",
-        "commit": head,
-    }
     address_calls: list[pathlib.Path] = []
 
     def address_request(
         request_path: pathlib.Path,
         *,
-        cwd: pathlib.Path | None = None,
+        cwd: pathlib.Path | None = None, expected=None,
     ) -> dict[str, Any]:
+        assert expected == ("example/repository", "24", head)
         address_calls.append(request_path)
         assert cwd == repo
         return {
@@ -491,11 +476,9 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
         }
 
     monkeypatch.setattr(ship.codex_review, "address_request", address_request)
-    review_args = argparse.Namespace(review_replies_request=review_request)
+    review_args = argparse.Namespace(review_replies_request=review_request, interval_seconds=0)
     addressed = ship._address_review_replies(
         review_args,
-        state=review_state,
-        checkpoint_path=checkpoint,
         repo_root=repo,
         repository="example/repository",
         pr="24",
@@ -510,16 +493,15 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
         "cleanup": "removed",
     }
     assert not review_request.exists() and not review_task_root.exists()
-    assert review_state["review_replies"]["cleanup"] == "removed"
-    assert ship._address_review_replies(
-        review_args,
-        state=review_state,
-        checkpoint_path=checkpoint,
-        repo_root=repo,
-        repository="example/repository",
-        pr="24",
-        commit=head,
-    ) == addressed
+    with monkeypatch.context() as finished:
+        discussion = {"head_oid": head, "active_codex_thread_count": 0, "unresolved_review_thread_count": 0}
+        finished.setattr(ship.codex_review, "wait_for_codex_threads", Mock(return_value=discussion))
+        assert ship._address_review_replies(review_args, repo_root=repo, repository="example/repository", pr="24", commit=head) is None
+        discussion["unresolved_review_thread_count"] = 1
+        with pytest.raises(ship.ShipError, match="request is missing"):
+            ship._address_review_replies(review_args, repo_root=repo, repository="example/repository", pr="24", commit=head)
+    assert ship._address_review_replies(argparse.Namespace(), repo_root=repo,
+        repository="example/repository", pr="24", commit=head) is None
     assert address_calls == [review_request.resolve()]
 
     review_result = {
@@ -952,8 +934,6 @@ def test_ship_stops_before_remote_mutation_on_confirmed_actions_outage(
     repo.mkdir()
     assert run_git(repo, "init").returncode == 0
     head = "a" * 40
-    checkpoint = tmp_path / "ship-checkpoint.json"
-    state = {"phase": "prepared", "commit": head}
     evidence: dict[str, object] = {
         "source": "https://www.githubstatus.com/api/v2/summary.json",
         "component": {"name": "Actions", "status": "major_outage"},
@@ -965,18 +945,11 @@ def test_ship_stops_before_remote_mutation_on_confirmed_actions_outage(
         events.append("probe")
         return evidence
 
-    monkeypatch.setattr(
-        ship.merge,
-        "restore_unfinished_checkpoints",
-        lambda root: events.append("recover"),
-    )
     monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", lambda *args: "example/repository")
     monkeypatch.setattr(ship, "_resolve_commit", lambda *args: head)
-    monkeypatch.setattr(
-        ship,
-        "_load_or_create_checkpoint",
-        lambda *args: (checkpoint, state),
-    )
+    monkeypatch.setattr(ship, "_fresh_remote_base_head", lambda *args: "b"*40)
+    monkeypatch.setattr(ship.git_branches, "_is_ancestor", lambda *args: False)
+    monkeypatch.setattr(ship, "require_output", lambda argv, **kwargs: "release/local" if "--show-current" in argv else head)
     monkeypatch.setattr(
         ship.actions_availability,
         "confirmed_actions_outage",
@@ -1007,7 +980,7 @@ def test_ship_stops_before_remote_mutation_on_confirmed_actions_outage(
                 review_replies_request=None,
             )
         )
-    assert events == ["recover", "probe"]
+    assert events == ["probe"]
     assert blocked.value.payload == {
         "status": "blocked",
         "message": "GitHub Actions has a confirmed outage; shipping stopped.",
@@ -1032,7 +1005,6 @@ def test_ship_reconciles_merged_pr_before_actions_outage(
     repo.mkdir()
     assert run_git(repo, "init").returncode == 0
     head = "a" * 40
-    checkpoint = tmp_path / "ship-checkpoint.json"
     state = {
         "phase": "pr_ready",
         "pr": 24,
@@ -1042,41 +1014,24 @@ def test_ship_reconciles_merged_pr_before_actions_outage(
     events: list[str] = []
 
     monkeypatch.setattr(
-        ship.merge,
-        "restore_unfinished_checkpoints",
-        lambda root: events.append("recover"),
-    )
-    monkeypatch.setattr(
         ship.actions_availability,
         "confirmed_actions_outage",
         lambda: pytest.fail("merged PR reconciliation must bypass outage probing"),
     )
     monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", lambda *args: "example/repository")
     monkeypatch.setattr(ship, "_resolve_commit", lambda *args: head)
-    monkeypatch.setattr(
-        ship,
-        "_load_or_create_checkpoint",
-        lambda *args: (checkpoint, state),
-    )
+    monkeypatch.setattr(ship, "_fresh_remote_base_head", lambda *args: "b"*40)
+    monkeypatch.setattr(ship.git_branches, "_is_ancestor", lambda *args: False)
+    monkeypatch.setattr(ship, "require_output", lambda argv, **kwargs: "release/local" if "--show-current" in argv else head)
 
-    def live_pr(*args: object) -> dict[str, object]:
-        events.append("live")
-        return {
-            "state": "MERGED",
-            "headRefOid": head,
-            "mergedAt": "2026-08-27T00:00:00Z",
-            "mergeCommit": {"oid": "b" * 40},
-        }
-
-    monkeypatch.setattr(ship, "_live_pr", live_pr)
-    monkeypatch.setattr(ship, "_write_checkpoint", lambda *args: None)
-
+    monkeypatch.setattr(ship.git_branches, "_is_ancestor", lambda *args: True)
+    monkeypatch.setattr(ship, "_find_merged_pull_request", lambda *args: {
+        "head": {"sha": head}, "number": 24, "html_url": state["url"], "merge_commit_sha": "b"*40})
     def synchronize(args: argparse.Namespace) -> dict[str, object]:
         events.append("sync")
         return {"head": "b" * 40}
 
     monkeypatch.setattr(ship.sync, "sync_main", synchronize)
-    monkeypatch.setattr(ship, "_remove_completed_pr_checkpoints", lambda *args: [])
 
     result = ship.ship(
         argparse.Namespace(
@@ -1098,9 +1053,9 @@ def test_ship_reconciles_merged_pr_before_actions_outage(
         )
     )
 
-    assert result["status"] == "shipped"
-    assert result["changes"] == ["merged_reconciled", "synchronized"]
-    assert events == ["recover", "live", "sync"]
+    assert result["status"] == "already_shipped"
+    assert result["changes"] == ["synchronized"]
+    assert events == ["sync"]
 
 
 @pytest.mark.parametrize(

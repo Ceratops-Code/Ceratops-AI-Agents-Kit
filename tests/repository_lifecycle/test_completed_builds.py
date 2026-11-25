@@ -120,6 +120,11 @@ def test_declared_version_source_and_decision(tmp_path, capsys, mode, owner):
     # larger than Windows can carry in one process command line.
     for index in range(400):
         (root / "src" / (f"source-{index:04d}-" + "x" * 78 + ".py")).write_text("value = 1\n")
+    notes = root / "src/release notes.txt"
+    notes.write_bytes(b"legacy \x96 before\n")
+    assert run_git(root, "add", "--", "src/release notes.txt").returncode == 0
+    assert run_git(root, "commit", "--only", "-m", "Legacy source", "--", "src/release notes.txt").returncode == 0
+    notes.write_bytes(b"legacy \x96 after\n")
     assert sum(len(path.relative_to(root).as_posix()) + 3 for path in (root / "src").iterdir()) > 32767
     ref = "deliverables.packages.claims"
     original_head = run_git(root, "rev-parse", "HEAD").stdout.strip()
@@ -131,6 +136,8 @@ def test_declared_version_source_and_decision(tmp_path, capsys, mode, owner):
     assert decision["status"] == "version_decision_required"
     assert decision["version_decisions"][0]["current_version"] == "1.2.19"
     assert decision["version_decisions"][0]["changed_files"]
+    assert "A\tsrc/release notes.txt" in decision["version_decisions"][0]["changed_files"]
+    assert r"legacy \x96 after" in decision["version_decisions"][0]["diff"]
     assert len(decision["version_decisions"][0]["new_files"]) == 400
     assert "unrelated.txt" not in decision["version_decisions"][0]["diff"]
     assert "next_command" in decision
@@ -319,7 +326,7 @@ def _worktree_build_case(tmp_path, *, linked=False):
 @pytest.mark.parametrize("checkout", ["primary", "release-local", "task-worktree"])
 @pytest.mark.parametrize("deletion", ["unstaged", "staged"])
 @pytest.mark.parametrize("schema_version", [4, 5])
-def test_worktree_build_commits_selected_source_and_finishes_once(tmp_path, checkout, deletion, schema_version):
+def test_worktree_build_commits_selected_source_and_finishes_once(tmp_path, capsys, checkout, deletion, schema_version):
     repository, options = _worktree_build_case(tmp_path)
     if schema_version == 4:
         contract_path = repository / runner.DEFAULT_CONTRACT
@@ -356,7 +363,38 @@ def test_worktree_build_commits_selected_source_and_finishes_once(tmp_path, chec
     (repository / "src/claims.py").unlink()
     if deletion == "staged":
         assert run_git(repository, "add", "src/claims.py").returncode == 0
-    result = runner.execute_build(repository, **options)
+    if (checkout, deletion, schema_version) == ("release-local", "unstaged", 5):
+        contract_path = repository / runner.DEFAULT_CONTRACT
+        contract = json.loads(contract_path.read_text())
+        package = contract["deliverables"]["packages"]["claims"]
+        package["artifact"] = {"type": "windows-installer", "output-directory": ".", "filename-pattern": "*.exe"}
+        contract_path.write_text(json.dumps(contract))
+        builder = repository / "scripts/build.py"
+        builder.write_text(builder.read_text().replace("python-wheel", "windows-installer")
+                           .replace("-py3-none-any.whl", "-setup.exe"))
+        group = storage._artifact_store_path(repository) / "beta-stable/members/packages/claims"
+        target = "python-3.14-windows"
+        old = group / "1.2.19b1" / target / "old-setup.exe"
+        peer = old.parents[1] / "other-target" / old.name
+        for path in (old, peer):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"older standalone installer")
+        argv = ["--repo-root", str(repository), "--operation", "deliverables.packages.claims.actions.build",
+                "--qualification-level", "beta", "--parameter", "target=" + target, "--parameter", "version=1.2.20b1"]
+        (repository / ".fail-build").touch()
+        assert runner.main(argv) == 1
+        failed = json.loads(capsys.readouterr().err.splitlines()[-1])
+        assert failed["status"] in runner.FAILED_STATUSES and old.is_file()
+        (repository / ".fail-build").unlink()
+        assert runner.main(argv) == 0
+        result = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert not result.get("maintenance_errors"), result
+        new = group / "1.2.20b1" / target / "claims-1.2.20b1-setup.exe"
+        assert new.read_bytes() == b"package bytes"
+        assert not (new.parent / ".retained-files.json").exists()
+        assert not old.parent.exists() and peer.is_file()
+    else:
+        result = runner.execute_build(repository, **options)
     assert result["status"] == "completed", result
     assert 'version="1.2.20b1"' in run_git(repository, "show", result["tag"] + ":pyproject.toml").stdout
     assert run_git(repository, "show", result["tag"] + ":unrelated.txt").stdout == "original"
