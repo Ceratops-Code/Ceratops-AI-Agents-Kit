@@ -2592,15 +2592,17 @@ from the maintained template, preserving existing application jobs. The command
 uses the existing file snapshots and rollback on a caught write failure. Repeating
 the request preserves the current configuration and avoids duplicate CI jobs.
 
-Renovate's local read uses this checkout's Git-directory cache under
-`ceratops/renovate-cache`. npm manages its downloaded CLI cache; Renovate manages
-its temporary extraction cache with repository caching disabled and a one-hour
-hard cache lifetime. The reader keeps one empty global config and its native
-lock in that folder. Atomic replacement removes its one temporary file on
-success and at the next locked initialization after interruption. No result
-history is saved there. This prevents ambient JavaScript configuration from
-running. npm retrieves the pinned Renovate CLI; dependency installation, other
-tool downloads and repository scripts are disabled. Failures
+Renovate stores disposable files under `<git-common-dir>/ceratops/renovate-cache/`.
+The primary checkout uses `primary/`. Each linked checkout uses
+`worktree-<Git registration name>/`, so moving the checkout preserves its cache.
+The reader locks the cache directory while opening or retiring a checkout cache.
+Each native command holds its own checkout's lock. The next configuration read
+removes caches whose Git registration is gone once the last command has exited.
+The checkout's empty global configuration prevents ambient JavaScript from running.
+The reader removes an interrupted configuration write at the next start.
+Renovate uses a one-hour hard cache lifetime with repository caching disabled.
+npm manages the pinned CLI download. Dependency installation, other tool
+downloads and repository scripts are disabled. Failures
 retain the invocation, exit status and redacted output streams in the caller's
 report; successful configuration reads never imply a successful hosted job.
 

@@ -282,6 +282,10 @@ class DependabotCoverageTests(unittest.TestCase):
                             and finding["level"] == "WARN" for finding in result["findings"]))
 
     def test_version_updates_target_release_and_security_only_entries_use_main(self):
+        from filelock import FileLock
+
+        from tests.support.repositories import prepare_linked_worktree, run_git
+
         module = "github_contract_engine.collectors.local_repository"
         declaration = {"extends": ["github>owner/policy"], "includePaths": ["scripts/**"]}
         effective = {**declaration, "baseBranchPatterns": ["release/local"],
@@ -296,14 +300,23 @@ class DependabotCoverageTests(unittest.TestCase):
             ]}]}},
         ]
         with tempfile.TemporaryDirectory() as temporary, patch.object(os, "environ", {**os.environ, "RENOVATE_GITHUB_COM_TOKEN": "fixture-preset-token"}):
-            root = pathlib.Path(temporary)
+            linked = pathlib.Path(temporary) / "topic"
+            linked.mkdir()
+            prepare_linked_worktree(linked)
+            git_args = ["rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir"]
+            linked_dirs = run_git(linked, *git_args)
+            self.assertEqual(linked_dirs.returncode, 0, linked_dirs.stderr)
+            common, private = map(pathlib.Path, linked_dirs.stdout.splitlines())
+            root = common.parent
+            cache = run_git(root, *git_args)
+            self.assertEqual(cache.returncode, 0, cache.stderr)
             config = root / "renovate.json5"
             config.write_text('// JSON5 belongs to Renovate\n{extends: ["github>owner/policy"],}', encoding="utf-8")
             successful = subprocess.CompletedProcess(["renovate"], 0, "\n".join(json.dumps(event) for event in events), "")
-            cache = subprocess.CompletedProcess(["git"], 0, str(root / ".git/ceratops/renovate-cache"), "")
             with patch(module + ".shutil.which", return_value="npm"), patch(module + ".subprocess.run", side_effect=[cache, successful] * 2) as command:
                 first = read_renovate_configuration(root)
                 second = read_renovate_configuration(root)
+            self.assertEqual(command.call_args_list[0].args[0], ["git", *git_args])
             self.assertEqual(first, second)
             self.assertEqual(first["status"], "ok")
             self.assertEqual(first["declarations"]["renovate.json5"], declaration)
@@ -328,14 +341,49 @@ class DependabotCoverageTests(unittest.TestCase):
                 self.assertEqual(authenticated.call_args.kwargs["env"]["RENOVATE_GITHUB_COM_TOKEN"], "private-preset-token")
                 self.assertEqual(authenticated.call_args_list[1].args[0][1:], ["auth", "token", "--hostname", "github.com"])
             self.assertEqual(config.read_text(), '// JSON5 belongs to Renovate\n{extends: ["github>owner/policy"],}')
-            global_config = root / ".git/ceratops/renovate-cache/global-config.json"
+            cache_root = common / "ceratops/renovate-cache"
+            global_config = cache_root / "primary/global-config.json"
+            self.assertTrue(global_config.is_file())
+            linked_config = linked / config.name
+            linked_config.write_bytes(config.read_bytes())
+            linked_cache = cache_root / "worktree-topic"
+            private_contents = set(private.rglob("*"))
+            with patch(module + ".shutil.which", return_value="npm"), patch(
+                module + ".subprocess.run", side_effect=[linked_dirs, successful, cache, successful],
+            ) as switch_checkouts:
+                self.assertEqual(read_renovate_configuration(linked)["status"], "ok")
+                git_call, native_call = switch_checkouts.call_args_list
+                self.assertEqual(git_call.args[0], ["git", *git_args])
+                self.assertEqual(git_call.kwargs["cwd"], linked.resolve())
+                self.assertEqual(native_call.kwargs["env"]["RENOVATE_CONFIG_FILE"], (linked_cache / "global-config.json").as_posix())
+                self.assertEqual(native_call.kwargs["env"]["RENOVATE_BASE_DIR"], linked_cache.as_posix())
+                self.assertEqual(native_call.kwargs["env"]["RENOVATE_CACHE_DIR"], (linked_cache / "cache").as_posix())
+                self.assertEqual(read_renovate_configuration(root)["status"], "ok")
+            self.assertTrue((linked_cache / "global-config.json").is_file())
+            self.assertEqual(set(private.rglob("*")), private_contents)
+            unrelated = cache_root / "unrelated"
+            unrelated.mkdir()
+            linked_config.unlink()
+            removed = run_git(root, "worktree", "remove", str(linked))
+            self.assertEqual(removed.returncode, 0, removed.stderr)
+            with patch(module + ".shutil.which", return_value="npm"), patch(
+                module + ".subprocess.run", side_effect=[cache, successful] * 2,
+            ):
+                with FileLock(str(linked_cache / "configuration.lock")):
+                    self.assertEqual(read_renovate_configuration(root)["status"], "ok")
+                    self.assertTrue(linked_cache.is_dir())
+                self.assertEqual(read_renovate_configuration(root)["status"], "ok")
+            self.assertFalse(linked_cache.exists())
+            self.assertTrue(unrelated.is_dir())
             for boundary in ("before_replace", "after_replace"):
                 global_config.unlink(missing_ok=True)
-                target = module + ".os.replace" if boundary == "before_replace" else "filelock.FileLock.__exit__"
-                with patch(module + ".shutil.which", return_value="npm"), patch(module + ".subprocess.run", side_effect=[cache]), patch(target, side_effect=OSError("interrupted config publication")):
+                error = OSError("interrupted config publication")
+                with patch(module + ".shutil.which", return_value="npm"), patch(
+                    module + ".subprocess.run", side_effect=[cache, error],
+                ), patch(module + ".os.replace", wraps=os.replace, side_effect=error if boundary == "before_replace" else None):
                     interrupted = read_renovate_configuration(root)
                 self.assertEqual(interrupted["status"], "blocked")
-                self.assertIn("interrupted config publication", str(interrupted["errors"]))
+                self.assertIn("interrupted config publication", str(interrupted))
                 self.assertEqual(global_config.exists(), boundary == "after_replace")
                 self.assertFalse(global_config.with_name(".global-config.tmp").exists())
                 with patch(module + ".shutil.which", return_value="npm"), patch(module + ".subprocess.run", side_effect=[cache, successful]):

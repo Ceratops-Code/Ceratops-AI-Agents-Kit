@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tomllib
 import xml.etree.ElementTree as ET
+from contextlib import ExitStack
 from typing import Any
 
 import yaml
@@ -1365,7 +1366,7 @@ def read_renovate_configuration(
     Renovate owns JSON5 and preset merging. Repository/global JavaScript config
     and dependency install scripts are disabled; npm retrieves pinned Renovate.
     Renovate cannot install other tools. npm owns its package cache;
-    Renovate owns one disposable cache in this checkout's Git directory. No
+    Renovate owns one disposable cache per checkout under the common Git directory. No
     result or job history is written there. Caller reports own returned evidence.
     Only dependency maintenance requests lookup diagnostics; health uses extract.
     """
@@ -1396,7 +1397,7 @@ def read_renovate_configuration(
     # A fixed empty JSON global config avoids executing ambient config.js.
     # All task-specific options are supplied through a clean environment. Paths
     # use forward slashes because npm's Windows command wrapper handles argv.
-    cache_command = ["git", "rev-parse", "--path-format=absolute", "--git-path", "ceratops/renovate-cache"]
+    cache_command = ["git", "rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir"]
     try:
         cache_probe = subprocess.run(cache_command, cwd=root, capture_output=True, text=True,
                                      encoding="utf-8", errors="replace", timeout=30, check=False)
@@ -1408,28 +1409,20 @@ def read_renovate_configuration(
         result["errors"].append("Cannot locate this checkout's Renovate cache")
         result["command_failure"] = command_failure_details(cache_probe, target=root)
         return result
-    cache = pathlib.Path(cache_probe.stdout.strip())
-    global_config = cache / "global-config.json"
-    from filelock import FileLock
     try:
-        cache.mkdir(parents=True, exist_ok=True)
-        # One immutable-content config and one native lock per checkout. A
-        # stopped initializer may leave only this exact temporary file; remove
-        # it under the same lock before the next atomic replacement.
-        with FileLock(str(cache / "configuration.lock"), timeout=30):
-            temporary = cache / ".global-config.tmp"
-            temporary.unlink(missing_ok=True)
-            if global_config.is_symlink():
-                raise OSError("Global Renovate configuration must not be a filesystem link")
-            if not global_config.is_file() or global_config.read_bytes() != b"{}\n":
-                try:
-                    temporary.write_bytes(b"{}\n")
-                    os.replace(temporary, global_config)
-                finally:
-                    temporary.unlink(missing_ok=True)
-    except OSError as exc:
-        result["errors"].append(f"Cannot prepare the empty Renovate global configuration: {exc}")
+        common, registration = map(pathlib.Path, cache_probe.stdout.splitlines())
+        if not common.is_absolute() or not registration.is_absolute():
+            raise ValueError("Git returned a relative directory")
+        common = common.resolve(strict=True)
+        registration = registration.resolve(strict=True)
+        if registration != common and registration.parent != common / "worktrees":
+            raise ValueError("Git registration belongs to a different repository")
+    except (OSError, ValueError) as exc:
+        result["errors"].append(f"Cannot locate this checkout's Renovate cache: {exc}")
         return result
+    cache_root = common / "ceratops" / "renovate-cache"
+    cache = cache_root / ("primary" if registration == common else f"worktree-{registration.name}")
+    global_config = cache / "global-config.json"
     environment = {key: value for key, value in os.environ.items()
                    if not key.upper().startswith(("RENOVATE_", "LOG_"))}
     # Credential variables are read by Renovate itself and never returned.
@@ -1467,12 +1460,56 @@ def read_renovate_configuration(
     command = [npm, "exec", "--yes", f"--package=renovate@{version}", "--", "renovate",
                "--platform=local", f"--dry-run={result['mode']}", "--allow-scripts=false",
                "--skip-installs=true", "--onboarding=false", "--require-config=required"]
+    from filelock import FileLock, Timeout
+
     try:
-        completed = subprocess.run(command, cwd=root, env=environment, capture_output=True,
-                                   text=True, encoding="utf-8", errors="replace", timeout=180, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        result["errors"].append("Renovate could not finish reading this checkout")
-        result["command_failure"] = command_failure_details(exc, command=command, target=root)
+        if cache.resolve() != cache or (cache_root / "configuration.lock").is_symlink():
+            raise OSError("Renovate cache cannot be redirected")
+        cache_root.mkdir(parents=True, exist_ok=True)
+        with ExitStack() as in_use:
+            # Open/remove checkout caches under one directory lock. Keep only
+            # this checkout's lock during the native command so peers can run.
+            with FileLock(str(cache_root / "configuration.lock"), timeout=30):
+                for entry in cache_root.glob("worktree-*"):
+                    if entry == cache or not entry.is_dir() or entry.resolve() != entry:
+                        continue
+                    try:
+                        (common / "worktrees" / entry.name.removeprefix("worktree-")).lstat()
+                        continue
+                    except FileNotFoundError:
+                        pass
+                    lock_path = entry / "configuration.lock"
+                    if lock_path.is_symlink():
+                        continue
+                    try:
+                        with FileLock(str(lock_path), timeout=0):
+                            pass
+                    except Timeout:
+                        continue
+                    shutil.rmtree(entry)
+                cache.mkdir(exist_ok=True)
+                if (cache / "configuration.lock").is_symlink():
+                    raise OSError("Renovate cache lock cannot be redirected")
+                in_use.enter_context(FileLock(str(cache / "configuration.lock"), timeout=30))
+            temporary = cache / ".global-config.tmp"
+            temporary.unlink(missing_ok=True)
+            if global_config.is_symlink():
+                raise OSError("Global Renovate configuration must not be a filesystem link")
+            if not global_config.is_file() or global_config.read_bytes() != b"{}\n":
+                try:
+                    temporary.write_bytes(b"{}\n")
+                    os.replace(temporary, global_config)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            try:
+                completed = subprocess.run(command, cwd=root, env=environment, capture_output=True,
+                                           text=True, encoding="utf-8", errors="replace", timeout=180, check=False)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                result["errors"].append("Renovate could not finish reading this checkout")
+                result["command_failure"] = command_failure_details(exc, command=command, target=root)
+                return result
+    except OSError as exc:
+        result["errors"].append(f"Cannot prepare this checkout's Renovate cache: {exc}")
         return result
     fields = {
         "extends", "enabled", "enabledManagers", "includePaths", "ignorePaths", "packageRules",
