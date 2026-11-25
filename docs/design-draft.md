@@ -1456,7 +1456,8 @@ Retain required dependency artifacts in that stored output set rather than
 depending on the producing worktree or temporary environments remaining present.
 Portable context is closed to logical OS, architecture, runtime and tool
 identities; secrets, credentials, raw logs, temporary paths, installation paths
-and machine-specific absolute paths are not receipt fields. The readers perform no creation,
+and machine-specific absolute paths are not receipt fields. The readers perform
+no creation,
 cleanup or retention mutation.
 
 Select the full version before B, independently of the not-yet-created C.
@@ -1721,7 +1722,8 @@ boundary. It resolves the receipt-derived tag for explicit-path, version/tag and
 completed-operation selections alike. A supplied tag must equal the derived
 name; a completed-operation selection additionally supplies its saved C and
 acceptance identity. No mode discovers a latest receipt. The function reads the
-committed receipt, check summary and every `git`-rooted input as Git objects at C,
+committed receipt, check summary and every `git`-rooted input as Git objects at
+C,
 reads `store`-rooted files only under the selected receipt's version/target
 directory, and returns the identity, C, exact artifact paths and the original
 recorded checks/results. It does not change the checkout.
@@ -2083,7 +2085,8 @@ reported.
 Deleting an unreferenced local copy changes availability, not the historical
 acceptance of its bytes. Version selection checks immutable version tags, so
 pruning a directory never makes a completed version reusable. Pruning tracked
-copies of receipts and check summaries belongs to preparation before B; Git at C retains their
+copies of receipts and check summaries belongs to preparation before B; Git at C
+retains their
 historical contents. No new generic cleanup daemon, source-copy owner or unbounded
 operational history is introduced.
 
@@ -2166,7 +2169,8 @@ same checkout, commit and package. A completed Deploy or standalone repository
 Install retires that checkout's deployment failures. The installer owns the
 installed runtime and its own diagnostics.
 
-An optional MCP `--evidence-output` is a caller-owned installation result, not a promotion
+An optional MCP `--evidence-output` is a caller-owned installation result, not a
+promotion
 record; its parent must exist and it cannot overwrite an installation input.
 It keeps one current file; its caller removes it after use.
 Repository package build/test acceptance remains with the SDLC caller: current
@@ -2443,7 +2447,8 @@ Interrupted conversion can be called again. Unknown owners or missing original
 facts are reported and retained; normal calls do not perform this scan.
 Skill-update request cleanup first saves any remaining actual check observations;
 missing original check-code versions are stated and never treated as reusable passes.
-Each workflow retires its own report after success. Git build summaries stay usable without local files.
+Each workflow retires its own report after success. Git build summaries stay
+usable without local files.
 Environment values are hashed,
 not copied into records. `--qualification-level` selects alpha/beta/rc/final eligibility;
 ordinary checks default to alpha and promotion tests to beta. Check-only changes
@@ -2493,7 +2498,10 @@ detected dependency files, and native errors. It does not implement another
 preset or package-version resolver, and it does not read hosted job logs.
 
 `collect_dependency_coverage()` extends the previous Dependabot collection. Setup,
-health and dependency review honor the repository’s effective dependency scope. The compatibility contract limits updates to the files maintained locally in AuTopsy and the two imported Codex application repositories. A narrower Renovate scope narrows coverage further.
+health and dependency review honor the repository’s effective dependency scope.
+The compatibility contract limits updates to the files maintained locally in
+AuTopsy and the two imported Codex application repositories. A narrower Renovate
+scope narrows coverage further.
 Forks need explicit owned paths; upstream alerts remain visible as upstream
 maintenance. A Dependabot entry cannot narrow updates to one file inside a
 directory or exclude members of a workspace. Setup stops before changing such
@@ -2501,16 +2509,20 @@ an entry when it would also update upstream-owned files. New entries cover the
 actual manifest/workspace directories and group minor/patch updates while
 preserving existing schedules and custom groups. Shared defaults and the native
 Renovate version live in the compatibility contract. For the configured GitHub owners,
-Ceratops reads `renovate-config/org-inherited-config.json`. When `requireConfig` is
+Ceratops reads `renovate-config/org-inherited-config.json`. When `requireConfig`
+is
 `ignored`, the owner’s policy controls extraction, including `.python-version`.
 Setup omits the local preset file and its CI steps. A checkout that still contains
-an ignored local config reports incomplete coverage because the pinned CLI would read it. The shared preset repository
+an ignored local config reports incomplete coverage because the pinned CLI would
+read it. The shared preset repository
 keeps the CI checks for the policy it publishes. Other installations can still
-use a repository config. The GitHub alert and Dependabot settings keep their own scope.
+use a repository config. The GitHub alert and Dependabot settings keep their own
+scope.
 
 The compatibility command's `--dependency-policy-only` mode calls that same
 dependency collection and policy writer without preparing skills, SDLC,
-environments or test support. It updates the generated CI steps for the policy files the repository owns. The command
+environments or test support. It updates the generated CI steps for the policy
+files the repository owns. The command
 uses the existing file snapshots and rollback on a caught write failure. Repeating
 the request preserves the current configuration and avoids duplicate CI jobs.
 

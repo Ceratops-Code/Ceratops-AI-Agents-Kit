@@ -250,7 +250,8 @@ installer and receives its result directly. If the installer fails or cannot
 start, fix the reported cause and run the Install command in `next_command`.
 It uses the original checkout, commit and installation inputs.
 The remaining operations in `pending_operations` still need to run.
-A successful repository Install clears the deployment report for that checkout. An independently run installer
+A successful repository Install clears the deployment report for that checkout.
+An independently run installer
 returns its result to its own caller.
 
 ## Done When

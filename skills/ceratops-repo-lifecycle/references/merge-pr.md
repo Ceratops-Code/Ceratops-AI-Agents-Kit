@@ -23,7 +23,8 @@ detected before merge.
   merge --pr NUMBER_OR_URL --repo-root PATH
   --repo OWNER/REPO [--expected-head SHA] [--admin] [--delete-branch]
   [--merge-method merge|squash|rebase]`.
-  With `--admin` the helper requests GitHub's administrator merge for that exact PR head.
+  With `--admin` the helper requests GitHub's administrator merge for that exact
+  PR head.
 - (D) Post-merge sync helper:
   `python "<skill-root>/scripts/github_pr_workflow/__main__.py"
   sync --repo-root PATH --main-branch main

@@ -559,7 +559,8 @@ The verified chain is artifact receipt -> Git commit C -> exact committed build
 receipt bytes -> recorded hashes -> retained files. The reader obtains the build
 receipt, source and check inputs, locks and check summary from Git at C.
 It compares each package and dependency file in the selected version/target
-directory with its recorded size and SHA-256. It returns the selected identity, C, exact retained
+directory with its recorded size and SHA-256. It returns the selected identity,
+C, exact retained
 paths and the original required checks/results without consulting today's check
 definitions. Missing or modified retained bytes make that local delivery
 unavailable; they do not rewrite its historical acceptance.
@@ -568,7 +569,9 @@ Malformed records, unsafe or linked paths, missing files, wrong identities or
 commits, and size/hash mismatches fail closed. This reader runs no validators,
 source checks, artifact tests, coverage, builds or repairs. The common Build
 flow and its Promote/Ship callers use these records.
-Current skill/MCP installers retain their declared installation contracts. A completed build identifies its tested inputs and recorded outcomes without requiring raw logs.
+Current skill/MCP installers retain their declared installation contracts. A
+completed build identifies its tested inputs and recorded outcomes without
+requiring raw logs.
 
 The versioned build route writes unfinished output under
 `<git-common-dir>/ceratops/artifacts/worktrees/<checkout>/_in-test/<unit>/<version>/`.
@@ -1032,8 +1035,10 @@ cannot hold open a worktree selected for removal.
 The repository lifecycle helper `retire_shipped_work.py` optionally reads the
 existing Codex thread catalog without writing it, rechecks current Git and path
 conditions, and retains only unfinished removal records under
-`<common-git-dir>/ceratops/repository-lifecycle/shipped-cleanup/`. Standalone cleanup and Ship share the release lock. A waiting cleanup
-calculates what remains after acquiring it; successful removal deletes its record and atomic-write
+`<common-git-dir>/ceratops/repository-lifecycle/shipped-cleanup/`. Standalone
+cleanup and Ship share the release lock. A waiting cleanup
+calculates what remains after acquiring it; successful removal deletes its
+record and atomic-write
 sibling. Recovery never repeats completed publication or deployment.
 Worktree removal also clears matching task directories under
 `<repo-parent>/tmp/<repo-name>` by exact worktree name or a thread UUID proven by

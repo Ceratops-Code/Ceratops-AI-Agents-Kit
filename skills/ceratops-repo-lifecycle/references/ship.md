@@ -81,7 +81,8 @@ adapter now lives in `github_pr_workflow/ship_pull_request.py`.
 TASK_TEMP is `<repo-parent>/tmp/<repo-name>/<calling-worktree-name>/`.
 The writer chooses `_operation-reports/ship/failures.json` beneath it; the
 lower-level GitHub Ship uses the same `ship` directory for the same task.
-A composed Ship uses the same Ship directory for that task. Cleanup stays inside `_operation-reports`.
+A composed Ship uses the same Ship directory for that task. Cleanup stays inside
+`_operation-reports`.
 
 Direct workflow calls and both operation execution functions forward TASK_TEMP.
 `command.py` atomically writes complete secret-redacted diagnostics
@@ -175,7 +176,9 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
    Remove listed worktrees only while clean, unlocked, inside the repository's
    task-worktree directory and still at their recorded commits. Drop entries
    for branches already gone. Preserve advanced, dirty or protected work.
-   Ship also removes Promote and Deploy failure reports for worktrees Git no longer registers, including after a Ship with no promotion record. A damaged record or removal
+   Ship also removes Promote and Deploy failure reports for worktrees Git no
+   longer registers, including after a Ship with no promotion record. A damaged
+   record or removal
    failure reports the completed merge and the remaining local cleanup.
    The separate `retire_shipped_work.py cleanup` command owns repository-wide
    worktree discovery and its unfinished removals.
@@ -190,7 +193,8 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
    directory; consumed review-reply input is excluded. A deployment failure
    blocks finalization.
    Terminal success also removes every exact helper-owned atomic-write `.tmp`
-   sibling for retired scopes, residual-cleanup records and delivery records; it never scans for or removes unrelated temporary files.
+   sibling for retired scopes, residual-cleanup records and delivery records; it
+   never scans for or removes unrelated temporary files.
    Every selected operation must remain retry-safe across interruption.
 9. Use returned advisory handoffs for requested domain work against synchronized
    main. They neither invoke another skill automatically nor require a receipt;
