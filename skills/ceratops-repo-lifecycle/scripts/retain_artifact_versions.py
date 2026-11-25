@@ -348,12 +348,13 @@ def copy_retained_version(scope: RetentionScope, value: RetentionVersion) -> tup
         _plain_path(root, directory=True, label="Retained version")
         if marker.exists():
             previous = _read_record(marker)
-            known_files = previous.get("files")
+            previous_files = previous.get("files")
             # An older copy of this exact acceptance may list files its consumers
             # no longer need. Its immutable inventory still describes that copy.
-            if (not isinstance(known_files, dict) or {**previous, "files": records} != manifest
-                    or any(known_files.get(name) != record for name, record in records.items())):
+            if (not isinstance(previous_files, dict) or {**previous, "files": records} != manifest
+                    or any(previous_files.get(name) != record for name, record in records.items())):
                 raise ValueError(f"Retained directory has different ownership: {root}")
+            known_files = previous_files
         elif scope.pool != "worktree" and any(root.iterdir()):
             raise ValueError(f"Occupied retained directory has unknown ownership: {root}")
         extras = _foreign_files(root, known_files)

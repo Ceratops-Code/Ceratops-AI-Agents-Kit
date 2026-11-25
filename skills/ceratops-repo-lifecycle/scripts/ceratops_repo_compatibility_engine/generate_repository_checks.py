@@ -464,19 +464,19 @@ def repository_workflow(
             steps_node = next((value for key, value in job.value if key.value == "steps"), None)
             if not isinstance(steps_node, yaml.SequenceNode):
                 continue
-            steps = [{key.value: value.value for key, value in step.value}
+            existing_steps = [{key.value: value.value for key, value in step.value}
                      if isinstance(step, yaml.MappingNode) else {} for step in steps_node.value]
-            if not any(step.get("id") == "renovate_node" for step in steps):
+            if not any(step.get("id") == "renovate_node" for step in existing_steps):
                 continue
             if name.value == "dependency-configuration" and all(
                 step.get("name") in renovate_steps or str(step.get("uses", "")).startswith("actions/checkout@")
-                for step in steps
+                for step in existing_steps
             ):
                 spans.append((name.start_mark.line, job.end_mark.line))
             else:
-                for step, node in zip(steps, steps_node.value, strict=True):
+                for step, node in zip(existing_steps, steps_node.value, strict=True):
                     if (step.get("id") == "renovate_node" or
-                            step.get("name") == renovate_steps[1] and step.get("if") == "steps.renovate_node.outcome == 'success'"):
+                            step.get("name") == renovate_steps[1] and step.get("if") == "existing_steps.renovate_node.outcome == 'success'"):
                         spans.append((node.start_mark.line, node.end_mark.line))
         lines = previous.splitlines(keepends=True)
         for start, stop in sorted(spans, reverse=True):

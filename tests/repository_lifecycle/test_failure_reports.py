@@ -63,7 +63,7 @@ def save(repo, path, failures=None, **kwargs):
 
 
 def remove(repo, path, resolved=("tests:unit",), action="operation"):
-    outcome = {}
+    outcome: dict[str, Any] = {}
     command.remove_resolved_failures(outcome, report_directory=path.parents[2], repo_root=repo,
                                     action=action, resolved_failures=resolved)
     if outcome.get("report_cleanup_error"):

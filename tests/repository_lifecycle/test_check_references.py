@@ -92,7 +92,7 @@ def test_source_scope_write_repeats_after_interruption(repository, monkeypatch, 
     scope = {"version": 2, "target_branch": "main", "target_commit": commit,
              "sources": [{"branch": "codex/task", "commit": commit, "state": "retained"}]}
     actual = owner._cleanup["_write_scope"]
-    interruption = KeyboardInterrupt()
+    interruption: BaseException = KeyboardInterrupt()
     def interrupt(path, value):
         if after:
             actual(path, value)

@@ -540,7 +540,7 @@ def test_composed_shipping_preserves_caller_identity_at_delegation(tmp_path, mon
     commit = run_git(workspace, "rev-parse", "HEAD").stdout.strip()
     original_branch = run_git(workspace, "branch", "--show-current").stdout.strip()
     owner = module["repository_ship"]
-    timings = {}
+    timings: dict[str, float] = {}
 
     def ship(request):
         assert request.repo_root == repo

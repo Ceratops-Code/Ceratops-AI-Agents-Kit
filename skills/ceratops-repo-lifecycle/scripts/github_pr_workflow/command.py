@@ -873,7 +873,7 @@ def capture_failure_report(
         if not getattr(exc, "release_not_started", False):
             payload = describe_command_failure(exc)
             if action == "promote":
-                action = {"deployment": "deploy", "shipping": "ship"}.get(payload.get("phase"), action)
+                action = {"deployment": "deploy", "shipping": "ship"}.get(str(payload.get("phase") or ""), action)
             if payload.get("status") in {"pending_work", "handoff_required", "deferred_handoff",
                                           "decision_required", "version_decision_required"}:
                 raise

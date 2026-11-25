@@ -208,7 +208,7 @@ def _promotion_inputs(args: argparse.Namespace) -> tuple[pathlib.Path, list[str]
 def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None) -> dict[str, object]:
     """Merge and check the task first; advance release only after success."""
     started = time.monotonic()
-    accepted_record = {}
+    accepted_record: dict[str, Any] = {}
     inputs = _promotion_inputs(args)
     timings = {} if timings is None else timings
     with release_write_context(
@@ -644,7 +644,7 @@ def main(argv: list[str] | None = None) -> int:
     result["timings_seconds"] = timings
     if failed and not (result.get("release_not_started") or result.get("operation_report") or result.get("report_write_error")):
         try:
-            action = {"deployment": "deploy", "shipping": "ship"}.get(result.get("phase"), "promote")
+            action = {"deployment": "deploy", "shipping": "ship"}.get(str(result.get("phase") or ""), "promote")
             report = write_operation_report(args.report_directory, result, repo_root=args.repo_root, action=action) if action != "ship" or args.report_directory is not None else None
             if report is not None:
                 result["operation_report"] = str(report)

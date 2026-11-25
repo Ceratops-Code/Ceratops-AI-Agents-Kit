@@ -794,7 +794,7 @@ def test_tooling_plan_preserves_existing_project_bytes(
         }}})
     monkeypatch.setattr(collector, "read_renovate_configuration", native)
     for local_paths in ([], ["renovate.json"]):
-        central = {"require_config": "ignored", "inherited_policy": "owner/renovate-config/org-inherited-config.json",
+        central: dict[str, Any] = {"require_config": "ignored", "inherited_policy": "owner/renovate-config/org-inherited-config.json",
                    "status": "ok", "config_paths": local_paths, "effective_settings": {}, "dependency_files": ["scripts/.nvmrc"]}
         if local_paths:
             central.update(status="blocked", ignored_local_configs=local_paths, declared_ownership={}, is_fork=False,

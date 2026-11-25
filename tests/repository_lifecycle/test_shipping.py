@@ -346,7 +346,7 @@ def test_repository_ship_deploy_failure_preserves_merge_and_cleanup_scope(
     state["external_failure"].touch()
     args.report_directory = repo.parent / "tmp" / repo.name / repo.name
     timed_phase = runpy.run_path(str(PROMOTE_REPOSITORY))["_timed_phase"]
-    timings = {}
+    timings: dict[str, float] = {}
     args.deployment_timer = partial(timed_phase, timings, "deployment")
     with pytest.raises(loaded["RepositoryShipError"]) as failure:
         loaded["ship_repository"](args)

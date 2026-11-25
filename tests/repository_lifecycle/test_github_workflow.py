@@ -1147,7 +1147,7 @@ class ShipTests(unittest.TestCase):
             repo = pathlib.Path(temporary_directory)
             args = self.args(repo)
             head = self.git(repo, "rev-parse", "HEAD")
-            record = {"number": 17, "merged_at": "2026-08-01", "merge_commit_sha": "b"*40,
+            record: dict[str, Any] = {"number": 17, "merged_at": "2026-08-01", "merge_commit_sha": "b"*40,
                       "head": {"sha": head, "ref": "release/local", "repo": {"full_name": "owner/repo"}},
                       "base": {"ref": "main", "repo": {"full_name": "owner/repo"}}}
             other = {**record, "head": {**record["head"], "repo": {"full_name": "fork/repo"}}}
