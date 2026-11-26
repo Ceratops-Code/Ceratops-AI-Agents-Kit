@@ -23,6 +23,8 @@ from github_contract_engine.collectors.repository import (  # noqa: E402
     collect_repository,
 )
 from github_contract_engine.compare_states import compare_states  # noqa: E402
+from github_contract_engine.github_api import ApiResult  # noqa: E402
+from github_contract_engine.remediations import apply_remediations  # noqa: E402
 
 
 class DependabotCoverageTests(unittest.TestCase):
@@ -272,7 +274,7 @@ class DependabotCoverageTests(unittest.TestCase):
                                "src/Demo.csproj": "<Project/>"}, [self.entry("nuget", directory="/")])
         self.assertEqual(facts["missing_manifest_directories"], [])
 
-    def test_directory_finding_reaches_repository_contract_evaluation(self):
+    def test_repository_health_reports_dependabot_settings(self):
         local = self.facts({"tools/demo/requirements.txt": "pytest"}, [self.entry("pip", directory="/")])
         contract = json.loads((SCRIPTS.parent / "references/contracts/code-repo-deterministic-contract.json").read_text())
         rule = next(rule for rule in contract["checks"] if rule["id"] == "security.dependabot_config_file")
@@ -280,6 +282,48 @@ class DependabotCoverageTests(unittest.TestCase):
         result = compare_states({"repo": {"archived": False}, "repository": repository}, {"rules": [rule], "contracts": []})
         self.assertTrue(any(finding["path"].endswith("/missing_manifest_directories")
                             and finding["level"] == "WARN" for finding in result["findings"]))
+
+        contract_path = SCRIPTS.parent / "references/contracts/github-repo-deterministic-contract.json"
+        contract = json.loads(contract_path.read_text(encoding="utf-8"))
+        rule = next(
+            rule for rule in contract["checks"]
+            if rule["id"] == "security.dependabot_security_updates_enabled"
+        )
+        disabled = {"enabled": False, "paused": False}
+        for name, fork, archived, ok, body, level, kind in (
+            ("demo", False, False, True, {"enabled": True}, "PASS", None),
+            ("demo", False, False, True, disabled, "ERROR", None),
+            ("AuTopsy", True, False, True, disabled, "ERROR", None),
+            ("AuTopsy", True, False, True, {"enabled": True}, "PASS", None),
+            ("mirror", True, False, True, disabled, "SKIP", None),
+            ("AuTopsy", True, True, True, disabled, "SKIP", None),
+            ("AuTopsy", True, False, True, {}, "ERROR", "collection_error"),
+            ("AuTopsy", True, False, False, {"message": "Forbidden"}, "ERROR", "collection_error"),
+        ):
+            with self.subTest(name=name, fork=fork, archived=archived, ok=ok, body=body):
+                parameters = {"owner": "Ceratops-Code", "repo": name, "default_branch": "main"}
+                slug = f"/repos/Ceratops-Code/{name}"
+                endpoint = f"{slug}/automated-security-fixes"
+                response = ApiResult(ok, "GET", endpoint, body, status=200 if ok else 403)
+                repo = {"archived": archived, "fork": fork}
+                repository = collect_repository({
+                    ("GET", slug): ApiResult(True, "GET", slug, repo),
+                    ("GET", endpoint): response,
+                }, parameters, local, [rule])
+                observed = {
+                    "repo": repo,
+                    "repository": repository,
+                    "api": {rule["id"]: response.state()},
+                }
+                desired = {"rules": [{**rule, "endpoint": endpoint}], "contracts": [contract], "parameters": parameters}
+                findings = compare_states(observed, desired)["findings"]
+                self.assertEqual([(row["level"], row.get("kind")) for row in findings], [(level, kind)])
+                with patch("github_contract_engine.remediations.repository.run_gh_api") as request:
+                    apply_remediations(desired, findings)
+                    if level == "ERROR" and kind is None:
+                        request.assert_called_once_with("PUT", endpoint)
+                    else:
+                        request.assert_not_called()
 
     def test_version_updates_target_release_and_security_only_entries_use_main(self):
         from filelock import FileLock

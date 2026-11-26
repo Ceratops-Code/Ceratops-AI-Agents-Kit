@@ -34,6 +34,9 @@ def apply_remediations(
         action = rule.get("remediation_action")
         if not action or finding.get("level") not in {"ERROR", "WARN"}:
             continue
+        if action == "repository.enable_endpoint" and finding.get("kind") == "collection_error":
+            # A failed settings read cannot establish that a feature needs enabling.
+            continue
         action_rules = grouped.setdefault(str(action), {})
         entry = action_rules.setdefault(rule["id"], {**rule, "_mismatch_paths": []})
         entry["_mismatch_paths"].append(str(finding.get("path", "/")))

@@ -362,6 +362,7 @@ def _dependabot_project_links(
 
 def collect_dependency_coverage(
     local: dict[str, Any], default_branch: str = "", *, is_fork: bool = False,
+    repository: str | None = None,
 ) -> dict[str, Any]:
     """Report each bot's settings and the dependency files covered by its role.
 
@@ -376,7 +377,12 @@ def collect_dependency_coverage(
     declaration = renovate.get("declarations", {}).get("renovate.json", {})
     if renovate.get("inherited_policy"):
         declaration = renovate.get("declared_ownership", effective)
-    maintenance_scope = renovate.get("owned_paths", [])
+    # Declared maintenance paths are available even for a GitHub-only health check.
+    identity = (repository or renovate.get("repository") or "").casefold()
+    maintenance_scope = next(
+        (paths for name, paths in policy["dependency_owned_paths"].items() if name.casefold() == identity),
+        [],
+    )
     scope = declaration.get("includePaths") or maintenance_scope
     scope_valid = True
     if scope and (not isinstance(scope, list) or any(
@@ -1383,6 +1389,7 @@ def read_renovate_configuration(
              ".renovaterc", ".renovaterc.json", ".renovaterc.jsonc", ".renovaterc.json5")
     paths = [name for name in names if (root / name).is_file()]
     result: dict[str, Any] = {
+        "repository": repository,
         "config_paths": paths, "declarations": {}, "effective_settings": {},
         "presets": [], "dependency_files": [], "dependencies": [], "errors": [],
         "warnings": [], "status": "not_configured", "mode": "lookup" if lookup else "extract",
@@ -1418,9 +1425,6 @@ def read_renovate_configuration(
             is_fork = observed.data["fork"]
         if is_fork is not None:
             result["is_fork"] = is_fork
-    for identity, scope in policy["dependency_owned_paths"].items():
-        if identity.casefold() == (repository or "").casefold():
-            result["owned_paths"] = scope
     if mode == "ignored":
         # The pinned local platform forces optional configuration during startup.
         # A local file would change the package selection even with the CLI flag.

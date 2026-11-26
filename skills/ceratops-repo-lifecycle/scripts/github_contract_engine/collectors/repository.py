@@ -871,6 +871,15 @@ def collect_repository(
     dependency_label = _result(
         fetched, "/repos/${owner}/${repo}/labels/dependencies", parameters
     )
+    security_updates = _result(
+        fetched, "/repos/${owner}/${repo}/automated-security-fixes", parameters
+    )
+    # GitHub returns HTTP 200 for both states. Missing evidence must stay missing.
+    security_update_setting: dict[str, bool] = {}
+    if security_updates.ok and isinstance(security_updates.data, dict):
+        enabled = security_updates.data.get("enabled")
+        if isinstance(enabled, bool):
+            security_update_setting["dependabot_security_updates_enabled"] = enabled
     security_value = repo.get("security_and_analysis")
     security: dict[str, Any] = (
         security_value if isinstance(security_value, dict) else {}
@@ -1038,9 +1047,7 @@ def collect_repository(
             "vulnerability_alerts_enabled": _result(
                 fetched, "/repos/${owner}/${repo}/vulnerability-alerts", parameters
             ).ok,
-            "dependabot_security_updates_enabled": _result(
-                fetched, "/repos/${owner}/${repo}/automated-security-fixes", parameters
-            ).ok,
+            **security_update_setting,
             "dependabot_alerts": {
                 "all": dependabot_alerts,
                 "high": [
@@ -1097,8 +1104,12 @@ def collect_repository(
             "codeowners_errors": codeowners_errors,
             "dependabot_label_referenced": "dependencies" in dependabot_text,
             "dependabot_label_exists": dependency_label.ok,
-            "dependency_updates": {key: value for key, value in collect_dependency_coverage(local, default_branch, is_fork=repo.get("fork") is True).items()
-                                   if key not in {"owned_files", "outside_owned_scope"}},
+            "dependency_updates": {
+                key: value for key, value in collect_dependency_coverage(
+                    local, default_branch, is_fork=repo.get("fork") is True,
+                    repository=f"{parameters['owner']}/{parameters['repo']}",
+                ).items() if key not in {"owned_files", "outside_owned_scope"}
+            },
             "workflow_write_all": local.get("workflows", {}).get(
                 "permissions_write_all", []
             ),
