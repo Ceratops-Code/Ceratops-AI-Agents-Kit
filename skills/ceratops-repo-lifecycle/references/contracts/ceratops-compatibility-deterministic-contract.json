@@ -227,6 +227,16 @@
     "require_explicit_fork_scope": true,
     "renovate_preset_repository": "renovate-config",
     "renovate_inherited_owners": ["RomanOstr", "Ceratops-Code"],
+    "upstream_dependency_manifests": {
+      "Ceratops-Code/AuTopsy": [
+        "lib-src/libvamp/build/VampExamplePlugins.vcxproj",
+        "lib-src/libvamp/build/VampHostSDK.vcxproj",
+        "lib-src/libvamp/build/VampPluginSDK.vcxproj",
+        "lib-src/libnyquist/nyquist/sys/win/vc2010/nyquist.vcxproj"
+      ],
+      "RomanOstr/Codex-Desktop-App-Code": ["code/asar/package.json", ".packaging/asar/package.json"],
+      "RomanOstr/Codex-Desktop-App-Patcher": ["app/code/asar/package.json"]
+    },
     "dependency_owned_paths": {
       "Ceratops-Code/AuTopsy": [".github/workflows/validate.yml", "scripts/package.json", "scripts/package-lock.json", "scripts/pyproject.toml", "scripts/uv.lock", "src/video/BuildSpeechEngine.cmake", "scripts/build/windows/build_video_installer.py", "conan/conanfile.py"],
       "RomanOstr/Codex-Desktop-App-Code": ["scripts/**", ".github/**"],

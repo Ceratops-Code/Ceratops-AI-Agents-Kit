@@ -298,7 +298,7 @@
         "renovate_expected_settings",
         "compatible_update_groups",
         "require_explicit_fork_scope",
-        "renovate_preset_repository", "renovate_inherited_owners", "dependency_owned_paths"
+        "renovate_preset_repository", "renovate_inherited_owners", "dependency_owned_paths", "upstream_dependency_manifests"
       ],
       "description": "Executable: native configuration reader, dependency setup and repository health share these defaults. Live job outcomes belong to dependency maintenance.",
       "properties": {
@@ -332,6 +332,11 @@
           "const": true
         },
         "renovate_inherited_owners": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "upstream_dependency_manifests": {
+          "description": "Exact imported manifest paths in each repository. The weekly review may close a bot PR only when every changed path comes from this list.",
+          "type": "object",
+          "additionalProperties": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
+        },
         "dependency_owned_paths": {"type": "object", "additionalProperties": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}},
         "renovate_preset_repository": {
           "type": "string",

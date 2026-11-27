@@ -247,10 +247,11 @@ def runtime_files(
             unowned = set(all_ecosystems.get(ecosystem, [])) - set(manifests)
             if ecosystem == "github-actions" and unowned:
                 raise RuntimeError("Dependabot cannot restrict GitHub Actions updates to individual owned workflows; keep this fork's scoped workflow updates in Renovate")
-            links = _dependabot_project_links(ecosystem, all_ecosystems.get(ecosystem, []), dependency_texts)
-            owned_dirs = {"/" if pathlib.PurePosixPath(name).parent.as_posix() == "." else "/" + pathlib.PurePosixPath(name).parent.as_posix() for name in manifests}
-            unowned_dirs = {"/" if pathlib.PurePosixPath(name).parent.as_posix() == "." else "/" + pathlib.PurePosixPath(name).parent.as_posix() for name in unowned}
-            if any(links.get(directory, set()) & unowned_dirs for directory in owned_dirs):
+            manifest_directories: dict[str, str] = {}
+            links = _dependabot_project_links(ecosystem, all_ecosystems.get(ecosystem, []), dependency_texts, manifest_directories)
+            owned_dirs = {manifest_directories[name] for name in manifests}
+            unowned_dirs = {manifest_directories[name] for name in unowned}
+            if owned_dirs & unowned_dirs or any(links.get(directory, set()) & unowned_dirs for directory in owned_dirs):
                 raise RuntimeError("Dependabot workspace updates would include upstream-owned members; specify a maintenance decision for that workspace")
     dependency_policy = contract["dependency_maintenance"]
     if source_id and renovate.get("require_config", "required") == "required" and not renovate["config_paths"] and coverage["uncovered_dependency_sources"]:
@@ -262,9 +263,10 @@ def runtime_files(
         files[root / "renovate.json"] = json.dumps({
             "extends": [f"github>{owner}/{dependency_policy['renovate_preset_repository']}:org-inherited-config"]
         }, indent=2) + "\n"
-    for ecosystem, manifests in ecosystems.items():
-        projects = ({"/": set()} if ecosystem == "github-actions" else
-                    _dependabot_project_links(ecosystem, manifests, dependency_texts))
+    project_directories: dict[str, dict[str, set[str]]] = {name: ({"/": set()} if name == "github-actions" else
+                                  _dependabot_project_links(name, paths, dependency_texts))
+                           for name, paths in ecosystems.items()}
+    for ecosystem, projects in project_directories.items():
         members = set().union(*projects.values()) if projects else set()
         for directory in sorted(set(projects) - members):
             registrations.append({
@@ -274,12 +276,7 @@ def runtime_files(
                 "groups": dependency_policy["compatible_update_groups"],
             })
     registrations = [registration for registration in registrations if (
-        registration["package-ecosystem"] in ecosystems and (
-            registration["package-ecosystem"] == "github-actions" or any(
-                pathlib.PurePosixPath(name).parent == pathlib.PurePosixPath(registration["directory"].lstrip("/"))
-                for name in ecosystems[registration["package-ecosystem"]]
-            )
-        )
+        registration["directory"] in project_directories.get(registration["package-ecosystem"], {})
     )]
     # Planned tooling files participate even before their transaction writes.
     if not dependency_policy_only and not declarations.get("includePaths"):

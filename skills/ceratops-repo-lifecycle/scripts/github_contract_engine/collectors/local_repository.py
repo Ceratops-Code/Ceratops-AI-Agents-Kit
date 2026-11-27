@@ -91,8 +91,31 @@ SKIP_DIRS = {
     ".pytest_cache",
 }
 DEPENDABOT_PATTERNS = {
+    "apm": ["apm.yml"],
+    "bazel": ["MODULE.bazel", "WORKSPACE", "WORKSPACE.bazel"],
+    "bun": ["bun.lock", "bun.lockb"],
+    "composer": ["composer.json"],
+    "conda": ["environment.yml", "environment.yaml"],
+    "deno": ["deno.json", "deno.jsonc"],
+    "devcontainers": [".devcontainer.json", ".devcontainer/devcontainer.json", ".devcontainer/*/devcontainer.json",
+                      "**/.devcontainer/devcontainer.json", "**/.devcontainer/*/devcontainer.json"],
+    "docker-compose": ["compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml"],
+    "elm": ["elm.json"],
+    "gitsubmodule": [".gitmodules"],
+    "helm": ["Chart.yaml"],
+    "julia": ["Project.toml", "JuliaProject.toml"],
+    "mix": ["mix.exs"],
+    "nix": ["flake.nix"],
     "npm": ["package.json"],
-    "pip": ["pyproject.toml", "setup.cfg", "setup.py", "requirements*.txt"],
+    "opentofu": ["*.tofu", "*.tofu.json", ".opentofu-version"],
+    "pre-commit": [".pre-commit.yml", ".pre-commit.yaml", ".pre-commit-config.yml", ".pre-commit-config.yaml"],
+    "pub": ["pubspec.yaml"],
+    "sbt": ["build.sbt"],
+    "swift": ["Package.swift", "*.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+              "*.xcworkspace/xcshareddata/swiftpm/Package.resolved"],
+    "terraform": ["*.tf", "*.tf.json"],
+    "vcpkg": ["vcpkg.json", "vcpkg-configuration.json"],
+    "pip": ["pyproject.toml", "setup.cfg", "setup.py", "Pipfile", "requirements*.txt"],
     "uv": ["uv.lock"],
     "docker": ["Dockerfile", "**/Dockerfile"],
     "github-actions": [".github/workflows/*.yml", ".github/workflows/*.yaml"],
@@ -100,7 +123,7 @@ DEPENDABOT_PATTERNS = {
     "cargo": ["Cargo.toml"],
     "maven": ["pom.xml"],
     "gradle": ["build.gradle", "build.gradle.kts"],
-    "nuget": ["*.csproj", "*.fsproj", "*.vbproj", "*.sln", "*.nuspec"],
+    "nuget": ["*.csproj", "*.fsproj", "*.vbproj", "*.vcxproj", "*.sln", "*.nuspec", "packages.config"],
     "bundler": ["Gemfile", "*.gemspec"],
 }
 ARTIFACT_DETECTOR_KEYS = {
@@ -168,7 +191,7 @@ def _dependabot_ecosystems(
     texts: dict[str, str] | None = None,
     native_files: dict[str, list[str]] | None = None,
 ) -> dict[str, list[str]]:
-    """Infer Dependabot ecosystems without double-counting uv projects as pip."""
+    """Identify package manifests for repository setup and health. Runtime pins belong to Renovate."""
 
     # Dependency manifests may live under a tooling or application directory.
     # Keep workflow patterns anchored, while basename patterns cover any depth.
@@ -196,16 +219,39 @@ def _dependabot_ecosystems(
         "pip_setup": "pip", "pipenv": "pip", "poetry": "pip",
         "git-submodules": "gitsubmodule",
     }
-    supported = set(DEPENDABOT_PATTERNS) | {
-        "apm", "bazel", "bun", "composer", "conda", "deno", "devcontainers", "docker-compose",
-        "elm", "gitsubmodule", "helm", "julia", "mix", "nix", "opentofu", "pre-commit",
-        "pub", "sbt", "swift", "terraform", "vcpkg",
-    }
     visible_paths = set(paths)
     for manager, discovered in (native_files or {}).items():
         ecosystem = aliases.get(manager, manager)
-        if ecosystem in supported:
+        if ecosystem in DEPENDABOT_PATTERNS:
             ecosystems[ecosystem] = sorted(set(ecosystems.get(ecosystem, ())) | (set(discovered) & visible_paths))
+    # Bun and npm share package.json, including at workspace members. Only a
+    # Bun lock or an explicit packageManager declaration selects the Bun updater.
+    bun_projects: set[str] = set()
+    manifests = ecosystems.get("npm", [])
+    for manifest in manifests:
+        parent = pathlib.PurePosixPath(manifest).parent
+        try:
+            package = json.loads((texts or {}).get(manifest) or "{}")
+        except ValueError:
+            package = {}
+        if not ({(parent / lock).as_posix() for lock in ("bun.lock", "bun.lockb")} & visible_paths
+                or isinstance(package, dict) and str(package.get("packageManager", "")).startswith("bun@")):
+            continue
+        bun_projects.add(manifest)
+        members, excluded = _workspace_patterns("bun", manifest, texts or {})
+        bun_projects.update(path for path in manifests if _workspace_member(
+            parent, pathlib.PurePosixPath(path).parent, members, excluded))
+    ecosystems["bun"] = sorted(bun_projects)
+    ecosystems["npm"] = sorted(set(manifests) - bun_projects)
+    ecosystems["nix"] = [path for path in ecosystems.get("nix", []) if
+                         pathlib.PurePosixPath(path).with_name("flake.lock").as_posix() in visible_paths]
+    # Both infrastructure tools read .tf files. An OpenTofu marker chooses
+    # the updater for that directory without registering a runtime pin as a module.
+    tofu = ecosystems.get("opentofu", [])
+    tofu_dirs = {posixpath.dirname(path) for path in tofu}
+    shared = {path for path in ecosystems.get("terraform", []) if posixpath.dirname(path) in tofu_dirs}
+    ecosystems["opentofu"] = sorted(shared | {p for p in tofu if posixpath.basename(p) != ".opentofu-version"})
+    ecosystems["terraform"] = sorted(set(ecosystems.get("terraform", [])) - shared)
     ecosystems = {name: files for name, files in ecosystems.items() if files}
     if "uv" not in ecosystems:
         return ecosystems
@@ -244,7 +290,7 @@ def _workspace_patterns(
     """Read declared workspace membership without executing project code."""
     try:
         content = texts.get(manifest, "")
-        if ecosystem == "npm":
+        if ecosystem in {"npm", "bun"}:
             document = json.loads(content)
             members = document.get("workspaces", [])
             if isinstance(members, dict):
@@ -306,6 +352,7 @@ def _dependabot_project_links(
     ecosystem: str,
     manifests: list[str],
     texts: dict[str, str],
+    manifest_directories: dict[str, str] | None = None,
 ) -> dict[str, set[str]]:
     """Map project directories to statically declared child projects.
 
@@ -313,11 +360,19 @@ def _dependabot_project_links(
     Dynamic build declarations that cannot be resolved remain explicit coverage
     candidates. This is a configuration check, not execution of Dependabot.
     """
-    directories = {
-        "/" + (str(parent) if str(parent) != "." else "")
-        for path in manifests
-        for parent in [pathlib.PurePosixPath(path).parent]
-    }
+    directories: set[str] = set()
+    for path in manifests:
+        directory = posixpath.dirname(path)
+        if ecosystem == "devcontainers" and "/.devcontainer/" in "/" + path:
+            directory = ("/" + path).split("/.devcontainer/", 1)[0].lstrip("/")
+        elif ecosystem == "swift" and path.endswith("/Package.resolved"):
+            project = next((part for part in pathlib.PurePosixPath(path).parents
+                            if part.suffix in {".xcodeproj", ".xcworkspace"} and part.name != "project.xcworkspace"), None)
+            if project is not None:
+                directory = posixpath.dirname(project.as_posix())
+        directories.add("/" + directory)
+        if manifest_directories is not None:
+            manifest_directories[path] = "/" + directory
     links: dict[str, set[str]] = {directory: set() for directory in directories}
     for manifest in manifests:
         parent = pathlib.PurePosixPath(manifest).parent
@@ -325,6 +380,7 @@ def _dependabot_project_links(
         name = pathlib.PurePosixPath(manifest).name
         if (ecosystem, name) in {
             ("npm", "package.json"),
+            ("bun", "package.json"),
             ("uv", "pyproject.toml"),
             ("cargo", "Cargo.toml"),
         }:
@@ -401,7 +457,7 @@ def collect_dependency_coverage(
         declaration = effective
     # Declared maintenance paths are available even for a GitHub-only health check.
     identity = (repository or renovate.get("repository") or "").casefold()
-    maintenance_scope = next(
+    maintenance_scope: list[str] = next(
         (paths for name, paths in policy["dependency_owned_paths"].items() if name.casefold() == identity),
         [],
     )
@@ -415,9 +471,8 @@ def collect_dependency_coverage(
         policy_errors.append("Dependency ownership includePaths must use positive repository-relative paths or glob patterns")
         scope = []
         scope_valid = False
-    if is_fork and policy["require_explicit_fork_scope"]:
-        if not known_fork or not scope:
-            policy_errors.append("Maintained forks require effective forkProcessing enabled and explicit owned includePaths")
+    if is_fork and policy["require_explicit_fork_scope"] and (not known_fork or not scope):
+        policy_errors.append("Maintained forks require effective forkProcessing enabled and explicit owned includePaths")
     files = local.get("files", [])
     owned_files = [name for name in files if (not scope and not is_fork or any(
         pathlib.PurePosixPath(name).full_match(pattern, case_sensitive=True) for pattern in scope
@@ -441,7 +496,7 @@ def collect_dependency_coverage(
     other_sources = [name for name in owned_files if pathlib.PurePosixPath(name).name in {
         ".nvmrc", ".node-version", ".python-version", ".tool-versions", "mise.toml", ".mise.toml",
         "global.json", "rust-toolchain.toml", "rust-toolchain", "gradle-wrapper.properties",
-        "conanfile.py", "conanfile.txt", "vcpkg.json", "CMakePresets.json",
+        "conanfile.py", "conanfile.txt", "CMakePresets.json",
     }]
     missing_other_sources = (sorted(set(other_sources) - set(renovate.get("dependency_files", [])))
                              if renovate.get("mode") != "hosted" else [])
@@ -453,6 +508,9 @@ def collect_dependency_coverage(
         "policy_errors": policy_errors,
         "owned_files": owned_files,
         "owned_paths": scope,
+        "upstream_dependency_manifests": next(
+            (paths for name, paths in policy["upstream_dependency_manifests"].items() if name.casefold() == identity), []
+        ),
         "ownership_known": scope_valid and not renovate.get("unresolved_repository_scope") and (bool(maintenance_scope) or renovate.get("status") not in {"blocked", "unavailable"}) and (not is_fork or bool(scope) and known_fork),
         "outside_owned_scope": sorted(set(files) - set(owned_files)),
         "uncovered_dependency_sources": missing_other_sources,
@@ -485,11 +543,12 @@ def collect_dependency_coverage(
         updates = []
     result["updates_present"] = bool(updates)
     schedules = []
+    manifest_directories: dict[str, str] = {}
     projects: dict[str, dict[str, set[str]]] = {
         name: (
             {"/": set()}
             if name == "github-actions"
-            else _dependabot_project_links(name, paths, local.get("texts", {}))
+            else _dependabot_project_links(name, paths, local.get("texts", {}), manifest_directories)
         )
         for name, paths in ecosystems.items()
     }
@@ -570,7 +629,7 @@ def collect_dependency_coverage(
     )
     result["uncovered_manifests"] = sorted({
         (name, path) for name, paths in ecosystems.items() for path in paths
-        if ("/" if name == "github-actions" else "/" + posixpath.dirname(path)) not in covered[name]
+        if ("/" if name == "github-actions" else manifest_directories[path]) not in covered[name]
     })
     result["unmatched_configured_directories"] = sorted(
         set(result["unmatched_configured_directories"])
@@ -1770,7 +1829,7 @@ def collect_local_repository(
         or "/renovate/" in str(assertion.get("path", ""))
         for rule in rules for assertion in rule.get("assertions", [])
     )
-    renovate = (read_renovate_configuration(pathlib.Path(path), repository=repository) if path else {
+    renovate: dict[str, Any] = (read_renovate_configuration(pathlib.Path(path), repository=repository) if path else {
         "config_paths": [], "status": "unavailable", "errors": ["Local checkout is unavailable"],
     }) if read_dependencies else {"status": "not_requested", "config_paths": [], "errors": []}
     permission_names = ("id-token", "attestations", "artifact-metadata", "packages")

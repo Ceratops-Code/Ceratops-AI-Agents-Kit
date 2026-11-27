@@ -14,50 +14,86 @@ from tests.repository_lifecycle.support import load_pr_workflow_module
 from tests.support.repositories import run_git
 
 
-@pytest.mark.parametrize("interruption", [None, "before", "after"])
+@pytest.mark.parametrize(("case", "fault"), [
+    ("retarget", None), ("retarget", "before patch"), ("retarget", "after patch"),
+    ("upstream", None), ("upstream", "before comment"), ("upstream", "after comment"),
+    ("upstream", "before patch"), ("upstream", "after patch"),
+    ("mixed", None), ("renamed", None), ("partial", None), ("new head", None),
+    ("closed during review", None), ("new head during review", None),
+])
 @pytest.mark.parametrize("bot", ["dependabot", "renovate"])
-def test_dependency_retarget_reads_current_base_after_interruption(monkeypatch, interruption, bot):
+def test_dependency_pr_policy_after_interruption(monkeypatch, case, fault, bot):
     queue = load_pr_workflow_module(monkeypatch, "dependency_queue")
     repo = "owner/repo"
     key = (repo, 12)
     snapshot = {"queue": [{"repo": repo, "default_branch": "main"}]}
-    live = {"state": "OPEN", "base_ref": "main", "author": "app/" + bot, "is_cross_repository": False}
-    patches = []
+    live = {"state": "OPEN", "base_ref": "main", "author": "app/" + bot,
+            "is_cross_repository": False, "head_oid": "head", "base_oid": "base"}
+    pull: dict[str, Any] = {"state": "open", "changed_files": 2 if case == "partial" else 1,
+            "user": {"login": bot + "[bot]"}, "head": {"repo": {"full_name": repo}, "sha": "head"},
+            "base": {"repo": {"full_name": repo}, "sha": "base", "ref": "main"}}
+    if case == "new head":
+        pull["head"]["sha"] = "another"
+    path = "import/package.json"
+    files = [{"filename": path}]
+    if case == "mixed":
+        files[0]["filename"] = "maintained/package.json"
+    if case == "renamed":
+        files[0].update(status="renamed", previous_filename="maintained/package.json")
+    upstream = {} if case == "retarget" else {key: {path}}
+    comments: list[dict[str, str]] = []
+    patches: list[dict[str, str]] = []
 
-    def api(method, endpoint, body=None):
-        nonlocal interruption
+    def api(method, endpoint, body=None, *, paginate=False):
+        nonlocal fault
         if method == "GET" and endpoint.endswith("/git/ref/heads/release/local"):
             return SimpleNamespace(ok=True, data={"ref": "refs/heads/release/local"})
+        if method == "GET" and endpoint.endswith("/pulls/12"):
+            if comments and case == "closed during review":
+                pull["state"] = "closed"
+            if comments and case == "new head during review":
+                pull["head"]["sha"] = "another"
+            return SimpleNamespace(ok=True, data=pull)
         if method == "GET":
-            assert endpoint == f"repos/{repo}/pulls/12"
-            return SimpleNamespace(ok=True, data={
-                "state": "open", "user": {"login": bot + "[bot]"},
-                "head": {"repo": {"full_name": repo}},
-                "base": {"repo": {"full_name": repo}, "ref": live["base_ref"]},
-            })
-        assert (method, endpoint, body) == ("PATCH", f"repos/{repo}/pulls/12", {"base": "release/local"})
-        if interruption == "before":
-            interruption = None
-            raise OSError("interrupted before write")
-        live["base_ref"] = "release/local"
-        patches.append(endpoint)
-        if interruption == "after":
-            interruption = None
-            raise OSError("interrupted after write")
+            assert paginate
+            if endpoint.endswith("/pulls/12/files?per_page=100"):
+                return SimpleNamespace(ok=True, data=files)
+            assert endpoint.endswith("/issues/12/comments?per_page=100")
+            return SimpleNamespace(ok=True, data=comments)
+        effect = "comment" if method == "POST" else "patch"
+        if fault == "before " + effect:
+            fault = None
+            raise OSError("interruption before " + effect)
+        if effect == "comment":
+            assert endpoint.endswith("/issues/12/comments") and "upstream" in body["body"]
+            comments.append(body)
+        else:
+            assert (method, endpoint) == ("PATCH", f"repos/{repo}/pulls/12")
+            if case == "retarget":
+                assert body == {"base": "release/local"}
+                live["base_ref"] = pull["base"]["ref"] = "release/local"
+            else:
+                assert body == {"state": "closed"}
+                pull["state"] = "closed"
+            patches.append(body)
+        if fault == "after " + effect:
+            fault = None
+            raise OSError("interruption after " + effect)
         return SimpleNamespace(ok=True)
 
     monkeypatch.setattr(queue, "run_gh_api", api)
     monkeypatch.setattr(queue, "fetch_pr_batch", lambda requested: ({key: dict(live)}, []))
-    initial_fault = interruption
-    details, blockers = queue.retarget_dependency_prs(snapshot, {key: dict(live)})
-    assert bool(blockers) == bool(initial_fault)
-    if not initial_fault:
-        assert details[key]["base_ref"] == "release/local"
-    for _ in range(2):
-        details, blockers = queue.retarget_dependency_prs(snapshot, {key: dict(live)})
-        assert blockers == []
-        assert details[key]["base_ref"] == "release/local"
-    assert len(patches) == 1
+    for _ in range(3):
+        expected_block = bool(fault) or case in {"mixed", "renamed", "partial", "new head", "new head during review"}
+        details, blockers = queue.apply_dependency_pr_policy(snapshot, {key: dict(live)}, upstream_manifests=upstream)
+        assert bool(blockers) == expected_block
+        if not expected_block:
+            if case == "retarget":
+                assert details[key]["base_ref"] == "release/local"
+            else:
+                assert details[key]["closed_as_upstream"]
+    assert len(comments) == int(case in {"upstream", "closed during review", "new head during review"})
+    assert len(patches) == int(case in {"retarget", "upstream"})
 
 
 @pytest.mark.parametrize(("current_base", "auto_merge", "message"), [
@@ -85,7 +121,7 @@ def test_dependabot_retarget_preserves_existing_pr_controls(
         })
 
     monkeypatch.setattr(queue, "run_gh_api", api)
-    _, blockers = queue.retarget_dependency_prs(snapshot, {key: live})
+    _, blockers = queue.apply_dependency_pr_policy(snapshot, {key: live})
     assert len(blockers) == 1
     assert message in blockers[0]["message"]
 
@@ -120,7 +156,7 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
         "rebase_wait": {"status": wait_status},
     }
     pr = {"repo": "owner/repo", "number": 1, "title": old["title"]}
-    snapshot = {
+    snapshot: dict[str, Any] = {
         "outcome": {"blocked": False}, "summary": {"org": "owner"},
         "open_dependabot_prs": [pr] if has_prs else [], "open_dependabot_alerts": [],
     }
@@ -214,7 +250,7 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
 
     monkeypatch.setattr(queue, "dependency_tree_evidence", tree)
     monkeypatch.setattr(queue, "emit_result", lambda *_: None)
-    monkeypatch.setattr(queue, "retarget_dependency_prs", lambda *_: pytest.fail(
+    monkeypatch.setattr(queue, "apply_dependency_pr_policy", lambda *_, **__: pytest.fail(
         "Standalone review must not retarget without explicit authorization.",
     ))
     output = tmp_path / "review.json"
@@ -309,7 +345,7 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
         snapshot["repositories"] = [{"full_name": "owner/repo", "name": "repo", "fork": True}]
         args.retarget_dependency_prs = True
         retarget = Mock(return_value=({("owner/repo", 1): old}, []))
-        monkeypatch.setattr(queue, "retarget_dependency_prs", retarget)
+        monkeypatch.setattr(queue, "apply_dependency_pr_policy", retarget)
         for scope in (["old.txt"], ["owned/**"], []):
             native_read.return_value = {"status": "ok", "errors": [], "declarations": {
                 "renovate.json": {"forkProcessing": "enabled", "includePaths": scope}}}
@@ -322,6 +358,34 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
             else:
                 retarget.assert_not_called()
                 assert any(item["check"] == "dependency_ownership" for item in scoped["blockers"])
+
+        # The weekly report consumes the PR disposition before planning work on a checkout.
+        repo = "romanostr/codex-desktop-app-patcher"
+        key = (repo, 12)
+        args.automation_dir = tmp_path
+        snapshot["repositories"] = [{"full_name": repo, "default_branch": "main"}]
+        snapshot["open_dependabot_prs"] = [{"repo": repo, "number": 12}]
+        snapshot["outcome"]["queue_present"] = True
+        snapshot["summary"].update(open_dependabot_prs=1, repositories_with_work=1)
+        native_read.return_value = {"status": "ok", "central_only": True}
+        imported = {"files": [{"path": "app/code/asar/package.json"}]}
+        monkeypatch.setattr(queue, "fetch_pr_batch", Mock(return_value=({key: imported}, [])))
+        wait_empty = Mock(return_value=({}, []))
+        monkeypatch.setattr(queue, "wait_for_dependency_rebases", wait_empty)
+        monkeypatch.setattr(queue, "queued_repositories", Mock(return_value=[{"repo": repo}]))
+        retarget.return_value = ({key: {"state": "CLOSED", "closed_as_upstream": True}}, [])
+        retarget.reset_mock()
+        assert queue.prepare_dependency_review(args) == 0
+        assert retarget.call_args.kwargs["upstream_manifests"] == {key: {"app/code/asar/package.json"}}
+        wait_empty.assert_called_once_with({})
+        report = json.loads(output.read_text())
+        assert report["outcome"]["routine"]
+        assert not report["outcome"]["queue_present"]
+        assert report["summary"]["open_dependabot_prs"] == report["summary"]["open_dependency_prs"] == 0
+        assert report["summary"]["repositories_with_work"] == 0
+        assert report["repositories"][0]["checkout"] == {"status": "not_required"}
+        assert report["summary"]["dependency_findings"] == [{"repo": repo, "kind": "information",
+            "message": "Closed dependency PR #12. All its changed files come from upstream."}]
 
 
 @pytest.mark.parametrize("head_ref,expected", [

@@ -724,6 +724,29 @@ def test_compatibility_routes_existing_dependabot_version_updates(
     # without creating tooling projects, changing SDLC, or replacing its CI.
     native = tmp_path / "native-application"
     native.mkdir()
+    # Exercise the ordinary setup twice. Every distinct package manager gets
+    # its own directory, while toolchain pins alone register no package updater.
+    formats = {
+        "apm": "apm.yml", "bazel": "MODULE.bazel", "bun": "package.json",
+        "bundler": "Gemfile", "cargo": "Cargo.toml", "composer": "composer.json",
+        "conda": "environment.yaml", "deno": "deno.jsonc", "devcontainers": ".devcontainer/devcontainer.json",
+        "docker": "Dockerfile", "docker-compose": "compose.yml", "elm": "elm.json",
+        "gitsubmodule": ".gitmodules", "gomod": "go.mod", "gradle": "build.gradle.kts",
+        "helm": "Chart.yaml", "julia": "JuliaProject.toml", "maven": "pom.xml", "mix": "mix.exs",
+        "nix": "flake.nix", "npm": "package.json", "nuget": "Demo.csproj", "opentofu": "infra.tofu",
+        "pip": "requirements.txt", "pre-commit": ".pre-commit-config.yaml", "pub": "pubspec.yaml",
+        "sbt": "build.sbt", "swift": "Demo.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+        "terraform": "infra.tf", "uv": "uv.lock", "vcpkg": "vcpkg.json",
+    }
+    for ecosystem, manifest in formats.items():
+        target = native / "projects" / ecosystem / manifest
+        target.parent.mkdir(parents=True)
+        target.write_text('{"workspaces":["modules/*"]}' if ecosystem == "bun" else "{}")
+    for name in ["bun/bun.lock", "bun/modules/child/package.json", "nix/flake.lock",
+                 "opentofu/shared.tf", "tool-only/.opentofu-version", "tool-only/flake.nix", "uv/pyproject.toml"]:
+        target = native / "projects" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("{}")
     (native / "package.json").write_text(
         '{"name":"native","private":true,"dependencies":{"example":"^1.0.0"}}\n')
     workflow = native / ".github/workflows/validate.yml"
@@ -760,8 +783,9 @@ def test_compatibility_routes_existing_dependabot_version_updates(
         assert not (native / "skills").exists()
         assert not (native / ".ceratops").exists()
         policies = yaml.safe_load((native / ".github/dependabot.yml").read_bytes())
-        assert {(item["package-ecosystem"], item["directory"])
-                for item in policies["updates"]} == {("npm", "/"), ("github-actions", "/")}
+        expected_jobs = {(name, f"/projects/{name}") for name in formats} | {("npm", "/"), ("github-actions", "/")}
+        assert sorted((item["package-ecosystem"], item["directory"]) for item in policies["updates"]) == sorted(expected_jobs)
+        assert all(item["target-branch"] == "release/local" for item in policies["updates"])
         jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
         assert jobs["application"]["steps"] == [{"run": "echo native-check"}]
         assert list(jobs).count("dependency-configuration") == 1

@@ -183,11 +183,13 @@ def wait_for_dependency_rebases(
     return details, blockers
 
 
-def retarget_dependency_prs(
+def apply_dependency_pr_policy(
     snapshot: dict[str, Any],
     live_details: dict[tuple[str, int], dict[str, Any]],
+    *,
+    upstream_manifests: dict[tuple[str, int], set[str]] | None = None,
 ) -> tuple[dict[tuple[str, int], dict[str, Any]], list[dict[str, Any]]]:
-    """Route open same-repository dependency-bot PRs before collecting acceptance evidence."""
+    """Retarget maintained bot updates and close confirmed upstream imports in the weekly review."""
     repositories = {
         str(repo.get("repo") or repo.get("full_name")).lower(): repo
         for repo in queued_repositories(snapshot)
@@ -195,6 +197,7 @@ def retarget_dependency_prs(
     blockers = []
     changed: dict[str, set[int]] = defaultdict(set)
     destination_errors: dict[str, str | None] = {}
+    closed: set[tuple[str, int]] = set()
 
     for (repo, number), live in live_details.items():
         repository = repositories.get(repo)
@@ -205,22 +208,23 @@ def retarget_dependency_prs(
         is_bot = live.get("author") in {"app/dependabot", "dependabot[bot]", "app/renovate", "renovate[bot]", "renovate"}
         same_repo = live.get("is_cross_repository") is False
         problem: str | None
+        upstream = (upstream_manifests or {}).get((repo, number))
         if not (is_bot and same_repo):
             problem = "live PR is not an open same-repository dependency-bot update"
-        elif base == RELEASE_BRANCH:
+        elif base == RELEASE_BRANCH and not upstream:
             continue
-        elif not default or base != default:
+        elif not default or base not in {default, RELEASE_BRANCH}:
             problem = f"PR targets {base!r}; expected {default!r} or {RELEASE_BRANCH!r}"
         else:
             try:
-                if repo not in destination_errors:
+                if not upstream and repo not in destination_errors:
                     endpoint = f"repos/{repo}/git/ref/heads/{RELEASE_BRANCH}"
                     branch = run_gh_api("GET", endpoint)
                     destination_errors[repo] = (
                         None if branch.ok and as_object(branch.data).get("ref") == f"refs/heads/{RELEASE_BRANCH}"
                         else f"cannot identify published {RELEASE_BRANCH}: {branch.message or branch.status}"
                     )
-                problem = destination_errors[repo]
+                problem = None if upstream else destination_errors[repo]
                 if problem is None:
                     endpoint = f"repos/{repo}/pulls/{number}"
                     current = run_gh_api("GET", endpoint)
@@ -230,6 +234,9 @@ def retarget_dependency_prs(
                     source_repo = as_object(head.get("repo"))
                     target_repo = as_object(target.get("repo"))
                     author = as_object(pull.get("user"))
+                    if current.ok and upstream and pull.get("state") == "closed" and not pull.get("merged_at"):
+                        closed.add((repo, number))
+                        continue
                     if (
                         not current.ok or pull.get("state") != "open"
                         or author.get("login") not in {"dependabot[bot]", "renovate[bot]", "renovate"}
@@ -237,6 +244,51 @@ def retarget_dependency_prs(
                         or str(target_repo.get("full_name") or "").lower() != repo
                     ):
                         problem = f"could not confirm the same open dependency-bot PR: {current.message or current.status}"
+                    elif upstream:
+                        # The list query can truncate files and omits old rename paths.
+                        # Only the complete diff of this exact bot update can authorize closure.
+                        if author.get("login") == "renovate" and author.get("type") != "Bot":
+                            raise WorkflowError("upstream-only closure requires a confirmed dependency bot")
+                        head_sha, base_sha = head.get("sha"), target.get("sha")
+                        if (not head_sha or not base_sha or head_sha != live.get("head_oid")
+                                or base_sha != live.get("base_oid") or target.get("ref") != base):
+                            raise WorkflowError("PR changed since review; upstream-only closure skipped")
+                        files = run_gh_api("GET", endpoint + "/files?per_page=100", paginate=True)
+                        if not files.ok or not isinstance(files.data, list):
+                            raise WorkflowError(f"cannot read PR files: {files.message or files.status}")
+                        if not files.data or len(files.data) != pull.get("changed_files"):
+                            raise WorkflowError("GitHub returned an incomplete list of changed files")
+                        for entry in files.data:
+                            entry = as_object(entry)
+                            if entry.get("filename") not in upstream or (
+                                (entry.get("status") == "renamed" or "previous_filename" in entry)
+                                and entry.get("previous_filename") not in upstream
+                            ):
+                                raise WorkflowError("PR also changes a maintained or unclassified path; kept open")
+                        comment = ("Closing this dependency update because every changed file is imported from upstream. "
+                                   "These files are updated when the repository imports the next upstream version.")
+                        comments_endpoint = f"repos/{repo}/issues/{number}/comments"
+                        comments = run_gh_api("GET", comments_endpoint + "?per_page=100", paginate=True)
+                        if not comments.ok or not isinstance(comments.data, list):
+                            raise WorkflowError(f"cannot read PR comments: {comments.message or comments.status}")
+                        if not any(as_object(item).get("body") == comment for item in comments.data):
+                            posted = run_gh_api("POST", comments_endpoint, {"body": comment})
+                            if not posted.ok:
+                                raise WorkflowError(f"cannot comment on PR: {posted.message or posted.status}")
+                        latest = run_gh_api("GET", endpoint)
+                        fresh = as_object(latest.data)
+                        fresh_base = as_object(fresh.get("base"))
+                        if (not latest.ok or fresh_base.get("ref") != base or fresh_base.get("sha") != base_sha
+                                or as_object(fresh.get("head")).get("sha") != head_sha):
+                            raise WorkflowError("PR changed before closure; its new changes need review")
+                        if fresh.get("state") == "open":
+                            response = run_gh_api("PATCH", endpoint, {"state": "closed"})
+                            if not response.ok:
+                                raise WorkflowError(f"cannot close PR: {response.message or response.status}")
+                        elif fresh.get("state") != "closed" or fresh.get("merged_at"):
+                            raise WorkflowError("PR is no longer an open update")
+                        closed.add((repo, number))
+                        continue
                     elif target.get("ref") == RELEASE_BRANCH:
                         changed[repo].add(number)
                         continue
@@ -250,12 +302,15 @@ def retarget_dependency_prs(
                             changed[repo].add(number)
                             continue
                         problem = f"retarget failed (HTTP {response.status}): {response.message}"
-            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-                problem = f"retarget could not be confirmed: {exc}"
+            except (OSError, ValueError, subprocess.TimeoutExpired, WorkflowError) as exc:
+                problem = f"PR update could not finish: {exc}"
         blockers.append(scoped_blocker({
-            "repo": repo, "pr": number, "check": "dependency_release_target", "message": problem,
+            "repo": repo, "pr": number, "check": "dependency_ownership" if upstream else "dependency_release_target",
+            "message": problem,
         }))
 
+    for identity in closed:
+        live_details[identity] = {**live_details[identity], "state": "CLOSED", "closed_as_upstream": True}
     if changed:
         refreshed, errors = fetch_pr_batch(changed)
         blockers.extend(errors)
@@ -345,7 +400,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                     if heading.strip() != "Downloads requiring matching checksums":
                         continue
                     for line in items.splitlines():
-                        if line.startswith(" - [ ]") or line.startswith("- [ ]"):
+                        if line.startswith((" - [ ]", "- [ ]")):
                             dependency_findings.append({"repo": full_name, "kind": "download_update",
                                 "url": str(latest.get("html_url") or ""), "message": line.strip()})
         details["configuration"] = configuration
@@ -367,8 +422,10 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             requested[item["repo"]].add(item["number"])
     live_details, blockers = fetch_pr_batch(requested)
     blockers.extend(processing_blockers)
+    closed: set[tuple[str, int]] = set()
     if getattr(args, "retarget_dependency_prs", False) and not snapshot_blocked:
         eligible = {}
+        upstream_manifests: dict[tuple[str, int], set[str]] = {}
         repos = {str(item.get("full_name") or item.get("repo") or "").lower(): item
                  for item in snapshot.get("repositories", [])}
         for identity, observed_pr in live_details.items():
@@ -378,16 +435,28 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             coverage = collect_dependency_coverage({"files": changed, "renovate": configuration},
                 repository=identity[0], is_fork=repository.get("fork") is True)
             declared_scope = coverage["owned_paths"]
-            if not coverage["ownership_known"] or declared_scope and (not changed or coverage["outside_owned_scope"]):
+            upstream = set(coverage["upstream_dependency_manifests"])
+            if (getattr(args, "automation_dir", None) and coverage["ownership_known"] and not repository.get("archived")
+                    and configuration.get("status") not in {"unavailable", "blocked"}
+                    and changed and not coverage["owned_files"] and set(changed) <= upstream):
+                eligible[identity] = observed_pr
+                upstream_manifests[identity] = upstream
+            elif not coverage["ownership_known"] or declared_scope and (not changed or coverage["outside_owned_scope"]):
                 blockers.append(scoped_blocker({"repo": identity[0], "pr": identity[1], "check": "dependency_ownership",
                     "message": "PR changes are outside the declared owned dependency scope or ownership is unknown; retargeting was skipped"}))
             else:
                 eligible[identity] = observed_pr
         if eligible:
-            refreshed, target_blockers = retarget_dependency_prs(snapshot, eligible)
+            refreshed, target_blockers = apply_dependency_pr_policy(snapshot, eligible, upstream_manifests=upstream_manifests)
             for identity in eligible:
                 live_details.pop(identity, None)
-            live_details.update(refreshed)
+            closed = {key for key, item in refreshed.items() if item.get("closed_as_upstream")}
+            for closed_repo, closed_number in sorted(closed):
+                dependency_findings.append({"repo": closed_repo, "kind": "information",
+                    "message": f"Closed dependency PR #{closed_number}. All its changed files come from upstream."})
+            if closed:
+                dependency_prs[:] = [pr for pr in dependency_prs if (pr["repo"].lower(), pr["number"]) not in closed]
+            live_details.update({key: item for key, item in refreshed.items() if key not in closed})
             blockers.extend(target_blockers)
     live_details, rebase_blockers = wait_for_dependency_rebases(live_details)
     blockers.extend(rebase_blockers)
@@ -741,7 +810,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
         )
 
     blockers = [scoped_blocker(item) for item in blockers]
-    summary = {
+    summary: dict[str, Any] = {
         **{
             key: snapshot.get("summary", {}).get(key)
             for key in (
@@ -777,11 +846,17 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             for repo in repositories for pr in repo["pull_requests"]
         ),
     }
+    if closed:
+        summary["open_dependabot_prs"] = sum(item.get("provider") == "dependabot" for item in dependency_prs)
+        summary["repositories_with_work"] = len({str(record["repo"]).casefold()
+            for record in [*dependency_prs, *snapshot.get("open_dependabot_alerts", [])] if record.get("repo")})
     # Observing a healthy dashboard/configuration does not create dependency work.
-    queue_present = bool(snapshot.get("outcome", {}).get("queue_present")) or bool(dependency_prs)
+    queue_present = bool(dependency_prs or snapshot.get("open_dependabot_alerts"))
+    if not closed:
+        queue_present = queue_present or bool(snapshot.get("outcome", {}).get("queue_present"))
     blocked = snapshot_blocked or bool(blockers)
     finding_needs_action = any(item["kind"] != "information" for item in dependency_findings)
-    payload = {
+    payload: dict[str, Any] = {
         "schema": "ceratops-repo-lifecycle/dependency-review.v1",
         "generated_at": utc_now(),
         "outcome": {

@@ -104,6 +104,9 @@ class DependabotCoverageTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            # These are compiler pins. Adding a pin alone must not schedule a package job.
+            (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.80.0"\n')
+            (root / "global.json").write_text('{"sdk":{"version":"10.0.100"}}')
             pip_only = collect_local_repository(temporary_directory, [])
             self.assertEqual(
                 pip_only["dependabot"]["ecosystems"],

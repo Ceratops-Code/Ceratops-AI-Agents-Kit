@@ -42,7 +42,11 @@ first.
   from the default branch to the repository's published `release/local`.
   It refreshes the moved PRs before collecting readiness evidence. Use this
   option when the caller authorizes the target changes.
-  The automation entrypoint enables this option during review.
+  The automation entrypoint enables this option during review. It also closes
+  an existing bot PR when GitHub's complete list of changes consists of known
+  upstream imports. It checks both names of a renamed file, posts one
+  explanation on the PR, and includes the closure in the report. A PR that
+  also changes maintained files or whose paths are uncertain stays open.
 - Queue review owns dependency and exact-CI evidence. Finalization binds
   each approval to its exact PR head, stages eligible updates through
   `release/local`, and delegates publication to the repository's shipping
