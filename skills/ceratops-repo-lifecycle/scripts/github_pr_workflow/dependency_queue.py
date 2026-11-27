@@ -292,24 +292,19 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
     processing: dict[str, dict[str, Any]] = {}
     dependency_prs = [{**item, "provider": "dependabot"} for item in snapshot.get("open_dependabot_prs", [])]
     processing_blockers = []
+    dependency_findings: list[dict[str, str]] = []
     dependency_configurations: dict[str, dict[str, Any]] = {}
     for repository in snapshot.get("repositories", []):
         full_name = repository.get("full_name") if isinstance(repository, dict) else None
         if not full_name or repository.get("archived"):
             continue
-        checkout = resolve_checkout(repository, workspace_root, checkout_overrides)
-        configured = checkout.get("status") == "found" and any(
-            (pathlib.Path(str(checkout["path"])) / name).is_file()
-            for name in ("renovate.json", "renovate.jsonc", "renovate.json5", ".github/renovate.json", ".github/renovate.jsonc", ".github/renovate.json5", ".renovaterc", ".renovaterc.json", ".renovaterc.jsonc", ".renovaterc.json5")
-        )
-        # Read the actual settings once for this review; the same root scope is
-        # used below for alert ownership. A local diagnostic cannot establish
-        # whether the hosted bot has successfully processed this repository.
-        configuration: dict[str, Any] = (read_renovate_configuration(pathlib.Path(str(checkout["path"])), repository=full_name, is_fork=repository.get("fork") is True)
-                         if checkout.get("status") == "found" else
-                         {"status": "unavailable", "errors": ["Local checkout is unavailable"]})
-        configured = configured or bool(configuration.get("inherited_policy")) or configuration.get("status") == "blocked"
+        configuration = read_renovate_configuration(None, repository=full_name, is_fork=repository.get("fork") is True)
+        configured = bool(configuration.get("inherited_policy") or configuration.get("config_paths")) or configuration.get("status") == "blocked"
         dependency_configurations[full_name.lower()] = configuration
+        ignored = configuration.get("ignored_local_configs", [])
+        if ignored:
+            dependency_findings.append({"repo": full_name, "kind": "information", "message":
+                f"The shared Renovate policy ignores the local settings in {', '.join(ignored)}."})
         observed = run_gh_api("GET", f"repos/{full_name}/issues?state=open&per_page=100&sort=updated&direction=desc", paginate=True)
         if not observed.ok or not isinstance(observed.data, list):
             processing_blockers.append({"repo": full_name, "check": "renovate_processing",
@@ -323,7 +318,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                                        "url": item.get("html_url"), "provider": "renovate"})
         dashboards = [item for item in bot_issues if "pull_request" not in item
                       and ("dashboard" in str(item.get("title", "")).lower()
-                           or "<!-- renovate" in str(item.get("body", "")).lower())]
+                           or "<!-- manual job -->" in str(item.get("body") or ""))]
         if not bot_issues and not configured:
             continue
         latest = None
@@ -333,28 +328,31 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
         details: dict[str, Any] = {"provider": "renovate", "dashboard": None, "problems": []}
         if latest:
             body = str(latest.get("body") or "")
-            sections = re.split(r"(?m)^## ", body)
+            sections = re.split(r"(?m)^## ", body.replace("\r\n", "\n"))
             details["dashboard"] = {"url": latest.get("html_url"), "updated_at": latest.get("updated_at")}
             details["problems"] = [section[:4000] for section in sections
                                    if re.search(r"(?i)^(?:configuration|repository|package lookup|dependency lookup).*(?:error|warning|problem)", section)]
+            for section in sections:
+                if section.startswith("Detected Dependencies\n"):
+                    # Dashboard summary rows precede the packages in each file.
+                    # Preserve the bot's own paths, including nested manifests.
+                    details["dashboard"]["dependency_files"] = re.findall(
+                        r"(?m)^<details><summary>([^<>\n]+?) \(\d+\)</summary>\n+(?= - `)", section)
+                if not section.startswith("Pending Approval\n"):
+                    continue
+                for category in re.split(r"(?m)^### ", section)[1:]:
+                    heading, _, items = category.partition("\n")
+                    if heading.strip() != "Downloads requiring matching checksums":
+                        continue
+                    for line in items.splitlines():
+                        if line.startswith(" - [ ]") or line.startswith("- [ ]"):
+                            dependency_findings.append({"repo": full_name, "kind": "download_update",
+                                "url": str(latest.get("html_url") or ""), "message": line.strip()})
         details["configuration"] = configuration
-        # Only the newest dashboard is read. Expand into native lookup when the
-        # dashboard reports a problem, configuration failed, or no current
-        # dashboard supplies even recent activity. No historical-job scan.
-        updated = str((latest or {}).get("updated_at") or "")
-        try:
-            from datetime import UTC, datetime, timedelta
-            stale = not updated or datetime.fromisoformat(updated) < datetime.now(UTC) - timedelta(days=7)
-        except ValueError:
-            stale = True
-        details["dashboard_stale"] = stale
-        if configured and not configuration.get("ignored_local_configs") and (details["problems"] or stale or configuration.get("status") != "ok"):
-            details["local_lookup"] = read_renovate_configuration(pathlib.Path(str(checkout["path"])), lookup=True, repository=full_name, is_fork=repository.get("fork") is True)
         processing[full_name.lower()] = details
-        # Report observed failures; access to Mend's separate job service is not
-        # a prerequisite for reviewing dependency PRs and GitHub alerts.
-        failures = {name: details[name] for name in ("configuration", "local_lookup")
-                    if name in details and details[name].get("status") not in {"ok", "not_configured"}}
+        # A quiet dashboard can stay unchanged for weeks. Only actual GitHub
+        # errors and warnings establish processing problems.
+        failures = {"configuration": configuration} if configuration.get("status") == "blocked" else {}
         if details["problems"] or failures:
             processing_blockers.append({
                 "repo": full_name, "check": "renovate_processing",
@@ -377,7 +375,8 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             repository = repos.get(identity[0].lower(), {})
             configuration = dependency_configurations.get(identity[0].lower(), {"status": "not_configured"})
             changed = [str(item.get("path") or "") for item in observed_pr.get("files", []) if isinstance(item, dict)]
-            coverage = collect_dependency_coverage({"files": changed, "renovate": configuration}, is_fork=repository.get("fork") is True)
+            coverage = collect_dependency_coverage({"files": changed, "renovate": configuration},
+                repository=identity[0], is_fork=repository.get("fork") is True)
             declared_scope = coverage["owned_paths"]
             if not coverage["ownership_known"] or declared_scope and (not changed or coverage["outside_owned_scope"]):
                 blockers.append(scoped_blocker({"repo": identity[0], "pr": identity[1], "check": "dependency_ownership",
@@ -437,10 +436,13 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
     for repo in queued_repositories(snapshot):
         full_name = str(repo.get("repo") or repo.get("full_name") or "")
         key = full_name.lower()
-        checkout = resolve_checkout(repo, workspace_root, checkout_overrides)
+        repo_alerts = alerts_by_repo.get(key, [])
+        repo_prs = prs_by_repo.get(key, [])
+        needs_checkout = bool(repo_alerts or repo_prs)
+        checkout = resolve_checkout(repo, workspace_root, checkout_overrides) if needs_checkout else {"status": "not_required"}
         archived = bool(repo.get("archived"))
         repo_blockers: list[dict[str, Any]] = []
-        if checkout.get("status") != "found":
+        if needs_checkout and checkout.get("status") != "found":
             repo_blockers.append(
                 {
                     "repo": full_name,
@@ -448,11 +450,10 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                     "message": f"checkout {checkout.get('status')}: {checkout.get('candidates')}",
                 }
             )
-        ci = (
-            exact_ci_evidence(pathlib.Path(str(checkout["path"])))
-            if checkout.get("status") == "found"
-            else {"status": "unavailable", "reason": "local_checkout_not_found"}
-        )
+        ci = {"status": "not_required"}
+        if needs_checkout:
+            ci = (exact_ci_evidence(pathlib.Path(str(checkout["path"]))) if checkout.get("status") == "found"
+                  else {"status": "unavailable", "reason": "local_checkout_not_found"})
         if ci.get("status") == "blocked":
             repo_blockers.append(
                 {
@@ -462,12 +463,11 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 }
             )
         enriched_alerts = []
-        repo_alerts = alerts_by_repo.get(key, [])
         configuration = dependency_configurations.get(key, {"status": "not_configured"})
         coverage = collect_dependency_coverage({
             "files": [str(alert.get("manifest_path") or "") for alert in repo_alerts],
             "renovate": configuration,
-        }, is_fork=repo.get("fork") is True)
+        }, repository=full_name, is_fork=repo.get("fork") is True)
         scope_known = coverage["ownership_known"]
         # GitHub alerts describe published default-branch content. A local
         # release checkout may intentionally contain a different dependency tree.
@@ -569,7 +569,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 }
             )
         enriched_prs = []
-        for pr in prs_by_repo.get(key, []):
+        for pr in repo_prs:
             number = pr.get("number")
             live = live_details.get((key, int(number))) if isinstance(number, int) else None
             if live is None:
@@ -755,6 +755,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             )
         },
         "open_renovate_prs": sum(item.get("provider") == "renovate" for item in dependency_prs),
+        "dependency_findings": dependency_findings,
         "open_dependency_prs": len(dependency_prs),
         "review_blockers": len(blockers),
         "global_review_blockers": sum(
@@ -779,12 +780,13 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
     # Observing a healthy dashboard/configuration does not create dependency work.
     queue_present = bool(snapshot.get("outcome", {}).get("queue_present")) or bool(dependency_prs)
     blocked = snapshot_blocked or bool(blockers)
+    finding_needs_action = any(item["kind"] != "information" for item in dependency_findings)
     payload = {
         "schema": "ceratops-repo-lifecycle/dependency-review.v1",
         "generated_at": utc_now(),
         "outcome": {
-            "routine": not queue_present and not blocked,
-            "attention_required": queue_present or blocked,
+            "routine": not queue_present and not blocked and not finding_needs_action,
+            "attention_required": queue_present or blocked or finding_needs_action,
             "blocked": blocked,
             "queue_present": queue_present,
             "initial_attention_required": bool(snapshot.get("outcome", {}).get("initial_attention_required")) or blocked,
@@ -797,7 +799,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
         "blockers": blockers,
     }
     write_json(args.output, payload)
-    emit_result("blocked" if blocked else ("attention" if queue_present else "routine"), args.output, summary, blockers)
+    emit_result("blocked" if blocked else ("attention" if payload["outcome"]["attention_required"] else "routine"), args.output, summary, blockers)
     return 0
 
 def build_parser() -> argparse.ArgumentParser:

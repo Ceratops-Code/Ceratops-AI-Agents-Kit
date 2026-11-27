@@ -797,8 +797,7 @@ def test_tooling_plan_preserves_existing_project_bytes(
         central: dict[str, Any] = {"require_config": "ignored", "inherited_policy": "owner/renovate-config/org-inherited-config.json",
                    "status": "ok", "config_paths": local_paths, "effective_settings": {}, "dependency_files": ["scripts/.nvmrc"]}
         if local_paths:
-            central.update(status="blocked", ignored_local_configs=local_paths, declared_ownership={}, is_fork=False,
-                           errors=["Local dependency extraction did not run"])
+            central.update(ignored_local_configs=local_paths, mode="hosted", is_fork=False)
         planned = environment.runtime_files(repo, REPOSITORY_LIFECYCLE_SOURCE, contract, [custom_check], source_id="RomanOstr/example", renovate=central)
         assert repo / "renovate.json" not in planned
         assert repo / ".github/dependabot.yml" in planned

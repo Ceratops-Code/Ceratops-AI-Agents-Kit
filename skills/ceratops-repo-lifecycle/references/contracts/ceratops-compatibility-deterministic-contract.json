@@ -228,9 +228,9 @@
     "renovate_preset_repository": "renovate-config",
     "renovate_inherited_owners": ["RomanOstr", "Ceratops-Code"],
     "dependency_owned_paths": {
-      "Ceratops-Code/AuTopsy": [".github/workflows/validate.yml", "scripts/package.json", "scripts/package-lock.json", "scripts/pyproject.toml", "scripts/uv.lock"],
+      "Ceratops-Code/AuTopsy": [".github/workflows/validate.yml", "scripts/package.json", "scripts/package-lock.json", "scripts/pyproject.toml", "scripts/uv.lock", "src/video/BuildSpeechEngine.cmake", "scripts/build/windows/build_video_installer.py", "conan/conanfile.py"],
       "RomanOstr/Codex-Desktop-App-Code": ["scripts/**", ".github/**"],
-      "RomanOstr/Codex-Desktop-App-Patcher": ["scripts/**", ".github/**"]
+      "RomanOstr/Codex-Desktop-App-Patcher": ["scripts/**", ".github/**", "patcher/src/**", "patcher/runtime-assets/**"]
     }
   }
 }

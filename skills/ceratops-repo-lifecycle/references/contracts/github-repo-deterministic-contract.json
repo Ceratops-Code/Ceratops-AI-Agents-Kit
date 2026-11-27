@@ -855,7 +855,7 @@
       "id": "security.dependabot_security_updates_enabled",
       "kind": "api_status",
       "endpoint": "/repos/${owner}/${repo}/automated-security-fixes",
-      "applies_when": "repo.archived == false && (repo.fork == false || repository.content.dependency_updates.owned_paths is provided)",
+      "applies_when": "repo.archived == false",
       "assertions": [
         {
           "path": "/repository/security/dependabot_security_updates_enabled",

@@ -139,21 +139,26 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
             {"number": 3, "title": "Dependency Dashboard", "user": {"login": "renovate[bot]"},
              "html_url": "https://github.com/owner/repo/issues/3", "updated_at": "2026-11-01T00:00:00Z",
              "body": ("## Configuration Errors\nInvalid registry setting\n" if bot_state == "renovate" else "")
-                      + "## Open\nTwo PRs"},
+                      + "## Detected Dependencies\n<details><summary>rust-toolchain.toml (1)</summary>\n\n - `rust 1.87.0`\n\n</details>\n## Open\nTwo PRs"},
         ]
         if not has_prs:
             observed = [issue for issue in observed if "pull_request" not in issue]
     if bot_state in {"configured", "configuration_failed", "lookup_failed"}:
         (tmp_path / "renovate.json").write_text('{"extends":["config:recommended"]}')
+    if bot_state == "lookup_failed":
+        observed.append({"number": 3, "title": "Dependency Dashboard", "user": {"login": "renovate[bot]"},
+                         "body": "## Dependency Lookup Warnings\nRegistry lookup failed"})
     api = Mock(return_value=SimpleNamespace(ok=bot_state != "unavailable", data=observed,
         state=Mock(return_value={"error": "GitHub access denied", "exit_code": 1})))
     monkeypatch.setattr(queue, "run_gh_api", api)
-    native_read = Mock(return_value={"status": "ok", "errors": [], "declarations": {}, "dependency_files": []})
+    config_files = ["renovate.json"] if (tmp_path / "renovate.json").is_file() else []
+    native_read = Mock(return_value={"status": "ok", "config_paths": config_files, "errors": [],
+                                     "declarations": {}, "dependency_files": [], "effective_settings": {
+                                         "baseBranchPatterns": ["release/local"], "vulnerabilityAlerts": {"enabled": False},
+                                         "osvVulnerabilityAlerts": False, "dependencyDashboard": {"enabled": True},
+                                     }})
     if bot_state == "configuration_failed":
         native_read.return_value = {"status": "blocked", "errors": ["Preset loading failed"]}
-    elif bot_state == "lookup_failed":
-        native_read.side_effect = [native_read.return_value,
-            {"status": "blocked", "errors": ["Registry lookup failed"]}] * 3
     monkeypatch.setattr(queue, "read_renovate_configuration", native_read)
     monkeypatch.setattr(queue, "fetch_pr_batch", lambda *_: ({("owner/repo", number): old
         for number in (([1, 2] if bot_state in {"renovate", "renovate_clean"} else [1]) if has_prs else [])}, []))
@@ -237,8 +242,10 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
     assert queue.prepare_dependency_review(args) == 0
     payload = json.loads(output.read_text(encoding="utf-8"))
     repository = payload["repositories"][0]
-    assert repository["checkout"]["explicit"] is True
+    if not has_prs:
+        assert repository["checkout"] == repository["exact_ci"] == {"status": "not_required"}
     if has_prs:
+        assert repository["checkout"]["explicit"] is True
         result_pr = repository["pull_requests"][0]
         assert result_pr["live"]["head_oid"] == "b" * 40
         assert result_pr["decision_gates"]["rebase_repair_required"] == (wait_status == "timed_out")
@@ -254,17 +261,18 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
     assert payload["outcome"]["queue_present"] == has_prs
     assert payload["outcome"]["attention_required"] == (has_prs or payload["outcome"]["blocked"])
     assert payload["outcome"]["routine"] == (not has_prs and not payload["outcome"]["blocked"])
-    assert order == ["wait", "ci"] + ["tree"] * count
+    assert order == ["wait"] + (["ci"] if has_prs else []) + ["tree"] * count
     assert payload["summary"]["open_dependency_prs"] == count
     assert payload["summary"]["open_renovate_prs"] == int(has_prs and bot_state in {"renovate", "renovate_clean"})
     if bot_state not in {"absent", "unavailable"}:
         processing = payload["dependency_processing"]["owner/repo"]
         assert {"hosted_job_status", "job_log_links", "reason", "next_action"}.isdisjoint(processing)
         assert processing["configuration"]["status"] == ("blocked" if bot_state == "configuration_failed" else "ok")
-        if bot_state in {"configured", "configuration_failed", "lookup_failed"}:
-            assert processing["local_lookup"]["status"] == ("ok" if bot_state == "configured" else "blocked")
-            assert any(call.kwargs.get("lookup") for call in native_read.call_args_list)
-        assert bool(processing["problems"]) == (bot_state == "renovate")
+        assert native_read.call_count == 1 + (interruption != "none")
+        assert native_read.call_args.args == (None,)
+        assert bool(processing["problems"]) == (bot_state in {"renovate", "lookup_failed"})
+        if bot_state in {"renovate", "renovate_clean"}:
+            assert processing["dashboard"]["dependency_files"] == ["rust-toolchain.toml"]
         assert repository["dependency_processing"] == processing
         if has_prs and bot_state in {"renovate", "renovate_clean"}:
             assert repository["pull_requests"][1]["provider"] == "renovate"
@@ -272,8 +280,10 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
             assert "Invalid registry setting" in processing["problems"][0]
         elif bot_state in {"configuration_failed", "lookup_failed"}:
             failure = next(item for item in payload["blockers"] if item["check"] == "renovate_processing")
-            name = "configuration" if bot_state == "configuration_failed" else "local_lookup"
-            assert failure["evidence"][name]["errors"] == processing[name]["errors"]
+            if bot_state == "configuration_failed":
+                assert failure["evidence"]["configuration"]["errors"] == ["Preset loading failed"]
+            else:
+                assert "Registry lookup failed" in failure["problems"][0]
         else:
             assert not any(item["check"] == "renovate_processing" for item in payload["blockers"])
     elif bot_state == "unavailable":
@@ -286,6 +296,15 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
     assert repeated["repositories"] == payload["repositories"]
     assert repeated["summary"] == payload["summary"]
     assert repeated["outcome"] == payload["outcome"]
+    if not has_prs and (bot_state, wait_status, annotation_state, interruption) == ("configured", "ready", "clear", "none"):
+        order.clear()
+        native_read.return_value.update(ignored_local_configs=["renovate.json"])
+        assert queue.prepare_dependency_review(args) == 0
+        reviewed = json.loads(output.read_text())
+        assert reviewed["outcome"]["routine"] and not reviewed["outcome"]["blocked"]
+        assert reviewed["summary"]["dependency_findings"] == [{"repo": "owner/repo", "kind": "information",
+            "message": "The shared Renovate policy ignores the local settings in renovate.json."}]
+
     if (bot_state, wait_status, annotation_state, interruption) == ("absent", "ready", "clear", "none"):
         snapshot["repositories"] = [{"full_name": "owner/repo", "name": "repo", "fork": True}]
         args.retarget_dependency_prs = True

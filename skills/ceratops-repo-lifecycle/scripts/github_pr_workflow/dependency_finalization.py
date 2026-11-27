@@ -959,7 +959,10 @@ def finalize(args: argparse.Namespace) -> int:
     published_count = sum(1 for item in results if item.get("status") == "published")
     resolved_count = sum(1 for item in results if item.get("status") == "resolved_after_refresh")
     queue_present = bool(as_object(final_snapshot.get("outcome")).get("queue_present"))
+    findings = review_summary.get("dependency_findings", [])
+    finding_needs_action = any(item.get("kind") != "information" for item in findings)
     summary = {
+        "dependency_findings": findings,
         "approved_prs": len(approved),
         "merged": merged_count,
         "blocked": len(blockers),
@@ -981,12 +984,12 @@ def finalize(args: argparse.Namespace) -> int:
         "schema": "ceratops-repo-lifecycle/dependency-finalize.v1",
         "generated_at": utc_now(),
         "outcome": {
-            "routine": not blocked and not queue_present and merged_count + published_count == 0,
+            "routine": not blocked and not queue_present and not finding_needs_action and merged_count + published_count == 0,
             "changed": merged_count + published_count > 0,
             "blocked": blocked,
             "queue_present": queue_present,
             "attention_required": (
-                blocked or queue_present or merged_count + published_count > 0
+                blocked or queue_present or finding_needs_action or merged_count + published_count > 0
             ),
         },
         "summary": summary,
@@ -998,6 +1001,6 @@ def finalize(args: argparse.Namespace) -> int:
         "blockers": blockers,
     }
     write_json(args.output, payload)
-    status = "blocked" if blocked else ("changed" if merged_count + published_count else ("attention" if queue_present else "routine"))
+    status = "blocked" if blocked else ("changed" if merged_count + published_count else ("attention" if queue_present or finding_needs_action else "routine"))
     emit_result(status, args.output, summary, blockers)
     return 0

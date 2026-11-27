@@ -87,10 +87,14 @@ first.
   continue authorized independent actions whose evidence passes. When the
   helper cannot establish the affected scope, block all edits and merges.
   Keep unresolved alerts visible, including those with no patched version.
-- For installations listed in the dependency contract, coverage uses the owner’s
-  `renovate-config/org-inherited-config.json` and the files the pinned Renovate
-  CLI detects. When the owner sets `requireConfig` to `ignored`, a local
-  `renovate.json` has no effect. Keep each fork’s declared maintenance scope.
+- The weekly review reads Renovate's GitHub Dependency Dashboard for the files
+  it detected and any lookup or configuration errors. An unchanged dashboard
+  can describe an up-to-date repository. The report includes an informational
+  finding when the owner policy ignores a repository's own settings.
+- In the managed repositories, the shared Renovate policy enables supported
+  language and toolchain upgrades. Dependabot handles supported libraries and
+  security updates. The fork-specific rules exclude upstream files from routine
+  update PRs.
 - Treat Dependabot or Renovate PRs as first-class queue items even when no
   security alert is open.
 - For each queued PR or alert, capture whether it is security-linked or routine,

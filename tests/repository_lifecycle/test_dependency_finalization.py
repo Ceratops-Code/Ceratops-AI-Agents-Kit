@@ -54,7 +54,7 @@ class DependencyFinalizationTests(unittest.TestCase):
         self, approved: list[tuple[str, int]], *, failed: set[int] | None = None,
         moved: set[int] | None = None, review_blockers: list[dict[str, Any]] | None = None,
         publication_failure: str | None = None, rebase_timeout: bool = False,
-        review_failed: set[int] | None = None,
+        review_failed: set[int] | None = None, findings: list[dict[str, str]] | None = None,
     ) -> tuple[dict[str, Any], list[tuple[str, list[int]]]]:
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
@@ -83,7 +83,7 @@ class DependencyFinalizationTests(unittest.TestCase):
             output = root / "finalize.json"
             review_path.write_text(json.dumps({
                 "outcome": {"blocked": bool(review_blockers)},
-                "summary": {"org": "owner"}, "repositories": repositories,
+                "summary": {"org": "owner", "dependency_findings": findings or []}, "repositories": repositories,
                 "blockers": review_blockers or [],
             }), encoding="utf-8")
             final_snapshot = {
@@ -141,6 +141,14 @@ class DependencyFinalizationTests(unittest.TestCase):
         self.assertEqual(payload["summary"]["merged"], 3)
         self.assertEqual(len(payload["release_batches"]), 2)
         self.assertFalse(payload["outcome"]["blocked"])
+
+        for kind in ("information", "download_update"):
+            findings = [{"kind": kind, "repo": "owner/one", "message": "Reported by the dependency review"}]
+            reported, calls = self.finalize_case([], findings=findings)
+            self.assertEqual(reported["summary"]["dependency_findings"], findings)
+            self.assertEqual(reported["outcome"]["attention_required"], kind == "download_update")
+            self.assertFalse(reported["outcome"]["blocked"])
+            self.assertEqual(calls, [])
 
     def test_failed_ci_does_not_consume_a_repository_limit(self):
         payload, calls = self.finalize_case([("owner/one", 1), ("owner/one", 2)], failed={1})

@@ -214,13 +214,11 @@ def runtime_files(
     inventory_names = sorted(set(inventory) | set(planned_files))
     if renovate is None:
         renovate = read_renovate_configuration(root, repository=source_id)
-    if "declared_ownership" not in renovate and (
-        renovate.get("status") == "blocked" or (renovate.get("config_paths") and renovate["status"] != "ok")
-    ):
+    if renovate.get("status") == "blocked" or (renovate.get("config_paths") and renovate["status"] != "ok"):
         raise RuntimeError("Cannot apply dependency settings before Renovate reads the existing policy: " + json.dumps(renovate))
     declarations = renovate.get("declarations", {}).get("renovate.json", {})
     if renovate.get("inherited_policy"):
-        declarations = renovate.get("declared_ownership", renovate.get("effective_settings", {}))
+        declarations = renovate.get("effective_settings", {})
     is_fork = renovate.get("is_fork", declarations.get("forkProcessing") == "enabled")
     coverage = collect_dependency_coverage({"files": inventory_names, "renovate": renovate}, is_fork=is_fork)
     if not coverage["ownership_known"]:
