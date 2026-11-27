@@ -403,9 +403,9 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             reported_policies.add(policy_key)
             dependency_findings.append({"repo": policy_key[0], "kind": "ecosystem_coverage",
                 "message": "Enable Renovate discovery or supply matching filenames for " + ", ".join(inactive) + "."})
-        for error in configuration.get("dependabot_config_errors", []):
+        for configuration_error in configuration.get("dependabot_config_errors", []):
             dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",
-                                        "message": f"Could not establish Dependabot version-update coverage. {error}"})
+                                        "message": f"Could not establish Dependabot version-update coverage. {configuration_error}"})
         if configuration.get("manager_coverage_error"):
             dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",
                                         "message": configuration["manager_coverage_error"]})
@@ -864,8 +864,10 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             candidates = []
             for pull in enriched_prs:
                 updates = pull["update"].get("updates", [pull["update"]])
-                paths = {item.get("path") for item in pull["live"].get("files", []) if isinstance(item, dict)}
-                if alert.get("manifest_path") in paths and any(
+                pull_request_paths = {
+                    item.get("path") for item in pull["live"].get("files", []) if isinstance(item, dict)
+                }
+                if alert.get("manifest_path") in pull_request_paths and any(
                     update.get("package") == alert.get("package") for update in updates
                 ):
                     candidates.append(pull["number"])

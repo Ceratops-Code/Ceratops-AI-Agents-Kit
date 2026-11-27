@@ -553,7 +553,7 @@ class DependabotCoverageTests(unittest.TestCase):
         from types import SimpleNamespace
 
         module = "github_contract_engine.collectors.local_repository"
-        policy = {"requireConfig": "ignored", "baseBranchPatterns": ["release/local"]}
+        policy: dict[str, object] = {"requireConfig": "ignored", "baseBranchPatterns": ["release/local"]}
         inherited = SimpleNamespace(ok=True, data={"content": base64.b64encode(json.dumps(policy).encode()).decode()})
         remote = {"f0": {"__typename": "Blob"}, "f13": {"__typename": "Blob", "text": '{"renovate":{"extends":["ignored"]}}'}}
         response = SimpleNamespace(ok=True, data={"data": {"repository": remote}})
@@ -563,8 +563,11 @@ class DependabotCoverageTests(unittest.TestCase):
             self.assertEqual(first["effective_settings"], {"baseBranchPatterns": ["release/local"]})
             self.assertEqual(first["status"], "ok")
             self.assertIn('object(expression: "HEAD:renovate.json") { __typename }', files.call_args.args[0])
-            defaults = {"new-default": {"managerFilePatterns": ["project.new"]}, "new-opt-in": {"managerFilePatterns": []},
-                        "disabled-default": {"enabled": False, "managerFilePatterns": ["project.disabled"]}}
+            defaults: dict[str, dict[str, object]] = {
+                "new-default": {"managerFilePatterns": ["project.new"]},
+                "new-opt-in": {"managerFilePatterns": []},
+                "disabled-default": {"enabled": False, "managerFilePatterns": ["project.disabled"]},
+            }
             remote["db0"] = {"text": "version: 2\nupdates:\n- {package-ecosystem: cargo, directory: /, target-branch: release/local, schedule: {interval: weekly}}\n- {package-ecosystem: npm, directory: /, open-pull-requests-limit: 0, schedule: {interval: weekly}}"}
             active = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True, manager_defaults=defaults)
             self.assertEqual(active["inactive_managers"], ["disabled-default", "new-opt-in"])
