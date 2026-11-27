@@ -9,43 +9,34 @@ reporting failure never rolls back an accepted release.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
 import pathlib
-import re
-import stat
 import subprocess
 import sys
 import time
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from typing import Any, NamedTuple
 
 import git_branch_operations as git_branches
-from check_deployment_receipts import check_deployment_receipt
 from complete_artifact_builds import compose_check_summary
 from execute_worktree_build import execute_build
 from git_branch_operations import PromotionError, SourceState
-from github_contract_engine.format_report import sanitize_for_output
 from github_pr_workflow import ship_repository as repository_ship
 from github_pr_workflow.command import (
     CommandError,
-    _write_report_bytes,
     capture_failure_report,
     describe_command_failure,
-    failure_excerpt,
-    project_task_temp_root,
     release_write_context,
     remove_resolved_failures,
     report_phase,
     require_output,
     require_success,
-    run_command,
     run_command_for_json,
     write_operation_report,
 )
-from github_pr_workflow.dependency_common import normalize_github_repo
+from github_pr_workflow.preserve_check_references import write_scope
 from repository_operation import (
     OperationError,
     OperationRequest,
@@ -57,7 +48,7 @@ from repository_operation import (
     remove_operation_failures,
     require_clean_commit,
 )
-from sdlc_results import _unique_result_object, commit_check_summary
+from sdlc_results import commit_check_summary
 
 SCRIPT_ROOT = pathlib.Path(__file__).resolve().parent
 PENDING_MANAGER = SCRIPT_ROOT / "manage-pending-work.py"
@@ -101,10 +92,6 @@ def _remap_repo_owned_path(
     return effective_root / relative
 
 
-
-
-
-
 def _operation_ids(value: object, category: str) -> list[str]:
     """Require explicit complete YAML locations in the lifecycle-owned category."""
 
@@ -117,13 +104,12 @@ def _operation_ids(value: object, category: str) -> list[str]:
     return list(selected)
 
 
-
-
 def _ship_after_promotion(
     args: argparse.Namespace,
     repo_root: pathlib.Path,
     *,
     target_commit: str,
+    timings: dict[str, float] | None = None,
 ) -> dict[str, object]:
     """Ship the commit just promoted while the release lock is still held."""
     request = repository_ship.ShipOptions(
@@ -137,13 +123,14 @@ def _ship_after_promotion(
         title=getattr(args, "title", None),
         body=getattr(args, "body", None),
         deploy_operation=_operation_ids(args.deploy_operation, "deploy-local"),
+        deployment_timer=partial(_timed_phase, timings, "deployment") if timings is not None and args.deploy_operation else None,
         report_directory=getattr(args, "report_directory", None),
-        diagnostic_owner=(args.repo_root, "promote"),
+        diagnostic_owner=(args.repo_root, "ship"),
     )
     try:
         shipped = repository_ship.ship_repository(request)
     except (repository_ship.RepositoryShipError, CommandError, OperationError, OSError, ValueError) as exc:
-        raise PromotionError(str(exc), describe_command_failure(exc)) from exc
+        raise PromotionError(str(exc), {"phase": "shipping", **describe_command_failure(exc)}) from exc
     if shipped.get("status") in {"version_decision_required", "decision_required"}:
         return shipped
     if shipped.get("status") == "pending_work":
@@ -218,16 +205,16 @@ def _promotion_inputs(args: argparse.Namespace) -> tuple[pathlib.Path, list[str]
     return requested_root, branches, ship_after_promotion, parameters
 
 
-
-
 def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None) -> dict[str, object]:
     """Merge and check the task first; advance release only after success."""
+    started = time.monotonic()
+    accepted_record: dict[str, Any] = {}
     inputs = _promotion_inputs(args)
     timings = {} if timings is None else timings
     with release_write_context(
         args.repo_root, operation="promotion", wait_seconds=60,
         confirm_stopped=getattr(args, "confirm_previous_commands_stopped", False),
-    ), capture_failure_report(
+    ), _timed_phase(timings, "total", accepted_record=accepted_record, started=started), capture_failure_report(
         getattr(args, "report_directory", None), repo_root=args.repo_root, action="promote",
     ):
         requested_root, branches, ship_after_promotion, parameters = inputs
@@ -409,6 +396,9 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
             "operations": None,
             "checks": validation.get("checks", []),
         }
+        remove_resolved_failures(result, report_directory=getattr(args, "report_directory", None),
+                                 repo_root=args.repo_root, action="promote", action_finished=True)
+        accepted_record.update(path=pathlib.Path(record["pending_work_scope"]), commit=target_commit, outcome=result)
         try:
             prepared_operations = prepare_operations(
                 repo_root, [OperationRequest(name, parameters=parameters) for name in (args.run_operation or [])],
@@ -425,29 +415,26 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
             }) from exc
         prepared_operations = [replace(item, qualification_level="beta") for item in prepared_operations
                                if item.category in {"deploy-local", "publish", "verify-publish"}]
-        remove_operation_failures(
-            validation, report_directory=getattr(args, "report_directory", None),
-            diagnostic_owner=(args.repo_root, "promote"),
-        )
         if ship_after_promotion:
             # Shipping owns its resumable retained state and may already have made
             # remote changes, so the local promotion transaction ends at handoff.
-            return _ship_after_promotion(
+            shipped = _ship_after_promotion(
                 args,
                 repo_root,
-                target_commit=target_commit,
+                target_commit=target_commit, timings=timings,
             )
+            accepted_record["outcome"] = shipped
+            return shipped
         if record.get("preserved_sources"):
             result["preserved_sources"] = record["preserved_sources"]
         validation_handoffs = validation.get("deferred_handoffs", [])
         if validation_handoffs:
             result["validation_handoffs"] = validation_handoffs
         if args.run_operation is not None:
-            return _deploy_completed_promotion(args, CompletedPromotion(result, repo_root, prepared_operations, validation), timings=timings)
-        remove_resolved_failures(result, report_directory=getattr(args, "report_directory", None),
-                                 repo_root=args.repo_root, action="promote", resolved_failures=("promote",))
+            result = _deploy_completed_promotion(args, CompletedPromotion(result, repo_root, prepared_operations, validation), timings=timings)
+            accepted_record["outcome"] = result
+            return result
         return result
-
 
 
 def _deploy_completed_promotion(
@@ -467,7 +454,7 @@ def _deploy_completed_promotion(
             require_clean_commit(repo_root, target_commit)
             operations = execute_prepared_operations(
                 prepared_operations, report_directory=getattr(args, "report_directory", None),
-                diagnostic_owner=(args.repo_root, "promote"), successful_results=validation.get("results", []),
+                diagnostic_owner=(args.repo_root, "deploy"), successful_results=validation.get("results", []),
             )
             if validation_handoffs:
                 operations["validation_handoffs"] = validation_handoffs
@@ -515,418 +502,35 @@ def _deploy_completed_promotion(
             "remote_mutation": False,
         }) from exc
     result = {**accepted.result, "operations": operations}
-    remove_resolved_failures(result, report_directory=getattr(args, "report_directory", None),
-                            repo_root=args.repo_root, action="promote", resolved_failures=("promote",))
+    if any(item.get("status") == "completed" for item in operations["results"]):
+        remove_resolved_failures(result, report_directory=getattr(args, "report_directory", None),
+                                repo_root=args.repo_root, action="deploy", action_finished=True)
     return result
 
 
-
-
 @contextmanager
-def _timed_phase(timings: dict[str, float], phase: str, *, report_directory=None):
+def _timed_phase(timings: dict[str, float], phase: str, *, report_directory=None,
+                 accepted_record=None, started: float | None = None):
     """Record actual elapsed work even when a phase fails; never repeat it."""
-    started = time.monotonic()
-    report_phase(phase, enabled=report_directory is not None)
+    started = time.monotonic() if started is None else started
+    if report_directory is not None:
+        report_phase(phase, enabled=True)
     try:
         yield
     finally:
         timings[phase] = round(time.monotonic() - started, 6)
-
-
-def _save_result(path: pathlib.Path, result: dict[str, object]) -> str:
-    """Publish the complete report and return its exact-byte cleanup digest.
-
-    The caller can print only a summary after publication succeeds. The report
-    is observational; neither it nor its digest can resume lifecycle effects.
-    """
-    # An explicitly requested export never changes handling when the configured
-    # task-temp base changes. Only the caller's finalizer removes this file.
-    data = (json.dumps(result, indent=2) + "\n").encode("utf-8")
-    _write_report_bytes(path, data)
-    return hashlib.sha256(data).hexdigest()
-
-
-def _result_summary(
-    result: dict[str, object], path: pathlib.Path, digest: str, *, failed: bool,
-) -> dict[str, object]:
-    """Point to a published outcome without duplicating checks or receipts."""
-    if result.get("status") in {"version_decision_required", "decision_required"}:
-        return {**result, "result_file": str(path), "result_sha256": digest}
-    summary: dict[str, object] = {
-        key: result[key] for key in (
-            "status", "phase", "operation", "release_branch", "head", "commit",
-            "replay_required", "remote_mutation", "timings_seconds",
-            "report_cleanup_error", "report_write_error", "operation_report", "next_command",
-        ) if key in result
-    }
-    if failed:
-        # Keep producer-supplied identifiers and usable log paths without
-        # reopening reports or interpreting their contents as execution state.
-        summary.update({key: result[key] for key in
-                        ("check", "evidence_file", "diagnostic_output", "pending_operations") if key in result})
-    if result.get("message"):
-        message = str(result["message"])
-        # Child check names can follow the operation's first line. Reuse the
-        # bounded failure display; complete streams stay in the saved report.
-        summary["message"] = ((failure_excerpt(sanitize_for_output(message)) or "") if failed else
-                              message.partition("\n")[0][:2000])
-    summary.update(result_file=str(path), result_sha256=digest)
-    return summary
-
-
-def _cleanup_path(path: pathlib.Path) -> pathlib.Path:
-    """Reject links before resolving an explicitly selected cleanup path."""
-    absolute = pathlib.Path(os.path.abspath(path.expanduser()))
-    for part in (absolute, *absolute.parents):
-        if part.is_symlink() or part.is_junction():
-            raise PromotionError(
-                f"Result cleanup rejects symlinks and junctions: {part}"
-            )
-    return absolute
-
-
-
-
-def _completed_deployment(
-    result: object,
-    commit: str,
-    *,
-    release_branch: str | None = None,
-    repo_root: pathlib.Path | None = None,
-) -> None:
-    """Require the actual installation outcomes recorded by the operation runner.
-
-    No separate installer receipt can complete a pending saved handoff.
-    The runner records steps only after zero exits; structured output is optional
-    and its receipts form an ordered subset of those completed steps.
-    """
-    if not isinstance(result, dict):
-        raise PromotionError("Result is not a successful promote-and-deploy outcome.")
-    if result.get("status") != "ready":
-        raise PromotionError("Deployment is missing or incomplete; retain the result.")
-    if result.get("head") != commit:
-        raise PromotionError("Result head does not match expected-commit.")
-    if release_branch is not None and result.get("release_branch") != release_branch:
-        raise PromotionError("Result promotion branch does not match finalization inputs.")
-    operations = result.get("operations")
-    if (
-        not isinstance(operations, dict)
-        or operations.get("status") != "completed"
-        or operations.get("pending_operations") != []
-    ):
-        raise PromotionError("Deployment is missing or incomplete; retain the result.")
-    selected = operations.get("completed_operations")
-    outcomes = operations.get("results")
-    if (
-        not isinstance(selected, list)
-        or not selected
-        or not all(isinstance(item, str) and item for item in selected)
-        or len(set(selected)) != len(selected)
-        or not isinstance(outcomes, list)
-        or len(outcomes) != len(selected)
-    ):
-        raise PromotionError("Completed deployment operations are missing or ambiguous.")
-    for operation, outcome in zip(selected, outcomes, strict=True):
-        if (
-            not isinstance(outcome, dict)
-            or outcome.get("operation") != operation
-            or outcome.get("status") != "completed"
-            or outcome.get("commit") != commit
-        ):
-            raise PromotionError(
-                f"Deployment outcome is incomplete or has a different commit: {operation}"
-            )
-        if outcome.get("handoff") and not outcome.get("handoff_completed"):
-            raise PromotionError("Deployment handoff has not completed.")
-        steps = outcome.get("steps")
-        receipts = outcome.get("step_results", [])
-        if outcome.get("handoff_completed") and isinstance(receipts, list) and receipts:
-            last = receipts[-1]
-            if (
-                isinstance(last, dict)
-                and isinstance(last.get("result"), dict)
-                and last["result"].get("schema") == "ceratops-deployment-completion.v1"
-            ):
-                if (
-                    not isinstance(steps, list)
-                    or not steps
-                    or not all(type(step) is int for step in steps)
-                    or steps != list(range(1, len(steps) + 1))
-                    or type(last.get("step")) is not int
-                    or last.get("step") != steps[-1]
-                    or set(last) != {"step", "result"}
-                ):
-                    raise PromotionError(
-                        "Executed handoff completion steps are incomplete."
-                    )
-                assert repo_root is not None
-                check_deployment_receipt(
-                    last["result"],
-                    repo_root=repo_root,
-                    commit=commit,
-                    outcome=outcome,
-                    error_type=PromotionError,
-                    check_destination_path=_cleanup_path,
-                )
-                continue
-        if (
-            not isinstance(steps, list)
-            or not steps
-            or not all(
-                (type(step) is int and step > 0)
-                or (isinstance(step, str) and step.strip())
-                for step in steps
-            )
-            or len(set(steps)) != len(steps)
-        ):
-            raise PromotionError(
-                f"Completed step evidence is required for cleanup: {operation}"
-            )
-        if not isinstance(receipts, list):
-            raise PromotionError(f"Step receipts must be a list: {operation}")
-        remaining_steps = iter(steps)
-        for item in receipts:
-            # Advancing the iterator rejects unknown, duplicate and reordered
-            # receipts while allowing successful steps that emitted no JSON.
-            if (
-                not isinstance(item, dict)
-                or set(item) != {"step", "result"}
-                or not any(
-                    item["step"] == step and type(item["step"]) is type(step)
-                    for step in remaining_steps
-                )
-            ):
-                raise PromotionError(
-                    f"Step receipt is missing or ambiguous: {operation}"
-                )
-            step = item["step"]
-            receipt = item["result"]
-            if not isinstance(receipt, dict) or not all(
-                isinstance(receipt.get(field), str) and receipt[field].strip()
-                for field in ("schema", "status")
-            ):
-                raise PromotionError(
-                    f"Producer schema/status is missing: {operation}, step {step}"
-                )
-
-
-def _completed_promotion_only(
-    result: object,
-    commit: str,
-    release_branch: str = RELEASE_BRANCH,
-) -> None:
-    """Accept only the saved ready result of an operation-free promotion."""
-    if not isinstance(result, dict) or result.get("status") != "ready":
-        raise PromotionError("Result is not a successful promotion-only outcome.")
-    if result.get("head") != commit:
-        raise PromotionError("Result head does not match expected-commit.")
-    if (
-        "operations" not in result
-        or result["operations"] is not None
-        or result.get("release_branch") != release_branch
-        or not isinstance(result.get("merged_branches"), list)
-        or not result["merged_branches"]
-        or not all(
-            isinstance(branch, str) and branch for branch in result["merged_branches"]
-        )
-        or not isinstance(result.get("pending_work_scope"), str)
-        or not result["pending_work_scope"]
-        or result.get("validation_handoffs")
-        or result.get("handoffs")
-    ):
-        raise PromotionError("Promotion-only result is incomplete; retain the result.")
-
-
-def _completed_shipping(
-    result: dict[str, Any], commit: str, repo_root: pathlib.Path, release_branch: str,
-) -> None:
-    """Accept the terminal composed-Ship contract without replaying any effect.
-
-    Shipping names the selected commit separately from the synchronized merge.
-    Its two ordered operation batches can be empty or declared no-ops. Executed
-    operations retain the same step and receipt requirements as local deployment.
-    """
-    remote = normalize_github_repo(require_output(
-        git_branches._git(repo_root, "remote", "get-url", "origin"), cwd=repo_root,
-    ).strip())
-    synchronized = result.get("synchronized_head")
-    merged = result.get("merge_commit")
-    # Synchronization may include another PR merged after this one. Each identity
-    # retains its producer meaning; operation receipts bind to synchronized_head.
-    if (
-        result.get("commit") != commit
-        or not isinstance(result.get("repository"), str)
-        or remote is None or result["repository"].lower() != remote.lower()
-        or not isinstance(synchronized, str)
-        or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", synchronized)
-        or not isinstance(merged, str)
-        or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", merged)
-        or type(result.get("pr")) is not int or result["pr"] <= 0
-    ):
-        raise PromotionError("Shipping result identity does not match finalization inputs.")
-    finalized = result.get("finalization")
-    if not isinstance(finalized, dict) or finalized.get("status") != "finalized":
-        raise PromotionError("Shipping finalization is incomplete; retain the result.")
-    cleanup = finalized.get("repository_cleanup")
-    if cleanup is not None and (
-        not isinstance(cleanup, dict) or cleanup.get("status") != "completed"
-        or cleanup.get("errors") != []
-    ):
-        raise PromotionError("Shipping cleanup is incomplete; retain the result.")
-    for phase in ("release_publication", "deployment"):
-        batch = result.get(phase)
-        if not isinstance(batch, dict) or batch.get("status") != "completed" or batch.get("pending_operations") != []:
-            raise PromotionError(f"Shipping {phase} is incomplete; retain the result.")
-        selected, outcomes = batch.get("completed_operations"), batch.get("results")
-        if (
-            not isinstance(selected, list) or not isinstance(outcomes, list)
-            or not all(isinstance(item, str) and item for item in selected)
-            or len(set(selected)) != len(selected) or len(outcomes) != len(selected)
-        ):
-            raise PromotionError(f"Shipping {phase} operations are missing or ambiguous.")
-        executed, executed_outcomes = [], []
-        for operation, outcome in zip(selected, outcomes, strict=True):
-            if not isinstance(outcome, dict) or outcome.get("operation") != operation:
-                raise PromotionError(f"Shipping {phase} operation identity is incomplete.")
-            if outcome.get("status") == "no_op":
-                if (
-                    outcome.get("steps") != [] or not isinstance(outcome.get("reason"), str)
-                    or not outcome["reason"].strip() or outcome.get("handoff")
-                    or (outcome.get("commit") != synchronized and outcome.get("configured") is not False)
-                ):
-                    raise PromotionError(f"Shipping {phase} no-op is incomplete.")
-            else:
-                executed.append(operation)
-                executed_outcomes.append(outcome)
-        if executed:
-            _completed_deployment(
-                {"status": "ready", "head": synchronized, "release_branch": release_branch,
-                 "operations": {"status": "completed", "pending_operations": [],
-                                "completed_operations": executed, "results": executed_outcomes}},
-                synchronized, release_branch=release_branch, repo_root=repo_root,
-            )
-
-
-def finalize_result(args: argparse.Namespace) -> None:
-    """Remove only the caller's completed report; never run lifecycle operations.
-
-    This explicit completion trigger owns the temporary result file only. The
-    supplied SHA-256 identifies the exact report bytes selected for deletion.
-    Hex letter case does not change that digest.
-    All checks precede unlink; other task files and pending-work state belong to
-    their respective owners. An absent report is already cleaned; repeated
-    cleanup never runs deployment or restores work from this report.
-    """
-    execution_options = (
-        args.source_branch,
-        args.run_operation,
-        args.no_run_operation,
-        args.prepare_release_only,
-        args.ship_after_promotion,
-        args.validation_operation,
-        args.deploy_operation,
-        args.parameter,
-        getattr(args, "bundle", None),
-        getattr(args, "version_choices", None),
-        getattr(args, "version_source_commit", None),
-        getattr(args, "check_answers", None),
-        args.title,
-        args.body,
-    )
-    if any(option is not None and option is not False for option in execution_options):
-        raise PromotionError(
-            "finalize-result cannot be combined with lifecycle execution options."
-        )
-    if args.result_file is None or args.task_temp_root is None:
-        raise PromotionError("finalize-result requires result-file and task-temp-root.")
-    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", args.expected_commit or ""):
-        raise PromotionError("finalize-result requires a full expected-commit hash.")
-    verified_digest = args.verified_result_sha256
-    if verified_digest is not None:
-        verified_digest = verified_digest.lower()
-    if not re.fullmatch(
-        r"[0-9a-f]{64}", verified_digest or ""
-    ):
-        raise PromotionError(
-            "Supply verified-result-sha256 for the exact completed report."
-        )
-    repo_root = git_branches._primary_checkout(
-        args.repo_root.expanduser().resolve(strict=True)
-    )
-    common_dir = pathlib.Path(
-        require_output(
-            git_branches._git(repo_root, "rev-parse", "--path-format=absolute", "--git-common-dir"),
-            cwd=repo_root,
-        ).strip()
-    )
-    if common_dir.name != ".git":
-        raise PromotionError(
-            "Result cleanup requires a repository with a primary checkout."
-        )
-    primary_root = common_dir.parent
-    task_root = _cleanup_path(args.task_temp_root)
-    expected_parent = project_task_temp_root(primary_root)
-    if not task_root.is_dir() or task_root.parent != expected_parent:
-        raise PromotionError(
-            f"task-temp-root must be one existing task directory under {expected_parent}."
-        )
-    inside_git = run_command(
-        git_branches._git(task_root, "rev-parse", "--is-inside-work-tree"), cwd=task_root
-    )
-    if inside_git.returncode != 128:
-        raise PromotionError(
-            "task-temp-root must be outside Git worktrees and repository state."
-        )
-    path = _cleanup_path(args.result_file)
-    if not path.is_relative_to(task_root) or path == task_root:
-        raise PromotionError("result-file must be a file inside task-temp-root.")
-    inside_git = run_command(
-        git_branches._git(path.parent, "rev-parse", "--is-inside-work-tree"), cwd=path.parent
-    )
-    if inside_git.returncode != 128:
-        raise PromotionError(
-            "result-file must be outside Git worktrees and repository state."
-        )
-    if not path.exists():
-        return
-    original_stat = path.stat()
-    if not stat.S_ISREG(original_stat.st_mode) or original_stat.st_nlink != 1:
-        raise PromotionError("result-file must be a regular file without hard links.")
-    data = path.read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
-    if verified_digest is not None and digest != verified_digest:
-        raise PromotionError(
-            "Result does not match the supplied digest; select the current completed report."
-        )
-    result = json.loads(data, object_pairs_hook=_unique_result_object)
-    if args.promotion_only:
-        _completed_promotion_only(result, args.expected_commit, args.release_branch)
-    elif isinstance(result, dict) and result.get("status") in {"shipped", "already_shipped"}:
-        _completed_shipping(result, args.expected_commit, repo_root, args.release_branch)
-    else:
-        _completed_deployment(
-            result,
-            args.expected_commit,
-            release_branch=args.release_branch,
-            repo_root=repo_root,
-        )
-    # Recheck identity and contents immediately before the only destructive step.
-    _cleanup_path(path)
-    current_stat = path.stat()
-    identity = ("st_dev", "st_ino", "st_mtime_ns", "st_size", "st_mode", "st_nlink")
-    if (
-        any(
-            getattr(current_stat, field) != getattr(original_stat, field)
-            for field in identity
-        )
-        or path.read_bytes() != data
-    ):
-        raise PromotionError("Result changed during cleanup; retain and revalidate it.")
-    path.unlink()
-    if path.exists():
-        raise PromotionError(
-            "Result path was recreated during cleanup; the new file was preserved."
-        )
+        if accepted_record:
+            # Ship may already have retired this record. Source cleanup may also
+            # have updated it. Update only the still-active acceptance under the lock.
+            path = accepted_record["path"]
+            outcome = getattr(sys.exception(), "payload", None) or accepted_record["outcome"]
+            try:
+                if path.is_file():
+                    scope = json.loads(path.read_text(encoding="utf-8"))
+                    if scope["target_commit"] == accepted_record["commit"]:
+                        write_scope(path, {**scope, "timings_seconds": timings.copy()})
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                outcome["timing_record_error"] = str(exc)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -943,33 +547,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version-source-commit")
     parser.add_argument("--report-directory", type=pathlib.Path,
                         help="Task temporary directory; the writer chooses files under _operation-reports/<operation>/.")
-    parser.add_argument(
-        "--result-file",
-        type=pathlib.Path,
-        help="Retain the exact JSON outcome until verified-result finalization.",
-    )
-    parser.add_argument(
-        "--finalize-result",
-        action="store_true",
-        help="Delete an explicitly validated promotion result without running operations.",
-    )
-    parser.add_argument(
-        "--promotion-only",
-        action="store_true",
-        help="Finalize a verified promotion result that ran no deployment operations.",
-    )
-    parser.add_argument(
-        "--task-temp-root",
-        type=pathlib.Path,
-        help="Finalization boundary: <repo-parent>/tmp/<repo-name>/<task>.",
-    )
-    parser.add_argument(
-        "--expected-commit", help="Full promoted commit for result finalization."
-    )
-    parser.add_argument(
-        "--verified-result-sha256",
-        help="SHA-256 of the exact completed report selected for deletion.",
-    )
     parser.add_argument("--main-branch", default="main")
     parser.add_argument(
         "--release-branch",
@@ -1033,48 +610,10 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.finalize_result:
-        try:
-            finalize_result(args)
-        except (CommandError, PromotionError, OSError, ValueError) as exc:
-            print(
-                json.dumps(
-                    {
-                        "status": "result_cleanup_failed",
-                        "message": str(exc),
-                        "replay_required": False,
-                    },
-                    separators=(",", ":"),
-                ),
-                file=sys.stderr,
-            )
-            return 1
-        print("OK")
-        return 0
-    if args.promotion_only or any(
-        value is not None
-        for value in (
-            args.task_temp_root,
-            args.expected_commit,
-            args.verified_result_sha256,
-        )
-    ):
-        parser.error("result cleanup arguments require --finalize-result")
     started = time.monotonic()
     timings: dict[str, float] = {}
-    result_file = None
-    result_digest = None
     failed = False
     try:
-        if args.result_file is not None:
-            requested = args.result_file.expanduser().resolve()
-            if "_operation-reports" in requested.parts:
-                raise PromotionError("result-file exports must stay outside the reserved _operation-reports directory")
-            if requested.is_relative_to(args.repo_root.resolve()):
-                raise PromotionError("result-file must stay outside the repository")
-            if requested.exists() and not requested.is_file():
-                raise PromotionError("result-file must name a file")
-            result_file = requested
         result = promote(args, timings=timings)
         if result.get("status") == "version_decision_required":
             answer: Any = result["answer_schema"]
@@ -1095,40 +634,24 @@ def main(argv: list[str] | None = None) -> int:
     ) as exc:
         failed = True
         if getattr(exc, "release_not_started", False):
-            result_file = None  # A competing invocation creates no attempt record.
             args.report_directory = None
         result = (
             exc.payload
             if isinstance(exc, PromotionError) and exc.payload is not None
             else describe_command_failure(exc)
         )
-    timings["total"] = round(time.monotonic() - started, 6)
+    timings.setdefault("total", round(time.monotonic() - started, 6))
     result["timings_seconds"] = timings
-    if args.report_directory is not None:
+    if failed and not (result.get("release_not_started") or result.get("operation_report") or result.get("report_write_error")):
         try:
-            report = write_operation_report(args.report_directory, result, repo_root=args.repo_root, action="promote")
-            result["operation_report"] = str(report)
+            action = {"deployment": "deploy", "shipping": "ship"}.get(str(result.get("phase") or ""), "promote")
+            report = write_operation_report(args.report_directory, result, repo_root=args.repo_root, action=action) if action != "ship" or args.report_directory is not None else None
+            if report is not None:
+                result["operation_report"] = str(report)
         except (OSError, ValueError, CommandError) as exc:
             result["report_write_error"] = str(exc)
-    if result_file is not None:
-        try:
-            result_digest = _save_result(result_file, result)
-        except (OSError, ValueError, CommandError) as exc:
-            # Side effects may already be complete. Retain their exact outcome
-            # in the error instead of suggesting a replay to recover a record.
-            result = {
-                "status": "result_recording_failed",
-                "message": str(exc),
-                "operation_result": result,
-                "replay_required": False,
-            }
-            failed = True
-    public_result = (
-        _result_summary(result, result_file, result_digest, failed=failed)
-        if result_file is not None and result_digest is not None else result
-    )
     print(
-        json.dumps(public_result, separators=(",", ":")),
+        json.dumps(result, separators=(",", ":")),
         file=sys.stderr if failed else sys.stdout,
     )
     return 1 if failed else (2 if result.get("status") in {"pending_work", "version_decision_required", "decision_required"} else 0)

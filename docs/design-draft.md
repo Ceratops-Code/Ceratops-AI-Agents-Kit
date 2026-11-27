@@ -1129,12 +1129,12 @@ a version, artifact receipt, tag or empty receipt-only commit.
    its tests merely because a check definition or commit identifier changed.
 4. After every required target succeeds, construct each receipt from the complete
    successful results and serialize it once. Retain its SHA-256, write its exact
-   bytes with owned evidence directly at the declared final worktree paths and
+   bytes and the check summary directly at the declared final worktree paths and
    create C. If correct construction is not possible, write no receipt. Do not
    add a separate post-write receipt-validation phase.
    Targets share prepared source checkpoint B and final receipt commit C, with
    separate artifact inventories, toolchain identities and test outcomes.
-5. Compare B and C. Only exact producer-owned receipt/evidence paths may differ;
+5. Compare B and C. Only the producer's receipt and check-summary paths may differ;
    test code, validator code, source, build configuration and locks are inputs.
    Account for changed inputs in the index and working folder, including new
    input files, so unstaged edits cannot escape closure. Read each receipt from
@@ -1288,89 +1288,24 @@ It never switches execution type by filename.
 
 #### Failure-report storage and ownership (3B/4B)
 
-All three public parsers (`promote-repository.py`, `ship-repository.py`,
-and `python -m github_pr_workflow ship`) accept `--report-directory TASK_TEMP`.
-The directory is `<repo-parent>/tmp/<repo-name>/<calling-worktree-name>/`.
-`command.py::operation_report_directory()` chooses the exclusive
-`TASK_TEMP/_operation-reports/<action>/` directory. `write_failure_report()`
-always writes `failures.json` there. Reports contain failures and result
-references, without ownership labels; their location determines their producer.
-No task-wide search opens test fixtures, logs, exported results or other outputs.
+Promote and Deploy each save failures for the checkout that started the command,
+including when the installer runs in the primary checkout. The path is
+`<common-git-dir>/ceratops/_operation-reports/<checkout>/<action>/failures.json`.
+The primary checkout uses `primary`. A linked checkout uses `worktree-` followed
+by its Git registration name. The action is `promote` or `deploy`.
 
-The operation executors forward `report_directory`. When execution uses another
-checkout, `diagnostic_owner` carries the calling repository and action;
-`--diagnostic-repo-root` and `--diagnostic-action` pass those values to the
-operation CLI. Generated Ship retry arguments retain the same task directory.
-These values govern reporting only, never which operations execute.
-`capture_failure_report()` retains the original exception type and cause.
+Each report holds the original redacted errors and references to existing test
+and build results. Promote clears its report as soon as it accepts the release
+commit. Successful deployment, including a standalone repository Install,
+clears that checkout's deployment report even if another package failed earlier.
+Passing individual checks and requests for a version or runtime leave the
+reports in place. Empty report directories are removed. Ship retires both
+reports when the checkout's Git registration has gone.
 
-Before shortening an error, the helper writes complete captured output and
-structured causes atomically to its fixed report path, using the existing
-secret-redaction code. Existing successful result paths remain references, not
-copies. Child commands' explicit complete-report paths are returned unchanged,
-including the test runner's `pytest.diagnostic.path`; their files stay under
-their own helper's deletion authority. Expected decision payloads remain
-decisions, without a new failure report. Actual command failures retain their
-causes. No high-level failure receipt is produced. If a write fails or no path
-was supplied, full diagnostics remain in the response. An unreadable unresolved
-failure report is retained with the current failure returned in full.
-
-Retention is one current failure-only document per worktree/requested action.
-Named command/check failures replace only their same-work entries; other
-unresolved entries and accepted-result references survive replacement. The
-requesting workflow decides obsolescence from existing matching results.
-`remove_failure_report()` requires all recorded failure IDs to be resolved and
-commands to have stopped, and removes only the matching managed file. For
-example, corrected tests passing can resolve their report before Ship finishes;
-one passing check cannot clear a report containing another unfixed failure.
-Unlock, restart, exception and phase advancement confer no deletion authority.
-Successful/mixed test results, build results, receipts, required acceptance logs,
-other worktrees/actions and unmanaged user-retained files are excluded.
-Report lookup stays inside the task's `_operation-reports` directory, without
-following redirected directories. No process discovery or repeat
-acceptance checks are added.
-
-4B connects success at the code that consumes each result. Promote and
-`ship_repository.py` pass successful SDLC results to
-`repository_operation.py::remove_operation_failures()`. The executor also calls
-it for an exact reused pass and completed operation, and reports individual
-successful command positions before starting the next command. Deferred/no-op
-work is not a pass. Skill-action failures use the requesting SDLC operation and
-step identity, so completing one selected skill cannot clear another's report.
-Ship's retained delivery results use this same path without repeating effects.
-
-`command.py::remove_resolved_failures()` compares the supplied command/check IDs
-with owned reports' keys, not their diagnostic prose. It handles earlier files
-in the same task tree as well as the currently selected path. Partial success
-keeps remaining failures and accepted-result references; complete resolution
-removes the obsolete managed report. Full-operation success covers all that
-operation's failed step IDs, including steps absent from the current contract;
-partial command success still resolves only its exact completed positions.
-It retains uncertain writers and files with different ownership or format.
-An I/O error is returned as `report_cleanup_error` on the successful result;
-it does not revoke that success or schedule another check/build/delivery.
-On the next normal call, an applicable saved success takes this same cleanup
-path without repeating its effect. An interruption before deletion leaves the
-report for that call; after deletion, absence is already success. Successful
-cleanup clears an earlier cleanup error. A newer failure that prevents result
-reuse, or an unresolved different check, keeps its diagnostics.
-No file is created unless the caller selected an output path and there is no
-existing complete child report to reference; without a selected path the complete
-error stays in the returned result.
-
-`ship.py::run_parallel_gates()` retires the selected repository/PR's CI failure
-after its existing exact-head check succeeds and the concurrent waits finish,
-including when review subsequently needs attention. CI waiting and blocker
-construction live in `wait_pr_checks.py`; polling and gate policy are unchanged.
-Other workflow-level errors clear only at that workflow's terminal success.
-No reader registry or per-error model review is involved. Test-runner-owned
-report cleanup remains 6E; explicit request abandonment/replacement and
-worktree-removal connections remain 20C/21.
-
-The cases in `tests/repository_lifecycle/test_failure_reports.py` cover matching
-success before later work, partial and reused passes, retained delivery results,
-wrong-owner and child-file preservation, and interruption around report writes
-and deletion. The GitHub workflow/shipping suites cover the moved check waiting.
+`command.py::operation_report_directory()` derives the paths from Git. Other
+operations use `--report-directory TASK_TEMP` for diagnostics. The operation
+CLI's `--evidence-file` selects a caller-owned export. Reports are replaced
+atomically. A storage error is returned with the operation outcome.
 
 `command.py::release_write_context()` waits through the existing synchronous
 calls in `run_command()` and `repository_operation.py`. `hold_write_lock.py`
@@ -1479,7 +1414,7 @@ only optional command supervision remains deferred.
 
 | Record | Authoritative content | Storage and creation |
 | --- | --- | --- |
-| Build receipt | Attempt ID, pre-test B, unit/version/target and required targets, declared build inputs, artifacts and dependencies by digest, original required checks and completed outcomes, and evidence digests | Written after checks and committed at `.ceratops/build/<unit>/<version>/build_receipt.json`; add `<target>` below the version for separately qualified targets; it contains neither its own hash nor C |
+| Build receipt | Attempt ID, pre-test B, unit/version/target and required targets, declared build inputs, artifacts and dependencies by digest, original required checks and completed outcomes, and the check-summary digest | Written after checks and committed at `.ceratops/build/<unit>/<version>/build_receipt.json`; add `<target>` below the version for separately qualified targets; it contains neither its own hash nor C |
 | Artifact receipt | Final C, repository-relative build-receipt path, hash of its exact committed bytes, store-relative artifact locations and completed acceptance reference | Stored alongside immutable artifacts in the Git common directory after closure passes |
 | Promotion/deployment completion record | Selected artifact receipts, integrated release commit, version/target, expected old and resulting refs, successful completed effects | Existing owning lifecycle result; it does not duplicate test acceptance or record aggregate failure; essential unfinished-request data stays in checkpoints |
 
@@ -1514,18 +1449,15 @@ verifies that completed C/store record without rerunning acceptance.
 
 Each artifact-test result identifies the exact artifact paths/hashes it tested;
 source-check results identify their applicable inputs and check versions.
-Retained evidence, dependency locks and supporting files declare safe relative
+Dependency artifacts and locks declare safe relative
 paths, byte sizes, hashes and a `git` or `store` root. Git references are read
 from C; store references are read within the selected version/target directory.
 Retain required dependency artifacts in that stored output set rather than
 depending on the producing worktree or temporary environments remaining present.
 Portable context is closed to logical OS, architecture, runtime and tool
 identities; secrets, credentials, raw logs, temporary paths, installation paths
-and machine-specific absolute paths are not receipt fields. A supporting log is
-retained only when a result needs it and only after sanitization. Completed logs
-use a `store` reference inside the version directory and inherit its bounded
-artifact-store retention. The internal route creates no temporary log; a future
-caller that creates one must own and remove it. The readers perform no creation,
+and machine-specific absolute paths are not receipt fields. The readers perform
+no creation,
 cleanup or retention mutation.
 
 Select the full version before B, independently of the not-yet-created C.
@@ -1648,7 +1580,7 @@ selected completed identity, with no new build inputs or current test list. It
 uses recorded successful completion without reconstructing acceptance from
 today's test catalog, performs safe parsing, identity matching and recorded-file
 integrity comparisons once at the consumption boundary, and returns exact
-artifact, dependency and supporting-file paths. The original build-inputs record
+artifact and dependency paths. The original build-inputs record
 is retained and hash-checked, not compared with new inputs. Changed source or
 locks belong to a new build; they do not revoke an earlier artifact's acceptance.
 Missing, failed, unfinished, malformed, wrong-identity or corrupt records/files
@@ -1790,7 +1722,8 @@ boundary. It resolves the receipt-derived tag for explicit-path, version/tag and
 completed-operation selections alike. A supplied tag must equal the derived
 name; a completed-operation selection additionally supplies its saved C and
 acceptance identity. No mode discovers a latest receipt. The function reads the
-committed receipt and every `git`-rooted input/evidence as Git objects at C,
+committed receipt, check summary and every `git`-rooted input as Git objects at
+C,
 reads `store`-rooted files only under the selected receipt's version/target
 directory, and returns the identity, C, exact artifact paths and the original
 recorded checks/results. It does not change the checkout.
@@ -1920,8 +1853,8 @@ generation. Alpha-only destinations have no invented beta/stable slot. A named
 worktree keeps its latest approved build, including alpha. Overlapping slots
 deduplicate; failed installations cannot advance a successful slot.
 
-`retain_artifact_versions()` copies each complete selected package, dependencies,
-supporting files and original receipt bytes directly to
+`retain_artifact_versions()` copies each complete selected package, dependencies
+and original receipt bytes directly to
 `<git-common-dir>/ceratops/artifacts/beta-stable/<unit>/<version>/<target>/`, or
 `<destination>/deployed/<unit>/<existing-generation>/<target>/`. Destination
 copies also include the installer's recorded runnable files and successful
@@ -2067,7 +2000,7 @@ remain protected. Current state is checked before removal, and expected-head Git
 transactions protect branch deletion.
 
 The helper owns one unfinished path/ref-bound record per target under
-`<common-git-dir>/codex/repository-lifecycle/shipped-cleanup/` and one reusable
+`<common-git-dir>/ceratops/repository-lifecycle/shipped-cleanup/` and one reusable
 native lock beside that directory. Startup resumes unfinished removals before
 discovering new candidates and removes orphaned owned atomic-write siblings.
 Success removes the exact record and sibling, then the empty record directory;
@@ -2140,9 +2073,9 @@ they do not rename old files, alter tags or rerun accepted builds/tests.
 | `ceratops/locks/{skill-updates,artifact-versions}/<worktree-id>.lock` | Obsolete checkpoint-lock files; no new creation or use. Retire exact files during the next authorized deployment after old invocations stop; retain/report any still in use. No recurring scan or effect on other locks. |
 | `ceratops/locks/release-local` | Implemented internal write-lock helper; one persistent native lock per Git common directory, with an in-place one-byte unfinished-run flag. Clear only after explicit clean completion, never during checkpoint cleanup or worktree removal. Current release writers use it in 2B; steps 3 and 4 complete the batch. |
 | `<destination>/locks/install` | Planned in steps 17–19; use the same helper and unfinished-run flag across source worktrees, through generation production, activation and cleanup. Retain the file; no mandatory OS process groups. |
-| Committed build receipt/evidence | Producer; current record plus at most two predecessors per unit/check group in the checkout; Git commit history supplies historical retrieval without an extra record database |
-| `ceratops/artifacts/<unit>/<version>/` with optional target subdirectory | Artifact store; immutable artifacts, supporting files and artifact receipt. The 4F retention functions keep each unpromoted worktree's latest approved build and the separate shared/destination selections described above. Unconnected callers retain the existing current-plus-two policy per repository/unit/target and version class until their planned adoption. |
-| `.ceratops/build/<unit>/<version>/build_receipt.json` with optional target directory | Operation runner; directly written final result, validated and reused by exact bytes, committed at C with other declared Git evidence and retained historically by Git |
+| Committed build receipt and check summary | Producer; current record plus at most two predecessors per unit/check group in the checkout; Git commit history supplies historical retrieval without an extra record database |
+| `ceratops/artifacts/<unit>/<version>/` with optional target subdirectory | Artifact store; immutable artifacts, dependencies and artifact receipt. The 4F retention functions keep each unpromoted worktree's latest approved build and the separate shared/destination selections described above. Unconnected callers retain the existing current-plus-two policy per repository/unit/target and version class until their planned adoption. |
+| `.ceratops/build/<unit>/<version>/build_receipt.json` with optional target directory | Operation runner; directly written final result, validated and reused by exact bytes, committed at C with its check summary and retained historically by Git |
 | `artifacts/worktrees/<checkout>/_in-test/<unit>/<version>/` with optional target directory | Temporary build/test output; one build runs per worktree. Passing target receipts and saved check outcomes preserve checked work until storage/tag completion. Exclusive directory creation allocates the version. Cleanup removes unfinished output only within that checkout/item. |
 | `artifacts/<unit>/<version>/.diagnostics/<target>.json` | Completion owner; one bounded directly replaced report per version/target, removed after that build completes. Separate from accepted evidence. |
 
@@ -2152,7 +2085,8 @@ reported.
 Deleting an unreferenced local copy changes availability, not the historical
 acceptance of its bytes. Version selection checks immutable version tags, so
 pruning a directory never makes a completed version reusable. Pruning tracked
-receipt/evidence copies belongs to preparation before B; Git at C retains their
+copies of receipts and check summaries belongs to preparation before B; Git at C
+retains their
 historical contents. No new generic cleanup daemon, source-copy owner or unbounded
 operational history is introduced.
 
@@ -2223,48 +2157,20 @@ removed names, destination, source commit, transaction ID and runtime-cleanup de
 The MCP installer follows the same separation and also returns the manager's
 complete `maintenance` object (`removed`, `deferred`, `errors`).
 
-`command.py::write_operation_report()` owns operation snapshots in
-`TASK_TEMP/_operation-reports/<action>/`, including after Ship removes the source
-worktree. Promotion and the operation CLI return their actual `operation_report`
-path. Successful outcomes replace `result.json`; unfinished outcomes replace
-`result-<operation-set-digest>.json`, derived from the original unresolved work.
-Identical retries therefore retain exactly one snapshot per operation set.
-No per-file ownership marker or scan of other task outputs is used.
+Promote keeps its elapsed seconds in the existing branch record at
+`<git-common-dir>/ceratops/repository-lifecycle/promotions/sha256-<branch-hash>.json`.
+Only a live record for the accepted commit receives timings. Ship and source
+cleanup use the branch, commit and sources even when timings are absent.
+The public command returns the outcome directly.
 
-Atomic publication uses the existing `.<report-name>.operation-report.tmp`
-staging file. It is removed on completion or interruption; the next stopped-writer
-cleanup also removes abandoned staging files in the dedicated directory.
-Successful operations remove matching failed reports there. Partial completion
-updates `unresolved_operations` while retaining the original outcome and error.
-Successful snapshots remain until replaced or the task temp directory is removed.
-Reports never authorize skipping or resuming lifecycle effects. Cleanup failures
-preserve completed work and return path-specific `report_cleanup_errors` plus
-the compact `report_cleanup_error` message.
+Repository Install dispatches the skill or MCP installer named by the SDLC
+declaration. A failed installation returns its cause and the command for the
+same checkout, commit and package. A completed Deploy or standalone repository
+Install retires that checkout's deployment failures. The installer owns the
+installed runtime and its own diagnostics.
 
-Promotion's `--result-file` is an explicitly retained export, written without
-ownership metadata regardless of the configured temporary-folder base. It stays
-outside `_operation-reports`. Its caller can remove the export explicitly with
-`--finalize-result`. `--evidence-file` similarly names the operation CLI's
-explicit failure export, removed by that same CLI after success. Test results,
-accepted build receipts and installer-owned records retain their own stores
-and lifetimes. They are never inferred to be temporary reports from their JSON.
-
-Repository Install dispatches the skill or MCP installer named in the checkout's
-SDLC declaration. The installer returns its result to that call. A successful
-operation clears matching managed reports in the requesting task. If the
-installer is unavailable or fails, Install reports the cause and returns its
-normal command for the same source and inputs. After correcting the cause,
-run that command to finish the installation. A standalone installer has no
-authority over the repository's reports.
-
-For an explicit promotion export, `--finalize-result` uses the caller's path,
-digest and expected commit to remove that exact completed report. An export
-requested for retention stays available. A pending or failed installation
-keeps its report until the matching operation finishes. Removing a report
-leaves the recorded installation outcome intact. Repeating the explicit cleanup
-after the exact file is gone succeeds without running Install or Promote again.
-Build receipts, successful results and unrelated files are excluded. An optional
-MCP `--evidence-output` is a caller-owned installation result, not a promotion
+An optional MCP `--evidence-output` is a caller-owned installation result, not a
+promotion
 record; its parent must exist and it cannot overwrite an installation input.
 It keeps one current file; its caller removes it after use.
 Repository package build/test acceptance remains with the SDLC caller: current
@@ -2541,9 +2447,8 @@ Interrupted conversion can be called again. Unknown owners or missing original
 facts are reported and retained; normal calls do not perform this scan.
 Skill-update request cleanup first saves any remaining actual check observations;
 missing original check-code versions are stated and never treated as reusable passes.
-Failure reports are deleted only after the matching work's success is saved;
-repeating the call finishes missed deletion without repeating accepted checks.
-Unrelated reports remain. Git build summaries stay usable without local files.
+Each workflow retires its own report after success. Git build summaries stay
+usable without local files.
 Environment values are hashed,
 not copied into records. `--qualification-level` selects alpha/beta/rc/final eligibility;
 ordinary checks default to alpha and promotion tests to beta. Check-only changes
@@ -2593,35 +2498,45 @@ detected dependency files, and native errors. It does not implement another
 preset or package-version resolver, and it does not read hosted job logs.
 
 `collect_dependency_coverage()` extends the previous Dependabot collection. Setup,
-health and dependency review use the same root `renovate.json` ownership scope.
+health and dependency review honor the repository’s effective dependency scope.
+The compatibility contract limits updates to the files maintained locally in
+AuTopsy and the two imported Codex application repositories. A narrower Renovate
+scope narrows coverage further.
 Forks need explicit owned paths; upstream alerts remain visible as upstream
 maintenance. A Dependabot entry cannot narrow updates to one file inside a
 directory or exclude members of a workspace. Setup stops before changing such
 an entry when it would also update upstream-owned files. New entries cover the
 actual manifest/workspace directories and group minor/patch updates while
 preserving existing schedules and custom groups. Shared defaults and the native
-Renovate version live in the compatibility contract. New root Renovate configs
-reference the owner's preset; they do not copy that policy into every repository.
-The workflow generator also refreshes its two named native Renovate CI steps
-from the template, including the pinned tool version. Other workflow steps and
-comments remain repository-owned.
+Renovate version live in the compatibility contract. For the configured GitHub owners,
+Ceratops reads `renovate-config/org-inherited-config.json`. When `requireConfig`
+is
+`ignored`, the owner’s policy controls extraction, including `.python-version`.
+Setup omits the local preset file and its CI steps. A checkout that still contains
+an ignored local config reports incomplete coverage because the pinned CLI would
+read it. The shared preset repository
+keeps the CI checks for the policy it publishes. Other installations can still
+use a repository config. The GitHub alert and Dependabot settings keep their own
+scope.
 
 The compatibility command's `--dependency-policy-only` mode calls that same
 dependency collection and policy writer without preparing skills, SDLC,
-environments or test support. Its workflow update appends the configuration job
-from the maintained template, preserving existing application jobs. The command
+environments or test support. It updates the generated CI steps for the policy
+files the repository owns. The command
 uses the existing file snapshots and rollback on a caught write failure. Repeating
 the request preserves the current configuration and avoids duplicate CI jobs.
 
-Renovate's local read uses this checkout's Git-directory cache under
-`ceratops/renovate-cache`. npm manages its downloaded CLI cache; Renovate manages
-its temporary extraction cache with repository caching disabled and a one-hour
-hard cache lifetime. The reader keeps one empty global config and its native
-lock in that folder. Atomic replacement removes its one temporary file on
-success and at the next locked initialization after interruption. No result
-history is saved there. This prevents ambient JavaScript configuration from
-running. npm retrieves the pinned Renovate CLI; dependency installation, other
-tool downloads and repository scripts are disabled. Failures
+Renovate stores disposable files under `<git-common-dir>/ceratops/renovate-cache/`.
+The primary checkout uses `primary/`. Each linked checkout uses
+`worktree-<Git registration name>/`, so moving the checkout preserves its cache.
+The reader locks the cache directory while opening or retiring a checkout cache.
+Each native command holds its own checkout's lock. The next configuration read
+removes caches whose Git registration is gone once the last command has exited.
+The checkout's empty global configuration prevents ambient JavaScript from running.
+The reader removes an interrupted configuration write at the next start.
+Renovate uses a one-hour hard cache lifetime with repository caching disabled.
+npm manages the pinned CLI download. Dependency installation, other tool
+downloads and repository scripts are disabled. Failures
 retain the invocation, exit status and redacted output streams in the caller's
 report; successful configuration reads never imply a successful hosted job.
 

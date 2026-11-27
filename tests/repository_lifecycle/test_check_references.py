@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib
 import json
 import pathlib
+import runpy
 import subprocess
 import sys
 
@@ -29,7 +30,8 @@ def test_source_cleanup_scope_has_no_dependency_on_old_local_results(repository)
     path = owner.scope_path(repo, "main")
     scope = {"version": 2, "target_branch": "main", "target_commit": commit,
              "sources": [{"branch": "codex/task", "commit": commit, "state": "retained"}]}
-    for _ in range(2):
+    for optional in ({}, {"timings_seconds": {"total": 3.5}}, {"timings_seconds": "incomplete"}):
+        scope.update(optional)
         owner.write_scope(path, scope)
         read = owner.parse_promotion_scope(json.loads(path.read_text()), repo, "main", commit)
         assert read == scope
@@ -90,10 +92,11 @@ def test_source_scope_write_repeats_after_interruption(repository, monkeypatch, 
     scope = {"version": 2, "target_branch": "main", "target_commit": commit,
              "sources": [{"branch": "codex/task", "commit": commit, "state": "retained"}]}
     actual = owner._cleanup["_write_scope"]
+    interruption: BaseException = KeyboardInterrupt()
     def interrupt(path, value):
         if after:
             actual(path, value)
-        raise KeyboardInterrupt()
+        raise interruption
     with monkeypatch.context() as patch:
         patch.setitem(owner._cleanup, "_write_scope", interrupt)
         with pytest.raises(KeyboardInterrupt):
@@ -101,3 +104,18 @@ def test_source_scope_write_repeats_after_interruption(repository, monkeypatch, 
     owner.write_scope(path, scope)
     owner.write_scope(path, scope)
     assert json.loads(path.read_text()) == scope
+
+    timed_phase = runpy.run_path(str(support.PROMOTE_REPOSITORY))["_timed_phase"]
+    timings = {"checks-and-builds": 1.25}
+    accepted = {"path": path, "commit": commit, "outcome": {"status": "ready"}}
+    interruption = OSError("timing write interrupted")
+    with monkeypatch.context() as patch:
+        patch.setitem(owner._cleanup, "_write_scope", interrupt)
+        with timed_phase(timings, "total", accepted_record=accepted):
+            pass
+    assert accepted["outcome"] == {"status": "ready", "timing_record_error": str(interruption)}
+    assert json.loads(path.read_bytes()) == ({**scope, "timings_seconds": timings} if after else scope)
+    path.unlink()
+    with timed_phase(timings, "total", accepted_record=accepted):
+        pass
+    assert not path.exists()

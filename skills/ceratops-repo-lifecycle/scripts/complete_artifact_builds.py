@@ -72,7 +72,6 @@ def _receipt_store_records(receipt: Mapping[str, Any]) -> list[dict[str, Any]]:
         *receipt["checkInputs"],
         *(artifact for item in receipt["dependencies"] for artifact in item["artifacts"]),
         *receipt["artifacts"],
-        *receipt["supportingFiles"],
     ]
     return [dict(item) for item in records if item["root"] == "store"]
 
@@ -86,11 +85,7 @@ def _receipt_git_inputs(receipt: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def _receipt_git_results(receipt: Mapping[str, Any]) -> list[dict[str, Any]]:
-    return [
-        dict(item)
-        for item in receipt["supportingFiles"]
-        if item["root"] == "git"
-    ] + ([dict(receipt["checkSummary"])] if "checkSummary" in receipt else [])
+    return [dict(receipt["checkSummary"])] if "checkSummary" in receipt else []
 
 
 def _verify_output_inventory(
@@ -203,17 +198,7 @@ def _prepared_result(
             _receipt_store_records(receipt), key=lambda value: value["path"]
         )
     )
-    git_files = tuple(
-        {
-            "root": "git",
-            "path": item["path"],
-            "size": item["size"],
-            "sha256": item["sha256"],
-        }
-        for item in sorted(
-            _receipt_git_results(receipt), key=lambda value: value["path"]
-        )
-    )
+    git_files = tuple(_receipt_git_results(receipt))
     relative = sdlc_results._bundle_relative_path(
         receipt["receiptPath"], label="Prepared build receipt"
     )
@@ -289,7 +274,7 @@ def prepare_versioned_build_receipt(
                              if check.get("kind") == "repository-check" and check["id"] == operation), {})
             version = (observed.get("check_version") or result.get("check_result", {}).get("check_version")
                        or result.get("commit") or transaction.pre_test_commit)
-            common: dict[str, Any] = {"id": check_id, "version": version, "status": "passed", "evidence": []}
+            common: dict[str, Any] = {"id": check_id, "version": version, "status": "passed"}
             if ".pre-build-checks." in operation:
                 source_checks.append({**common, "inputs": [source_definition["id"]]})
                 required.append({"kind": "source-check", "id": check_id, "version": version})
@@ -301,7 +286,7 @@ def prepare_versioned_build_receipt(
             if check["id"] not in item.build_check_groups:
                 continue
             common = {"id": check["id"], "version": check["check_version"],
-                      "status": "passed", "evidence": []}
+                      "status": "passed"}
             artifact_tests.append({**common, "artifacts": [
                 {key: record[key] for key in ("root", "path", "sha256")} for record in records]})
             required.append({"kind": "artifact-test", "id": common["id"], "version": common["version"]})
@@ -361,7 +346,7 @@ def prepare_versioned_build_receipt(
             "dependencies": dependencies, "artifacts": records,
             "installationArtifactPath": command_result["installationArtifactPath"],
             "requiredChecks": required, "sourceChecks": source_checks, "artifactTests": artifact_tests,
-            "supportingFiles": [], "committedResultPaths": [transaction.receipt_path(target)],
+            "committedResultPaths": [transaction.receipt_path(target)],
             **item.build_details,
         }
     if receipt is None:
@@ -401,9 +386,6 @@ def prepare_versioned_build_receipt(
         transaction.repo_root / summary_path, summary_raw,
         label="check summary", parser=sdlc_results.parse_check_summary,
     )
-    for record in _receipt_git_results(validated):
-        _verify_worktree_record(transaction.repo_root, record)
-
     prepared = _prepared_result(transaction, target, raw)
     _persist_exact_bytes(
         prepared.worktree_path,
@@ -955,7 +937,7 @@ def _write_version_artifact_receipts(
         path = transaction.artifact_receipt(target)
         destination = path.parent
         records = [*receipt["artifactInputs"], *receipt["checkInputs"],
-                   *receipt["artifacts"], *receipt["supportingFiles"],
+                   *receipt["artifacts"],
                    *(record for dependency in receipt["dependencies"] for record in dependency["artifacts"])]
         for record in records:
             if record["root"] == "store":

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import pathlib
 from typing import Any
@@ -333,23 +332,12 @@ if settings['effect'] == 'replace':
             raise OSError('interrupted after receipt replacement')
         return result
     os.replace = replace
-elif settings['effect'] == 'unlink':
-    original = pathlib.Path.unlink
-    def unlink(path, *args, **kwargs):
-        selected = path == target
-        if selected and phase == 'before':
-            raise OSError('interrupted before record deletion')
-        result = original(path, *args, **kwargs)
-        if selected and phase == 'after':
-            raise OSError('interrupted after record deletion')
-        return result
-    pathlib.Path.unlink = unlink
 sys.argv = [str(script), *sys.argv[3:]]
 runpy.run_path(str(script), run_name='__main__')
 """
     settings = {"home": str(case.home), "effect": effect, "phase": phase,
                 "python_runtime": python_runtime,
-                "target": str(case.record if effect == "unlink" else case.output),
+                "target": str(case.output),
                 "imports": str(ROOT / "skills/ceratops-repo-lifecycle/scripts")}
     return subprocess.run([sys.executable, "-c", code, json.dumps(settings),
                            str(script), *arguments], cwd=case.repo, capture_output=True,
@@ -361,31 +349,11 @@ def _receipt_writer_arguments(case):
             "--evidence-output", str(case.output)]
 
 
-def _receipt_finalizer_arguments(case):
-    if case.record.exists():
-        case.report_digest = hashlib.sha256(case.record.read_bytes()).hexdigest()
-    return ["--repo-root", str(case.repo), "--finalize-result",
-            "--release-branch", "release/local", "--result-file", str(case.record),
-            "--task-temp-root", str(case.task), "--expected-commit", case.commit,
-            "--verified-result-sha256", case.report_digest]
-
-
-def _record_actual_installation(case, receipt):
-    """Model the repo caller saving the result of its own installation call."""
-    report = json.loads(case.record.read_text(encoding="utf-8"))
-    outcome = report["operations"]["results"][0]
-    outcome.update(handoff_completed=True, steps=[1],
-                   step_results=[{"step": 1, "result": receipt}])
-    case.record.write_text(json.dumps(report), encoding="utf-8")
-
-
 @pytest.mark.parametrize("name", ["source_search_mcp", "sample-mcp-server"])
-@pytest.mark.parametrize("interruption", [None, "replace-before", "replace-after",
-                                          "unlink-before", "unlink-after"])
+@pytest.mark.parametrize("interruption", [None, "replace-before", "replace-after"])
 def test_mcp_receipt_cli_survives_repeat_and_effect_interruptions(tmp_path, name, interruption):
     case = _make_mcp_receipt_case(tmp_path, name)
     writer = ROOT / "skills/ceratops-mcp-server-lifecycle/scripts/install-mcp-server.py"
-    finalizer = ROOT / "skills/ceratops-repo-lifecycle/scripts/promote-repository.py"
     accepted = (case.current.read_bytes(), case.accepted.read_bytes())
     original_report = case.record.read_bytes()
     if interruption and interruption.startswith("replace"):
@@ -404,18 +372,6 @@ def test_mcp_receipt_cli_survives_repeat_and_effect_interruptions(tmp_path, name
         assert receipt["maintenance"] == json.loads(case.manager.read_text())["maintenance"]
         assert json.loads(case.output.read_text(encoding="utf-8")) == receipt
         assert case.record.read_bytes() == original_report
-    _record_actual_installation(case, receipt)
-    arguments = _receipt_finalizer_arguments(case)
-    if interruption and interruption.startswith("unlink"):
-        phase = interruption.split("-")[1]
-        failed = _receipt_cli(case, finalizer, arguments, "unlink", phase)
-        assert failed.returncode == 1
-        assert json.loads(failed.stderr)["replay_required"] is False
-        assert case.record.exists() == (phase == "before")
-    for _ in range(2):
-        result = _receipt_cli(case, finalizer, arguments)
-        assert result.returncode == 0 and result.stdout.strip() == "OK", result.stderr
-    assert not case.record.exists()
     assert (case.current.read_bytes(), case.accepted.read_bytes()) == accepted
     assert case.manager.exists() and case.output.exists()
 
@@ -432,45 +388,10 @@ def test_mcp_installer_ignores_repository_reports_and_repo_keeps_pending_work(tm
     case.record.write_text(json.dumps(record), encoding="utf-8")
     original = case.record.read_bytes()
     writer = ROOT / "skills/ceratops-mcp-server-lifecycle/scripts/install-mcp-server.py"
-    finalizer = ROOT / "skills/ceratops-repo-lifecycle/scripts/promote-repository.py"
     for _ in range(2):
         installed = _receipt_cli(case, writer, _receipt_writer_arguments(case))
         assert installed.returncode == 0, installed.stderr
         assert case.record.read_bytes() == original
-        failed = _receipt_cli(case, finalizer, _receipt_finalizer_arguments(case))
-        assert failed.returncode == 1 and case.record.read_bytes() == original
-
-
-@pytest.mark.parametrize("fault", ["malformed-mcp-name", "skill-underscore", "commit", "debt", "maintenance"])
-def test_mcp_receipt_cli_keeps_incomplete_installation_results(tmp_path, fault):
-    case = _make_mcp_receipt_case(tmp_path, "source_search_mcp")
-    writer = ROOT / "skills/ceratops-mcp-server-lifecycle/scripts/install-mcp-server.py"
-    finalizer = ROOT / "skills/ceratops-repo-lifecycle/scripts/promote-repository.py"
-    result = _receipt_cli(case, writer, _receipt_writer_arguments(case))
-    assert result.returncode == 0, result.stderr
-    receipt = json.loads(result.stdout)
-    if fault == "malformed-mcp-name":
-        receipt["deployed"] = ["source__search"]
-    elif fault == "skill-underscore":
-        promotion = json.loads(case.record.read_text(encoding="utf-8"))
-        promotion["operations"]["results"][0]["handoff"] = "ceratops-skill-lifecycle/deploy"
-        case.record.write_text(json.dumps(promotion), encoding="utf-8")
-        receipt["producer"] = "ceratops-skill-lifecycle/deploy"
-    elif fault == "commit":
-        receipt["commit"] = "0" * 40
-    elif fault == "maintenance":
-        receipt["maintenance"]["errors"] = ["hidden error"]
-    else:
-        receipt["cleanup_debt"] = ["unfinished"]
-    _record_actual_installation(case, receipt)
-    original = case.record.read_bytes()
-    for _ in range(2):
-        failed = _receipt_cli(case, finalizer, _receipt_finalizer_arguments(case))
-        assert failed.returncode == 1 and case.record.read_bytes() == original
-        message = json.loads(failed.stderr)
-        assert message["replay_required"] is False
-        if fault in {"malformed-mcp-name", "skill-underscore"}:
-            assert "invalid deployment identities" in message["message"]
 
 
 @pytest.mark.parametrize("fault", ["missing-parent", "directory", "input"])

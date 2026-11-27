@@ -176,7 +176,6 @@ def test_release_builds_expand_all_kinds_and_pass_exact_outputs(tmp_path, monkey
         with release_write_context(tmp_path):
             promoted = module["_deploy_completed_promotion"](args, accepted)
             result = promoted["operations"]
-        module["_completed_deployment"](promoted, accepted.result["head"], repo_root=tmp_path)
         assert [item["operation"] for item in result["results"]] == [name]
         assert any(item["operation"].endswith(".actions.build") for item in result["build_results"])
         assert any(item["operation"] == lifecycle and item["status"] == "completed"
@@ -1025,14 +1024,15 @@ def test_incomplete_ownership_blocks_its_check_and_keeps_earlier_results(
     invalid = runner.replace(valid, operation=valid.operation + "-invalid",
                              check_results={"product-inputs": ["unknown/*.py"], "check-inputs": ["scripts/check.py"]})
     monkeypatch.setenv("CERATOPS_TASK_TEMP_ROOT", str(tmp_path / "tmp"))
-    report_path = tmp_path / "tmp" / repo.name / repo.name / "_operation-reports" / "promote" / "failures.json"
+    task_reports = tmp_path / "tmp" / repo.name / repo.name
+    report_path = repo / ".git/ceratops/_operation-reports/primary/promote/failures.json"
     accepted = tmp_path / "accepted.json"
     accepted.write_text("original accepted bytes")
     callbacks = Mock(wraps=runner.run_progress_command)
     monkeypatch.setattr(runner, "run_progress_command", callbacks)
     result = runner.execute_prepared_operations(
         [valid, invalid],
-        report_directory=report_path.parents[2] if report_selected else None,
+        report_directory=task_reports if report_selected else None,
         diagnostic_owner=(repo, "promote"),
         successful_results=[{"status": "passed", "path": str(accepted)}],
     )
@@ -1043,14 +1043,12 @@ def test_incomplete_ownership_blocks_its_check_and_keeps_earlier_results(
     assert result["pending_operations"] == [invalid.operation]
     assert str(accepted) in result["successful_result_paths"]
     assert (repo / "source-checks.txt").read_text() == "x"
-    if report_selected:
-        report = json.loads(report_path.read_text())
-        assert result["diagnostic_output"] == str(report_path)
-        assert "owner" not in report
-        assert str(accepted) in report["successful_result_paths"]
-        assert any("ownership" in value["message"] for value in report["failures"].values())
-    else:
-        assert not report_path.exists()
+    report = json.loads(report_path.read_text())
+    assert result["diagnostic_output"] == str(report_path)
+    assert "owner" not in report
+    assert str(accepted) in report["successful_result_paths"]
+    assert any("ownership" in value["message"] for value in report["failures"].values())
+    assert not (task_reports / "_operation-reports").exists()
     assert accepted.read_text() == "original accepted bytes"
 
 
@@ -1063,7 +1061,8 @@ def test_a_successful_exit_cannot_replace_missing_or_conflicting_producer_eviden
     repo.mkdir()
     _fixture(repo)
     monkeypatch.setenv("CERATOPS_TASK_TEMP_ROOT", str(tmp_path / "tmp"))
-    report_path = tmp_path / "tmp" / repo.name / repo.name / "_operation-reports" / "promote" / "failures.json"
+    task_reports = tmp_path / "tmp" / repo.name / repo.name
+    report_path = repo / ".git/ceratops/_operation-reports/primary/promote/failures.json"
     accepted = tmp_path / "accepted.json"
     accepted.write_text("original accepted bytes")
     stdout = "first output\n" + "complete stdout\n" * 1000 + "last output"
@@ -1089,7 +1088,7 @@ def test_a_successful_exit_cannot_replace_missing_or_conflicting_producer_eviden
     monkeypatch.setattr(runner, "run_progress_command", execute)
     result = runner.execute_prepared_operation(
         _check(repo),
-        report_directory=report_path.parents[2] if report_selected else None,
+        report_directory=task_reports if report_selected else None,
         diagnostic_owner=(repo, "promote"),
         successful_results=[{"status": "passed", "path": str(accepted)}],
     )
@@ -1097,16 +1096,13 @@ def test_a_successful_exit_cannot_replace_missing_or_conflicting_producer_eviden
     assert "outcome" in result["message"] or "result" in result["message"]
     assert result["failed_step"] == 1
     assert result["successful_result_paths"] == [str(accepted)]
-    if report_selected:
-        report = json.loads(report_path.read_text())
-        assert result["diagnostic_output"] == str(report_path)
-        assert "owner" not in report
-        assert report["successful_result_paths"] == [str(accepted)]
-        details = report["failures"]["repository.actions.pre-build-checks.check-groups.tests:1"]
-        assert len(json.dumps(result)) < 5000
-    else:
-        assert not report_path.exists()
-        details = result
+    report = json.loads(report_path.read_text())
+    assert result["diagnostic_output"] == str(report_path)
+    assert "owner" not in report
+    assert report["successful_result_paths"] == [str(accepted)]
+    details = report["failures"]["repository.actions.pre-build-checks.check-groups.tests:1"]
+    assert len(json.dumps(result)) < 5000
+    assert not (task_reports / "_operation-reports").exists()
     assert details["command_output"] == {"stdout": stdout, "stderr": stderr}
     assert accepted.read_text() == "original accepted bytes"
 

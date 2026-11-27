@@ -511,12 +511,17 @@ def plan_ceratops_compatibility(
 ) -> CompatibilityPlan:
     """Validate target evidence and compose writes without changing files."""
 
+    renovate = {}
+    if not test_support_only:
+        from github_contract_engine.collectors.local_repository import read_renovate_configuration
+
+        renovate = read_renovate_configuration(repo_root, repository=source_id)
     if dependency_policy_only:
         contract = load_compatibility_contract()
         policy_files = runtime_files(repo_root, BUNDLE_ROOT, contract, [],
-                                source_id=source_id, dependency_policy_only=True)
+                                source_id=source_id, dependency_policy_only=True, renovate=renovate)
         policy_workflow = repository_checks.repository_workflow(
-            repo_root, [], markdown_files={}, sdlc={}, dependency_policy_only=True)
+            repo_root, [], markdown_files={}, sdlc={}, dependency_policy_only=True, central_renovate=bool(renovate.get("central_only")))
         if policy_workflow is not None:
             policy_files[repo_root / surface_path("workflow")] = policy_workflow
         return CompatibilityPlan(
@@ -734,6 +739,7 @@ def plan_ceratops_compatibility(
     )
     workflow_text = repository_checks.repository_workflow(
         repo_root, source_checks, markdown_files=markdown_files, sdlc=sdlc_contract,
+        central_renovate=bool(renovate.get("central_only")),
     )
     compatibility_contract = load_compatibility_contract()
     python_tests = discover_python_tests(
@@ -757,7 +763,7 @@ def plan_ceratops_compatibility(
         planned_files=markdown_files,
         has_python_skills=bool(python_skills),
         generate_python_test_runner=test_script is not None,
-        source_id=source_id,
+        source_id=source_id, renovate=renovate,
     )
     markdown_files.pop(".gitignore", None)
     require_skill_runtime_project(
@@ -886,8 +892,11 @@ def main(argv: list[str] | None = None) -> int:
             template = repository_checks.load_mapping(template_path("skill_manifest"))
             validate_template(template)
             existing = repository_checks.load_mapping(existing_path) if existing_path.is_file() else {}
-            if any((repo_root / "skills").glob("*/SKILL.md")):
+            try:
                 source_id = runtime_source_id(repo_root, args.runtime_source_id, existing)
+            except RuntimeError:
+                if any((repo_root / "skills").glob("*/SKILL.md")):
+                    raise
         phase = "compatibility_planning"
         plan = plan_ceratops_compatibility(
             repo_root,
@@ -1078,7 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
                 "validator_environment": runtime["environment"],
                 "markers_removed": plan.updated_markers,
                 "rollback": "not_needed",
-                "runtime_source_id": source_id,
+                "runtime_source_id": plan.manifest.get("runtime_source_id") if plan.manifest else None,
                 "skill_manifest": (
                     "applied" if plan.manifest is not None else "not_configured"
                 ),

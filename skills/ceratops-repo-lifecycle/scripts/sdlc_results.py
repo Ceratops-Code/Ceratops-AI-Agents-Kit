@@ -71,7 +71,6 @@ class CompletedArtifactSelection:
     final_commit: str
     artifacts: tuple[pathlib.Path, ...]
     dependencies: tuple[pathlib.Path, ...]
-    supporting_files: tuple[pathlib.Path, ...]
     git_files: tuple[str, ...]
     recorded_acceptance: dict[str, Any]
     artifact_receipt: LoadedReceipt
@@ -266,17 +265,6 @@ def _receipt_file_key(value: Mapping[str, Any]) -> tuple[str, str]:
     return str(value["root"]), str(value["path"])
 
 
-def _receipt_file_identity(
-    value: Mapping[str, Any],
-) -> tuple[str, str, int, str]:
-    return (
-        str(value["root"]),
-        str(value["path"]),
-        int(value["size"]),
-        str(value["sha256"]),
-    )
-
-
 def _require_unique(values: Sequence[Any], message: str) -> None:
     if len(values) != len(set(values)):
         raise StepResultError(message)
@@ -383,7 +371,6 @@ def _validate_committed_build_receipt(value: Mapping[str, Any]) -> None:
     inventory = [
         *inputs,
         *value["artifacts"],
-        *value["supportingFiles"],
         *(
             artifact
             for dependency in dependencies
@@ -478,40 +465,15 @@ def _validate_committed_build_receipt(value: Mapping[str, Any]) -> None:
     if artifact_results and tested != set(artifacts):
         raise StepResultError("Artifact tests do not cover every recorded artifact.")
 
-    supporting = {
-        _receipt_file_identity(item)
-        for item in value["supportingFiles"]
-    }
-    if any(
-        item["type"] == "supporting-log" and item["root"] != "store"
-        for item in value["supportingFiles"]
-    ):
-        raise StepResultError("Completed supporting logs must use the store root.")
-    evidence = [
-        item
-        for result in [*source_results, *artifact_results]
-        for item in result["evidence"]
-    ]
-    for item in evidence:
-        _bundle_relative_path(str(item["path"]), label="committed build receipt")
-        if _receipt_file_identity(item) not in supporting:
-            raise StepResultError(
-                "Check evidence must identify one recorded supporting file."
-            )
-
     result_paths = list(value["committedResultPaths"])
     for path in result_paths:
         _bundle_relative_path(str(path), label="committed result")
-    expected_results = {receipt_path} | {
-        str(item["path"])
-        for item in evidence
-        if item["root"] == "git"
-    }
+    expected_results = {receipt_path}
     if summary is not None:
         expected_results.add(summary["path"])
     if set(result_paths) != expected_results:
         raise StepResultError(
-            "Committed result paths must name only the receipt and Git evidence."
+            "Committed result paths must name the build receipt and its check summary."
         )
 
     tools = ([] if "members" in value else
@@ -590,10 +552,25 @@ def _parse_new_receipt(
         raise StepResultError(f"{label} is not one valid UTF-8 JSON object: {exc}") from exc
     if not isinstance(value, dict):
         raise StepResultError(f"{label} must be one JSON object.")
-    _validate_new_receipt(value, expected_schema)
     canonical = _canonical_new_receipt_bytes(value)
     if raw != canonical:
         raise StepResultError(f"{label} does not use canonical UTF-8/LF JSON bytes.")
+    # Older immutable receipts include diagnostic attachments. Keep the exact
+    # original bytes for Git/tag identity while reading only the accepted build.
+    if expected_schema == COMMITTED_BUILD_RECEIPT_SCHEMA and "supportingFiles" in value:
+        del value["supportingFiles"]
+        # The old result manifest could also list Git attachments. Only the
+        # receipt and its optional check summary remain build-result documents.
+        summary = value.get("checkSummary")
+        documents = [value.get("receiptPath"), summary.get("path") if isinstance(summary, dict) else None]
+        if isinstance(value.get("committedResultPaths"), list):
+            value["committedResultPaths"] = [path for path in value["committedResultPaths"] if path in documents]
+        for group in ("sourceChecks", "artifactTests"):
+            if isinstance(value.get(group), list):
+                for check in value[group]:
+                    if isinstance(check, dict):
+                        check.pop("evidence", None)
+    _validate_new_receipt(value, expected_schema)
     return LoadedReceipt(value=value, raw=raw, sha256=hashlib.sha256(raw).hexdigest())
 
 
@@ -990,7 +967,6 @@ def _verify_receipt_inventory(
 ) -> tuple[
     tuple[pathlib.Path, ...],
     tuple[pathlib.Path, ...],
-    tuple[pathlib.Path, ...],
     tuple[str, ...],
 ]:
     artifacts = list(receipt["artifacts"])
@@ -999,15 +975,12 @@ def _verify_receipt_inventory(
         for dependency in receipt["dependencies"]
         for artifact in dependency["artifacts"]
     ]
-    supporting = list(receipt["supportingFiles"])
-    if "checkSummary" in receipt:
-        supporting.append(receipt["checkSummary"])
     records = [
         *receipt["artifactInputs"],
         *receipt["checkInputs"],
         *dependencies,
         *artifacts,
-        *supporting,
+        *([receipt["checkSummary"]] if "checkSummary" in receipt else []),
     ]
     store_paths: dict[tuple[str, str], pathlib.Path] = {}
     git_paths: list[str] = []
@@ -1026,11 +999,6 @@ def _verify_receipt_inventory(
     return (
         tuple(store_paths[_receipt_file_key(item)] for item in artifacts),
         tuple(store_paths[_receipt_file_key(item)] for item in dependencies),
-        tuple(
-            store_paths[_receipt_file_key(item)]
-            for item in supporting
-            if item["root"] == "store"
-        ),
         tuple(git_paths),
     )
 
@@ -1414,7 +1382,7 @@ def read_artifact_receipt_chain(
                     or child.build_receipt.value["dependencies"] != member["dependencies"]):
                 raise StepResultError("Bundle member differs from its recorded receipt.")
             members.append(child)
-        artifacts, dependencies, supporting, git_files = _verify_receipt_inventory(
+        artifacts, dependencies, git_files = _verify_receipt_inventory(
             repo,
             checked_path.parent,
             artifact["finalCommit"],
@@ -1432,7 +1400,6 @@ def read_artifact_receipt_chain(
             final_commit=str(artifact["finalCommit"]),
             artifacts=artifacts,
             dependencies=dependencies,
-            supporting_files=supporting,
             git_files=git_files,
             recorded_acceptance=recorded_acceptance,
             artifact_receipt=loaded_artifact,

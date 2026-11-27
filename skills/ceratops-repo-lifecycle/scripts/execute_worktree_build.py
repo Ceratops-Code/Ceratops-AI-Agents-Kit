@@ -26,10 +26,10 @@ from github_pr_workflow.command import release_lock_module
 from read_check_environment import _substitute_command_parameters, read_command_version
 
 
-def _git(root: pathlib.Path, *arguments: str, input: str | None = None):
+def _git(root: pathlib.Path, *arguments: str, input: str | None = None, raw_output: bool = False):
     return release_lock_module().run_protected_command(
         ['git', '--literal-pathspecs', '-C', str(root), *arguments],
-        cwd=root, capture_output=True, text=True, encoding='utf-8', check=False, input=input,
+        cwd=root, capture_output=True, encoding=None if raw_output else 'utf-8', check=False, input=input,
     )
 
 
@@ -537,7 +537,10 @@ def execute_build(
     root = pathlib.Path(repo_root).resolve()
     requested_operations = [item.operation for item in requests]
     finished: list[dict[str, Any]] = []
-    result: dict[str, Any]
+    result: dict[str, Any] = {}
+    standalone_deploy = run_delivery and any(operations.operation_category(name) == "deploy-local" for name in requested_operations)
+    if standalone_deploy and (diagnostic_owner is None or diagnostic_owner[1] == "operation"):
+        diagnostic_owner = (diagnostic_owner[0] if diagnostic_owner else root, "deploy")
     try:
         with build_operation_context(root, confirm_stopped=confirm_stopped, wait_seconds=wait_seconds):
             declaration = operations.read_repository_contract(root, contract_path)
@@ -578,8 +581,9 @@ def execute_build(
                         if item.install_input_file is not None:
                             item.install_input_file.unlink(missing_ok=True)
                     return {"status": "prepared", "operations": requested_operations}
-                return operations.execute_prepared_operations(installs, report_directory=report_directory,
+                result = operations.execute_prepared_operations(installs, report_directory=report_directory,
                     diagnostic_owner=diagnostic_owner, successful_results=successful_results)
+                return result
             reuse_operation_checks.artifact_inputs(root, artifacts or {})
             if not requests and include_checks:
                 requests = [operations.OperationRequest(name) for name in operations.validation_operations(
@@ -817,7 +821,7 @@ def execute_build(
                         _require_command(empty, root=root)
                         base = empty.stdout.strip()
                     files = _git(root, 'diff', '--name-status', '-z', '--no-renames', base, '--')
-                    diff = _git(root, 'diff', '--no-ext-diff', '--no-color', '--no-renames', base, '--')
+                    diff = _git(root, 'diff', '--no-ext-diff', '--no-color', '--no-renames', base, '--', raw_output=True)
                     _require_command(files, root=root)
                     _require_command(diff, root=root)
                     untracked = _git(root, 'ls-files', '--others', '--exclude-standard', '-z')
@@ -827,7 +831,7 @@ def execute_build(
                     changed_files = list(zip(fields[::2], fields[1::2], strict=True))
                     # Both Git views use the same path order. Match patches to
                     # machine-readable names instead of parsing quoted headers.
-                    patches = [part for part in re.split(r'(?m)^(?=diff --git )', diff.stdout) if part]
+                    patches = [part for part in re.split(rb'(?m)^(?=diff --git )', diff.stdout) if part]
                     owned_patches = [patch for (_, path), patch in zip(changed_files, patches, strict=True) if path in owned]
                     new_files = sorted(owned.intersection(name for name in untracked.stdout.split('\0') if name))
                     questions.append({'reference': reference, 'current_version': current_versions[reference],
@@ -836,7 +840,8 @@ def execute_build(
                         'previous_release': None if release is None else {'version': release['receipt']['identity']['version'], 'tag': release['tag']},
                         'changed_files': [status + '\t' + path for status, path in changed_files if path in owned]
                             + ['A\t' + name for name in new_files],
-                        'diff': ''.join(owned_patches), 'new_files': {name: (root / name).read_text(encoding='utf-8', errors='replace')
+                        'diff': b''.join(owned_patches).decode('utf-8', errors='backslashreplace'),
+                        'new_files': {name: (root / name).read_bytes().decode('utf-8', errors='backslashreplace')
                             for name in new_files},
                         'choices': ['keep-base', 'patch', 'minor', 'major', 'exact-version']})
                 return {'status': 'version_decision_required', 'source_commit': current_commit,
@@ -1035,7 +1040,7 @@ def execute_build(
                                 "acceptance": {"operation": f"repository.release-bundles.{name}.build", "id": transaction.attempt_id},
                                 "receiptPath": receipt_path, "members": members,
                                 "artifactInputs": [], "checkInputs": [], "dependencies": [], "artifacts": [],
-                                "sourceChecks": [], "artifactTests": [], "requiredChecks": [], "supportingFiles": [],
+                                "sourceChecks": [], "artifactTests": [], "requiredChecks": [],
                                 "committedResultPaths": [receipt_path],
                             }
                             if (root / receipt_path).is_file():
@@ -1145,3 +1150,10 @@ def execute_build(
         if cleanup := getattr(exc, "cleanup_errors", None):
             result["cleanup_errors"] = cleanup
         return result
+    finally:
+        if (standalone_deploy and diagnostic_owner and diagnostic_owner[1] == "deploy"
+                and sys.exc_info()[0] is None and result.get("status") == "completed"
+                and any(outcome.get("status") == "completed" and operations.operation_category(outcome.get("operation", "")) == "deploy-local"
+                        and (not outcome.get("handoff") or outcome.get("handoff_completed")) for outcome in result.get("results", []))):
+            operations.remove_resolved_failures(result, report_directory=report_directory, repo_root=diagnostic_owner[0],
+                                               action="deploy", action_finished=True)

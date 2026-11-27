@@ -305,9 +305,10 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
         # Read the actual settings once for this review; the same root scope is
         # used below for alert ownership. A local diagnostic cannot establish
         # whether the hosted bot has successfully processed this repository.
-        configuration: dict[str, Any] = (read_renovate_configuration(pathlib.Path(str(checkout["path"])))
+        configuration: dict[str, Any] = (read_renovate_configuration(pathlib.Path(str(checkout["path"])), repository=full_name, is_fork=repository.get("fork") is True)
                          if checkout.get("status") == "found" else
                          {"status": "unavailable", "errors": ["Local checkout is unavailable"]})
+        configured = configured or bool(configuration.get("inherited_policy")) or configuration.get("status") == "blocked"
         dependency_configurations[full_name.lower()] = configuration
         observed = run_gh_api("GET", f"repos/{full_name}/issues?state=open&per_page=100&sort=updated&direction=desc", paginate=True)
         if not observed.ok or not isinstance(observed.data, list):
@@ -347,8 +348,8 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
         except ValueError:
             stale = True
         details["dashboard_stale"] = stale
-        if configured and (details["problems"] or stale or configuration.get("status") != "ok"):
-            details["local_lookup"] = read_renovate_configuration(pathlib.Path(str(checkout["path"])), lookup=True)
+        if configured and not configuration.get("ignored_local_configs") and (details["problems"] or stale or configuration.get("status") != "ok"):
+            details["local_lookup"] = read_renovate_configuration(pathlib.Path(str(checkout["path"])), lookup=True, repository=full_name, is_fork=repository.get("fork") is True)
         processing[full_name.lower()] = details
         # Report observed failures; access to Mend's separate job service is not
         # a prerequisite for reviewing dependency PRs and GitHub alerts.
@@ -377,7 +378,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             configuration = dependency_configurations.get(identity[0].lower(), {"status": "not_configured"})
             changed = [str(item.get("path") or "") for item in observed_pr.get("files", []) if isinstance(item, dict)]
             coverage = collect_dependency_coverage({"files": changed, "renovate": configuration}, is_fork=repository.get("fork") is True)
-            declared_scope = as_object(as_object(configuration.get("declarations")).get("renovate.json")).get("includePaths")
+            declared_scope = coverage["owned_paths"]
             if not coverage["ownership_known"] or declared_scope and (not changed or coverage["outside_owned_scope"]):
                 blockers.append(scoped_blocker({"repo": identity[0], "pr": identity[1], "check": "dependency_ownership",
                     "message": "PR changes are outside the declared owned dependency scope or ownership is unknown; retargeting was skipped"}))

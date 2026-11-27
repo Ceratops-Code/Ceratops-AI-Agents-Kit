@@ -83,7 +83,7 @@ def _scope_path(repo_root: pathlib.Path, target_branch: str) -> pathlib.Path:
     digest = hashlib.sha256(target_branch.encode("utf-8")).hexdigest()
     return (
         _common_git_dir(repo_root)
-        / "codex"
+        / "ceratops"
         / "repository-lifecycle"
         / "promotions"
         / f"sha256-{digest}.json"
@@ -683,13 +683,9 @@ def record_scope(
         "target_commit": target_commit,
         "sources": merged,
     }
+    if raw_existing and raw_existing.get("target_commit") == target_commit and "timings_seconds" in raw_existing:
+        scope["timings_seconds"] = raw_existing["timings_seconds"]
     preserve_check_references.write_scope(path, scope)
-    _validated_scope(
-        repo_root,
-        path,
-        target_branch=target_branch,
-        target_commit=target_commit,
-    )
     result: dict[str, object] = {
         "status": "ready",
         "target_branch": target_branch,

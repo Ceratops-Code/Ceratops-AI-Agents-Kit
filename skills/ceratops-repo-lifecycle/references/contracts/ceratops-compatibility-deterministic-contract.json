@@ -225,6 +225,12 @@
       }
     },
     "require_explicit_fork_scope": true,
-    "renovate_preset_repository": "renovate-config"
+    "renovate_preset_repository": "renovate-config",
+    "renovate_inherited_owners": ["RomanOstr", "Ceratops-Code"],
+    "dependency_owned_paths": {
+      "Ceratops-Code/AuTopsy": [".github/workflows/validate.yml", "scripts/package.json", "scripts/package-lock.json", "scripts/pyproject.toml", "scripts/uv.lock"],
+      "RomanOstr/Codex-Desktop-App-Code": ["scripts/**", ".github/**"],
+      "RomanOstr/Codex-Desktop-App-Patcher": ["scripts/**", ".github/**"]
+    }
   }
 }
