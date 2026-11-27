@@ -485,15 +485,32 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
         assert check["check-results"]["result-owner"] == "operation"
     workflow = repo / ".github/workflows/validate.yml"
     current = workflow.read_text()
+    generated_workflow = yaml.safe_load(current)
+    assert set(generated_workflow.get("on", generated_workflow.get(True))) == {"pull_request"}
+    collector = importlib.import_module("github_contract_engine.collectors.repository")
+    path_in_repo = ".github/workflows/validate.yml"
+    result_policy = collector.assess_workflow_triggers({path_in_repo: current}, "example/project", "main")
+    assert result_policy["combined_jobs"] and not any(result_policy[key] for key in ("push", "bot_jobs", "unknown"))
     version = generator.load_compatibility_contract()["dependency_maintenance"]["renovate_version"]
     # Setup refreshes native CI checks even when the repository changes other
     # steps outside the generated command block.
     custom = "      - name: Repository custom check\n        run: echo custom\n"
-    workflow.write_text(current.replace("renovate@" + version, "renovate@1.0.0") + custom)
+    # Refresh an older generated workflow, including its former unguarded job.
+    old = current.replace("on:\n", "on:\n  push:\n", 1)
+    start = old.index("    if: >-")
+    old = old[:start] + old[old.index("    runs-on:", start):]
+    old = old.replace("    steps:\n", "    steps:\n      - name: Check pull request source for main\n"
+                      "        env: {PR_HEAD_BRANCH: old, PR_HEAD_REPO: old, PR_BASE_REPO: old}\n"
+                      "        run: echo formerly owned source check\n", 1)
+    workflow.write_text(old.replace("renovate@" + version, "renovate@1.0.0") + custom)
     for _ in range(2):
         result = run_compatibility_engine(REPOSITORY_LIFECYCLE_SCRIPTS, "apply", "--target-repo-root", str(repo))
         assert result.returncode == 0, result.stdout + result.stderr
         updated = workflow.read_text()
+        assert not any(step.get("name") == "Check pull request source for main" for step in
+                       yaml.safe_load(updated)["jobs"]["repository-checks"]["steps"])
+        assessment = collector.assess_workflow_triggers({path_in_repo: updated}, "example/project", "main")
+        assert assessment == result_policy
         steps = yaml.safe_load(updated)["jobs"]["repository-checks"]["steps"]
         native = [step for step in steps if step.get("name") == "Check Renovate configuration"]
         assert len(native) == 1 and "renovate@" + version in native[0]["run"]

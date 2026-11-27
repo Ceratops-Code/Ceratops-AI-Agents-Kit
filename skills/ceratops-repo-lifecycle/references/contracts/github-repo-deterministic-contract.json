@@ -27,6 +27,14 @@
       "required": false,
       "default_from": "repo.default_branch"
     },
+    "release_source_app": {
+      "type": "string",
+      "required": false
+    },
+    "release_source_check": {
+      "type": "string",
+      "required": false
+    },
     "local_repo_path": {
       "type": "string",
       "required": false
@@ -158,7 +166,8 @@
           "endpoint": "/repos/${owner}/${repo}/rules/branches/${default_branch}?per_page=100",
           "paginate": true,
           "covers_checks": [
-            "process.default_branch_merge_only_rulesets"
+            "process.default_branch_merge_only_rulesets",
+            "process.release_source_required_status"
           ]
         },
         {
@@ -177,7 +186,8 @@
             "process.default_branch_name_and_protection_indicator",
             "process.default_branch_enforcement_present",
             "process.branch_protection_or_ruleset_posture",
-            "process.default_branch_merge_commit_classic_protection"
+            "process.default_branch_merge_commit_classic_protection",
+            "process.release_source_required_status"
           ]
         },
         {
@@ -192,6 +202,13 @@
     {
       "id": "actions_policy_bundle",
       "requests": [
+        {
+          "method": "GET",
+          "endpoint": "/repos/${owner}/${repo}/git/trees/${default_branch}?recursive=1",
+          "covers_checks": [
+            "actions.pull_request_workflow_policy"
+          ]
+        },
         {
           "method": "GET",
           "endpoint": "/repos/${owner}/${repo}/actions/permissions",
@@ -586,6 +603,27 @@
       ]
     },
     {
+      "id": "process.release_source_required_status",
+      "kind": "api_composite",
+      "applies_when": "repo.archived == false",
+      "assertions": [
+        {
+          "path": "/repository/protection_facts/release_source/missing",
+          "operator": "empty"
+        },
+        {
+          "path": "/repository/protection_facts/release_source/unavailable",
+          "operator": "empty",
+          "level": "NEEDS_AI_AGENT_REVIEW"
+        },
+        {
+          "path": "/repository/protection_facts/release_source/plan_limit",
+          "operator": "empty",
+          "level": "WARN"
+        }
+      ]
+    },
+    {
       "id": "process.branch_protection_or_ruleset_posture",
       "kind": "api_composite",
       "applies_when": "repo.visibility == public && repo.archived == false && repo.fork == false",
@@ -666,6 +704,34 @@
           "operator": "equal",
           "expected": true,
           "level": "WARN"
+        }
+      ]
+    },
+    {
+      "id": "actions.pull_request_workflow_policy",
+      "kind": "api_composite",
+      "applies_when": "repo.archived == false",
+      "assertions": [
+        {
+          "path": "/repository/actions/pr_workflows/push",
+          "operator": "empty"
+        },
+        {
+          "path": "/repository/actions/pr_workflows/bot_jobs",
+          "operator": "empty"
+        },
+        {
+          "path": "/repository/actions/pr_workflows/ineligible_ci",
+          "operator": "empty"
+        },
+        {
+          "path": "/repository/actions/pr_workflows/unknown",
+          "operator": "empty",
+          "level": "NEEDS_AI_AGENT_REVIEW"
+        },
+        {
+          "path": "/repository/actions/pr_workflows/missing_combined",
+          "operator": "empty"
         }
       ]
     },

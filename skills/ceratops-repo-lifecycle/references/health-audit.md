@@ -27,6 +27,15 @@ credential-bound fixes precisely.
   readiness without running repository validators or tests. It checks the SDLC
   contract and required validation files; missing or invalid required files
   remain findings. External-only health runs no local commands.
+- Workflow findings name the branch, workflow and job. The audit reads GitHub’s
+  workflow definitions and follows local reusable workflows. An unsupported job
+  condition or unreadable definition appears under review.
+- The merge-source rule checks a required status bound to a dedicated GitHub App.
+  The health target settings accept `release_source_app` (its slug) and
+  `release_source_check` (its status name). A pass is meaningful when that App reports it
+  only for the same repository’s `release/local` pull request into `main`.
+  A skipped CI job can report success on GitHub. Its name alone cannot establish
+  that the source branch was eligible.
 - SDLC package artifact fields describe build outputs. Supply
   `artifact_contracts` for external registry, version, changelog, and
   release-policy checks when applicable.

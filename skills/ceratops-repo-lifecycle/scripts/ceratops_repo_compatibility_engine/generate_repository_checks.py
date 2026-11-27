@@ -451,6 +451,82 @@ def repository_workflow(
     workflow = repo_root / surface_path("workflow")
     previous = workflow.read_bytes().decode("utf-8") if workflow.is_file() else None
     original = previous
+    template = template_path("workflow").read_text(encoding="utf-8")
+    managed_if = yaml.safe_load(template)["jobs"]["repository-checks"]["if"]
+    begin = "      # Begin generated repository steps"
+    end = "      # End generated repository steps"
+    # The full setup owns the PR policy for its generated job. A narrow dependency
+    # refresh owns only the auxiliary job it generated. Preserve unrelated jobs.
+    if previous is not None and (begin in previous or "dependency-configuration:" in previous):
+        newline = "\r\n" if "\r\n" in previous else "\n"
+        document = yaml.compose(previous)
+        if not isinstance(document, yaml.MappingNode):
+            raise RuntimeError("The existing workflow must be a mapping")
+        roots = {key.value: value for key, value in document.value}
+        jobs_node = roots.get("jobs")
+        edits: list[tuple[int, int, str]] = []
+        if isinstance(jobs_node, yaml.MappingNode):
+            for name, job in jobs_node.value:
+                if not isinstance(job, yaml.MappingNode):
+                    continue
+                owned = (name.value == "repository-checks" and begin in previous and end in previous
+                         and not dependency_policy_only)
+                aux = (name.value == "dependency-configuration" and "id: renovate_node" in
+                       previous[job.start_mark.index:job.end_mark.index])
+                if not (owned or aux):
+                    continue
+                fields = {key.value: val for key, val in job.value}
+                old_if = fields.get("if")
+                if not job.value or job.flow_style or (old_if is not None and not isinstance(old_if, yaml.ScalarNode)):
+                    raise RuntimeError(f"Cannot update the job condition in {name.value}: expected a block mapping with a scalar condition")
+                if old_if is None:
+                    first_key = job.value[0][0]
+                    indent = " " * first_key.start_mark.column
+                    edits.append((first_key.start_mark.index, first_key.start_mark.index,
+                                  "if: " + json.dumps(managed_if) + newline + indent))
+                elif isinstance(old_if, yaml.ScalarNode):
+                    if old_if.value.strip() != managed_if:
+                        previous_token = previous[old_if.start_mark.index:old_if.end_mark.index]
+                        trailing = newline if previous_token.endswith("\n") else ""
+                        edits.append((old_if.start_mark.index, old_if.end_mark.index, json.dumps(managed_if) + trailing))
+                if owned and isinstance(fields.get("steps"), yaml.SequenceNode):
+                    for step in fields["steps"].value:
+                        if not isinstance(step, yaml.MappingNode):
+                            continue
+                        props = {key.value: val for key, val in step.value}
+                        title, env = props.get("name"), props.get("env")
+                        if (isinstance(title, yaml.ScalarNode) and title.value == "Check pull request source for main"
+                                and isinstance(env, yaml.MappingNode)
+                                and {key.value for key, _ in env.value} == {"PR_HEAD_BRANCH", "PR_HEAD_REPO", "PR_BASE_REPO"}):
+                            # The job guard now owns this former generated shell step.
+                            start = previous.rfind("\n", 0, step.start_mark.index) + 1
+                            stop = previous.rfind("\n", 0, step.end_mark.index) + 1
+                            edits.append((start, stop, ""))
+        if not dependency_policy_only and begin in previous and end in previous:
+            event = roots.get("on")
+            # For the existing generated check-only workflow, the same template
+            # owns the trigger on refresh. Custom publication paths need their
+            # deliberate release/manual trigger before changing a shared event.
+            if isinstance(event, yaml.MappingNode):
+                names = {key.value for key, _ in event.value}
+            elif isinstance(event, yaml.SequenceNode):
+                names = {val.value for val in event.value}
+            else:
+                names = {event.value} if isinstance(event, yaml.ScalarNode) else set()
+            if event is not None and "push" in names:
+                if (not isinstance(jobs_node, yaml.MappingNode)
+                        or not all(k.value in {"repository-checks", "dependency-configuration"} for k, _ in jobs_node.value)
+                        or not names <= {"pull_request", "push"}):
+                    raise RuntimeError("This custom workflow uses push. Assign its publisher or deployer a release or manual trigger before refreshing generated checks.")
+                _, rest = template.split("on:\n", 1)
+                policy_block = "on:\n" + rest[:rest.index("\n\n") + 1]
+                key = next(key for key, _ in document.value if key.value == "on")
+                stop = event.end_mark.index
+                if previous[stop:stop+len(newline)] == newline:
+                    stop += len(newline)
+                edits.append((key.start_mark.index, stop, policy_block.replace("\n", newline) + newline))
+        for start, stop, value in sorted(edits, reverse=True):
+            previous = previous[:start] + value + previous[stop:]
     renovate_steps = ("Set up Node.js for Renovate configuration checks", "Check Renovate configuration")
     if central_renovate and previous is not None:
         # Use the YAML node positions so removal preserves unrelated steps,
@@ -497,10 +573,9 @@ def repository_workflow(
             raise RuntimeError("Dependency refresh requires a nonempty workflow jobs mapping")
         if any(isinstance(job, dict) and any(isinstance(step, dict) and step.get("id") == "renovate_node"
                for step in job.get("steps", [])) for job in jobs.values()):
-            return None
+            return previous if previous != original else None
         if "dependency-configuration" in jobs:
             raise RuntimeError("The workflow already owns a dependency-configuration job")
-        template = template_path("workflow").read_text(encoding="utf-8")
         template = template.replace("__RENOVATE_VERSION__", load_compatibility_contract()["dependency_maintenance"]["renovate_version"])
         policy_start = template.index("      - name: Set up Node.js for Renovate configuration checks")
         policy_end = template.index("      - name: Upload validation evidence", policy_start)
@@ -508,7 +583,8 @@ def repository_workflow(
                         if line.strip().startswith("uses: actions/checkout@"))
         job = ("  dependency-configuration:\n"
                "    name: Dependency configuration\n"
-               "    runs-on: ubuntu-latest\n"
+               + "    if: " + json.dumps(managed_if) + "\n"
+               + "    runs-on: ubuntu-latest\n"
                "    timeout-minutes: 90\n"
                "    permissions:\n      contents: read\n"
                "    steps:\n"
@@ -523,8 +599,6 @@ def repository_workflow(
         rendered = source[:jobs_end].rstrip() + "\n\n" + job + source[jobs_end:]
         yaml.safe_load(rendered)
         return rendered
-    begin = "      # Begin generated repository steps"
-    end = "      # End generated repository steps"
     if previous is not None and begin not in previous and end not in previous:
         return previous if previous != original else None
 
@@ -641,7 +715,6 @@ def repository_workflow(
             "        run: shellcheck --version",
         ])
     runner = "windows-latest" if "{pwsh}" in commands else "ubuntu-latest"
-    template = template_path("workflow").read_text(encoding="utf-8")
     template = template.replace("__RENOVATE_VERSION__", load_compatibility_contract()["dependency_maintenance"]["renovate_version"])
     if central_renovate:
         policy_start = template.index("      - name: " + renovate_steps[0])

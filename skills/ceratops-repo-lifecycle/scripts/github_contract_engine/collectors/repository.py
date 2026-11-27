@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import datetime as dt
 import json
@@ -583,8 +584,200 @@ def _uses_state_path(rules: list[dict[str, Any]], prefix: str) -> bool:
     )
 
 
+def assess_workflow_triggers(
+    workflows: dict[str, str], repository: str, main_branch: str
+) -> dict[str, list[str]]:
+    """Read workflow documents as data. Trace local reusable jobs from their calling PR.
+
+    Evaluate only known event fields and comparisons. An opaque expression or an
+    unreadable reusable workflow stays visible in the report. No job code runs.
+    """
+    findings: dict[str, set[str]] = {key: set() for key in (
+        "push", "bot_jobs", "unknown", "combined_jobs", "full_check_jobs", "ineligible_ci",
+    )}
+    jobs_by_path: dict[str, dict[str, Any]] = {}
+    reusable_workflows: set[str] = set()
+    scenarios: list[tuple[str, str, str, str, str, str, tuple[tuple[str, str], ...]]] = []
+    bots = ("dependabot[bot]", "renovate[bot]", "renovate")
+    pr_events = {"pull_request", "pull_request_target", "pull_request_review",
+                 "pull_request_review_comment", "pull_request_review_thread"}
+    indirect = {"issue_comment", "workflow_run", "check_run", "check_suite"}
+    for name, source in workflows.items():
+        try:
+            doc = yaml.safe_load(source)
+        except yaml.YAMLError as exc:
+            findings["unknown"].add(f"{name}: {exc}")
+            continue
+        if not isinstance(doc, dict) or ("on" in doc and True in doc):
+            findings["unknown"].add(f"{name}: expected one workflow event declaration")
+            continue
+        events = doc.get("on", doc.get(True))  # PyYAML's unquoted YAML 1.1 "on" key
+        if isinstance(events, str):
+            events = {events: None}
+        elif isinstance(events, list) and all(isinstance(key, str) for key in events):
+            events = dict.fromkeys(events)
+        if isinstance(events, dict) and "push" in events:
+            findings["push"].add(name)
+        if not isinstance(events, dict) or not events or not isinstance(doc.get("jobs"), dict):
+            findings["unknown"].add(f"{name}: unreadable events or jobs")
+            continue
+        jobs_by_path[name] = doc["jobs"]
+        if "workflow_call" in events:
+            reusable_workflows.add(name)
+        for event in (pr_events | indirect).intersection(events):
+            filters = events[event] if events[event] is not None else {}
+            if not isinstance(filters, dict):
+                findings["unknown"].add(f"{name}: unreadable {event} filters")
+                continue
+            for base in dict.fromkeys((main_branch, "release/local")):
+                allowed = True
+                for key in ("branches", "branches-ignore"):
+                    if key not in filters:
+                        continue
+                    patterns = filters[key]
+                    if not isinstance(patterns, list) or not all(
+                        isinstance(item, str) and re.fullmatch(r"[A-Za-z0-9_./-]+|\*{1,2}", item)
+                        for item in patterns
+                    ):
+                        findings["unknown"].add(f"{name}: unsupported {event}.{key} filter")
+                        continue
+                    match = any(item == base or item == "**" or (item == "*" and "/" not in base)
+                                for item in patterns)
+                    allowed &= match if key == "branches" else not match
+                if not allowed:
+                    continue
+                if event == "pull_request" and base == main_branch:
+                    types = filters.get("types", ["opened", "synchronize", "reopened"])
+                    if isinstance(types, list) and "synchronize" in types and "opened" in types:
+                        scenarios.append((name, event, base, "", "", "", ()))
+                        scenarios.append((name, event, base, "", "<fork>", "", ()))
+                        scenarios.append((name, event, base, "", "<other-branch>", "", ()))
+                    if filters.keys() & {"paths", "paths-ignore"}:
+                        findings["unknown"].add(f"{name}: path filters can skip the combined pull request")
+                for bot in bots:
+                    for actor, rerunner in ((bot, bot), (bot, "<human>"), ("<human>", "<human>")):
+                        scenarios.append((name, event, base, bot, actor, rerunner, ()))
+
+    # These are the GitHub expression forms the audit can prove. Tokenize quoted
+    # strings before operators so that text in a string cannot act as a condition.
+    tokens = re.compile(r"\s+|'(?:''|[^'])*'|github(?:\.[a-z_]\w*)+|always\(\)|true\b|false\b"
+                        r"|&&|\|\||==|!=|[()]", re.IGNORECASE)
+    python_operators = {"&&": "and", "||": "or", "==": "==", "!=": "!=",
+                        "(": "(", ")": ")", "true": "True", "false": "False", "always()": "True"}
+    expressions: dict[str, ast.expr | None] = {}
+    while scenarios:
+        name, event, base, author, actor, rerunner, chain = scenarios.pop()
+        combined = not author and not actor
+        other_pr = not author and bool(actor)
+        ctx: dict[str, str] = {"github.event_name": event, "github.repository": repository,
+                               "github.actor": actor or "<human>", "github.triggering_actor": rerunner or "<human>"}
+        if other_pr:
+            ctx["github.actor"] = ctx["github.triggering_actor"] = "<human>"
+        if event in pr_events:
+            source_repo = "<fork>" if actor == "<fork>" else repository
+            source_branch = "release/local" if combined or actor == "<fork>" else "<bot-branch>"
+            ctx.update({
+                "github.event.pull_request.user.login": author or "<human>",
+                "github.event.pull_request.head.repo.full_name": source_repo,
+                "github.event.pull_request.base.repo.full_name": repository,
+                "github.event.pull_request.head.ref": source_branch,
+                "github.event.pull_request.base.ref": base, "github.base_ref": base,
+                "github.head_ref": source_branch,
+            })
+        for job_name, job in jobs_by_path[name].items():
+            label = f"{name} / {job_name} ({event} into {base})"
+            if not isinstance(job, dict):
+                findings["unknown"].add(f"{label}: job is not a mapping")
+                continue
+            expression = str(job.get("if", True)).strip()
+            if expression.startswith("${{") and expression.endswith("}}"):
+                expression = expression[3:-2].strip()
+            if expression not in expressions:
+                parts = tokens.findall(expression)
+                parsed = None
+                if "".join(parts) == expression:
+                    translated = []
+                    for part in (piece for piece in parts if not piece.isspace()):
+                        lower = part.casefold()
+                        if part.startswith("'"):
+                            translated.append(repr(lower[1:-1].replace("''", "'")))
+                        elif lower.startswith("github."):
+                            translated.append(lower.replace(".", "__"))
+                        else:
+                            translated.append(python_operators[lower])
+                    try:
+                        parsed = ast.parse(" ".join(translated), mode="eval").body
+                    except (SyntaxError, RecursionError):
+                        pass
+                expressions[expression] = parsed
+            tree = expressions[expression]
+            values: dict[ast.AST, bool | str | None] = {}
+            if tree is not None:
+                for node in reversed(list(ast.walk(tree))):
+                    value: bool | str | None = None
+                    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bool)):
+                        value = node.value
+                    elif isinstance(node, ast.Name):
+                        raw = ctx.get(node.id.replace("__", "."))
+                        value = raw.casefold() if raw is not None else None
+                    elif isinstance(node, ast.Compare) and len(node.ops) == 1:
+                        a, b = values.get(node.left), values.get(node.comparators[0])
+                        if a is not None and b is not None and type(a) is type(b):
+                            # Human login and a bot's branch may have arbitrary names.
+                            # Only their distinction from the known bot logins and
+                            # the shared release branch is guaranteed.
+                            special = {a, b} & {"<human>", "<bot-branch>"}
+                            if not special or (special == {"<human>"} and bool({a, b} & set(bots))) or (
+                                special == {"<bot-branch>"} and "release/local" in (a, b)
+                            ):
+                                equal = a == b
+                                value = equal if isinstance(node.ops[0], ast.Eq) else not equal
+                    elif isinstance(node, ast.BoolOp):
+                        operands = [values.get(item) for item in node.values]
+                        decisive = isinstance(node.op, ast.Or)
+                        if any(item is decisive for item in operands):
+                            value = decisive
+                        elif all(isinstance(item, bool) for item in operands):
+                            value = not decisive
+                    values[node] = value
+            decision = values.get(tree) if tree is not None else None
+            if not isinstance(decision, bool):
+                findings["unknown"].add(f"{label}: {expression}")
+                continue
+            full_check = (job_name == "repository-checks" or job.get("name") == "repository-checks"
+                          or any(caller_job == "repository-checks" for _, caller_job in chain))
+            if not decision:
+                if combined and full_check:
+                    findings["unknown"].add(f"{label}: the repository check is disabled on the combined PR")
+                continue
+            if job.get("needs"):
+                findings["unknown"].add(f"{label}: startup depends on other job outcomes")
+                continue
+            called = job.get("uses")
+            if isinstance(called, str):
+                parents = {parent for parent, _ in chain} | {name}
+                if called.startswith("./") and called[2:] in reusable_workflows and called[2:] not in parents:
+                    hop = (name, "repository-checks" if full_check else str(job_name))
+                    scenarios.append((called[2:], event, base, author, actor, rerunner, (*chain, hop)))
+                else:
+                    findings["unknown"].add(f"{label}: reusable workflow {called} requires review")
+            elif combined:
+                findings["combined_jobs"].add(label)
+                if full_check:
+                    findings["full_check_jobs"].add(label)
+            elif other_pr:
+                if full_check:
+                    findings["ineligible_ci"].add(f"{label}: full repository checks can run from {actor}")
+            elif event in indirect:
+                findings["unknown"].add(f"{label}: this event may originate from a pull request")
+            else:
+                findings["bot_jobs"].add(f"{label}: {author}")
+    return {key: sorted(value) for key, value in findings.items()}
+
+
 def collect_code_scanning(
-    parameters: dict[str, Any], default_setup: ApiResult | None = None
+    parameters: dict[str, Any], default_setup: ApiResult | None = None,
+    workflow_files: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Read current CodeQL enablement without inferring it from alert access.
 
@@ -623,19 +816,22 @@ def collect_code_scanning(
         path = str(workflow.get("path") or "")
         if not re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", path):
             continue
-        contents = run_gh_api(
-            "GET",
-            f"/repos/{slug}/contents/{quote(path, safe='/')}?ref={quote(branch, safe='')}",
-        )
-        if not contents.ok:
-            errors.append(f"{path}: {contents.message or 'workflow contents are unreadable'}")
-            continue
         try:
-            payload = contents.data
-            if not isinstance(payload, dict) or payload.get("encoding") != "base64":
-                raise ValueError("GitHub did not return base64 workflow contents")
-            encoded = "".join(str(payload.get("content") or "").split())
-            document = yaml.safe_load(base64.b64decode(encoded, validate=True).decode("utf-8"))
+            if workflow_files is not None and path in workflow_files:
+                source = workflow_files[path]
+            else:
+                contents = run_gh_api(
+                    "GET", f"/repos/{slug}/contents/{quote(path, safe='/')}?ref={quote(branch, safe='')}"
+                )
+                if not contents.ok:
+                    errors.append(f"{path}: {contents.message or 'workflow contents are unreadable'}")
+                    continue
+                payload = contents.data
+                if not isinstance(payload, dict) or payload.get("encoding") != "base64":
+                    raise ValueError("GitHub did not return base64 workflow contents")
+                encoded = "".join(str(payload.get("content") or "").split())
+                source = base64.b64decode(encoded, validate=True).decode("utf-8-sig")
+            document = yaml.safe_load(source)
         except (ValueError, yaml.YAMLError) as exc:
             errors.append(f"{path}: {exc}")
             continue
@@ -712,6 +908,64 @@ def collect_repository(
         parameters,
     )
     paths = local.get("files") or _tree_paths(tree_response.data)
+    # Read the branch definitions that GitHub actually uses, including repositories
+    # with no local checkout. Equal blobs on main and release/local are read once.
+    workflow_policy: dict[str, list[str]] = {}
+    default_workflows: dict[str, str] | None = None
+    if not repo.get("archived") and _uses_state_path(rules, "/repository/actions/pr_workflows/"):
+        slug = f"{parameters['owner']}/{parameters['repo']}"
+        blob_cache: dict[str, str] = {}
+        for branch in dict.fromkeys((default_branch, "release/local")):
+            if not branch:
+                workflow_policy.setdefault("unknown", []).append("GitHub did not return the default branch")
+                continue
+            tree = tree_response if branch == default_branch else run_gh_api(
+                "GET", f"/repos/{slug}/git/trees/{quote(branch, safe='')}?recursive=1"
+            )
+            if branch != default_branch and tree.status == 404:
+                continue
+            if (not tree.ok or not isinstance(tree.data, dict) or tree.data.get("truncated") is True
+                    or not isinstance(tree.data.get("tree"), list)):
+                workflow_policy.setdefault("unknown", []).append(
+                    f"{branch}: {tree.message or 'GitHub did not return a complete file list'}"
+                )
+                continue
+            files: dict[str, str] = {}
+            for entry in tree.data["tree"]:
+                if not isinstance(entry, dict) or not re.fullmatch(
+                    r"\.github/workflows/[^/]+\.ya?ml", str(entry.get("path", ""))
+                ):
+                    continue
+                name, sha = entry["path"], str(entry.get("sha") or "")
+                if not sha or entry.get("type") != "blob" or entry.get("mode") == "120000":
+                    workflow_policy.setdefault("unknown", []).append(f"{branch}: {name}: not a regular workflow file")
+                    continue
+                if sha not in blob_cache:
+                    blob = run_gh_api("GET", f"/repos/{slug}/git/blobs/{sha}")
+                    try:
+                        if not blob.ok or not isinstance(blob.data, dict) or blob.data.get("encoding") != "base64":
+                            raise ValueError(blob.message or "GitHub did not return workflow contents")
+                        blob_cache[sha] = base64.b64decode(
+                            "".join(blob.data["content"].split()), validate=True
+                        ).decode("utf-8-sig")
+                    except (ValueError, KeyError, AttributeError) as exc:
+                        workflow_policy.setdefault("unknown", []).append(f"{branch}: {name}: {exc}")
+                        continue
+                files[name] = blob_cache[sha]
+            if branch == default_branch:
+                default_workflows = files
+            assessed = assess_workflow_triggers(files, slug, default_branch)
+            for key, items in assessed.items():
+                workflow_policy.setdefault(key, []).extend(f"{branch}: {item}" for item in items)
+            if not assessed["combined_jobs"]:
+                workflow_policy.setdefault("missing_combined", []).append(branch)
+            elif not assessed["full_check_jobs"]:
+                workflow_policy.setdefault("unknown", []).append(
+                    f"{branch}: eligible jobs found, but the repository’s full check job could not be identified"
+                )
+        for key in ("push", "bot_jobs", "unknown", "missing_combined", "ineligible_ci"):
+            workflow_policy.setdefault(key, [])
+
     local_for_types = {**local, "files": paths}
     releases = _items(
         _result(
@@ -787,6 +1041,55 @@ def collect_repository(
     }
     if not protection.ok:
         protection_facts.update(_ruleset_protection_facts(active_rulesets, default_branch))
+
+    # GitHub accepts a skipped required job as success. Only an explicitly
+    # trusted source-only issuer can establish the branch restriction; a job's
+    # display name or an unbound required context does not establish it.
+    effective = _result(fetched, "/repos/${owner}/${repo}/rules/branches/${default_branch}?per_page=100", parameters)
+    merge_policy = _merge_policy_facts(effective, protection)
+    source_gate: dict[str, list[str]] = {"missing": [], "unavailable": [], "plan_limit": []}
+    if not repo.get("archived") and _uses_state_path(rules, "/repository/protection_facts/release_source/"):
+        required_name = str(parameters.get("release_source_check") or "").strip()
+        app_slug = str(parameters.get("release_source_app") or "").strip().lower()
+        rules_data = effective.data if effective.ok and isinstance(effective.data, list) else []
+        classic = required_status_checks.get("checks") or []
+        bound_checks = [(item.get("context"), item.get("app_id")) for item in classic if isinstance(item, dict)]
+        requires_pr = isinstance(protection_data.get("required_pull_request_reviews"), dict)
+        for rule in rules_data:
+            if not isinstance(rule, dict):
+                continue
+            requires_pr |= rule.get("type") == "pull_request"
+            if rule.get("type") == "required_status_checks" and isinstance(rule.get("parameters"), dict):
+                bound_checks.extend((item.get("context"), item.get("integration_id"))
+                              for item in rule["parameters"].get("required_status_checks", [])
+                              if isinstance(item, dict))
+        if merge_policy["supported"] is False and merge_policy["classic_protection_supported"] is False:
+            source_gate["plan_limit"].append("The GitHub plan does not provide branch protection for this repository.")
+        else:
+            rules_known = (effective.ok and isinstance(effective.data, list)) or merge_policy["supported"] is False
+            classic_known = (protection.ok and isinstance(protection.data, dict)) or (
+                protection.status == 404 and merge_policy["classic_protection_supported"] is True
+            ) or merge_policy["classic_protection_supported"] is False
+            absence = "missing" if rules_known and classic_known else "unavailable"
+            if not rules_known or not classic_known:
+                source_gate["unavailable"].append(
+                    f"Cannot read all {default_branch} protection settings: rules HTTP {effective.status} "
+                    f"({effective.message}); classic protection HTTP {protection.status} ({protection.message})"
+                )
+            if not requires_pr:
+                source_gate[absence].append(f"GitHub does not show a required pull request for {default_branch}.")
+            if not app_slug or not required_name:
+                source_gate["unavailable"].append("Specify the required release-source status and the dedicated GitHub App that issues it.")
+            elif app_slug == "github-actions" or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", app_slug):
+                source_gate["unavailable"].append("The source-only issuer cannot be established from a shared Actions identity or an invalid App slug.")
+            elif rules_known or classic_known:
+                app = run_gh_api("GET", f"/apps/{app_slug}")
+                app_id = app.data.get("id") if app.ok and isinstance(app.data, dict) else None
+                if not isinstance(app_id, int) or app_id <= 0:
+                    source_gate["unavailable"].append(f"Cannot identify the configured App {app_slug}: {app.message or app.status}")
+                elif (required_name, app_id) not in bound_checks:
+                    source_gate[absence].append(f"Expected {required_name} from GitHub App {app_slug} on {default_branch}.")
+        protection_facts["release_source"] = source_gate
 
     dependabot_prs = (
         _search_dependabot_prs(parameters)
@@ -913,7 +1216,7 @@ def collect_repository(
         and not repo.get("archived")
         and _uses_state_path(rules, "/repository/security/code_scanning/")
     ):
-        code_scanning = collect_code_scanning(parameters, default_setup)
+        code_scanning = collect_code_scanning(parameters, default_setup, default_workflows)
     private_reporting = _result(
         fetched, "/repos/${owner}/${repo}/private-vulnerability-reporting", parameters
     )
@@ -984,16 +1287,10 @@ def collect_repository(
                 parameters.get("expected_maintainer_bypass_actors", []),
                 default_branch,
             ),
-            "merge_policy": _merge_policy_facts(
-                _result(
-                    fetched,
-                    "/repos/${owner}/${repo}/rules/branches/${default_branch}?per_page=100",
-                    parameters,
-                ),
-                protection,
-            ),
+            "merge_policy": merge_policy,
         },
         "actions": {
+            "pr_workflows": workflow_policy,
             "permissions": (
                 _result(
                     fetched, "/repos/${owner}/${repo}/actions/permissions", parameters

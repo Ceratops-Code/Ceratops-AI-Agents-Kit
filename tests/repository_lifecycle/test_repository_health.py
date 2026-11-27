@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 import csv
 import importlib.util
@@ -74,11 +75,13 @@ class RepositoryHealthTests(unittest.TestCase):
         targets.write_text('{}', encoding='utf-8')
         return health_targets.load_config(targets, scopes)
 
-    def test_health_warns_when_active_repositories_auto_delete_branches(self) -> None:
+    def test_health_reports_active_repository_branch_and_workflow_policies(self) -> None:
         scripts = HEALTH_TARGETS_PATH.parent
         with mock.patch.object(sys, "path", [str(scripts), *sys.path]):
+            from github_contract_engine.collectors.repository import assess_workflow_triggers, collect_repository
             from github_contract_engine.compare_states import compare_states
             from github_contract_engine.compose_desired_state import compose_desired_state, repo_subset_ids
+            from github_contract_engine.github_api import ApiResult
 
         contract_path = scripts.parent / "references" / "contracts" / "github-repo-deterministic-contract.json"
         contract = json.loads(contract_path.read_text(encoding="utf-8"))
@@ -109,6 +112,86 @@ class RepositoryHealthTests(unittest.TestCase):
                     if finding["path"] == "/repository/repo/delete_branch_on_merge"
                 ]
                 self.assertEqual(levels, ["WARN"] if warns else [])
+
+        filename = ".github/workflows/test.yml"
+        for header in ("on: push", "'on': [push, pull_request]", '"on": {push: {tags: ["v*"]}}',
+                       'on: {push: {branches: [main]}}'):
+            with self.subTest(header=header):
+                report = assess_workflow_triggers(
+                    {filename: header + "\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps: [{run: test}]\n"},
+                    "owner/repo", "main",
+                )
+                self.assertEqual(report["push"], [filename])
+        reusable = ".github/workflows/called.yml"
+        original = ("on: [pull_request, pull_request_target]\njobs:\n  route:\n"
+                    "    uses: ./.github/workflows/called.yml\n")
+        called = ("on: workflow_call\njobs:\n  checks:\n    runs-on: ubuntu-latest\n"
+                  "    if: github.actor != 'dependabot[bot]' && github.actor != 'renovate[bot]'\n"
+                  "    steps: [{run: test}]\n")
+        for _ in range(2):
+            result = assess_workflow_triggers({filename: original, reusable: called}, "owner/repo", "main")
+            for bot in ("dependabot[bot]", "renovate[bot]"):
+                for branch in ("main", "release/local"):
+                    self.assertTrue(any(f"into {branch}): {bot}" in item for item in result["bot_jobs"]))
+            changed = called.replace("github.actor", "github.event.pull_request.user.login")
+            changed = changed.replace(
+                " != 'renovate[bot]'", " != 'renovate[bot]' && github.event.pull_request.user.login != 'renovate'"
+            )
+            result = assess_workflow_triggers({filename: original, reusable: changed}, "owner/repo", "main")
+            self.assertEqual(result["bot_jobs"], [])
+            self.assertTrue(result["combined_jobs"])
+            hidden = changed.replace("github.event.pull_request.user.login != 'dependabot[bot]'",
+                                     "contains(vars.allowed, github.actor)")
+            result = assess_workflow_triggers({filename: original, reusable: hidden}, "owner/repo", "main")
+            self.assertTrue(result["unknown"])
+            self.assertEqual(result["combined_jobs"], [])
+            unavailable = changed.replace("on: workflow_call", "on: workflow_dispatch")
+            result = assess_workflow_triggers({filename: original, reusable: unavailable}, "owner/repo", "main")
+            self.assertTrue(result["unknown"])
+            self.assertEqual(result["combined_jobs"], [])
+
+        # Use the ordinary contract collector and report comparing GitHub read
+        # responses. Both branches share a blob; only one content read is needed.
+        parameters = {"repo": "repo", "owner": "owner", "default_branch": "main",
+                      "release_source_app": "trusted-publisher", "release_source_check": "Release source"}
+        selected = compose_desired_state({"repo": str(contract_path)}, parameters,
+                                         {"repo": {"actions.pull_request_workflow_policy",
+                                                   "process.release_source_required_status"}})
+        api = "/repos/owner/repo"
+        tree = {"tree": [{"type": "blob", "path": filename, "sha": "1" * 40}], "truncated": False}
+        ci_workflow = ("on: pull_request\njobs:\n  repository-checks:\n"
+                  "    if: github.head_ref == 'release/local' && github.base_ref == 'main' && "
+                  "github.event.pull_request.head.repo.full_name == github.repository\n"
+                  "    runs-on: ubuntu-latest\n    steps: [{run: test}]\n")
+        blob = ApiResult(True, "GET", "blob", {"encoding": "base64",
+                         "content": base64.b64encode(ci_workflow.encode()).decode()})
+        app = ApiResult(True, "GET", "/apps/trusted-publisher", {"id": 17})
+        for issuer, expected in ((17, False), (18, True), (None, True)):
+            protection = {"required_pull_request_reviews": {}, "required_linear_history": {"enabled": False},
+                          "required_status_checks": {"checks": [{"context": "Release source", "app_id": issuer}]}}
+            fetched = {
+                ("GET", api): ApiResult(True, "GET", api, {"archived": False, "default_branch": "main"}),
+                ("GET", api + "/git/trees/main?recursive=1"): ApiResult(True, "GET", "tree", tree),
+                ("GET", api + "/rules/branches/main?per_page=100"): ApiResult(True, "GET", "rules", []),
+                ("GET", api + "/branches/main/protection"): ApiResult(True, "GET", "protection", protection),
+            }
+            with mock.patch.object(sys.modules[collect_repository.__module__], "run_gh_api",
+                                   side_effect=[blob, ApiResult(True, "GET", "release tree", tree), app]) as github:
+                state = collect_repository(fetched, dict(parameters), {"texts": {}, "files": []}, selected["rules"])
+            self.assertEqual(github.call_count, 3)
+            health_report = compare_states({"repo": {"archived": False}, "repository": state}, selected)
+            self.assertEqual(any(f["level"] == "ERROR" for f in health_report["findings"]), expected)
+            self.assertEqual(state["actions"]["pr_workflows"]["unknown"], [])
+        unsupported = ApiResult(False, "GET", "protection", status=403,
+                                message="Upgrade to GitHub Pro or make this repository public to enable this feature.")
+        gate_only = [r for r in selected["rules"] if r["id"] == "process.release_source_required_status"]
+        for reason, response in (("plan_limit", unsupported),
+                                 ("unavailable", ApiResult(False, "GET", "protection", status=403,
+                                                          message="Resource not accessible by integration"))):
+            fetched[("GET", api + "/branches/main/protection")] = response
+            fetched[("GET", api + "/rules/branches/main?per_page=100")] = response
+            state = collect_repository(fetched, dict(parameters), {"texts": {}, "files": []}, gate_only)
+            self.assertTrue(state["protection_facts"]["release_source"][reason])
 
     def test_health_queue_keeps_archived_evidence_out_of_empty_batch(self) -> None:
         scope_config = repository_scopes.RepositoryScopeConfig(
@@ -360,7 +443,7 @@ class RepositoryHealthTests(unittest.TestCase):
                     self.assertEqual(retained.read_text(encoding="utf-8"), "keep")
 
 
-    def test_health_command_passes_configured_artifact_contracts(self) -> None:
+    def test_health_command_passes_configured_repository_contracts(self) -> None:
         config = self.health_config()
         config["artifact_contracts"] = {
             "Ceratops-Code/example": [
@@ -388,9 +471,13 @@ class RepositoryHealthTests(unittest.TestCase):
                 "local_path_exists": True,
                 "git_origin_matches_repo": True,
                 "artifact_contracts": selected,
+                "release_source_app": "trusted-merger",
+                "release_source_check": "Release source",
             },
             validation_evidence,
         )
+        self.assertIn("release_source_app=trusted-merger", command)
+        self.assertIn("release_source_check=Release source", command)
         parameter = command[command.index("--param") + 1]
         self.assertEqual(
             json.loads(parameter.removeprefix("artifact_contracts=")), selected
