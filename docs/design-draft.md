@@ -863,9 +863,9 @@ requested unit and target using the receipt and summary at that tag. The
 portable reader is part of `docs/result_records.py.tmpl`, with generated
 repository/template consumers.
 
-Local alpha and beta checks accept passes from alpha, beta, RC or final. RC accepts
-RC or final passes, and final accepts final passes. Both the selected version and each
-original result must qualify. Missing historical summary facts supply no
+Local alpha and beta checks accept passes from all four levels. RC requires an
+RC or final pass. Final requires a final pass. Both the selected version and
+each original result must qualify. Missing historical summary facts supply no
 coverage; malformed committed links or content hashes stop selection. The latest
 eligible historical record with no summary does not silently select an older one.
 The committed tag supplies both the build identity and the result bytes.
