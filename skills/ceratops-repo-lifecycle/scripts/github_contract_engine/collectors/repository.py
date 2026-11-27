@@ -12,6 +12,10 @@ from typing import Any
 from urllib.parse import quote
 
 import yaml
+from ceratops_repo_compatibility_engine.compatibility_contract import (
+    DEPENDENCY_PR_AUTHORS,
+    PR_PAYLOAD_EVENTS,
+)
 
 from ..github_api import ApiResult, run_gh_api, run_json_command, substitute
 from .local_repository import classify_repository, collect_dependency_coverage
@@ -598,9 +602,6 @@ def assess_workflow_triggers(
     jobs_by_path: dict[str, dict[str, Any]] = {}
     reusable_workflows: set[str] = set()
     scenarios: list[tuple[str, str, str, str, str, str, tuple[tuple[str, str], ...]]] = []
-    bots = ("dependabot[bot]", "renovate[bot]", "renovate")
-    pr_events = {"pull_request", "pull_request_target", "pull_request_review",
-                 "pull_request_review_comment", "pull_request_review_thread"}
     indirect = {"issue_comment", "workflow_run", "check_run", "check_suite"}
     for name, source in workflows.items():
         try:
@@ -624,66 +625,77 @@ def assess_workflow_triggers(
         jobs_by_path[name] = doc["jobs"]
         if "workflow_call" in events:
             reusable_workflows.add(name)
-        for event in (pr_events | indirect).intersection(events):
+        for event in (PR_PAYLOAD_EVENTS | indirect).intersection(events):
             filters = events[event] if events[event] is not None else {}
             if not isinstance(filters, dict):
                 findings["unknown"].add(f"{name}: unreadable {event} filters")
                 continue
-            for base in dict.fromkeys((main_branch, "release/local")):
-                allowed = True
-                for key in ("branches", "branches-ignore"):
-                    if key not in filters:
-                        continue
-                    patterns = filters[key]
-                    if not isinstance(patterns, list) or not all(
-                        isinstance(item, str) and re.fullmatch(r"[A-Za-z0-9_./-]+|\*{1,2}", item)
-                        for item in patterns
-                    ):
-                        findings["unknown"].add(f"{name}: unsupported {event}.{key} filter")
-                        continue
-                    match = any(item == base or item == "**" or (item == "*" and "/" not in base)
-                                for item in patterns)
-                    allowed &= match if key == "branches" else not match
-                if not allowed:
-                    continue
-                if event == "pull_request" and base == main_branch:
-                    types = filters.get("types", ["opened", "synchronize", "reopened"])
-                    if isinstance(types, list) and "synchronize" in types and "opened" in types:
-                        scenarios.append((name, event, base, "", "", "", ()))
-                        scenarios.append((name, event, base, "", "<fork>", "", ()))
-                        scenarios.append((name, event, base, "", "<other-branch>", "", ()))
-                    if filters.keys() & {"paths", "paths-ignore"}:
-                        findings["unknown"].add(f"{name}: path filters can skip the combined pull request")
-                for bot in bots:
-                    for actor, rerunner in ((bot, bot), (bot, "<human>"), ("<human>", "<human>")):
+            # The branch being audited holds the workflow. Its PR may target
+            # any base allowed by this trigger, including a future branch.
+            bases = filters.get("branches")
+            simple_bases = isinstance(bases, list) and bool(bases) and all(
+                isinstance(b, str) and re.fullmatch(r"[\w./-]+", b) for b in bases
+            )
+            for base in (bases if simple_bases else ["any matching branch"]):
+                for bot in DEPENDENCY_PR_AUTHORS:
+                    for actor, rerunner in (("", ""), (bot, bot), (bot, "<human>"), ("<human>", "<human>")):
                         scenarios.append((name, event, base, bot, actor, rerunner, ()))
+            if event != "pull_request":
+                continue
+            allowed = True
+            for key in ("branches", "branches-ignore"):
+                if key not in filters:
+                    continue
+                patterns = filters[key]
+                if not isinstance(patterns, list) or not all(
+                    isinstance(item, str) and re.fullmatch(r"!?[A-Za-z0-9_./*?-]+", item) for item in patterns
+                ):
+                    findings["unknown"].add(f"{name}: unsupported {event}.{key} filter for {main_branch}")
+                    allowed = False
+                    break
+                matched = False
+                for pattern in patterns:
+                    glob = pattern.removeprefix("!")
+                    regex = "".join({"/**/": "/(?:.*/)?", "**/": "(?:.*/)?", "**": ".*", "*": "[^/]*",
+                                     "?": "[^/]"}.get(token, re.escape(token))
+                                    for token in re.findall(r"/\*\*/|\*\*/|\*\*|\*|\?|.", glob))
+                    if re.fullmatch(regex, main_branch):
+                        matched = not pattern.startswith("!")
+                allowed &= matched if key == "branches" else not matched
+            if allowed:
+                types = filters.get("types", ["opened", "synchronize", "reopened"])
+                if isinstance(types, list) and "synchronize" in types and "opened" in types:
+                    for source in ("", "<fork>", "<other-branch>"):
+                        scenarios.append((name, event, main_branch, "", source, "", ()))
+                if filters.keys() & {"paths", "paths-ignore"}:
+                    findings["unknown"].add(f"{name}: path filters can skip the combined pull request")
 
     # These are the GitHub expression forms the audit can prove. Tokenize quoted
     # strings before operators so that text in a string cannot act as a condition.
-    tokens = re.compile(r"\s+|'(?:''|[^'])*'|github(?:\.[a-z_]\w*)+|always\(\)|true\b|false\b"
-                        r"|&&|\|\||==|!=|[()]", re.IGNORECASE)
+    tokens = re.compile(r"\s+|'(?:''|[^'])*'|[a-z_]\w*(?:\.(?:[\w-]+|\*))*|-?\d+(?:\.\d+)?"
+                        r"|&&|\|\||==|!=|>=|<=|[!(),<>\[\]]", re.IGNORECASE)
     python_operators = {"&&": "and", "||": "or", "==": "==", "!=": "!=",
-                        "(": "(", ")": ")", "true": "True", "false": "False", "always()": "True"}
+                        "(": "(", ")": ")", ",": ",", "!": "~", "true": "True", "false": "False"}
     expressions: dict[str, ast.expr | None] = {}
     while scenarios:
         name, event, base, author, actor, rerunner, chain = scenarios.pop()
         combined = not author and not actor
         other_pr = not author and bool(actor)
-        ctx: dict[str, str] = {"github.event_name": event, "github.repository": repository,
-                               "github.actor": actor or "<human>", "github.triggering_actor": rerunner or "<human>"}
-        if other_pr:
-            ctx["github.actor"] = ctx["github.triggering_actor"] = "<human>"
-        if event in pr_events:
-            source_repo = "<fork>" if actor == "<fork>" else repository
-            source_branch = "release/local" if combined or actor == "<fork>" else "<bot-branch>"
-            ctx.update({
-                "github.event.pull_request.user.login": author or "<human>",
-                "github.event.pull_request.head.repo.full_name": source_repo,
-                "github.event.pull_request.base.repo.full_name": repository,
-                "github.event.pull_request.head.ref": source_branch,
-                "github.event.pull_request.base.ref": base, "github.base_ref": base,
-                "github.head_ref": source_branch,
-            })
+        ctx = {"github.event_name": event, "github.repository": repository}
+        if actor or not author:
+            ctx["github.actor"] = actor if author else "<human>"
+            ctx["github.triggering_actor"] = rerunner if author else "<human>"
+        if event in PR_PAYLOAD_EVENTS:
+            ctx["github.event.pull_request.user.login"] = author or "<human>"
+            ctx["github.event.pull_request.base.repo.full_name"] = repository
+            if base != "any matching branch":
+                ctx["github.base_ref"] = ctx["github.event.pull_request.base.ref"] = base
+            if not author:
+                source = "<other-branch>" if actor == "<other-branch>" else "release/local"
+                ctx.update({
+                    "github.event.pull_request.head.repo.full_name": "<fork>" if actor == "<fork>" else repository,
+                    "github.event.pull_request.head.ref": source, "github.head_ref": source,
+                })
         for job_name, job in jobs_by_path[name].items():
             label = f"{name} / {job_name} ({event} into {base})"
             if not isinstance(job, dict):
@@ -701,34 +713,50 @@ def assess_workflow_triggers(
                         lower = part.casefold()
                         if part.startswith("'"):
                             translated.append(repr(lower[1:-1].replace("''", "'")))
-                        elif lower.startswith("github."):
-                            translated.append(lower.replace(".", "__"))
                         else:
-                            translated.append(python_operators[lower])
+                            translated.append(python_operators.get(lower, lower.replace(".*", "__all").replace(".", "__")))
                     try:
                         parsed = ast.parse(" ".join(translated), mode="eval").body
                     except (SyntaxError, RecursionError):
                         pass
                 expressions[expression] = parsed
             tree = expressions[expression]
-            values: dict[ast.AST, bool | str | None] = {}
+            values: dict[ast.AST, bool | str | tuple[str, ...] | None] = {}
             if tree is not None:
                 for node in reversed(list(ast.walk(tree))):
-                    value: bool | str | None = None
+                    value: bool | str | tuple[str, ...] | None = None
                     if isinstance(node, ast.Constant) and isinstance(node.value, (str, bool)):
                         value = node.value
                     elif isinstance(node, ast.Name):
                         raw = ctx.get(node.id.replace("__", "."))
                         value = raw.casefold() if raw is not None else None
-                    elif isinstance(node, ast.Compare) and len(node.ops) == 1:
+                    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                        args = [values.get(arg) for arg in node.args]
+                        if node.func.id == "always" and not args:
+                            value = True
+                        elif node.func.id == "fromjson" and len(args) == 1 and isinstance(args[0], str):
+                            try:
+                                items = json.loads(args[0])
+                            except (ValueError, RecursionError):
+                                items = None
+                            if isinstance(items, list) and all(isinstance(item, str) for item in items):
+                                value = tuple(items)
+                        elif node.func.id == "contains" and len(args) == 2:
+                            collection, item = args
+                            if (isinstance(collection, tuple) and isinstance(item, str)
+                                    and (item != "<human>" or set(collection) <= set(DEPENDENCY_PR_AUTHORS))):
+                                value = item in collection
+                    elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Invert):
+                        operand = values.get(node.operand)
+                        if isinstance(operand, bool):
+                            value = not operand
+                    elif (isinstance(node, ast.Compare) and len(node.ops) == 1
+                          and isinstance(node.ops[0], (ast.Eq, ast.NotEq))):
                         a, b = values.get(node.left), values.get(node.comparators[0])
-                        if a is not None and b is not None and type(a) is type(b):
-                            # Human login and a bot's branch may have arbitrary names.
-                            # Only their distinction from the known bot logins and
-                            # the shared release branch is guaranteed.
-                            special = {a, b} & {"<human>", "<bot-branch>"}
-                            if not special or (special == {"<human>"} and bool({a, b} & set(bots))) or (
-                                special == {"<bot-branch>"} and "release/local" in (a, b)
+                        if isinstance(a, (bool, str)) and type(a) is type(b):
+                            special = {a, b} & {"<human>", "<other-branch>"}
+                            if not special or (special == {"<human>"} and bool({a, b} & set(DEPENDENCY_PR_AUTHORS))) or (
+                                special == {"<other-branch>"} and "release/local" in (a, b)
                             ):
                                 equal = a == b
                                 value = equal if isinstance(node.ops[0], ast.Eq) else not equal
@@ -742,7 +770,13 @@ def assess_workflow_triggers(
                     values[node] = value
             decision = values.get(tree) if tree is not None else None
             if not isinstance(decision, bool):
-                findings["unknown"].add(f"{label}: {expression}")
+                subject = f" for PR author {author}" if author else ""
+                if (author and event in PR_PAYLOAD_EVENTS and tree is not None
+                        and not any(isinstance(node, ast.Name) and node.id == "github__event__pull_request__user__login"
+                                    for node in ast.walk(tree))):
+                    findings["bot_jobs"].add(f"{label}: the job condition does not exclude PR author {author}")
+                else:
+                    findings["unknown"].add(f"{label}{subject}: {expression}")
                 continue
             full_check = (job_name == "repository-checks" or job.get("name") == "repository-checks"
                           or any(caller_job == "repository-checks" for _, caller_job in chain))
@@ -750,6 +784,10 @@ def assess_workflow_triggers(
                 if combined and full_check:
                     findings["unknown"].add(f"{label}: the repository check is disabled on the combined PR")
                 continue
+            if author and event in PR_PAYLOAD_EVENTS:
+                # A job that calls another workflow or waits for another job
+                # still needs to exclude the author before it starts.
+                findings["bot_jobs"].add(f"{label}: {author}")
             if job.get("needs"):
                 findings["unknown"].add(f"{label}: startup depends on other job outcomes")
                 continue
@@ -770,8 +808,6 @@ def assess_workflow_triggers(
                     findings["ineligible_ci"].add(f"{label}: full repository checks can run from {actor}")
             elif event in indirect:
                 findings["unknown"].add(f"{label}: this event may originate from a pull request")
-            else:
-                findings["bot_jobs"].add(f"{label}: {author}")
     return {key: sorted(value) for key, value in findings.items()}
 
 
@@ -912,8 +948,30 @@ def collect_repository(
     # with no local checkout. Equal blobs on main and release/local are read once.
     workflow_policy: dict[str, list[str]] = {}
     default_workflows: dict[str, str] | None = None
+    default_setup = _result(
+        fetched, "/repos/${owner}/${repo}/code-scanning/default-setup", parameters
+    )
     if not repo.get("archived") and _uses_state_path(rules, "/repository/actions/pr_workflows/"):
         slug = f"{parameters['owner']}/{parameters['repo']}"
+        # GitHub also starts this scanner without a repository workflow file.
+        # A plain 403/404 cannot distinguish missing access from a disabled scan.
+        setup_state = default_setup.data.get("state") if default_setup.ok and isinstance(default_setup.data, dict) else None
+        if setup_state == "configured":
+            location = "GitHub-managed CodeQL default setup (default and protected branches)"
+            workflow_policy["push"] = [location]
+            workflow_policy["bot_jobs"] = [f"{location}: same-repository dependency PRs can start a scan"]
+        elif setup_state != "not-configured":
+            message = default_setup.message or ""
+            feature_unavailable = default_setup.status in {403, 404} and any(
+                phrase in message.casefold() for phrase in (
+                    "advanced security must be enabled", "code security must be enabled",
+                    "code scanning is not enabled", "code scanning is disabled",
+                    "advanced security is not enabled", "code security is not enabled",
+                    "not available on your plan",
+                )
+            )
+            if not feature_unavailable:
+                workflow_policy["unknown"] = [f"GitHub-managed CodeQL default setup: {message or 'unknown API state'}"]
         blob_cache: dict[str, str] = {}
         for branch in dict.fromkeys((default_branch, "release/local")):
             if not branch:
@@ -1206,9 +1264,6 @@ def collect_repository(
             for name, value in security.items()
             if name not in security_settings
         }
-    )
-    default_setup = _result(
-        fetched, "/repos/${owner}/${repo}/code-scanning/default-setup", parameters
     )
     code_scanning = {"enabled": None, "error": None}
     if (

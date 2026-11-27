@@ -21,6 +21,8 @@ from typing import Any
 import yaml
 
 from .compatibility_contract import (
+    DEPENDENCY_PR_AUTHORS,
+    PR_PAYLOAD_EVENTS,
     load_compatibility_contract,
     surface_path,
     template_path,
@@ -451,45 +453,155 @@ def repository_workflow(
     workflow = repo_root / surface_path("workflow")
     previous = workflow.read_bytes().decode("utf-8") if workflow.is_file() else None
     original = previous
-    template = template_path("workflow").read_text(encoding="utf-8")
-    managed_if = yaml.safe_load(template)["jobs"]["repository-checks"]["if"]
+    authors_json = json.dumps(DEPENDENCY_PR_AUTHORS, separators=(",", ":"))
+    author_guard = f"!contains(fromJSON('{authors_json}'), github.event.pull_request.user.login)"
+    template = template_path("workflow").read_text(encoding="utf-8").replace(
+        "__PULL_REQUEST_AUTHOR_CONDITION__", author_guard,
+    )
+    defaults = yaml.safe_load(template)
+    managed_if = defaults["jobs"]["repository-checks"]["if"]
+    managed_event_condition = managed_if
     begin = "      # Begin generated repository steps"
     end = "      # End generated repository steps"
-    # The full setup owns the PR policy for its generated job. A narrow dependency
-    # refresh owns only the auxiliary job it generated. Preserve unrelated jobs.
-    if previous is not None and (begin in previous or "dependency-configuration:" in previous):
+    # Every emitted workflow shares the event and PR-author policy. Edit the
+    # affected YAML tokens in place so repository commands and inputs survive.
+    if previous is not None:
         newline = "\r\n" if "\r\n" in previous else "\n"
         document = yaml.compose(previous)
         if not isinstance(document, yaml.MappingNode):
             raise RuntimeError("The existing workflow must be a mapping")
         roots = {key.value: value for key, value in document.value}
         jobs_node = roots.get("jobs")
+        jobs = jobs_node.value if isinstance(jobs_node, yaml.MappingNode) else []
+        managed_jobs = set()
+        for key, job in jobs:
+            job_source = previous[job.start_mark.index:job.end_mark.index]
+            if ((key.value == "repository-checks" and begin in job_source and end in job_source)
+                    or (key.value == "dependency-configuration" and "id: renovate_node" in job_source)):
+                managed_jobs.add(key.value)
         edits: list[tuple[int, int, str]] = []
+        events = roots.get("on")
+        if isinstance(events, yaml.MappingNode):
+            entries = [(key.value, key, value) for key, value in events.value]
+        elif isinstance(events, yaml.SequenceNode):
+            entries = [(value.value, value, value) for value in events.value]
+        elif isinstance(events, yaml.ScalarNode):
+            entries = [(events.value, events, events)]
+        else:
+            entries = []
+        names = {name for name, _, _ in entries}
+        adds_pr = False
+        if events is not None and "push" in names:
+            names.remove("push")
+            adds_pr = "pull_request" not in names and (
+                "repository-checks" in managed_jobs
+                or ("dependency-configuration" in managed_jobs or dependency_policy_only) and not central_renovate
+            )
+            pr_filters = defaults.get("on", defaults.get(True))["pull_request"]
+            if not names or (adds_pr and isinstance(events, yaml.SequenceNode)):
+                remaining = {name: None for name, _, _ in entries if name != "push"}
+                # A custom publisher that used push alone remains available
+                # for manual invocation without ever publishing on a new PR.
+                has_custom_jobs = any(key.value not in managed_jobs for key, _ in jobs)
+                if not remaining and (has_custom_jobs or not adds_pr):
+                    remaining["workflow_dispatch"] = None
+                if adds_pr:
+                    remaining["pull_request"] = pr_filters
+                names.update(remaining)
+                replacement = yaml.safe_dump(remaining, default_flow_style=True, sort_keys=False, width=4096).strip()
+                stop = events.end_mark.index
+                if previous[events.start_mark.index:stop].endswith("\n"):
+                    replacement += newline
+                edits.append((events.start_mark.index, stop, replacement))
+            else:
+                index = next(i for i, (name, _, _) in enumerate(entries) if name == "push")
+                _, key, val = entries[index]
+                replacement = ""
+                if adds_pr:
+                    names.add("pull_request")
+                    replacement = "pull_request: " + yaml.safe_dump(
+                        pr_filters, default_flow_style=True, sort_keys=False, width=4096,
+                    ).strip()
+                if events.flow_style and adds_pr:
+                    start, stop = key.start_mark.index, val.end_mark.index
+                elif events.flow_style:
+                    if index + 1 < len(entries):
+                        start, stop = key.start_mark.index, entries[index + 1][1].start_mark.index
+                    else:
+                        start, stop = entries[index - 1][2].end_mark.index, val.end_mark.index
+                else:
+                    start = previous.rfind("\n", 0, key.start_mark.index) + 1
+                    stop = val.end_mark.index
+                    # A nested block can end at the *next* key's indentation.
+                    line_start = previous.rfind("\n", 0, stop) + 1
+                    if not previous[line_start:stop].strip():
+                        stop = line_start
+                    else:
+                        line_end = previous.find("\n", stop)
+                        stop = line_end + 1 if line_end >= 0 else len(previous)
+                    if replacement:
+                        replacement = " " * key.start_mark.column + replacement + newline
+                edits.append((start, stop, replacement))
+        pulls = bool(names & PR_PAYLOAD_EVENTS)
+        # Keep deliberately configured schedules, release hooks and manual jobs.
+        # workflow_call inherits the caller's event, so it needs the same guard.
+        other_events = sorted(names - PR_PAYLOAD_EVENTS - {"workflow_call"})
+        if "workflow_call" in names:
+            pr_names = json.dumps(sorted(PR_PAYLOAD_EVENTS), separators=(",", ":"))
+            managed_event_condition = f"({managed_if}) || !contains(fromJSON('{pr_names}'), github.event_name)"
+        elif other_events:
+            allowed_events = " || ".join(f"github.event_name == '{name}'" for name in other_events)
+            managed_event_condition = f"({managed_if}) || ({allowed_events})"
         if isinstance(jobs_node, yaml.MappingNode):
             for name, job in jobs_node.value:
                 if not isinstance(job, yaml.MappingNode):
                     continue
-                owned = (name.value == "repository-checks" and begin in previous and end in previous
-                         and not dependency_policy_only)
-                aux = (name.value == "dependency-configuration" and "id: renovate_node" in
-                       previous[job.start_mark.index:job.end_mark.index])
-                if not (owned or aux):
+                managed = name.value in managed_jobs
+                if not pulls and "workflow_call" not in names:
                     continue
                 fields = {key.value: val for key, val in job.value}
                 old_if = fields.get("if")
-                if not job.value or job.flow_style or (old_if is not None and not isinstance(old_if, yaml.ScalarNode)):
-                    raise RuntimeError(f"Cannot update the job condition in {name.value}: expected a block mapping with a scalar condition")
+                if not job.value or (old_if is not None and not isinstance(old_if, yaml.ScalarNode)):
+                    raise RuntimeError(f"Cannot update the job condition in {name.value}: expected a scalar condition")
+                policy = managed_event_condition if managed else author_guard
+                existing = old_if.value.strip() if old_if is not None else ""
+                if existing.startswith("${{") and existing.endswith("}}"):
+                    existing = existing[3:-2].strip()
+                original_condition = existing
+                if adds_pr and not managed:
+                    manual = "github.event_name != 'pull_request'"
+                    existing = f"({existing}) && ({manual})" if existing else manual
+                # Recognize our entire previous conjunction. A matching suffix
+                # alone would also accept 'other || (condition) && (policy)'.
+                suffix = f") && ({policy})"
+                wrapped = False
+                if existing.startswith("(") and existing.endswith(suffix):
+                    depth = 0
+                    for piece in re.findall(r"'(?:''|[^'])*'|[()]", existing[1:-len(suffix)]):
+                        if piece == "(":
+                            depth += 1
+                        elif piece == ")":
+                            depth -= 1
+                            if depth < 0:
+                                break
+                    wrapped = depth == 0
+                if existing == policy or wrapped or (managed and existing == managed_if):
+                    condition = existing
+                elif existing:
+                    condition = f"({existing}) && ({policy})"
+                else:
+                    condition = policy
                 if old_if is None:
                     first_key = job.value[0][0]
                     indent = " " * first_key.start_mark.column
                     edits.append((first_key.start_mark.index, first_key.start_mark.index,
-                                  "if: " + json.dumps(managed_if) + newline + indent))
+                                  "if: " + json.dumps(condition) + (", " if job.flow_style else newline + indent)))
                 elif isinstance(old_if, yaml.ScalarNode):
-                    if old_if.value.strip() != managed_if:
+                    if original_condition != condition:
                         previous_token = previous[old_if.start_mark.index:old_if.end_mark.index]
                         trailing = newline if previous_token.endswith("\n") else ""
-                        edits.append((old_if.start_mark.index, old_if.end_mark.index, json.dumps(managed_if) + trailing))
-                if owned and isinstance(fields.get("steps"), yaml.SequenceNode):
+                        edits.append((old_if.start_mark.index, old_if.end_mark.index, json.dumps(condition) + trailing))
+                if managed and name.value == "repository-checks" and isinstance(fields.get("steps"), yaml.SequenceNode):
                     for step in fields["steps"].value:
                         if not isinstance(step, yaml.MappingNode):
                             continue
@@ -502,30 +614,13 @@ def repository_workflow(
                             start = previous.rfind("\n", 0, step.start_mark.index) + 1
                             stop = previous.rfind("\n", 0, step.end_mark.index) + 1
                             edits.append((start, stop, ""))
-        if not dependency_policy_only and begin in previous and end in previous:
-            event = roots.get("on")
-            # For the existing generated check-only workflow, the same template
-            # owns the trigger on refresh. Custom publication paths need their
-            # deliberate release/manual trigger before changing a shared event.
-            if isinstance(event, yaml.MappingNode):
-                names = {key.value for key, _ in event.value}
-            elif isinstance(event, yaml.SequenceNode):
-                names = {val.value for val in event.value}
-            else:
-                names = {event.value} if isinstance(event, yaml.ScalarNode) else set()
-            if event is not None and "push" in names:
-                if (not isinstance(jobs_node, yaml.MappingNode)
-                        or not all(k.value in {"repository-checks", "dependency-configuration"} for k, _ in jobs_node.value)
-                        or not names <= {"pull_request", "push"}):
-                    raise RuntimeError("This custom workflow uses push. Assign its publisher or deployer a release or manual trigger before refreshing generated checks.")
-                _, rest = template.split("on:\n", 1)
-                policy_block = "on:\n" + rest[:rest.index("\n\n") + 1]
-                key = next(key for key, _ in document.value if key.value == "on")
-                stop = event.end_mark.index
-                if previous[stop:stop+len(newline)] == newline:
-                    stop += len(newline)
-                edits.append((key.start_mark.index, stop, policy_block.replace("\n", newline) + newline))
-        for start, stop, value in sorted(edits, reverse=True):
+        # YAML aliases share source offsets. Edit an anchored job once even
+        # when several job names use it in the same workflow.
+        by_span: dict[tuple[int, int], str] = {}
+        for start, stop, value in edits:
+            if by_span.setdefault((start, stop), value) != value:
+                raise RuntimeError("Jobs sharing a YAML anchor need distinct PR conditions; give them separate job definitions")
+        for (start, stop), value in sorted(by_span.items(), reverse=True):
             previous = previous[:start] + value + previous[stop:]
     renovate_steps = ("Set up Node.js for Renovate configuration checks", "Check Renovate configuration")
     if central_renovate and previous is not None:
@@ -583,7 +678,7 @@ def repository_workflow(
                         if line.strip().startswith("uses: actions/checkout@"))
         job = ("  dependency-configuration:\n"
                "    name: Dependency configuration\n"
-               + "    if: " + json.dumps(managed_if) + "\n"
+               + "    if: " + json.dumps(managed_event_condition) + "\n"
                + "    runs-on: ubuntu-latest\n"
                "    timeout-minutes: 90\n"
                "    permissions:\n      contents: read\n"
@@ -598,7 +693,7 @@ def repository_workflow(
         jobs_end = match.end() + following.start() if following else len(source)
         rendered = source[:jobs_end].rstrip() + "\n\n" + job + source[jobs_end:]
         yaml.safe_load(rendered)
-        return rendered
+        return rendered.replace("\n", newline)
     if previous is not None and begin not in previous and end not in previous:
         return previous if previous != original else None
 

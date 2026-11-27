@@ -1248,6 +1248,7 @@
       "suites": [
         "repository-compatibility",
         "repository-checks",
+        "repository-health",
         "repository-operations",
         "mcp-identities",
         "artifact-storage",
@@ -1554,11 +1555,20 @@
         "skills/ceratops-repo-lifecycle/references/contracts/github-org-deterministic-contract.json",
         "skills/ceratops-repo-lifecycle/references/contracts/github-org-nondeterministic-contract.json",
         "skills/ceratops-repo-lifecycle/references/contracts/github-pr-readiness-nondeterministic-contract.json",
-        "skills/ceratops-repo-lifecycle/references/contracts/github-repo-deterministic-contract.json",
         "skills/ceratops-repo-lifecycle/references/contracts/github-repo-nondeterministic-contract.json"
       ],
       "suites": [
         "github-contracts"
+      ]
+    },
+    {
+      "id": "repository-health-contract",
+      "paths": [
+        "skills/ceratops-repo-lifecycle/references/contracts/github-repo-deterministic-contract.json"
+      ],
+      "suites": [
+        "github-contracts",
+        "repository-health"
       ]
     },
     {
@@ -2145,6 +2155,8 @@
       ],
       "suites": [
         "github-contracts",
+        "repository-health",
+        "repository-checks",
         "dependabot-coverage",
         "github-workflows"
       ]

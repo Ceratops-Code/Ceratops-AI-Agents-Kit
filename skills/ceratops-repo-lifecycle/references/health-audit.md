@@ -27,9 +27,12 @@ credential-bound fixes precisely.
   readiness without running repository validators or tests. It checks the SDLC
   contract and required validation files; missing or invalid required files
   remain findings. External-only health runs no local commands.
-- Workflow findings name the branch, workflow and job. The audit reads GitHub’s
-  workflow definitions and follows local reusable workflows. An unsupported job
-  condition or unreadable definition appears under review.
+- Workflow findings name the branch, workflow and job. The audit reads workflow
+  definitions on the default branch and `release/local`, follows local reusable
+  workflows, and checks PR authors across all matching target branches. It also
+  reports GitHub-managed CodeQL default setup, which can start scans on pushes
+  and bot PRs without a workflow file. Unreadable settings and job conditions
+  the audit cannot establish appear under review.
 - The merge-source rule checks a required status bound to a dedicated GitHub App.
   The health target settings accept `release_source_app` (its slug) and
   `release_source_check` (its status name). A pass is meaningful when that App reports it

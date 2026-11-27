@@ -559,6 +559,57 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
     assert failed.returncode != 0 and "AssertionError" in failed.stdout + failed.stderr
     assert "directory-0" in failed.stdout and "directory-2" not in failed.stdout
 
+    # Refresh a mixed, custom workflow through the ordinary setup. Its schedule,
+    # manual inputs, publication condition and reusable job must survive.
+    before = (
+        "name: Native jobs\n'on':\n  workflow_dispatch:\n    inputs:\n      target: {type: string}\n"
+        "  push:\n    tags: ['v*']\n  pull_request_target: {branches: [develop]}\n"
+        "  schedule: [{cron: '17 3 * * 1'}]\njobs:\n  publish:\n"
+        "    if: ${{ github.event_name == 'workflow_dispatch' }}\n    runs-on: ubuntu-latest\n"
+        "    steps: [{run: 'echo publish'}]\n  reusable: &shared {uses: ./.github/workflows/reusable.yml}\n"
+        "  second-call: *shared\n"
+        + current[current.index("  repository-checks:"):]
+    )
+    workflow.write_bytes(before.replace("\n", "\r\n").encode())
+    result = run_compatibility_engine(REPOSITORY_LIFECYCLE_SCRIPTS, "apply", "--target-repo-root", str(repo))
+    assert result.returncode == 0, result.stdout + result.stderr
+    refreshed = workflow.read_bytes()
+    assert b"\r\n" in refreshed and b"\n" not in refreshed.replace(b"\r\n", b"")
+    content = yaml.safe_load(refreshed)
+    events = yaml.safe_load(before)["on"]
+    del events["push"]
+    events["pull_request"] = generated_workflow[True]["pull_request"]
+    assert content["on"] == events
+    assert "github.event_name == 'workflow_dispatch'" in content["jobs"]["publish"]["if"]
+    assert content["jobs"]["publish"]["steps"] == [{"run": "echo publish"}]
+    assert content["jobs"]["reusable"]["uses"] == "./.github/workflows/reusable.yml"
+    assert content["jobs"]["second-call"] == content["jobs"]["reusable"]
+    assessed = collector.assess_workflow_triggers({path_in_repo: refreshed.decode()}, "example/project", "main")
+    assert not any(assessed[key] for key in ("push", "bot_jobs", "unknown"))
+    second = run_compatibility_engine(REPOSITORY_LIFECYCLE_SCRIPTS, "apply", "--target-repo-root", str(repo))
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert workflow.read_bytes() == refreshed
+
+    # Push alone must never turn a pre-existing publisher into an automated PR
+    # job when the narrow refresh adds its own PR check. It stays dispatchable.
+    for declaration in ("on: push", "'on': [push]", "on:\n  push:\n    tags: ['v*']",
+                        "on: [workflow_dispatch, push]", "'on': {push: {tags: ['v*']}, workflow_dispatch: {}}",
+                        "on:\n  push:\n    branches: [main]\n  workflow_dispatch:"):
+        source = declaration + "\njobs:\n  publish: {runs-on: ubuntu-latest, steps: [{run: publish}]}\n"
+        workflow.write_text(source, encoding="utf-8")
+        updated = generator.repository_workflow(repo, [], markdown_files={}, sdlc={}, dependency_policy_only=True)
+        assert updated is not None
+        payload = yaml.safe_load(updated)
+        triggers = payload.get("on", payload.get(True))
+        assert set(triggers) == {"pull_request", "workflow_dispatch"}
+        assert triggers["pull_request"] == generated_workflow[True]["pull_request"]
+        assert "github.event_name != 'pull_request'" in payload["jobs"]["publish"]["if"]
+        assessed = collector.assess_workflow_triggers({path_in_repo: updated}, "example/project", "main")
+        assert assessed["combined_jobs"] and all(" / dependency-configuration " in s for s in assessed["combined_jobs"])
+        assert not any(assessed[key] for key in ("push", "bot_jobs", "unknown"))
+        workflow.write_bytes(updated.encode())
+        assert generator.repository_workflow(repo, [], markdown_files={}, sdlc={}, dependency_policy_only=True) is None
+
 
 def test_language_checks_respect_git_vendor_and_generated_attributes(tmp_path: pathlib.Path) -> None:
     repo = tmp_path / "repo"
