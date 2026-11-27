@@ -546,7 +546,7 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
             if promotion_receipts is None:
                 promotion_receipts = {}
             if target not in promotion_receipts:
-                by_operation = {}
+                by_operation: dict[str, dict[str, Any]] = {}
                 for entry in sdlc_results.select_build_check_summaries(root, target=target):
                     receipt = entry["receipt"]
                     operation = receipt.get("commandsAndSettings", {}).get("operation")

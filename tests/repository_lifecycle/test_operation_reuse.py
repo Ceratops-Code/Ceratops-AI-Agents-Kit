@@ -1621,7 +1621,7 @@ def test_build_comparison_and_exact_artifact_groups(tmp_path, monkeypatch, chang
         check = "deliverables.packages.claims.actions.post-build-checks.check-groups.contents"
         package_check = "deliverables.packages.claims.actions.pre-build-checks.check-groups.package"
         repository_check = "repository.actions.pre-build-checks.check-groups.source"
-        decisions = {}
+        decisions: dict[str, dict[str, Any]] = {}
         comparison = {"qualification_level": "beta", "source_base": source_base,
                       "optional_builds": [request.operation], "build_decisions": decisions}
         if change in {"promotion-accepted", "promotion-unbuilt"}:
