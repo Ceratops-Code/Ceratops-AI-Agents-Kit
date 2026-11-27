@@ -6,7 +6,7 @@ import pathlib
 import subprocess
 from types import SimpleNamespace
 from typing import Any, Self
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -363,6 +363,13 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
         repo = "romanostr/codex-desktop-app-patcher"
         key = (repo, 12)
         args.automation_dir = tmp_path
+        catalog = MagicMock()
+        article = b"\n## `package-ecosystem`\n| npm | `npm` | 1 |\n| pip | `pip` | 1 |\n| Rust Toolchain | `rust-toolchain` | 1 |\n"
+        catalog.return_value.__enter__.return_value.read.return_value = article
+        monkeypatch.setattr(queue.urllib.request, "urlopen", catalog)
+        schema = Mock(return_value={"definitions": {"enabledManagers": {"items": {"enum": ["npm", "custom.regex"]}},
+                                                      "npm": {"default": {"managerFilePatterns": ["package.json"]}}}})
+        monkeypatch.setattr(queue, "http_json", schema)
         snapshot["repositories"] = [{"full_name": repo, "default_branch": "main"}]
         snapshot["open_dependabot_prs"] = [{"repo": repo, "number": 12}]
         snapshot["outcome"]["queue_present"] = True
@@ -386,6 +393,39 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
         assert report["repositories"][0]["checkout"] == {"status": "not_required"}
         assert report["summary"]["dependency_findings"] == [{"repo": repo, "kind": "information",
             "message": "Closed dependency PR #12. All its changed files come from upstream."}]
+        assert catalog.call_count == schema.call_count == 1
+
+        # Each vendor's catalog is read once across repositories. Surface only
+        # unassigned ecosystems and missing registrations in maintained paths.
+        catalog.return_value.__enter__.return_value.read.return_value = article + b"| New | `new-ecosystem` | 1 |\n"
+        second_repo = "romanostr/example"
+        snapshot["open_dependabot_prs"] = []
+        snapshot["outcome"]["queue_present"] = False
+        monkeypatch.setattr(queue, "fetch_pr_batch", Mock(return_value=({}, [])))
+        snapshot["repositories"].append({"full_name": second_repo, "default_branch": "main"})
+        native_read.return_value.update(require_config="ignored", inherited_policy="shared/renovate-config",
+            config_paths=[], inactive_managers=["new-opt-in"], dependabot_version_ecosystems=["uv"])
+        api.return_value.data = [{"number": 3, "title": "Dependency Dashboard", "user": {"login": "renovate[bot]"},
+            "body": "## Detected Dependencies\n<details><summary>cargo (1)</summary>\n<blockquote>\n"
+                    "<details><summary>scripts/Cargo.toml (1)</summary>\n\n - `serde 1`\n</details>\n</blockquote>\n"
+                    "<details><summary>scripts/pyproject.toml (1)</summary>\n\n - `python 3.14`\n"
+                    "<details><summary>vendor/pom.xml (1)</summary>\n\n - `imported 1`\n"}]
+        assert queue.prepare_dependency_review(args) == 0
+        assert catalog.call_count == schema.call_count == 2
+        changed = json.loads(output.read_text())
+        findings = [(f["repo"], f["message"]) for f in changed["summary"]["dependency_findings"]]
+        assert sum("new-ecosystem" in msg for _, msg in findings) == 1
+        assert sum("new-opt-in" in msg for _, msg in findings) == 1
+        assert any(name == repo and "scripts/Cargo.toml" in msg for name, msg in findings)
+        assert all("vendor/pom.xml" not in msg for name, msg in findings if name == repo)
+        assert all("pyproject.toml" not in msg for _, msg in findings)
+        assert changed["outcome"]["attention_required"] and not changed["outcome"]["blocked"]
+        catalog.return_value.__enter__.return_value.read.return_value = b"page layout changed"
+        schema.side_effect = OSError("service unavailable")
+        assert queue.prepare_dependency_review(args) == 0
+        unavailable = json.loads(output.read_text())
+        assert sum(f["kind"] == "catalog_unavailable" for f in unavailable["summary"]["dependency_findings"]) == 2
+        assert not unavailable["outcome"]["blocked"]
 
 
 @pytest.mark.parametrize("head_ref,expected", [

@@ -518,6 +518,7 @@ def collect_dependency_coverage(
         "config_present": bool(metadata.get("config_path")),
         "text_available": bool(text),
         "ecosystems": sorted(ecosystems),
+        "configured_ecosystems": [],
         "missing_ecosystems": [],
         "missing_manifest_directories": [],
         "uncovered_manifests": [],
@@ -621,6 +622,7 @@ def collect_dependency_coverage(
                 covered[ecosystem].add(directory)
                 pending.extend(projects[ecosystem][directory] - covered[ecosystem])
     result["schedule_present"] = bool(schedules) and all(schedules)
+    result["configured_ecosystems"] = sorted(configured)
     result["missing_ecosystems"] = sorted(set(ecosystems) - configured)
     result["missing_manifest_directories"] = sorted(
         f"{name}: {directory}"
@@ -1463,6 +1465,7 @@ def _repository_validation_facts(
 
 def read_renovate_configuration(
     root: pathlib.Path | None, *, repository: str | None = None, is_fork: bool | None = None,
+    manager_defaults: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Read the shared policy and report ignored repository settings.
 
@@ -1526,12 +1529,31 @@ def read_renovate_configuration(
             for i, path in enumerate((*names, "package.json")):
                 content = " ... on Blob { text }" if path == "package.json" or mode != "ignored" else ""
                 objects.append(f'f{i}: object(expression: "HEAD:{path}") {{ __typename{content} }}')
+            dependabot_paths = (".github/dependabot.yml", ".github/dependabot.yaml")
+            if manager_defaults is not None:
+                for index, path in enumerate(dependabot_paths):
+                    objects.append(f'db{index}: object(expression: "HEAD:{path}") {{ ... on Blob {{ text }} }}')
             query = "query($owner:String!, $name:String!) { repository(owner:$owner, name:$name) {" + " ".join(objects) + "} }"
             observed = run_gh_graphql(query, {"owner": owner, "name": name}, f"Renovate configuration paths in {repository}")
             remote = ((observed.data or {}).get("data") or {}).get("repository") if observed.ok else None
             if not isinstance(remote, dict):
                 result.update(status="blocked", errors=[observed.message or f"Could not read configuration paths in {repository}"])
                 return result
+            if manager_defaults is not None:
+                # Parse registrations with the same rules as repository setup. Keep
+                # registry URLs and other repository settings out of the report.
+                result["dependabot_version_ecosystems"] = []
+                for index, path in enumerate(dependabot_paths):
+                    blob = remote.get(f"db{index}")
+                    if blob is None:
+                        continue
+                    coverage = collect_dependency_coverage({
+                        "dependabot": {"config_path": path}, "texts": {path: blob.get("text") or ""},
+                    })
+                    if coverage["config_errors"]:
+                        result["dependabot_config_errors"] = coverage["config_errors"]
+                    result["dependabot_version_ecosystems"] = coverage["configured_ecosystems"]
+                    break
             for i, path in enumerate((*names, "package.json")):
                 blob = remote.get(f"f{i}") or {}
                 if blob.get("__typename") != "Blob":
@@ -1578,6 +1600,27 @@ def read_renovate_configuration(
                 # PRs untouched until their writable paths are established.
                 result["unresolved_repository_scope"] = True
             result["status"] = "ok"
+        if manager_defaults and (inherited or paths) and result["status"] == "ok":
+            if result.get("unresolved_repository_scope"):
+                result["manager_coverage_error"] = "The repository's Renovate preset could not be resolved from its published settings."
+            else:
+                active = dict(inherited)
+                if mode != "ignored" and paths:
+                    active.update(settings.get(paths[0]) or {})
+                allowlist = active.get("enabledManagers", [])
+                if not isinstance(allowlist, list) or any(
+                    not isinstance(active.get(manager, {}), dict) for manager in manager_defaults
+                ):
+                    result["manager_coverage_error"] = "Renovate's manager settings have an unexpected format."
+                else:
+                    missing = []
+                    for manager, defaults in manager_defaults.items():
+                        override = active.get(manager, {})
+                        if ((allowlist and manager not in allowlist)
+                                or override.get("enabled", defaults.get("enabled", True)) is False
+                                or not (defaults.get("managerFilePatterns") or override.get("managerFilePatterns"))):
+                            missing.append(manager)
+                    result["inactive_managers"] = sorted(missing)
         return result
     if not paths and mode == "required":
         return result

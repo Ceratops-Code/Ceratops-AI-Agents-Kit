@@ -10,14 +10,17 @@ import re
 import subprocess
 import sys
 import time
+import urllib.request
 from collections import defaultdict
 from typing import Any
 
 from github_contract_engine.collectors.local_repository import (
+    DEPENDABOT_PATTERNS,
+    _dependabot_ecosystems,
     collect_dependency_coverage,
     read_renovate_configuration,
 )
-from github_contract_engine.github_api import run_gh_api
+from github_contract_engine.github_api import http_json, run_gh_api
 
 from .dependency_common import (
     RELEASE_BRANCH,
@@ -349,11 +352,63 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
     processing_blockers = []
     dependency_findings: list[dict[str, str]] = []
     dependency_configurations: dict[str, dict[str, Any]] = {}
+    weekly = bool(getattr(args, "automation_dir", None))
+    manager_defaults: dict[str, dict[str, Any]] = {}
+    reported_policies: set[tuple[str, tuple[str, ...]]] = set()
+    if weekly:
+        # Read each vendor's current catalog once. Discovery uses the dashboard
+        # the bot already produced. Catalog trouble must not stop PR handling.
+        try:
+            reference = ("https://docs.github.com/api/article/body?pathname=/en/code-security/"
+                         "reference/supply-chain-security/dependabot-options-reference&version=free-pro-team%40latest")
+            with urllib.request.urlopen(reference, timeout=20) as response:
+                article = response.read().decode("utf-8")
+            section = article.partition("\n## `package-ecosystem`")[2].split("\n## ", 1)[0]
+            ecosystems = set(re.findall(r"(?m)^\|[^|\r\n]+\|\s*`([a-z0-9-]+)`\s*\|", section))
+            if not {"npm", "pip"} <= ecosystems:
+                raise ValueError("GitHub's package-ecosystem table could not be read")
+            new = sorted(ecosystems - DEPENDABOT_PATTERNS.keys() - {"dotnet-sdk", "rust-toolchain"})
+            if new:
+                dependency_findings.append({"repo": "Shared Dependabot settings", "kind": "ecosystem_coverage",
+                    "message": "GitHub supports additional package ecosystems. Assign their updates and extend repository setup for " + ", ".join(new) + "."})
+        except (OSError, ValueError) as error:
+            dependency_findings.append({"repo": "Shared Dependabot settings", "kind": "catalog_unavailable",
+                                        "message": f"Could not read GitHub's current package ecosystem list ({error})."})
+        try:
+            definitions = http_json("https://docs.renovatebot.com/renovate-schema.json")["definitions"]
+            managers = definitions["enabledManagers"]["items"]["enum"]
+            if not isinstance(managers, list) or "npm" not in managers:
+                raise ValueError("Renovate's list of native managers could not be read")
+            # Custom engines have a prefixed ID and a bare alias. Their file
+            # patterns come from each custom extractor, unlike native managers.
+            custom = {name.removeprefix("custom.") for name in managers if name.startswith("custom.")}
+            manager_defaults = {name: definitions[name].get("default", {}) for name in managers
+                                if not name.startswith("custom.") and name not in custom}
+            if any(not isinstance(defaults, dict) for defaults in manager_defaults.values()):
+                raise ValueError("Renovate manager defaults must be objects")
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            manager_defaults = {}
+            dependency_findings.append({"repo": "Shared Renovate settings", "kind": "catalog_unavailable",
+                                        "message": f"Could not read Renovate's current manager defaults ({error})."})
     for repository in snapshot.get("repositories", []):
         full_name = repository.get("full_name") if isinstance(repository, dict) else None
         if not full_name or repository.get("archived"):
             continue
-        configuration = read_renovate_configuration(None, repository=full_name, is_fork=repository.get("fork") is True)
+        configuration = read_renovate_configuration(None, repository=full_name, is_fork=repository.get("fork") is True,
+            **({"manager_defaults": manager_defaults} if weekly else {}))
+        inactive = tuple(configuration.get("inactive_managers", []))
+        policy_name = configuration.get("inherited_policy") if configuration.get("require_config") == "ignored" else None
+        policy_key = (policy_name or full_name, inactive)
+        if inactive and policy_key not in reported_policies:
+            reported_policies.add(policy_key)
+            dependency_findings.append({"repo": policy_key[0], "kind": "ecosystem_coverage",
+                "message": "Enable Renovate discovery or supply matching filenames for " + ", ".join(inactive) + "."})
+        for error in configuration.get("dependabot_config_errors", []):
+            dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",
+                                        "message": f"Could not establish Dependabot version-update coverage. {error}"})
+        if configuration.get("manager_coverage_error"):
+            dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",
+                                        "message": configuration["manager_coverage_error"]})
         configured = bool(configuration.get("inherited_policy") or configuration.get("config_paths")) or configuration.get("status") == "blocked"
         dependency_configurations[full_name.lower()] = configuration
         ignored = configuration.get("ignored_local_configs", [])
@@ -391,8 +446,32 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 if section.startswith("Detected Dependencies\n"):
                     # Dashboard summary rows precede the packages in each file.
                     # Preserve the bot's own paths, including nested manifests.
-                    details["dashboard"]["dependency_files"] = re.findall(
-                        r"(?m)^<details><summary>([^<>\n]+?) \(\d+\)</summary>\n+(?= - `)", section)
+                    file_row = r"(?m)^<details><summary>([^<>\n]+?) \(\d+\)</summary>\n+(?= - `)"
+                    files = re.findall(file_row, section)
+                    details["dashboard"]["dependency_files"] = files
+                    if weekly and "dependabot_version_ecosystems" in configuration and not configuration.get("dependabot_config_errors"):
+                        scope = collect_dependency_coverage({"files": files, "renovate": configuration},
+                            repository=full_name, is_fork=repository.get("fork") is True)
+                        if scope["ownership_known"]:
+                            groups = re.findall(r"(?ms)^<details><summary>([^<>\n]+?) \(\d+\)</summary>\n<blockquote>\n(.*?)^</blockquote>", section)
+                            by_manager = {name: re.findall(file_row, contents) for name, contents in groups}
+                            detected = _dependabot_ecosystems(scope["owned_files"], native_files=by_manager)
+                            registered = set(configuration["dependabot_version_ecosystems"])
+                            for ecosystem, paths in sorted(detected.items()):
+                                if ecosystem in registered:
+                                    continue
+                                # A dashboard lists manifests, and need not list adjacent locks.
+                                # A shared manifest alone cannot distinguish uv, Bun or OpenTofu.
+                                alternatives = {"pip": ("uv", {"pyproject.toml"}), "npm": ("bun", {"package.json"})}
+                                if ecosystem in alternatives:
+                                    alternate, ambiguous = alternatives[ecosystem]
+                                    if alternate in registered:
+                                        paths = [p for p in paths if pathlib.PurePosixPath(p).name not in ambiguous]
+                                if ecosystem == "terraform" and "opentofu" in registered:
+                                    continue
+                                if paths:
+                                    dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",
+                                        "message": f"Renovate found {paths[0]}. Dependabot has no {ecosystem} version-update entry. Refresh this repository's dependency settings."})
                 if not section.startswith("Pending Approval\n"):
                     continue
                 for category in re.split(r"(?m)^### ", section)[1:]:

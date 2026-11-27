@@ -563,6 +563,26 @@ class DependabotCoverageTests(unittest.TestCase):
             self.assertEqual(first["effective_settings"], {"baseBranchPatterns": ["release/local"]})
             self.assertEqual(first["status"], "ok")
             self.assertIn('object(expression: "HEAD:renovate.json") { __typename }', files.call_args.args[0])
+            defaults = {"new-default": {"managerFilePatterns": ["project.new"]}, "new-opt-in": {"managerFilePatterns": []},
+                        "disabled-default": {"enabled": False, "managerFilePatterns": ["project.disabled"]}}
+            remote["db0"] = {"text": "version: 2\nupdates:\n- {package-ecosystem: cargo, directory: /, target-branch: release/local, schedule: {interval: weekly}}\n- {package-ecosystem: npm, directory: /, open-pull-requests-limit: 0, schedule: {interval: weekly}}"}
+            active = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True, manager_defaults=defaults)
+            self.assertEqual(active["inactive_managers"], ["disabled-default", "new-opt-in"])
+            self.assertEqual(active["dependabot_version_ecosystems"], ["cargo"])
+            policy.update({"disabled-default": {"enabled": True}, "new-opt-in": {"managerFilePatterns": ["*.new"]}})
+            inherited.data["content"] = base64.b64encode(json.dumps(policy).encode()).decode()
+            active = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True, manager_defaults=defaults)
+            self.assertEqual(active["inactive_managers"], [])
+            policy["enabledManagers"] = ["new-opt-in", "disabled-default"]
+            inherited.data["content"] = base64.b64encode(json.dumps(policy).encode()).decode()
+            remote["db0"]["text"] = "invalid: ["
+            active = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True, manager_defaults=defaults)
+            self.assertEqual(active["inactive_managers"], ["new-default"])
+            self.assertTrue(active["dependabot_config_errors"])
+            policy["enabledManagers"] = "invalid"
+            inherited.data["content"] = base64.b64encode(json.dumps(policy).encode()).decode()
+            bad_settings = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True, manager_defaults=defaults)
+            self.assertIn("unexpected format", bad_settings["manager_coverage_error"])
             remote.clear()
             second = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True)
             self.assertEqual(second["ignored_local_configs"], [])
