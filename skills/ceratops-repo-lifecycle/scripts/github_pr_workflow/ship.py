@@ -12,7 +12,7 @@ from typing import Any
 
 import git_branch_operations as git_branches
 from git_branch_operations import ShipError
-from github_contract_engine.github_api import run_gh_api, run_json_command
+from github_contract_engine.github_api import run_gh_graphql, run_json_command
 
 from . import (
     actions_availability,
@@ -218,26 +218,65 @@ def _pending_work_findings(
 def _find_merged_pull_request(
     args: argparse.Namespace, repo_root: pathlib.Path, repository: str, commit: str,
 ) -> dict[str, Any] | None:
-    """Find this branch's exact source or merge commit after it reached the base."""
-    records = _require_api_data(run_gh_api(
-        "GET", f"/repos/{repository}/commits/{commit}/pulls?per_page=100",
-        paginate=True, cwd=repo_root,
-    ), "merged pull request lookup")
-    if not isinstance(records, list):
-        raise ShipError("GitHub returned an invalid pull request list.")
-    matches = []
-    for row in records:
-        if not isinstance(row, dict) or not row.get("merged_at"):
-            continue
-        head, base = row["head"], row["base"]
-        if (head.get("ref") == args.head_branch and base.get("ref") == args.base_branch
-                and (head.get("repo") or {}).get("full_name", "").casefold() == repository.casefold()
-                and (base.get("repo") or {}).get("full_name", "").casefold() == repository.casefold()
-                and commit in (head.get("sha"), row.get("merge_commit_sha"))):
-            matches.append(row)
-    if len(matches) > 1:
-        raise ShipError("Multiple merged pull requests match the selected branch and commit.")
-    return matches[0] if matches else None
+    """Find a merged PR by its original head or GitHub's resulting merge commit."""
+    query = """
+        query MergedPullRequestForCommit($owner: String!, $name: String!, $commit: GitObjectID!, $cursor: String) {
+          repository(owner: $owner, name: $name) {
+            object(oid: $commit) {
+              ... on Commit {
+                associatedPullRequests(first: 100, after: $cursor) {
+                  nodes {
+                    number url state headRefName headRefOid baseRefName
+                    headRepository { nameWithOwner }
+                    repository { nameWithOwner }
+                    mergeCommit { oid }
+                  }
+                  pageInfo { hasNextPage endCursor }
+                }
+              }
+            }
+          }
+        }
+    """
+    owner, name = repository.split("/")
+    variables = {"owner": owner, "name": name, "commit": commit}
+    expected_repository = repository.casefold()
+    match = None
+    cursor = None
+    seen_cursors: set[str] = set()
+    while True:
+        response = _require_api_data(run_gh_graphql(
+            query, {**variables, "cursor": cursor}, "merged pull request lookup", cwd=repo_root,
+        ), "merged pull request lookup")
+        try:
+            connection = response["data"]["repository"]["object"]["associatedPullRequests"]
+            nodes, page = connection["nodes"], connection["pageInfo"]
+            has_next = page["hasNextPage"]
+        except (KeyError, TypeError) as exc:
+            raise ShipError(f"GitHub did not return the pull requests associated with {repository} commit {commit}.") from exc
+        if not isinstance(nodes, list) or not isinstance(has_next, bool):
+            raise ShipError("GitHub returned an incomplete page of associated pull requests.")
+        for pr in nodes:
+            if not isinstance(pr, dict):
+                raise ShipError("GitHub returned an unreadable associated pull request.")
+            if (pr["state"] != "MERGED" or pr["baseRefName"] != args.base_branch
+                    or pr["headRefName"] != args.head_branch or pr["headRepository"] is None
+                    or pr["headRepository"]["nameWithOwner"].casefold() != expected_repository
+                    or pr["repository"]["nameWithOwner"].casefold() != expected_repository):
+                continue
+            merge_oid = (pr.get("mergeCommit") or {}).get("oid")
+            if not isinstance(merge_oid, str) or not FULL_SHA_RE.fullmatch(merge_oid):
+                raise ShipError(f"GitHub did not return the merge commit for {repository} PR #{pr['number']}.")
+            if commit in (pr["headRefOid"], merge_oid):
+                if match is not None and pr["number"] != match["number"]:
+                    raise ShipError("Multiple merged pull requests match the selected branch and commit.")
+                match = pr
+        if not has_next:
+            return match
+        cursor = page.get("endCursor")
+        if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+            raise ShipError("GitHub did not return a new cursor for the next page of associated pull requests.")
+        seen_cursors.add(cursor)
 
 
 def _review_thread_ids(
@@ -503,8 +542,9 @@ def restore_reusable_branch(
     branch: str,
     shipped_commit: str,
     synchronized_head: str,
+    merged_pr_head: str | None = None,
 ) -> dict[str, Any]:
-    """Restore or align only the unchanged reusable remote head branch."""
+    """Align a reusable branch only from a known shipped state, using a Git lease."""
 
     local_head = require_output(
         _git(repo_root, "rev-parse", f"refs/heads/{branch}"), cwd=repo_root
@@ -528,7 +568,7 @@ def restore_reusable_branch(
             cwd=repo_root,
         )
         return {"branch": branch, "status": "restored", "head": synchronized_head}
-    if remote_head != shipped_commit:
+    if remote_head not in (shipped_commit, merged_pr_head):
         raise ShipError(
             f"Reusable remote branch {branch!r} moved to {remote_head!r}; "
             "refusing to overwrite it."
@@ -537,7 +577,7 @@ def restore_reusable_branch(
         _git(
             repo_root,
             "push",
-            f"--force-with-lease=refs/heads/{branch}:{shipped_commit}",
+            f"--force-with-lease=refs/heads/{branch}:{remote_head}",
             remote_name,
             f"{branch}:{branch}",
         ),
@@ -663,20 +703,22 @@ def ship(args: argparse.Namespace) -> dict[str, Any]:
             gate_disposition = None
             review_replies = None
             pr_number = url = merge_commit = None
+            merged_pr_head = None
             if contained:
                 merged = _find_merged_pull_request(args, repo_root, repository, commit)
                 if (merged is None and getattr(args, "commit", None) and
                         commit != require_output(_git(repo_root, "rev-parse", f"refs/heads/{args.head_branch}"), cwd=repo_root).strip()):
                     raise ShipError("The selected commit is neither the release branch tip nor an exact merged pull request.")
                 if merged is not None:
-                    pr_number, url = merged["number"], merged["html_url"]
-                    merge_commit = merged["merge_commit_sha"]
+                    pr_number, url = merged["number"], merged["url"]
+                    merge_commit = merged["mergeCommit"]["oid"]
+                    merged_pr_head = merged["headRefOid"]
                 if getattr(args, "review_replies_request", None) is not None:
                     if merged is None:
                         raise ShipError("No merged pull request matches the review replies.")
                     review_replies = _address_review_replies(
                         args, repo_root=repo_root, repository=repository, pr=str(pr_number),
-                        commit=merged["head"]["sha"],
+                        commit=merged["headRefOid"],
                     )
             else:
                 if (require_output(_git(repo_root, "branch", "--show-current"), cwd=repo_root).strip() != args.head_branch
@@ -727,7 +769,7 @@ def ship(args: argparse.Namespace) -> dict[str, Any]:
             ))
             if args.reusable_head:
                 restored = restore_reusable_branch(repo_root, remote_name=args.remote_name, branch=args.head_branch,
-                    shipped_commit=commit, synchronized_head=synchronized["head"])
+                    shipped_commit=commit, synchronized_head=synchronized["head"], merged_pr_head=merged_pr_head)
                 if restored["status"] in {"restored", "aligned"}:
                     changes.append(f"reusable_branch_{restored['status']}")
             completed_result = {

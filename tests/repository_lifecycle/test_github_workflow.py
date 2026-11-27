@@ -9,7 +9,6 @@ import tempfile
 import threading
 import unittest
 from contextlib import nullcontext
-from typing import Any
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -1074,13 +1073,11 @@ class ShipTests(unittest.TestCase):
             args.reusable_head = False
             head = self.git(repo, "rev-parse", "HEAD")
             answered = {"disposition": "admin_authorized", "ci": {"head_oid": head, "base": "main"}}
-            accepted = {"number": 17, "html_url": "https://example.test/pr/17", "merge_commit_sha": head, "head": {"sha": head}}
             with (
                 mock.patch.object(ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"),
                 mock.patch.object(ship, "_fresh_remote_base_head", return_value=head),
                 mock.patch.object(ship.git_branches, "_is_ancestor", return_value=False),
-                mock.patch.object(ship, "_find_merged_pull_request", return_value=accepted),
-                mock.patch.object(ship.ensure_pr, "ensure_pr", return_value={"pr": 17, "url": accepted["html_url"]}) as publish,
+                mock.patch.object(ship.ensure_pr, "ensure_pr", return_value={"pr": 17, "url": "https://example.test/pr/17"}),
                 mock.patch.object(ship, "_live_pr", return_value={"state": "OPEN", "headRefOid": head}),
                 mock.patch.object(ship, "run_parallel_gates", side_effect=[answered, answered]) as gates,
                 mock.patch.object(ship.merge, "merge_verified_pr", return_value={"status": "merged", "merge_commit": head}) as merge_pr,
@@ -1100,16 +1097,13 @@ class ShipTests(unittest.TestCase):
             args = self.args(repo)
             args.reusable_head = False
             head = self.git(repo, "rev-parse", "HEAD")
-            answered = {"disposition": "admin_authorized", "ci": {"head_oid": head, "base": "main"}}
-            accepted = {"number": 17, "html_url": "https://example.test/pr/17", "merge_commit_sha": head, "head": {"sha": head}}
             with (
                 mock.patch.object(ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"),
                 mock.patch.object(ship, "_fresh_remote_base_head", return_value=head),
                 mock.patch.object(ship.git_branches, "_is_ancestor", return_value=False),
-                mock.patch.object(ship, "_find_merged_pull_request", return_value=accepted),
-                mock.patch.object(ship.ensure_pr, "ensure_pr", return_value={"pr": 17, "url": accepted["html_url"]}) as publish,
+                mock.patch.object(ship.ensure_pr, "ensure_pr", return_value={"pr": 17, "url": "https://example.test/pr/17"}),
                 mock.patch.object(ship, "_live_pr", return_value={"state": "OPEN", "headRefOid": head}),
-                mock.patch.object(ship, "run_parallel_gates", side_effect=[ship.ShipError("failed check")]) as gates,
+                mock.patch.object(ship, "run_parallel_gates", side_effect=[ship.ShipError("failed check")]),
                 mock.patch.object(ship.merge, "merge_verified_pr", return_value={"status": "merged", "merge_commit": head}) as merge_pr,
                 mock.patch.object(ship.sync, "sync_main", return_value={"head": head}) as sync_main,
             ):
@@ -1125,15 +1119,13 @@ class ShipTests(unittest.TestCase):
             args.reusable_head = False
             head = self.git(repo, "rev-parse", "HEAD")
             answered = {"disposition": "admin_authorized", "ci": {"head_oid": head, "base": "main"}}
-            accepted = {"number": 17, "html_url": "https://example.test/pr/17", "merge_commit_sha": head, "head": {"sha": head}}
             with (
                 mock.patch.object(ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"),
                 mock.patch.object(ship, "_fresh_remote_base_head", return_value=head),
                 mock.patch.object(ship.git_branches, "_is_ancestor", return_value=False),
-                mock.patch.object(ship, "_find_merged_pull_request", return_value=accepted),
-                mock.patch.object(ship.ensure_pr, "ensure_pr", return_value={"pr": 17, "url": accepted["html_url"]}) as publish,
+                mock.patch.object(ship.ensure_pr, "ensure_pr", return_value={"pr": 17, "url": "https://example.test/pr/17"}),
                 mock.patch.object(ship, "_live_pr", return_value={"state": "OPEN", "headRefOid": head}),
-                mock.patch.object(ship, "run_parallel_gates", side_effect=[answered, ship.ShipError("failed check")]) as gates,
+                mock.patch.object(ship, "run_parallel_gates", side_effect=[answered, ship.ShipError("failed check")]),
                 mock.patch.object(ship.merge, "merge_verified_pr", return_value={"status": "merged", "merge_commit": head}) as merge_pr,
                 mock.patch.object(ship.sync, "sync_main", return_value={"head": head}) as sync_main,
             ):
@@ -1147,14 +1139,34 @@ class ShipTests(unittest.TestCase):
             repo = pathlib.Path(temporary_directory)
             args = self.args(repo)
             head = self.git(repo, "rev-parse", "HEAD")
-            record: dict[str, Any] = {"number": 17, "merged_at": "2026-08-01", "merge_commit_sha": "b"*40,
-                      "head": {"sha": head, "ref": "release/local", "repo": {"full_name": "owner/repo"}},
-                      "base": {"ref": "main", "repo": {"full_name": "owner/repo"}}}
-            other = {**record, "head": {**record["head"], "repo": {"full_name": "fork/repo"}}}
-            with mock.patch.object(ship, "run_gh_api", return_value=mock.Mock(ok=True, data=[other, record])):
-                self.assertEqual(ship._find_merged_pull_request(args, repo, "owner/repo", head), record)
-                self.assertEqual(ship._find_merged_pull_request(args, repo, "owner/repo", "b"*40), record)
-                self.assertIsNone(ship._find_merged_pull_request(args, repo, "owner/repo", "f"*40))
+            record = {"number": 17, "url": "https://example.test/pr/17", "state": "MERGED",
+                      "mergeCommit": {"oid": "b" * 40}, "headRefOid": head, "headRefName": "release/local",
+                      "baseRefName": "main", "headRepository": {"nameWithOwner": "Owner/Repo"},
+                      "repository": {"nameWithOwner": "owner/repo"}}
+            excluded = [{**record, **item} for item in (
+                {"headRepository": {"nameWithOwner": "fork/repo"}}, {"headRepository": None},
+                {"repository": {"nameWithOwner": "other/repo"}}, {"state": "OPEN"},
+                {"headRefName": "task"}, {"baseRefName": "other"},
+            )]
+            pages = [mock.Mock(ok=True, data={"data": {"repository": {"object": {"associatedPullRequests": page}}}})
+                     for page in ({"nodes": excluded, "pageInfo": {"hasNextPage": True, "endCursor": "next"}},
+                                  {"nodes": [record], "pageInfo": {"hasNextPage": False, "endCursor": None}})]
+            for selected, expected in ((head, record), ("b" * 40, record), ("f" * 40, None)):
+                with mock.patch.object(ship, "run_gh_graphql", side_effect=pages) as lookup:
+                    self.assertEqual(ship._find_merged_pull_request(args, repo, "owner/repo", selected), expected)
+                    self.assertEqual([item.args[1]["cursor"] for item in lookup.call_args_list], [None, "next"])
+
+            page = pages[-1].data["data"]["repository"]["object"]["associatedPullRequests"]
+            with mock.patch.object(ship, "run_gh_graphql", return_value=pages[-1]):
+                page["nodes"] = [record, {**record, "number": 18}]
+                with self.assertRaisesRegex(ship.ShipError, "Multiple merged pull requests"):
+                    ship._find_merged_pull_request(args, repo, "owner/repo", head)
+                page["nodes"] = [{**record, "mergeCommit": None}]
+                with self.assertRaisesRegex(ship.ShipError, "merge commit for owner/repo PR #17"):
+                    ship._find_merged_pull_request(args, repo, "owner/repo", head)
+                page.update(nodes=[], pageInfo={"hasNextPage": True, "endCursor": "stuck"})
+                with self.assertRaisesRegex(ship.ShipError, "new cursor"):
+                    ship._find_merged_pull_request(args, repo, "owner/repo", head)
 
     def test_ship_retries_local_sync_without_repeating_remote_merge(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -1163,13 +1175,13 @@ class ShipTests(unittest.TestCase):
             args.reusable_head = False
             head = self.git(repo, "rev-parse", "HEAD")
             answered = {"disposition": "admin_authorized", "ci": {"head_oid": head, "base": "main"}}
-            accepted = {"number": 17, "html_url": "https://example.test/pr/17", "merge_commit_sha": head, "head": {"sha": head}}
+            accepted = {"number": 17, "url": "https://example.test/pr/17", "mergeCommit": {"oid": head}, "headRefOid": head}
             with (
                 mock.patch.object(ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"),
                 mock.patch.object(ship, "_fresh_remote_base_head", return_value=head),
                 mock.patch.object(ship.git_branches, "_is_ancestor", return_value=True),
                 mock.patch.object(ship, "_find_merged_pull_request", return_value=accepted),
-                mock.patch.object(ship.ensure_pr, "ensure_pr", return_value={"pr": 17, "url": accepted["html_url"]}) as publish,
+                mock.patch.object(ship.ensure_pr, "ensure_pr", return_value={"pr": 17, "url": accepted["url"]}) as publish,
                 mock.patch.object(ship, "_live_pr", return_value={"state": "OPEN", "headRefOid": head}),
                 mock.patch.object(ship, "run_parallel_gates", side_effect=[answered, answered]) as gates,
                 mock.patch.object(ship.merge, "merge_verified_pr", return_value={"status": "merged", "merge_commit": head}) as merge_pr,
@@ -1183,7 +1195,7 @@ class ShipTests(unittest.TestCase):
                 merge_pr.assert_not_called()
                 self.assertEqual(sync_main.call_count, 2)
 
-    def test_deleted_reusable_remote_branch_is_restored(self) -> None:
+    def test_reusable_branch_restoration_preserves_new_work(self) -> None:
         with (
             mock.patch.object(ship, "require_output", return_value="b" * 40),
             mock.patch.object(ship, "_remote_head", return_value=None),
@@ -1199,6 +1211,18 @@ class ShipTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "restored")
         self.assertIn("release/local:release/local", push.call_args.args[0])
+
+        with (
+            mock.patch.object(ship, "require_output", return_value="b" * 40),
+            mock.patch.object(ship, "_remote_head", return_value="c" * 40),
+            mock.patch.object(ship, "require_success") as push,
+            self.assertRaisesRegex(ship.ShipError, "refusing to overwrite"),
+        ):
+            ship.restore_reusable_branch(
+                pathlib.Path.cwd(), remote_name="origin", branch="release/local",
+                shipped_commit="b" * 40, synchronized_head="b" * 40, merged_pr_head="a" * 40,
+            )
+        push.assert_not_called()
 
     def test_merge_uses_exact_head_precondition(self) -> None:
         args = argparse.Namespace(

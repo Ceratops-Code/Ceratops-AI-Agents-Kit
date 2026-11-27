@@ -12,6 +12,7 @@ import pytest
 
 from tests.repository_lifecycle.support import (
     load_pr_workflow_module,
+    run_pending_work,
 )
 from tests.support.repositories import run_git
 
@@ -996,66 +997,63 @@ def test_ship_stops_before_remote_mutation_on_confirmed_actions_outage(
     }
 
 
+@pytest.mark.parametrize("start_at_merge", [False, True], ids=["pr-head", "merge-commit"])
 def test_ship_reconciles_merged_pr_before_actions_outage(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, start_at_merge: bool,
 ) -> None:
-    ship = load_pr_workflow_module(monkeypatch, "ship")
-    repo = tmp_path / "repo"
+    workflow = load_pr_workflow_module(monkeypatch, "ship_repository")
+    ship = workflow.github_ship
+    repo, remote = tmp_path / "repo", tmp_path / "remote.git"
     repo.mkdir()
-    assert run_git(repo, "init").returncode == 0
-    head = "a" * 40
-    state = {
-        "phase": "pr_ready",
-        "pr": 24,
-        "url": "https://example.invalid/pull/24",
-        "commit": head,
-    }
-    events: list[str] = []
+    remote.mkdir()
+    assert run_git(remote, "init", "--bare", "-b", "main").returncode == 0
+    for git_args in (("init", "-b", "main"), ("config", "user.name", "Test"),
+                     ("config", "user.email", "test@example.invalid"),
+                     ("commit", "--allow-empty", "-m", "base"), ("remote", "add", "origin", str(remote)),
+                     ("switch", "-c", "release/local"), ("commit", "--allow-empty", "-m", "approved change")):
+        completed = run_git(repo, *git_args)
+        assert completed.returncode == 0, completed.stderr
+    head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    worktree = tmp_path / "worktrees" / repo.name / "accepted"
+    branch = "codex/accepted"
+    assert run_git(repo, "worktree", "add", "-b", branch, str(worktree), head).returncode == 0
+    recorded = run_pending_work(repo, "record", "--target-branch", "release/local",
+                                "--target-commit", head, "--source-branch", branch)
+    assert recorded.returncode == 0, recorded.stderr
+    # Model a completed GitHub merge while the local main and remote release branches still lag.
+    merged = run_git(repo, "commit-tree", "HEAD^{tree}", "-p", "main", "-p", head, "-m", "merge release")
+    assert merged.returncode == 0, merged.stderr
+    merge_commit = merged.stdout.strip()
+    assert run_git(repo, "push", "origin", f"{merge_commit}:refs/heads/main", "release/local").returncode == 0
+    if start_at_merge:
+        assert run_git(repo, "merge", "--ff-only", merge_commit).returncode == 0
 
-    monkeypatch.setattr(
-        ship.actions_availability,
-        "confirmed_actions_outage",
-        lambda: pytest.fail("merged PR reconciliation must bypass outage probing"),
-    )
-    monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", lambda *args: "example/repository")
-    monkeypatch.setattr(ship, "_resolve_commit", lambda *args: head)
-    monkeypatch.setattr(ship, "_fresh_remote_base_head", lambda *args: "b"*40)
-    monkeypatch.setattr(ship.git_branches, "_is_ancestor", lambda *args: False)
-    monkeypatch.setattr(ship, "require_output", lambda argv, **kwargs: "release/local" if "--show-current" in argv else head)
-
-    monkeypatch.setattr(ship.git_branches, "_is_ancestor", lambda *args: True)
-    monkeypatch.setattr(ship, "_find_merged_pull_request", lambda *args: {
-        "head": {"sha": head}, "number": 24, "html_url": state["url"], "merge_commit_sha": "b"*40})
-    def synchronize(args: argparse.Namespace) -> dict[str, object]:
-        events.append("sync")
-        return {"head": "b" * 40}
-
-    monkeypatch.setattr(ship.sync, "sync_main", synchronize)
-
-    result = ship.ship(
-        argparse.Namespace(
-            repo_root=repo,
-            repo="example/repository",
-            commit=head,
-            head_branch="release/local",
-            base_branch="main",
-            remote_name="origin",
-            title=None,
-            body=None,
-            merge_method="merge",
-            delete_branch=False,
-            reusable_head=False,
-            ci_wait_seconds=0,
-            review_wait_seconds=0,
-            interval_seconds=0,
-            review_replies_request=None,
+    repository = "example/repository"
+    pr = {"state": "MERGED", "number": 70, "url": "https://example.invalid/pull/70",
+          "headRefName": "release/local", "baseRefName": "main", "headRefOid": head,
+          "headRepository": {"nameWithOwner": repository}, "repository": {"nameWithOwner": repository},
+          "mergeCommit": {"oid": merge_commit}}
+    connection = {"nodes": [pr], "pageInfo": {"hasNextPage": False, "endCursor": None}}
+    lookup = Mock(return_value=Mock(ok=True, data={"data": {"repository": {"object": {"associatedPullRequests": connection}}}}))
+    monkeypatch.setattr(ship, "run_gh_graphql", lookup)
+    monkeypatch.setattr(ship.actions_availability, "confirmed_actions_outage",
+                        Mock(side_effect=AssertionError("a completed merge must bypass outage probing")))
+    monkeypatch.setattr(ship.merge, "merge_verified_pr", Mock(side_effect=AssertionError("second remote merge")))
+    args = workflow.ShipOptions(repo_root=repo, head_branch="release/local", repo=repository, reusable_head=True)
+    for selected in (merge_commit if start_at_merge else head, merge_commit):
+        args.commit = selected
+        result = workflow.ship_repository(args)
+        assert result["status"] == "already_shipped"
+        assert (result["pr"], result["commit"], result["merge_commit"], result["synchronized_head"]) == (
+            70, selected, merge_commit, merge_commit,
         )
-    )
-
-    assert result["status"] == "already_shipped"
-    assert result["changes"] == ["synchronized"]
-    assert events == ["sync"]
+        assert run_git(repo, "rev-parse", "main").stdout.strip() == merge_commit
+        assert run_git(repo, "rev-parse", "release/local").stdout.strip() == merge_commit
+        assert run_git(remote, "rev-parse", "release/local").stdout.strip() == merge_commit
+        assert not worktree.exists()
+        assert run_git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 1
+        assert lookup.call_args.args[1] == {"owner": "example", "name": "repository", "commit": selected, "cursor": None}
+    assert lookup.call_count == 2
 
 
 @pytest.mark.parametrize(
