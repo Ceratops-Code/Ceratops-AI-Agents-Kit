@@ -504,10 +504,11 @@ class CheckResultStore:
                     candidates.append((check["completed_ns"], check["result_id"],
                                        {**check, "inputs": original}, None, build))
         candidates.sort(key=lambda item: item[:2], reverse=True)
+        minimum = "alpha" if request["qualificationLevel"] == "beta" else request["qualificationLevel"]
         for completed_ns, _identity, record, candidate_path, source_build in candidates:
             if record["status"] != "passed":
                 continue
-            if LEVELS.index(record["inputs"]["qualificationLevel"]) < LEVELS.index(request["qualificationLevel"]):
+            if LEVELS.index(record["inputs"]["qualificationLevel"]) < LEVELS.index(minimum):
                 continue
             if any(int(_order(failure)[0].timestamp() * 1_000_000_000) >= completed_ns for failure in failures):
                 decision["reason"] = "A newer applicable failed attempt blocks the earlier pass."

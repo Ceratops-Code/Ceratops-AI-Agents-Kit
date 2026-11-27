@@ -776,7 +776,7 @@ def build_reader(request, tmp_path):
 @pytest.mark.parametrize("key", ["claims", "members/packages/claims", "bundles/claims"])
 def test_build_selection_uses_tags_in_current_history(tmp_path, build_reader, key):
     repository, _ = _versioned_repository(tmp_path)
-    for version in ("1.2.0", "1.3.0rc1", "1.3.0b1", "1.3.0a1"):
+    for version in ("1.2.0", "1.3.0rc1", "1.3.0b1", "1.3.1a1"):
         _tag_summary(repository, version, _empty_summary(), key=key)
     # A newer unfinished preparation and a completed build from another branch
     # cannot replace this checkout's previous completed build.
@@ -785,7 +785,7 @@ def test_build_selection_uses_tags_in_current_history(tmp_path, build_reader, ke
     assert run_git(repository, "switch", "-c", "different-history").returncode == 0
     _tag_summary(repository, "9.0.0", _empty_summary(), key=key)
     assert run_git(repository, "switch", original_branch).returncode == 0
-    for level, version in {"alpha": "1.3.0rc1", "beta": "1.3.0rc1", "rc": "1.3.0rc1", "final": "1.2.0"}.items():
+    for level, version in {"alpha": "1.3.1a1", "beta": "1.3.1a1", "rc": "1.3.0rc1", "final": "1.2.0"}.items():
         selected = build_reader["select_build_check_summaries"](repository, qualification_level=level)
         assert [item["tag"] for item in selected] == [key + "/" + version]
     assert build_reader["select_build_check_summaries"](repository, target="absent") == []

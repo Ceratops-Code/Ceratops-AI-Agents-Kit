@@ -361,7 +361,15 @@ def test_path_equivalent_outcomes_survive_interrupted_replacement(
         assert check_writer["run_recorded_check"](lambda: code, _request(path, result_id), {}) == code
         return path, inputs
 
+    context["qualificationLevel"] = "alpha"
     original_path, original_inputs = save_attempt(0)
+    context["qualificationLevel"] = "beta"
+    beta = {**original_inputs, "qualificationLevel": "beta"}
+    beta["fingerprint"] = reader["fingerprint"](beta)
+    inherited = store.select(beta, check_id=beta["group"])
+    assert inherited["decision"] == "reuse"
+    assert inherited["record"]["inputs"]["qualificationLevel"] == "alpha"
+    assert inherited["record"]["result_id"] == store.current.records("repository-check")[0]["result_id"]
     monkeypatch.setenv("PATH", str(tmp_path / ".git/empty-path") + os.pathsep + os.environ["PATH"])
     failure_path, current_inputs = save_attempt(7)
     assert original_inputs["fingerprint"] != current_inputs["fingerprint"]

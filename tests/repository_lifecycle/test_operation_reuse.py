@@ -232,7 +232,16 @@ def test_release_builds_keep_different_target_outputs_separate(tmp_path, monkeyp
 
 
 def test_release_builds_preserve_accepted_bytes_receipts_and_original_results(tmp_path, monkeypatch):
+    from run_build_operations import prepare_build_operations
+
     references = _release_build_graph(tmp_path, monkeypatch)
+    path = tmp_path / runner.DEFAULT_CONTRACT
+    declaration = json.loads(path.read_text())
+    engine = declaration["deliverables"]["packages"]["engine"]["actions"]["build"]
+    engine["environment-variables"] = ["ENGINE_BUILD_SETTING"]
+    path.write_text(json.dumps(declaration))
+    assert run_git(tmp_path, "add", str(path)).returncode == 0
+    assert run_git(tmp_path, "commit", "-m", "Declare the engine build setting").returncode == 0
     request = runner.OperationRequest(references["desktop"] + ".actions.build", {"target": "one"})
     first = runner.execute_build(tmp_path, [request], qualification_level="beta")
     assert first["status"] == "completed", first
@@ -259,6 +268,24 @@ def test_release_builds_preserve_accepted_bytes_receipts_and_original_results(tm
             assert counterpart == original or counterpart.get("no_op") == "accepted_artifact_unchanged"
     order = (tmp_path / ".order").read_text().splitlines()
     assert sum(line.startswith("build:") for line in order) == 5
+
+    # An unchanged candidate needs no supplier files to decide whether to
+    # build. A change to the supplier's recipe still selects the consumer.
+    consumer = runner.OperationRequest(references["core"] + ".actions.build", {"target": "one"})
+    comparison = {"qualification_level": "beta", "include_checks": False,
+                  "optional_builds": [consumer.operation], "source_base": runner.repository_commit(tmp_path)}
+    assert not prepare_build_operations(tmp_path, [consumer], **comparison)
+    with monkeypatch.context() as changed:
+        changed.setenv("ENGINE_BUILD_SETTING", "new")
+        selected = prepare_build_operations(tmp_path, [consumer], **comparison)
+        assert {item.operation for item in selected} == {consumer.operation, references["engine"] + ".actions.build"}
+    declaration = json.loads(path.read_text())
+    engine = declaration["deliverables"]["packages"]["engine"]["actions"]["build"]
+    engine["steps"][0]["run"].append("--different-supplier-option")
+    path.write_text(json.dumps(declaration))
+    prepared = prepare_build_operations(tmp_path, [consumer], **comparison)
+    assert {item.operation for item in prepared} == {consumer.operation, references["engine"] + ".actions.build"}
+    assert (tmp_path / ".order").read_text().splitlines() == order
 
 
 def _fixture(root: pathlib.Path):
@@ -824,11 +851,12 @@ def test_phase_declarations_reject_wrong_routes_and_artifact_requirements(tmp_pa
     assert not (tmp_path / "order.log").exists()
 
 
-def test_git_build_summary_supplies_public_cli_check_without_original_log(tmp_path):
+@pytest.mark.parametrize("level,version", [("alpha", "1.0.0a1"), ("beta", "1.0.0b1")])
+def test_git_build_summary_supplies_public_cli_check_without_original_log(tmp_path, level, version):
     from tests.repository_lifecycle.test_completed_builds import _tag_summary
 
     _fixture(tmp_path)
-    original = runner.execute_prepared_operation(_check(tmp_path))
+    original = runner.execute_prepared_operation(_check(tmp_path, level))
     assert original["status"] == "completed" and original["check_decision"] == "executed"
     reference = original["check_result"]
     summary = json.loads(json.dumps(original["check_summary"]))
@@ -841,7 +869,7 @@ def test_git_build_summary_supplies_public_cli_check_without_original_log(tmp_pa
     summary["inputGroups"][unrelated_group] = unrelated
     summary["checks"].insert(0, {**own, "id": "python-runner",
                                  "inputGroup": unrelated_group, "inputs_digest": "0" * 64})
-    tag, _ = _tag_summary(tmp_path, "1.0.0b1", summary)
+    tag, _ = _tag_summary(tmp_path, version, summary)
     (tmp_path / ".git" / reference["path"]).unlink()
     argv = [sys.executable, str(ROOT / "skills/ceratops-repo-lifecycle/scripts/repository_operation.py"),
             "--repo-root", str(tmp_path), "--operation", "repository.actions.pre-build-checks.check-groups.tests", "--qualification-level", "beta"]
@@ -851,7 +879,7 @@ def test_git_build_summary_supplies_public_cli_check_without_original_log(tmp_pa
         result = next(item for item in json.loads(process.stdout)["results"] if item["operation"] == "repository.actions.pre-build-checks.check-groups.tests")
         assert result["check_decision"] == "reused" and result["check_baseline"]["tag"] == tag
         own = next(item for item in result["check_summary"]["checks"] if item.get("kind") == "repository-check")
-        assert own["result_id"] == reference["result_id"] and own["qualificationLevel"] == "beta"
+        assert own["result_id"] == reference["result_id"] and own["qualificationLevel"] == level
     assert (tmp_path / "source-checks.txt").read_text() == "x"
 
 
@@ -945,7 +973,8 @@ def test_later_success_replaces_failure_without_pinning_old_local_history(tmp_pa
     fresh = reuse.decide_check_reuse(_check(tmp_path))
     assert path.exists()
     assert fresh.decision["decision"] == "reuse"
-    assert fresh.decision["build"]["tag"] == "claims/1.0.0b1"
+    assert fresh.decision["build"]["tag"] == "claims/1.1.0a1"
+    assert fresh.decision["record"]["result_id"] == lower["check_result"]["result_id"]
 
 
 def test_promotion_pass_is_consumed_by_a_later_package_build(tmp_path, capsys):
@@ -1517,7 +1546,8 @@ def test_explicit_phase_and_group_cli_requests_do_not_guess_group_kind(tmp_path,
 
 @pytest.mark.parametrize("change", ["committed", "staged", "unstaged", "new", "deleted", "renamed",
                                    "covered-readme", "uncovered-readme", "checks-only", "scope", "unrelated-commit",
-                                   "argument", "environment", "preparation"])
+                                   "argument", "environment", "preparation", "promotion-accepted", "promotion-unbuilt",
+                                   "promotion-source", "promotion-deleted", "promotion-expanded", "promotion-environment"])
 def test_build_comparison_and_exact_artifact_groups(tmp_path, monkeypatch, change):
     from run_build_operations import prepare_build_operations, recorded_build
 
@@ -1525,8 +1555,19 @@ def test_build_comparison_and_exact_artifact_groups(tmp_path, monkeypatch, chang
     repository, options = _worktree_build_case(tmp_path)
     path = repository / runner.DEFAULT_CONTRACT
     declaration = json.loads(path.read_text())
-    action = declaration["deliverables"]["packages"]["claims"]["actions"]["build"]
+    package = declaration["deliverables"]["packages"]["claims"]
+    action = package["actions"]["build"]
     action["environment-variables"] = ["BUILD_TEST_SETTING"]
+    promotion = change.startswith("promotion-")
+    if promotion:
+        if change != "promotion-expanded":
+            package["root-dir"] = "."
+        workflow = repository / ".github/workflows/check.yml"
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text("name: Check\n", encoding="utf-8")
+        relative_workflow = workflow.relative_to(repository).as_posix()
+        assert run_git(repository, "add", relative_workflow).returncode == 0
+        assert run_git(repository, "commit", "--only", "-m", "existing workflow", "--", relative_workflow).returncode == 0
     if change == "preparation":
         (repository / "src/package.json").write_text('{"name":"other","version":"1.0.0b1"}')
         declaration["deliverables"]["packages"]["other"] = {
@@ -1549,10 +1590,63 @@ def test_build_comparison_and_exact_artifact_groups(tmp_path, monkeypatch, chang
     path.write_text(json.dumps(declaration))
     assert run_git(repository, "add", ".ceratops/sdlc/sdlc.yml").returncode == 0
     assert run_git(repository, "commit", "--only", "-m", "builder environment", "--", ".ceratops/sdlc/sdlc.yml").returncode == 0
-    first = runner.execute_build(repository, **options)
-    assert first["status"] == "completed", first
-    previous_tag = first["tag"]
+    if change != "promotion-unbuilt":
+        first = runner.execute_build(repository, **options)
+        assert first["status"] == "completed", first
+        previous_tag = first["tag"]
     source = repository / "src/claims.py"
+    if promotion:
+        source_base = run_git(repository, "rev-parse", "HEAD").stdout.strip()
+        package["root-dir"] = "src"
+        if change == "promotion-expanded":
+            assert run_git(repository, "restore", "--staged", "--worktree", "--", "unrelated.txt").returncode == 0
+            package["additional-source-files"].append("unrelated.txt")
+        else:
+            workflow.unlink()
+        contents = package["actions"]["post-build-checks"]["check-groups"]["contents"]
+        contents["parameters"] = ["app_config"]
+        contents["steps"][0]["run"].append("{app_config}")
+        package["actions"]["pre-build-checks"] = {"check-groups": {"package": {
+            "requires": {"tools": []}, "no-op": "Package prerequisites are available.",
+        }}}
+        path.write_text(json.dumps(declaration))
+        if change == "promotion-environment":
+            monkeypatch.setenv("BUILD_TEST_SETTING", "different local setting")
+        if change == "promotion-source":
+            source.write_text("VALUE = 'changed'\n")
+        if change == "promotion-deleted":
+            source.unlink()
+
+        request = options["requests"][0]
+        check = "deliverables.packages.claims.actions.post-build-checks.check-groups.contents"
+        package_check = "deliverables.packages.claims.actions.pre-build-checks.check-groups.package"
+        repository_check = "repository.actions.pre-build-checks.check-groups.source"
+        decisions: dict[str, dict[str, Any]] = {}
+        comparison = {"qualification_level": "beta", "source_base": source_base,
+                      "optional_builds": [request.operation], "build_decisions": decisions}
+        if change in {"promotion-accepted", "promotion-unbuilt"}:
+            prepared = prepare_build_operations(repository, [request], **comparison)
+            assert [item.operation for item in prepared] == [repository_check]
+            assert decisions[request.operation]["needed"] is False
+            explicit = prepare_build_operations(repository, [request], validation_operations=[package_check], **comparison)
+            assert {item.operation for item in explicit} == {repository_check, package_check}
+            with pytest.raises(runner.OperationError, match="missing app_config"):
+                prepare_build_operations(repository, [request], validation_operations=[check], **comparison)
+        else:
+            with pytest.raises(runner.OperationError, match="missing app_config"):
+                prepare_build_operations(repository, [request], **comparison)
+            assert decisions[request.operation]["needed"] is True
+            if change == "promotion-environment":
+                assert any("commandsAndSettings.environment" in reason for reason in decisions[request.operation]["reasons"])
+            supplied = runner.OperationRequest(request.operation, request.parameters,
+                                               parameters_if_declared={"app_config": "native-config.json"})
+            prepared = prepare_build_operations(repository, [supplied], **comparison)
+            assert {item.operation for item in prepared} == {request.operation, repository_check, package_check, check}
+        assert (repository / ".build-count").exists() is (change != "promotion-unbuilt")
+        if change != "promotion-unbuilt":
+            assert (repository / ".build-count").read_text() == "x"
+            assert run_git(repository, "rev-parse", "--verify", f"refs/tags/{previous_tag}").returncode == 0
+        return
     if change == "preparation":
         target = options["requests"][0].parameters["target"]
         result = runner.execute_build(repository, [

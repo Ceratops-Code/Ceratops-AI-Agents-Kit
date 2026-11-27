@@ -387,9 +387,9 @@ def test_generated_script_reuses_each_test_and_reruns_only_changed_inputs(tmp_pa
     assert _current_test_records(root, script)["tests/test_a.py::test_value"]["outcome"] == "passed"
 
 
-@pytest.mark.parametrize("first,requested,reused", [("beta", "alpha", True), ("alpha", "beta", False),
+@pytest.mark.parametrize("first,requested,reused", [("beta", "alpha", True), ("alpha", "beta", True),
                                                     ("final", "rc", True), ("rc", "final", False)])
-def test_generated_script_uses_same_or_higher_release_level(tmp_path, monkeypatch, first, requested, reused):
+def test_generated_script_reuses_qualified_check_passes(tmp_path, monkeypatch, first, requested, reused):
     root, script = _mapped_generated_runner(tmp_path)
     for level in (first, requested):
         monkeypatch.setenv("CERATOPS_REPOSITORY_CHECK_CONTEXT", json.dumps({

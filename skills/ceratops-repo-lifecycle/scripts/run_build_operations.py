@@ -95,13 +95,14 @@ def prepare_build_operations(root, requests, contract_path=None, *, context="ski
     entries = operation_entries(contract)
     requested = {request.operation: request for request in requests}
     optional = set(optional_builds)
+    promotion_receipts: dict[str, dict[str, dict[str, Any]]] = {}
     if any(request != requested[request.operation] for request in requests):
         raise operations.OperationError("Repeated actions in one target must use the same parameters.")
     direct_checks = all(operations.operation_category(name) in {"pre-build-checks", "post-build-checks"}
                         for name in requested)
     pending = list(requested.values())
     prepared: dict[str, list[Any]] = {}
-    checked: set[tuple[str, str | None]] = set()
+    checked: set[str] = set()
     while pending:
         request = pending.pop(0)
         action = entries.get(request.operation, {})
@@ -140,7 +141,8 @@ def prepare_build_operations(root, requests, contract_path=None, *, context="ski
                          build_target=dict(item.parameters).get("target", "native"),
                          current_version=current_version, version_explicit=version_explicit) for item in items]
         if request.operation in optional:
-            comparison = recorded_build(items[0], artifacts or {}, require_artifacts=False, source_base=source_base)
+            comparison = recorded_build(items[0], artifacts or {}, require_artifacts=False, source_base=source_base,
+                                        promotion_receipts=promotion_receipts)
             if build_decisions is not None:
                 build_decisions[request.operation] = {
                     "needed": comparison.get("build_needed", True),
@@ -176,26 +178,45 @@ def prepare_build_operations(root, requests, contract_path=None, *, context="ski
         if include_checks and not pending:
             build_owners = {name.rsplit(".actions.", 1)[0] for name in requested
                             if operations.operation_category(name) == "build"}
+            skipped_owners = {name.rsplit(".actions.", 1)[0] for name in optional
+                              if name in prepared and name not in requested}
             for name in operations.validation_operations(root, list(requested), validation_operations, contract_path):
                 if name in requested:
                     continue
+                category = operations.operation_category(name)
+                explicit = name in (validation_operations or ())
+                owner = name.rsplit(".actions.", 1)[0]
+                if category == "pre-build-checks" and not explicit and owner in skipped_owners:
+                    # An unchanged package doesn't need its build prerequisites.
+                    continue
                 # A direct check of supplied files needs no sibling checks.
                 # Newly required builds still bring their pre-build checks.
-                if direct_checks and name not in (validation_operations or ()):
-                    owner = name.rsplit(".actions.", 1)[0]
-                    if (not build_owners or operations.operation_category(name) == "post-build-checks"
+                if direct_checks and not explicit:
+                    if (not build_owners or category == "post-build-checks"
                             or (owner != "repository" and owner not in build_owners)):
                         continue
+                locations = [location for location in entries
+                             if location == name or location.startswith(name + ".check-groups.")]
+                if not locations:
+                    raise operations.OperationError(f"SDLC operation is not declared: {name}")
                 parameters = {**(request.parameters_if_declared or {}), **(request.parameters or {})}
-                check_request = operations.OperationRequest(name, parameters_if_declared=parameters)
-                checks = operations.prepare_operations(root, [check_request], contract_path, context=context, artifacts=artifacts)
-                if not checks:
-                    raise operations.OperationError(f"Required check was not prepared: {name}")
-                members = {name.rsplit(".actions.", 1)[0] for name in requested}
-                checks = [item for item in checks if (name, item.check_group) not in checked
-                          and (item.category == "pre-build-checks" or not item.artifact_references
-                               or set(item.artifact_references) & members)]
-                checked.update((name, item.check_group) for item in checks)
+                check_requests = []
+                for location in locations:
+                    if location in checked:
+                        continue
+                    # Decide applicability before resolving command parameters.
+                    # Unselected artifact checks may require builder-only inputs.
+                    if category == "post-build-checks" and not explicit:
+                        prerequisites = operations.operation_prerequisites(contract, location)
+                        references = prerequisites["post-build-checks-uses-artifacts"][location]
+                        members = {operation.rsplit(".actions.", 1)[0] for operation in requested}
+                        if references and members.isdisjoint(references):
+                            continue
+                    check_requests.append(operations.OperationRequest(location, parameters_if_declared=parameters))
+                if not check_requests:
+                    continue
+                checks = operations.prepare_operations(root, check_requests, contract_path, context=context, artifacts=artifacts)
+                checked.update(item.operation for item in checks)
                 prepared.setdefault(name, []).extend(replace(item, qualification_level=qualification_level, automatic_check=True) for item in checks)
                 for item in checks:
                     for reference in item.artifact_references:
@@ -350,7 +371,7 @@ def check_required_tool_version(
     raise error
 
 
-def collect_build_details(item):
+def collect_build_details(item, *, recorded_parameters=None):
     """Record the prepared builder and its effective tools, without running a build.
 
     Output location and the newly allocated version are not reasons to allocate
@@ -376,6 +397,11 @@ def collect_build_details(item):
                        if key not in {"artifact_directory", "version"}},
         "environment": {},
     }
+    # Builder-only parameters may be omitted while deciding whether to build.
+    # Compare their accepted values until a new build actually requires them.
+    if recorded_parameters:
+        settings["parameters"].update({name: recorded_parameters[name] for name in item.deferred_parameters
+                                       if name in recorded_parameters})
     runtimes, tools = [], []
     executable_steps = [(f"step-{i + 1}", step) for i, step in enumerate(item.steps) if step.argv is not None]
     for prefix, step in executable_steps or [("build", None)]:
@@ -435,7 +461,8 @@ def collect_build_details(item):
         },
     }
 
-def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True, source_base=None):
+def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True, source_base=None,
+                   promotion_receipts=None):
     """Compare this worktree's last completed package with the requested build.
 
     Git compares tracked sources against the recorded source commit. Generated
@@ -456,6 +483,94 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
         return decision
     if not item.commit:
         reasons.append("No Git source commit is available for recorded build reuse.")
+        return decision
+    from packaging.version import Version
+
+    if not require_artifacts and source_base is not None:
+        # Promotion selects products changed by the submitted work. Checking
+        # cached packages and supplier bytes belongs to a requested build.
+        root = item.repo_root
+        relative = (root / (item.contract_path or operations.DEFAULT_CONTRACT)).resolve().relative_to(root).as_posix()
+        historical = sdlc_results._result_git(
+            root, "ls-tree", "-r", "--name-only", source_base, "--", relative, "sdlc/sdlc.yml",
+        ).decode().splitlines()
+        old_path = relative if relative in historical else next(iter(historical), None)
+        previous = load_contract(root / old_path, repo_root=root, commit=source_base) if old_path else {}
+        old_repository = previous.get("repository", {})
+        old_tools = old_repository.get("tools", old_repository.get("capabilities", {}))
+        changes = set(reuse_operation_checks._git(
+            root, "diff", "--name-only", "--no-renames", "-z", source_base, "--",
+        ).split("\0"))
+        changes.update(reuse_operation_checks._git(
+            root, "ls-files", "--others", "--exclude-standard", "-z",
+        ).split("\0"))
+
+        pending_sources = [reference]
+        compared: set[str] = set()
+        changed_sources: set[str] = set()
+        while pending_sources:
+            provider = pending_sources.pop()
+            if provider in compared:
+                continue
+            compared.add(provider)
+            _, kind, name = provider.split(".")
+            product = contract["deliverables"][kind][name]
+            old_product = previous.get("deliverables", {}).get(kind, {}).get(name, {})
+            build = product.get("actions", {}).get("build", {})
+            pending_sources.extend(build.get("uses-artifacts", []))
+            prerequisites = operations.operation_prerequisites(contract, provider + ".actions.build")
+            required = prerequisites.get("tools", prerequisites.get("capabilities", {}))
+            sources = set(deliverable_source_files(root, product, include_deleted=True))
+            sources.update(tool["version-from"]["file"] for tool in required.values() if "version-from" in tool)
+            if "root-dir" in old_product:
+                old_sources = set(deliverable_source_files(root, old_product, commit=source_base))
+                if any(old_product.get(key) != product.get(key) for key in ("root-dir", "additional-source-files")):
+                    retained = set(deliverable_source_files(root, product, commit=source_base))
+                    if retained and retained < old_sources:
+                        old_sources = retained
+                    else:
+                        reasons.append("Changed declared build source scope: " + provider)
+                sources.update(old_sources)
+            changed_sources.update(sources & changes)
+            if (old_product.get("actions", {}).get("build", {}) != build
+                    or old_product.get("build-after", []) != product.get("build-after", [])
+                    or old_product.get("version") != product.get("version")):
+                reasons.append("Changed declared build command or settings: " + provider)
+            if any(old_tools.get(tool_name) != tool for tool_name, tool in required.items()):
+                reasons.append("Changed declared build tools: " + provider)
+        reasons.extend("Changed build source: " + name for name in sorted(changed_sources))
+        if not reasons:
+            # Git cannot see a changed environment variable, installed tool or
+            # caller parameter. Compare the most recent recorded builder for
+            # each input package. No package files are needed for this decision.
+            if promotion_receipts is None:
+                promotion_receipts = {}
+            if target not in promotion_receipts:
+                by_operation: dict[str, dict[str, Any]] = {}
+                for entry in sdlc_results.select_build_check_summaries(root, target=target):
+                    receipt = entry["receipt"]
+                    operation = receipt.get("commandsAndSettings", {}).get("operation")
+                    previous_receipt = by_operation.get(operation)
+                    if operation and (previous_receipt is None or Version(receipt["identity"]["version"])
+                                      > Version(previous_receipt["identity"]["version"])):
+                        by_operation[operation] = receipt
+                promotion_receipts[target] = by_operation
+            for provider in sorted(compared):
+                operation = provider + ".actions.build"
+                receipt = promotion_receipts[target].get(operation)
+                if receipt is None:
+                    continue
+                builder = item
+                if operation != item.operation:
+                    builder, = operations.prepare_operations(root, [
+                        operations.OperationRequest(operation, parameters_if_declared=parameters)
+                    ], item.contract_path, context=item.handoff_mode, artifacts=inputs, defer_build_parameters=True)
+                details = collect_build_details(builder, recorded_parameters=receipt["commandsAndSettings"].get("parameters"))
+                for key, facts in details.items():
+                    for field in sorted(receipt[key].keys() | facts.keys()):
+                        if receipt[key].get(field) != facts.get(field):
+                            reasons.append(f"Changed {provider} {key}.{field}")
+        decision["build_needed"] = bool(reasons)
         return decision
     current_results = reuse_operation_checks.CheckResultStore(item.repo_root).current
     waiting = next((record for record in current_results.records("pending-build", target={"target": target})
@@ -501,61 +616,14 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
                                           if reference in record["inputs"]["scope"].get("artifacts", {})]
     candidates = [
         build for build in sdlc_results.select_build_check_summaries(
-            item.repo_root, qualification_level=item.qualification_level, target=target)
+            item.repo_root, qualification_level=item.qualification_level, target=target, require_package_level=True)
         if build["receipt"].get("commandsAndSettings", {}).get("operation") == item.operation
     ]
     if not candidates:
-        if not require_artifacts and source_base is not None:
-            owner = reference.split(".")
-            product = contract["deliverables"][owner[1]][owner[2]]
-            sources = set(deliverable_source_files(item.repo_root, product, include_deleted=True))
-            needed = list(item.artifact_references)
-            covered: set[str] = set()
-            while needed:
-                dependency = needed.pop()
-                if dependency in covered:
-                    continue
-                covered.add(dependency)
-                parts = dependency.split(".")
-                declaration = contract["deliverables"][parts[1]][parts[2]]
-                sources.update(deliverable_source_files(item.repo_root, declaration, include_deleted=True))
-                needed.extend(declaration.get("actions", {}).get("build", {}).get("uses-artifacts", []))
-            required = item.prerequisites.get("tools", item.prerequisites.get("capabilities", {}))
-            sources.update(tool["version-from"]["file"] for tool in required.values() if "version-from" in tool)
-            changes = set(reuse_operation_checks._git(
-                item.repo_root, "diff", "--name-only", "--no-renames", "-z", source_base, "--").split("\0"))
-            changes.update(reuse_operation_checks._git(
-                item.repo_root, "ls-files", "--others", "--exclude-standard", "-z").split("\0"))
-            reasons.extend("Changed build source: " + name for name in sorted(sources & changes))
-            # Compare the build declaration at the release commit, independently
-            # of checks and repository metadata. This is a Git history read, not
-            # a fallback for the current configuration location.
-            relative = (item.repo_root / (item.contract_path or operations.DEFAULT_CONTRACT)).resolve().relative_to(item.repo_root).as_posix()
-            historical = sdlc_results._result_git(
-                item.repo_root, "ls-tree", "-r", "--name-only", source_base, "--",
-                relative, "sdlc/sdlc.yml").decode().splitlines()
-            old_path = relative if relative in historical else next(iter(historical), None)
-            previous = load_contract(item.repo_root / old_path, repo_root=item.repo_root, commit=source_base) if old_path else {}
-            old_product = previous.get("deliverables", {}).get(owner[1], {}).get(owner[2], {})
-            if any(old_product.get(key) != product.get(key) for key in ("root-dir", "additional-source-files", "version")):
-                reasons.append("Changed declared build source scope.")
-            if "root-dir" in old_product:
-                old_sources = set(deliverable_source_files(item.repo_root, old_product, commit=source_base))
-                reasons.extend("Changed previous build source: " + name for name in sorted((old_sources - sources) & changes))
-            if (old_product.get("actions", {}).get("build") != product["actions"]["build"]
-                    or old_product.get("build-after", []) != product.get("build-after", [])):
-                reasons.append("Changed declared build command or settings.")
-            old_repository = previous.get("repository", {})
-            old_tools = old_repository.get("tools", old_repository.get("capabilities", {}))
-            if any(old_tools.get(name) != tool for name, tool in required.items()):
-                reasons.append("Changed declared build tools.")
-            decision["build_needed"] = bool(reasons)
-            return decision
         reasons.append("No completed build with the required format, target and level in this worktree.")
         return decision
     # Each producer has one current history key. During adoption an earlier
     # supported layout can coexist; compare the newest completed version.
-    from packaging.version import Version
     build = max(candidates, key=lambda value: Version(value["receipt"]["identity"]["version"]))
     receipt = build["receipt"]
     decision["previous_receipt"] = receipt
@@ -596,12 +664,7 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
     ).split("\0")
     for name in sorted((set(changed) | set(untracked)) & (current | previous_sources)):
         reasons.append("Changed build source: " + name)
-    details = collect_build_details(item)
-    # An omitted builder-only argument retains its previously accepted value
-    # for comparison. It must be supplied before any new builder is invoked.
-    old_parameters = receipt["commandsAndSettings"].get("parameters", {})
-    details["commandsAndSettings"]["parameters"].update({
-        name: old_parameters[name] for name in item.deferred_parameters if name in old_parameters})
+    details = collect_build_details(item, recorded_parameters=receipt["commandsAndSettings"].get("parameters"))
     for key in ("commandsAndSettings", "platformAndTools"):
         old, new = receipt[key], details[key]
         for field in sorted(old.keys() | new.keys()):
