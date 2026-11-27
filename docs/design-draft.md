@@ -863,8 +863,8 @@ requested unit and target using the receipt and summary at that tag. The
 portable reader is part of `docs/result_records.py.tmpl`, with generated
 repository/template consumers.
 
-Alpha accepts alpha/beta/rc/final results, beta accepts beta/rc/final, rc accepts
-rc/final, and final accepts final only. Both the selected version and each
+Local alpha and beta checks accept passes from alpha, beta, RC or final. RC accepts
+RC or final passes, and final accepts final passes. Both the selected version and each
 original result must qualify. Missing historical summary facts supply no
 coverage; malformed committed links or content hashes stop selection. The latest
 eligible historical record with no summary does not silently select an older one.
@@ -1489,12 +1489,12 @@ commit do not prove those tests ran. The receipt accounts for every required
 check through an executed pass or a reference to an applicable earlier pass;
 the whole suite need not have run in one process.
 
-Implemented plan 6A supplies this minimum qualification policy:
+The runner uses the following qualification levels for check reuse.
 
 | Candidate level | Eligible earlier result levels |
 | --- | --- |
 | alpha | alpha, beta, rc, final |
-| beta | beta, rc, final |
+| beta | alpha, beta, rc, final |
 | rc | rc, final |
 | final | final |
 

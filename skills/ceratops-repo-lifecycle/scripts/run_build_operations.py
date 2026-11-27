@@ -95,6 +95,7 @@ def prepare_build_operations(root, requests, contract_path=None, *, context="ski
     entries = operation_entries(contract)
     requested = {request.operation: request for request in requests}
     optional = set(optional_builds)
+    promotion_receipts: dict[str, dict[str, dict[str, Any]]] = {}
     if any(request != requested[request.operation] for request in requests):
         raise operations.OperationError("Repeated actions in one target must use the same parameters.")
     direct_checks = all(operations.operation_category(name) in {"pre-build-checks", "post-build-checks"}
@@ -140,7 +141,8 @@ def prepare_build_operations(root, requests, contract_path=None, *, context="ski
                          build_target=dict(item.parameters).get("target", "native"),
                          current_version=current_version, version_explicit=version_explicit) for item in items]
         if request.operation in optional:
-            comparison = recorded_build(items[0], artifacts or {}, require_artifacts=False, source_base=source_base)
+            comparison = recorded_build(items[0], artifacts or {}, require_artifacts=False, source_base=source_base,
+                                        promotion_receipts=promotion_receipts)
             if build_decisions is not None:
                 build_decisions[request.operation] = {
                     "needed": comparison.get("build_needed", True),
@@ -369,7 +371,7 @@ def check_required_tool_version(
     raise error
 
 
-def collect_build_details(item):
+def collect_build_details(item, *, recorded_parameters=None):
     """Record the prepared builder and its effective tools, without running a build.
 
     Output location and the newly allocated version are not reasons to allocate
@@ -395,6 +397,11 @@ def collect_build_details(item):
                        if key not in {"artifact_directory", "version"}},
         "environment": {},
     }
+    # Builder-only parameters may be omitted while deciding whether to build.
+    # Compare their accepted values until a new build actually requires them.
+    if recorded_parameters:
+        settings["parameters"].update({name: recorded_parameters[name] for name in item.deferred_parameters
+                                       if name in recorded_parameters})
     runtimes, tools = [], []
     executable_steps = [(f"step-{i + 1}", step) for i, step in enumerate(item.steps) if step.argv is not None]
     for prefix, step in executable_steps or [("build", None)]:
@@ -454,7 +461,8 @@ def collect_build_details(item):
         },
     }
 
-def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True, source_base=None):
+def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True, source_base=None,
+                   promotion_receipts=None):
     """Compare this worktree's last completed package with the requested build.
 
     Git compares tracked sources against the recorded source commit. Generated
@@ -476,6 +484,8 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
     if not item.commit:
         reasons.append("No Git source commit is available for recorded build reuse.")
         return decision
+    from packaging.version import Version
+
     if not require_artifacts and source_base is not None:
         # Promotion selects products changed by the submitted work. Checking
         # cached packages and supplier bytes belongs to a requested build.
@@ -529,6 +539,37 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
             if any(old_tools.get(tool_name) != tool for tool_name, tool in required.items()):
                 reasons.append("Changed declared build tools: " + provider)
         reasons.extend("Changed build source: " + name for name in sorted(changed_sources))
+        if not reasons:
+            # Git cannot see a changed environment variable, installed tool or
+            # caller parameter. Compare the most recent recorded builder for
+            # each input package. No package files are needed for this decision.
+            if promotion_receipts is None:
+                promotion_receipts = {}
+            if target not in promotion_receipts:
+                by_operation = {}
+                for entry in sdlc_results.select_build_check_summaries(root, target=target):
+                    receipt = entry["receipt"]
+                    operation = receipt.get("commandsAndSettings", {}).get("operation")
+                    previous_receipt = by_operation.get(operation)
+                    if operation and (previous_receipt is None or Version(receipt["identity"]["version"])
+                                      > Version(previous_receipt["identity"]["version"])):
+                        by_operation[operation] = receipt
+                promotion_receipts[target] = by_operation
+            for provider in sorted(compared):
+                operation = provider + ".actions.build"
+                receipt = promotion_receipts[target].get(operation)
+                if receipt is None:
+                    continue
+                builder = item
+                if operation != item.operation:
+                    builder, = operations.prepare_operations(root, [
+                        operations.OperationRequest(operation, parameters_if_declared=parameters)
+                    ], item.contract_path, context=item.handoff_mode, artifacts=inputs, defer_build_parameters=True)
+                details = collect_build_details(builder, recorded_parameters=receipt["commandsAndSettings"].get("parameters"))
+                for key, facts in details.items():
+                    for field in sorted(receipt[key].keys() | facts.keys()):
+                        if receipt[key].get(field) != facts.get(field):
+                            reasons.append(f"Changed {provider} {key}.{field}")
         decision["build_needed"] = bool(reasons)
         return decision
     current_results = reuse_operation_checks.CheckResultStore(item.repo_root).current
@@ -575,7 +616,7 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
                                           if reference in record["inputs"]["scope"].get("artifacts", {})]
     candidates = [
         build for build in sdlc_results.select_build_check_summaries(
-            item.repo_root, qualification_level=item.qualification_level, target=target)
+            item.repo_root, qualification_level=item.qualification_level, target=target, require_package_level=True)
         if build["receipt"].get("commandsAndSettings", {}).get("operation") == item.operation
     ]
     if not candidates:
@@ -583,7 +624,6 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
         return decision
     # Each producer has one current history key. During adoption an earlier
     # supported layout can coexist; compare the newest completed version.
-    from packaging.version import Version
     build = max(candidates, key=lambda value: Version(value["receipt"]["identity"]["version"]))
     receipt = build["receipt"]
     decision["previous_receipt"] = receipt
@@ -624,12 +664,7 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
     ).split("\0")
     for name in sorted((set(changed) | set(untracked)) & (current | previous_sources)):
         reasons.append("Changed build source: " + name)
-    details = collect_build_details(item)
-    # An omitted builder-only argument retains its previously accepted value
-    # for comparison. It must be supplied before any new builder is invoked.
-    old_parameters = receipt["commandsAndSettings"].get("parameters", {})
-    details["commandsAndSettings"]["parameters"].update({
-        name: old_parameters[name] for name in item.deferred_parameters if name in old_parameters})
+    details = collect_build_details(item, recorded_parameters=receipt["commandsAndSettings"].get("parameters"))
     for key in ("commandsAndSettings", "platformAndTools"):
         old, new = receipt[key], details[key]
         for field in sorted(old.keys() | new.keys()):

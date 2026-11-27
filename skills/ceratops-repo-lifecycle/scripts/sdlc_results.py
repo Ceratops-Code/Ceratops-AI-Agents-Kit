@@ -1223,12 +1223,13 @@ def select_build_check_summaries(
     root: pathlib.Path, *, qualification_level: str = "alpha",
     unit: str | None = None, target: str | None = None,
     requested_check: Mapping[str, Any] | None = None,
+    require_package_level: bool = False,
 ) -> list[dict[str, Any]]:
-    """Read the newest eligible build per target from tags in HEAD's history."""
+    """Read tagged summaries in HEAD's history. Only check passes cross from alpha to beta."""
     from packaging.version import InvalidVersion, Version
 
     levels = ("alpha", "beta", "rc", "final")
-    minimum = levels.index(qualification_level)
+    minimum = levels.index("alpha" if qualification_level == "beta" and not require_package_level else qualification_level)
     head = _result_git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", missing=True).decode().strip()
     if not head:
         return []

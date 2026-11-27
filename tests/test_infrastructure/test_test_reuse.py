@@ -232,11 +232,12 @@ def test_tagged_pass_keeps_its_original_level(tmp_path, original_level, requeste
     node = "tests/a/test_value.py::test_value"
     store = _level_store(root, original_level)
     record = store.save(node, store.inputs(node))
-    _tag_summary(root, "1.0.0", compact_results([store.reference(record, reused=False)]))
+    version = {"alpha": "1.0.0a1", "beta": "1.0.0b1", "rc": "1.0.0rc1", "final": "1.0.0"}[original_level]
+    _tag_summary(root, version, compact_results([store.reference(record, reused=False)]))
     store.current.path.unlink()
     fresh = _level_store(root, requested_level)
     selected = fresh.matching(node, fresh.inputs(node))
-    assert (selected is not None) == (LEVELS.index(original_level) >= LEVELS.index(requested_level))
+    assert (selected is not None) == (requested_level == "beta" or LEVELS.index(original_level) >= LEVELS.index(requested_level))
     if selected:
         assert selected["result_id"] == record["result_id"]
         assert fresh.reference(selected, reused=True)["qualificationLevel"] == original_level
@@ -1490,7 +1491,7 @@ def _qualified_acceptance_run(runner, root, monkeypatch, level):
 
 
 @pytest.mark.parametrize("original,requested,executed", [
-    (None, "beta", 1), ("alpha", "beta", 1), ("beta", "alpha", 0),
+    (None, "beta", 1), ("alpha", "beta", 0), ("beta", "alpha", 0),
     ("beta", "beta", 0), ("rc", "beta", 0), ("final", "rc", 0), ("beta", "final", 1),
 ])
 def test_qualified_pytest_cache_preserves_original_level_and_identity(
@@ -1576,11 +1577,11 @@ def test_release_checkout_requests_beta_without_relabeling_alpha(test_runner_mod
     assert run_git(root, "symbolic-ref", "HEAD", "refs/heads/release/local").returncode == 0
     second = _acceptance_run(test_runner_module, root)
     assert second.returncode == 0, second.stdout + second.stderr
-    beta = second.accepted_result_references[0]
-    assert beta["qualificationLevel"] == "beta"
-    assert beta["result_id"] != alpha["result_id"]
-    assert counter.read_text().splitlines() == ["example", "example"]
-    assert [record["result_id"] for record in _level_store(root, "beta").current.records("pytest")] == [beta["result_id"]]
+    reused = second.accepted_result_references[0]
+    assert reused["qualificationLevel"] == "alpha" and reused["reused"] is True
+    assert reused["result_id"] == alpha["result_id"]
+    assert counter.read_text().splitlines() == ["example"]
+    assert [record["result_id"] for record in _level_store(root, "beta").current.records("pytest")] == [alpha["result_id"]]
 
 @pytest.mark.parametrize("boundary", ["after_durable_pass", "partial_pass", "incomplete_phases"])
 def test_pytest_interrupt_hook_preserves_completed_pass_and_incomplete_failure(

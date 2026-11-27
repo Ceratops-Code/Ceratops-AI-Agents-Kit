@@ -323,8 +323,10 @@ A failed check or pending decision leaves release unchanged. Checks reuse
 applicable passing results; accepted packages keep their original acceptance.
 Promotion selects affected builds by comparing the candidate with the current
 release. The comparison includes each builder's declared inputs, settings,
-tools, and consumed packages. Unaffected packages skip their build checks.
-The builder compares saved receipts and supplier files when a build is selected.
+tools, and consumed packages. Before skipping a previously built package,
+Promote compares its current builder parameters, environment and tools with
+the values in its accepted receipt. Unaffected packages skip their build checks.
+The builder opens saved package files when an operation needs them.
 Explicit installation requests still require the corresponding package.
 `promote-and-deploy` installs the requested accepted outputs after promotion.
 Ship sends the tip of `release/local` through the GitHub PR gates. Release
@@ -940,10 +942,6 @@ commands remain usable.
 
 The approved changes below are **planned**, not new behavior of today's commands:
 
-- Promotion reuses applicable passes from the same or a higher qualification
-  level: alpha can reuse alpha/beta/rc/final; beta can reuse beta/rc/final; rc can
-  reuse rc/final; final can reuse only final. Receipts, exact inputs and compatible
-  execution context are required; a tag alone proves no test ran.
 - High-level receipts record successful effects. Check failures and interruption
   details stay in the diagnostic reports owned by the workflow.
 - A future GitHub-backed installation can consume the exact published assets.
@@ -1591,8 +1589,8 @@ Pytest now saves every completed pass, failure or skip in the worktree's one
 `<git-common-dir>/ceratops/results/repository-checks/<worktree-id>/check_results.json`.
 The ID is SHA-256 of its resolved path with OS case handling. Each test/target has
 one latest outcome; partial runs preserve other tests. Reused passes keep their
-original result IDs and alpha/beta/rc/final level. `release/local` requests beta
-or higher. Previous builds still come from this worktree's `.ceratops/build`
+original result IDs and alpha/beta/rc/final level. A local beta request can reuse
+a matching alpha pass. Previous builds come from this worktree's `.ceratops/build`
 records and
 their tagged summaries, and a newer applicable failure blocks an older pass.
 The fixed `.check_results.in_process.json` sibling protects the last saved file
@@ -2261,9 +2259,10 @@ below the
 version where required. For each unit/target they choose the newest completed
 eligible version, then read that version's receipt and `check_summary.json`
 directly from its `<unit>/<version>` Git tag. They do not walk commit ancestry,
-search another worktree or select by deployment. Alpha may reuse alpha/beta/rc/final,
-beta may reuse beta/rc/final, rc may reuse rc/final, and final uses final only.
-Each result keeps the level it actually earned: the tag cannot upgrade it.
+search another worktree or select by deployment. Local alpha and beta checks can
+reuse passes at any of the four levels. RC requires an RC or final pass, and final
+requires a final pass. A reused check keeps its original level. Building a beta
+package still requires an actual beta or higher package.
 
 The build receipt now names `tag` and `checkSummary` (Git path, size and SHA-256).
 The existing completion code commits both files together, binds the artifact
@@ -2283,8 +2282,8 @@ to be absent before the first build. Explicit targets, `--all`, push and PR
 base/head selection keep their existing scope.
 
 Before discarding a failed result, retention also considers the selected build at
-each qualification level (at most four per unit/target). A later alpha pass cannot
-erase a failure that still blocks beta reuse. This reads compact Git summaries,
+each qualification level (at most four per unit/target). A newer applicable failure
+blocks an earlier pass. This reads compact Git summaries,
 not packages, full logs, other worktrees or all historical builds.
 
 The current SDLC and promotion callers consume these summaries. Build completion

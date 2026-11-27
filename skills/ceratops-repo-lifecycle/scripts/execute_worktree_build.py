@@ -873,7 +873,7 @@ def execute_build(
                 unchanged = True
                 for target in targets:
                     previous_builds = sdlc_results.select_build_check_summaries(root, unit=key, target=target,
-                                                                        qualification_level=qualification_level)
+                        qualification_level=qualification_level, require_package_level=True)
                     old = previous_builds[0]['receipt'] if previous_builds else None
                     unchanged = unchanged and old is not None and (
                         reference not in version_choices or old['identity']['version'] == version)
@@ -1010,7 +1010,7 @@ def execute_build(
                                     "tag": member_receipt["tag"], "buildReceipt": receipt_record,
                                     "artifacts": member_receipt["artifacts"], "dependencies": member_receipt["dependencies"]})
                             previous = next((value for value in sdlc_results.select_build_check_summaries(
-                                root, qualification_level=qualification_level, target=target)
+                                root, qualification_level=qualification_level, target=target, require_package_level=True)
                                 if sdlc_results.receipt_storage_key(value["receipt"]["identity"]) == bundle_key), None)
                             if (name not in bundle_transactions and previous
                                     and previous["receipt"].get("members") == members):
