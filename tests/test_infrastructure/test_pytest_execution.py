@@ -99,10 +99,8 @@ def test_test_runner_reclaims_abandoned_scratch_after_its_worker_exits(
     probe.write_text(
         "import os, pathlib, time\n"
         "def test_scratch_probe():\n"
-        f"    ready = pathlib.Path({str(ready)!r})\n"
-        "    pending = ready.with_suffix('.pending')\n"
-        "    pending.write_text(os.environ['TMP'], encoding='utf-8')\n"
-        "    pending.replace(ready)\n"
+        "    (pathlib.Path(os.environ['TMP']) / 'worker-data').touch()\n"
+        f"    pathlib.Path({str(ready)!r}).touch()\n"
         "    deadline = time.monotonic() + 25\n"
         f"    while not pathlib.Path({str(release)!r}).exists():\n"
         "        assert time.monotonic() < deadline\n"
@@ -131,10 +129,8 @@ def test_test_runner_reclaims_abandoned_scratch_after_its_worker_exits(
                 process.kill()
                 _, stderr = process.communicate(timeout=5)
                 pytest.fail(f"synthetic pytest did not reach its scratch directory: {stderr}")
-            abandoned = pathlib.Path(ready.read_text(encoding="utf-8"))
-            assert abandoned.name == ".pytest-scratch" and abandoned.is_relative_to(parent)
-            marker = abandoned / "worker-data"
-            marker.touch()
+            marker, = parent.glob("*/*/.pytest-scratch/worker-data")
+            abandoned = marker.parent
             workers = psutil.Process(process.pid).children(recursive=True)
             assert workers
             process.kill()

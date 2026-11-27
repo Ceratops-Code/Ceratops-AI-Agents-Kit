@@ -1491,7 +1491,7 @@ def _qualified_acceptance_run(runner, root, monkeypatch, level):
 
 
 @pytest.mark.parametrize("original,requested,executed", [
-    (None, "beta", 1), ("alpha", "beta", 0), ("beta", "alpha", 0),
+    (None, "beta", 0), ("alpha", "beta", 0), ("beta", "alpha", 0),
     ("beta", "beta", 0), ("rc", "beta", 0), ("final", "rc", 0), ("beta", "final", 1),
 ])
 def test_qualified_pytest_cache_preserves_original_level_and_identity(
@@ -1503,11 +1503,12 @@ def test_qualified_pytest_cache_preserves_original_level_and_identity(
     first = _qualified_acceptance_run(test_runner_module, root, monkeypatch, original)
     assert first.returncode == 0, first.stdout + first.stderr
     initial = first.accepted_result_references[0]
+    assert initial["qualificationLevel"] == (original or "alpha")
     second = _qualified_acceptance_run(test_runner_module, root, monkeypatch, requested)
     assert second.returncode == 0, second.stdout + second.stderr
     assert second.accepted_checks == {"collected": 1, "executed": executed, "reused": 1 - executed}
     reference = second.accepted_result_references[0]
-    assert reference["qualificationLevel"] == (requested if executed else original)
+    assert reference["qualificationLevel"] == (requested if executed else initial["qualificationLevel"])
     assert (reference["result_id"] == initial["result_id"]) == (not executed)
     assert reference["reused"] == (not executed)
     assert len(counter.read_text().splitlines()) == 1 + executed
