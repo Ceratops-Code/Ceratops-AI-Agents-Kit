@@ -82,7 +82,7 @@ def build_dependencies(item: Any) -> set[str]:
 
 def prepare_build_operations(root, requests, contract_path=None, *, context="skill", artifacts=None,
                              qualification_level="alpha", validation_operations=None, include_checks=True,
-                             optional_builds=(), source_base=None, build_decisions=None):
+                             optional_builds=(), source_base=None, build_decisions=None, promotion_parameters=None):
     """Expand requested actions only through declared builds and required tests.
 
     Repository checks retain their existing scope. An artifact test that needs a
@@ -142,7 +142,7 @@ def prepare_build_operations(root, requests, contract_path=None, *, context="ski
                          current_version=current_version, version_explicit=version_explicit) for item in items]
         if request.operation in optional:
             comparison = recorded_build(items[0], artifacts or {}, require_artifacts=False, source_base=source_base,
-                                        promotion_receipts=promotion_receipts)
+                                        promotion_receipts=promotion_receipts, supplier_parameters=promotion_parameters)
             if build_decisions is not None:
                 build_decisions[request.operation] = {
                     "needed": comparison.get("build_needed", True),
@@ -160,15 +160,15 @@ def prepare_build_operations(root, requests, contract_path=None, *, context="ski
         for reference in sorted(references):
             location = reference + ".actions.build"
             if reference not in (artifacts or {}) and location in entries and location not in requested:
-                # Parameters explicitly supplied for delivery retain their error
-                # checking there. Dependency builds receive only declared ones.
-                request_parameters = {key: value for key, value in {
-                    **(request.parameters_if_declared or {}), **(request.parameters or {})}.items()
-                    if key not in {"version", "artifact_directory"}}
+                # Each supplier owns its version and output directory. Only an
+                # accepted-package selector pins its own producer to an exact version.
+                caller_values = {**(request.parameters_if_declared or {}), **(request.parameters or {})}
+                request_parameters = {key: value for key, value in caller_values.items()
+                                      if key not in {"version", "artifact_directory"}}
                 if (action.get("install-inputs") == "accepted-build"
                         and reference == request.operation.rsplit(".actions.", 1)[0]
-                        and "version" in (request.parameters or {})):
-                    request_parameters["version"] = request.parameters["version"]
+                        and "version" in caller_values):
+                    request_parameters["version"] = caller_values["version"]
                 dependency = operations.OperationRequest(location, parameters_if_declared=request_parameters)
                 optional.discard(location)
                 if build_decisions is not None:
@@ -199,7 +199,8 @@ def prepare_build_operations(root, requests, contract_path=None, *, context="ski
                              if location == name or location.startswith(name + ".check-groups.")]
                 if not locations:
                     raise operations.OperationError(f"SDLC operation is not declared: {name}")
-                parameters = {**(request.parameters_if_declared or {}), **(request.parameters or {})}
+                parameters = {**(request.parameters_if_declared or {}), **(request.parameters or {}),
+                              **(promotion_parameters or {})}
                 check_requests = []
                 for location in locations:
                     if location in checked:
@@ -462,7 +463,7 @@ def collect_build_details(item, *, recorded_parameters=None):
     }
 
 def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True, source_base=None,
-                   promotion_receipts=None):
+                   promotion_receipts=None, supplier_parameters=None):
     """Compare this worktree's last completed package with the requested build.
 
     Git compares tracked sources against the recorded source commit. Generated
@@ -563,7 +564,7 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
                 builder = item
                 if operation != item.operation:
                     builder, = operations.prepare_operations(root, [
-                        operations.OperationRequest(operation, parameters_if_declared=parameters)
+                        operations.OperationRequest(operation, parameters_if_declared={**parameters, **(supplier_parameters or {})})
                     ], item.contract_path, context=item.handoff_mode, artifacts=inputs, defer_build_parameters=True)
                 details = collect_build_details(builder, recorded_parameters=receipt["commandsAndSettings"].get("parameters"))
                 for key, facts in details.items():

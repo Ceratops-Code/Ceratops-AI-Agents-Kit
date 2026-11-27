@@ -26,7 +26,8 @@ its GitHub gates, synchronization and shipped-task cleanup.
   `python
   "<skill-root>/scripts/promote-repository.py" --repo-root TASK_WORKTREE
   --source-branch BRANCH [--source-branch BRANCH...] --main-branch main
-  --release-branch release/local --remote-name origin --no-run-operation`.
+  --release-branch release/local --remote-name origin --no-run-operation
+  [--parameter name=value ...]`.
 - (D) Promotion plus deployment:
   `python
   "<skill-root>/scripts/promote-repository.py" --repo-root TASK_WORKTREE
@@ -143,9 +144,11 @@ output and supplies the task folder for other requested operations.
   unchanged to shipping.
 - Ordered complete `deploy-local` locations for `promote-and-deploy`, and
   optional `publish` and `deploy-local` locations for composed shipping.
-- Required `--parameter name=value` values for promotion-time deploy-local
-  operations; the helper forwards them to the declared operation and applies
-  them only when declared by a validation or test check.
+- Read the parameter names from the selected SDLC actions and get their values
+  from the request. Repeat `--parameter name=value` once per supplied name.
+  Each build, pre-build check, post-build check and requested installer
+  receives the values it declares. Promote reports a missing required value
+  or an unused name before advancing `release/local`.
 - Optional ordered `--validation-operation LOCATION` flags name pre-build
   phases or groups. Required repository and deliverable groups remain included.
   The helper passes their complete locations to the operation runner.
@@ -172,11 +175,10 @@ output and supplies the task folder for other requested operations.
    checks and builds, and commits reusable repository passes to
    `.ceratops/check_summary.json` before advancing `release/local`.
 2. For `promote`, run the helper with `--no-run-operation`.
+   Supply parameters for the checks and builds this promotion will run.
 3. For `promote-and-deploy`, repeat `--run-operation LOCATION` in order.
-   Repeat `--parameter name=value` for required operation inputs; it is invalid
-   without `--run-operation`.
-   The helper accepts only `deliverables.<kind>.<name>.actions.install`,
-   prepares the requested work, completes its checks/builds in the task worktree,
+   Each location names a `deliverables.<kind>.<name>.actions.install` action.
+   The helper completes the checks and builds in the task worktree
    and installs only after the guarded release update. Installation uses the
    accepted commit and exact returned artifacts. For an Install action
    declaring `install-inputs: accepted-build`, Build also returns the accepted

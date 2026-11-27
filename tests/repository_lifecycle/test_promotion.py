@@ -23,7 +23,7 @@ from tests.support.repositories import (
 
 @pytest.mark.parametrize(
     "validation_mode",
-    ["absent", "discovered", "explicit", "invalid-selection", "parameter"],
+    ["absent", "discovered", "explicit", "invalid-selection", "parameter", "checks-only"],
 )
 def test_promote_repository_runs_explicit_operation_ids_in_order(
     tmp_path: pathlib.Path,
@@ -42,7 +42,7 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
         newline="\n",
     )
 
-    def operation(name: str, *, needs_generation: bool = False) -> dict[str, Any]:
+    def operation(name: str, parameter: str | None = None) -> dict[str, Any]:
         selected: dict[str, Any] = {
             "requires": {"capabilities": []},
             "steps": [
@@ -52,13 +52,13 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
                         "ordered-operation.py",
                         name,
                         str(log),
-                        *(["{generation_id}"] if needs_generation else []),
+                        *(["{" + parameter + "}"] if parameter else []),
                     ]
                 }
             ],
         }
-        if needs_generation:
-            selected["parameters"] = ["generation_id"]
+        if parameter:
+            selected["parameters"] = [parameter]
         return selected
 
     no_op = {
@@ -77,7 +77,8 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
                 "build-after": [],
                 "actions": {"pre-build-checks": {"check-groups": {'source': no_op}}, "install": operation(
                         name,
-                        needs_generation=validation_mode == "parameter",
+                        ("generation_id" if name == "promotion-check" else "destination_id")
+                        if validation_mode == "parameter" else None,
                     )},
             }
             for name in ("promotion-check", "custom-deploy")
@@ -86,22 +87,28 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
     selection: list[str] = []
     checks: list[str] = []
     if validation_mode != "absent":
-        repository["actions"]["pre-build-checks"]["check-groups"]["source"] = operation("repository-check")
+        repository["actions"]["pre-build-checks"]["check-groups"]["source"] = operation(
+            "repository-check", "check_profile" if validation_mode in {"parameter", "checks-only"} else None)
         deliverables["apps"]["custom-deploy"]["actions"]["pre-build-checks"]["check-groups"]["source"] = operation(
             "deliverable-check"
         )
         checks = ["repository-check", "deliverable-check"]
-    if validation_mode == "explicit":
+    if validation_mode in {"explicit", "checks-only"}:
         selection = [
             "--validation-operation",
             "repository.actions.pre-build-checks.check-groups.source",
             "--validation-operation",
             "deliverables.apps.custom-deploy.actions.pre-build-checks.check-groups.source",
         ]
+        if validation_mode == "checks-only":
+            selection.extend(["--parameter", "check_profile=full"])
+            checks[0] = "repository-check:full"
     elif validation_mode == "invalid-selection":
         selection = ["--run-operation", "deliverables.apps.missing.actions.install"]
     elif validation_mode == "parameter":
-        selection = ["--parameter", "generation_id=generation-123"]
+        selection = ["--parameter", "generation_id=generation-123", "--parameter", "destination_id=local",
+                     "--parameter", "check_profile=full"]
+        checks[0] = "repository-check:full"
     write_sdlc_contract(repo, repository=repository, deliverables=deliverables)
     assert run_git(repo, "add", ".").returncode == 0
     assert run_git(repo, "commit", "-m", "add ordered operations").returncode == 0
@@ -111,28 +118,19 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
     assert run_git(repo, "worktree", "add", str(task), "approved").returncode == 0
     task_temp = repo.parent / "tmp" / repo.name / task.name
     if validation_mode == "parameter":
-        rejected_without_deployment = subprocess.run(
-            [
-                sys.executable,
-                str(PROMOTE_REPOSITORY),
-                "--repo-root",
-                str(repo),
-                "--source-branch",
-                "approved",
-                "--no-run-operation",
-                "--parameter",
-                "generation_id=generation-123",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=environment,
-        )
-        assert rejected_without_deployment.returncode == 1
-        assert (
-            "--parameter requires --run-operation"
-            in json.loads(rejected_without_deployment.stderr)["message"]
-        )
+        baseline = run_git(repo, "rev-parse", "main").stdout.strip()
+        for options, expected_error in (
+            ([], "missing check_profile"),
+            (selection, "No selected SDLC action declares: destination_id, generation_id"),
+        ):
+            rejected = subprocess.run(
+                [sys.executable, str(PROMOTE_REPOSITORY), "--repo-root", str(task),
+                 "--source-branch", "approved", "--no-run-operation", *options],
+                capture_output=True, text=True, check=False, env=environment,
+            )
+            assert rejected.returncode == 1, rejected.stdout
+            assert expected_error in json.loads(rejected.stderr)["message"]
+            assert run_git(repo, "rev-parse", "release/local").stdout.strip() == baseline
         malformed_parameter = subprocess.run(
             [
                 sys.executable,
@@ -157,6 +155,10 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
             in json.loads(malformed_parameter.stderr)["message"]
         )
         assert not log.exists()
+    operation_choice = ["--no-run-operation"] if validation_mode == "checks-only" else [
+        "--run-operation", "deliverables.apps.promotion-check.actions.install",
+        "--run-operation", "deliverables.apps.custom-deploy.actions.install",
+    ]
     promoted = subprocess.run(
         [
             sys.executable,
@@ -165,10 +167,7 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
             str(task),
             "--source-branch",
             "approved",
-            "--run-operation",
-            "deliverables.apps.promotion-check.actions.install",
-            "--run-operation",
-            "deliverables.apps.custom-deploy.actions.install",
+            *operation_choice,
             "--report-directory", str(task_temp),
             *selection,
         ],
@@ -187,6 +186,10 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
         return
     assert promoted.returncode == 0, promoted.stderr
     result = json.loads(promoted.stdout.splitlines()[-1])
+    if validation_mode == "checks-only":
+        assert result["status"] == "ready" and result["operations"] is None
+        assert log.read_text(encoding="utf-8").splitlines() == checks
+        return
     assert set(result["timings_seconds"]) == {"checks-and-builds", "deployment", "total"}
     assert all(
         0 <= value <= result["timings_seconds"]["total"]
@@ -197,11 +200,10 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
         "deliverables.apps.promotion-check.actions.install",
         "deliverables.apps.custom-deploy.actions.install",
     ]
-    suffix = ":generation-123" if validation_mode == "parameter" else ""
     assert log.read_text(encoding="utf-8").splitlines() == [
         *checks,
-        "promotion-check" + suffix,
-        "custom-deploy" + suffix,
+        "promotion-check:generation-123" if validation_mode == "parameter" else "promotion-check",
+        "custom-deploy:local" if validation_mode == "parameter" else "custom-deploy",
     ]
     assert result["operations"]["status"] == "completed"
     assert "validation_handoffs" not in result

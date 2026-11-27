@@ -165,6 +165,8 @@ def _promotion_inputs(args: argparse.Namespace) -> tuple[pathlib.Path, list[str]
     if len(branches) != len(args.source_branch or []):
         raise PromotionError("Source branches must be unique.")
     if args.prepare_release_only:
+        if args.parameter:
+            raise PromotionError("--prepare-release-only runs no SDLC actions that can receive parameters.")
         if (
             branches
             or args.run_operation is not None
@@ -199,8 +201,6 @@ def _promotion_inputs(args: argparse.Namespace) -> tuple[pathlib.Path, list[str]
     _operation_ids(args.run_operation, "deploy-local")
     _operation_ids(args.validation_operation, "pre-build-checks")
     _operation_ids(args.deploy_operation, "deploy-local")
-    if args.parameter and args.run_operation is None:
-        raise PromotionError("--parameter requires --run-operation.")
     parameters = parse_parameters(args.parameter or [])
     return requested_root, branches, ship_after_promotion, parameters
 
@@ -299,12 +299,12 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
             git_branches.merge_release_into_task(task_root, state.head)
         previous_results = ()
         observed_release = release_start
+        install_requests = [OperationRequest(name, parameters_if_declared=parameters) for name in (args.run_operation or [])]
         while True:
             git_branches.merge_release_into_task(task_root, observed_release)
             with _timed_phase(timings, "checks-and-builds", report_directory=getattr(args, "report_directory", None)):
-                build_requests = [OperationRequest(name, parameters=parameters) for name in (args.run_operation or [])]
                 validation = execute_build(
-                    task_root, build_requests, contract, qualification_level="beta",
+                    task_root, install_requests, contract, qualification_level="beta",
                     test_context={"trigger": "promotion", "branch": task_branch,
                                   "commit": git_branches._branch_head(task_root, task_branch)},
                     validation_operations=args.validation_operation, run_delivery=False,
@@ -313,7 +313,8 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
                     version_choices=getattr(args, "version_choices", None),
                     version_source_commit=getattr(args, "version_source_commit", None),
                     check_answers=getattr(args, "check_answers", None),
-                    compare_builds_from=observed_release if not build_requests else None,
+                    compare_builds_from=observed_release if not install_requests else None,
+                    promotion_parameters=parameters,
                     report_directory=getattr(args, "report_directory", None),
                     diagnostic_owner=(args.repo_root, "promote"),
                 )
@@ -401,7 +402,7 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
         accepted_record.update(path=pathlib.Path(record["pending_work_scope"]), commit=target_commit, outcome=result)
         try:
             prepared_operations = prepare_operations(
-                repo_root, [OperationRequest(name, parameters=parameters) for name in (args.run_operation or [])],
+                repo_root, install_requests,
                 _remap_repo_owned_path(contract, requested_root=task_root, effective_root=repo_root),
                 context="skill", artifacts=validation.get("artifacts", {}),
                 accepted_builds=validation.get("accepted_builds", ()),
@@ -577,7 +578,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--parameter",
         action="append",
-        help="Required name=value parameter for each selected deploy-local operation; repeat as needed.",
+        help="Pass name=value to the promotion builds, checks or installs that declare it. Repeat for other names.",
     )
     operation.add_argument(
         "--ship-after-promotion",

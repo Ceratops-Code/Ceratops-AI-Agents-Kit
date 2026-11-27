@@ -269,7 +269,7 @@ def _collect_operation_parameters(
             detail.append("missing " + ", ".join(missing))
         if extra:
             detail.append("unexpected " + ", ".join(extra))
-        raise OperationError("SDLC parameter mismatch: " + "; ".join(detail))
+        raise OperationError(f"{request.operation}: SDLC parameter mismatch: " + "; ".join(detail))
     if any(not isinstance(value, str) or not value.strip() for value in supplied.values()):
         raise OperationError("SDLC parameter values must be nonempty strings.")
     return supplied

@@ -514,6 +514,7 @@ def execute_build(
     bundles: Sequence[str] = (), version_choices: Mapping[str, Mapping[str, str]] | None = None,
     version_source_commit: str | None = None,
     compare_builds_from: str | None = None,
+    promotion_parameters: Mapping[str, str] | None = None,
     check_answers: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one fresh build/delivery request against source read under its lock.
@@ -551,11 +552,12 @@ def execute_build(
             build_decisions: dict[str, Any] = {}
             if compare_builds_from is not None and not requests and not bundles:
                 optional_builds = {name for name in entries if name.endswith(".actions.build")}
-                requests = [operations.OperationRequest(name) for name in sorted(optional_builds)]
+                requests = [operations.OperationRequest(name, parameters_if_declared=promotion_parameters)
+                            for name in sorted(optional_builds)]
             bundle_targets = dict.fromkeys(
                 {**(request.parameters_if_declared or {}), **(request.parameters or {})}.get('target', 'native')
                 for request in requests
-            ) or {'native': None}
+            ) or {(promotion_parameters or {}).get('target', 'native'): None}
             for name in dict.fromkeys(bundles):
                 if name not in bundle_declarations:
                     raise operations.OperationError(f'Unknown release bundle: {name}')
@@ -565,9 +567,8 @@ def execute_build(
                         if not any(request.operation == location and
                                    {**(request.parameters_if_declared or {}), **(request.parameters or {})}.get('target', 'native') == target
                                    for request in requests):
-                            # Every target needs the whole bundle. Versions stay
-                            # member-owned; only the requested target is inherited.
-                            requests.append(operations.OperationRequest(location, parameters_if_declared={'target': target}))
+                            requests.append(operations.OperationRequest(location, parameters_if_declared={
+                                **(promotion_parameters or {}), 'target': target}))
             requested_operations = [item.operation for item in requests]
             if run_delivery and requests and all(
                     entries.get(request.operation, {}).get("install-inputs") == "accepted-build" for request in requests):
@@ -586,8 +587,9 @@ def execute_build(
                 return result
             reuse_operation_checks.artifact_inputs(root, artifacts or {})
             if not requests and include_checks:
-                requests = [operations.OperationRequest(name) for name in operations.validation_operations(
-                    root, (), validation_operations, contract_path) if name.startswith("repository.")]
+                requests = [operations.OperationRequest(name, parameters_if_declared=promotion_parameters)
+                            for name in operations.validation_operations(root, (), validation_operations, contract_path)
+                            if name.startswith("repository.") or name in (validation_operations or ())]
             groups: dict[str | None, list[Any]] = {}
             for request in requests:
                 parameters = {**(request.parameters_if_declared or {}), **(request.parameters or {})}
@@ -599,7 +601,15 @@ def execute_build(
                 qualification_level=qualification_level, validation_operations=validation_operations,
                 include_checks=include_checks,
                 optional_builds=optional_builds, source_base=compare_builds_from, build_decisions=build_decisions,
+                promotion_parameters=promotion_parameters,
             )) for target, group in groups.items()]
+            if promotion_parameters:
+                # Each prepared action retains only the names its declaration accepts.
+                # A parameter belonging solely to an unselected action is a caller error.
+                unused = set(promotion_parameters).difference(
+                    name for _, batch in batches for item in batch for name, _value in item.parameters)
+                if unused:
+                    raise operations.OperationError("No selected SDLC action declares: " + ", ".join(sorted(unused)))
             # Explicit supplier files suppress their build operation. Read their
             # existing acceptance before effects and retain it for the consumer's
             # receipt; do not invent a supplier build that never ran here.
@@ -771,6 +781,9 @@ def execute_build(
                         else:
                             comparison['result'] = None
                             rebuilt.add(reference)
+                            if item.deferred_parameters:
+                                operations._collect_operation_parameters(entries[item.operation],
+                                    operations.OperationRequest(item.operation, parameters=dict(item.parameters)))
                             if stale_choice or (not item.version_explicit and
                                     (not item.current_version or Version(item.current_version).pre is None)):
                                 needs_decision.add(reference)
@@ -861,10 +874,6 @@ def execute_build(
                         reference = item.operation.split('.actions.', 1)[0]
                         build_context['targets'].setdefault(reference, []).append(
                             target or dict(item.parameters).get('target', 'native'))
-                        if reference in rebuilt and item.deferred_parameters:
-                            operations.prepare_operations(root, [operations.OperationRequest(
-                                item.operation, parameters_if_declared=dict(item.parameters))],
-                                contract_path, context=context, artifacts=artifacts)
             for name, version in bundle_versions.items():
                 reference = 'repository.release-bundles.' + name
                 product = bundle_declarations[name]

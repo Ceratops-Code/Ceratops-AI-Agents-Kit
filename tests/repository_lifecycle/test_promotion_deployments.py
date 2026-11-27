@@ -743,7 +743,16 @@ def test_promotion_passes_accepted_package_to_install(tmp_path, monkeypatch):
     contract_path = repo / ".ceratops/sdlc/sdlc.yml"
     contract = json.loads(contract_path.read_text())
     operation = "deliverables.packages.claims.actions.install"
-    contract["deliverables"]["packages"]["claims"]["actions"]["install"] = {
+    package_actions = contract["deliverables"]["packages"]["claims"]["actions"]
+    for action, parameter, expected_value in (
+        (contract["repository"]["actions"]["pre-build-checks"]["check-groups"]["source"], "source_profile", "lint"),
+        (package_actions["build"], "build_profile", "beta build"),
+        (package_actions["post-build-checks"]["check-groups"]["contents"], "package_profile", "installed contents"),
+    ):
+        action.setdefault("parameters", []).append(parameter)
+        action["steps"].insert(0, {"run": [sys.executable, "-c", "import sys; assert sys.argv[1] == sys.argv[2]",
+                                           "{" + parameter + "}", expected_value]})
+    package_actions["install"] = {
         "requires": {"tools": []}, "install-inputs": "accepted-build",
         "parameters": ["target", "destination"], "result-schema": "ceratops-deployment-result.v1",
         "steps": [{"run": [sys.executable, "scripts/install.py", "file", "{install_input_file}"]}],
@@ -776,7 +785,9 @@ def test_promotion_passes_accepted_package_to_install(tmp_path, monkeypatch):
     command = [sys.executable, str(PROMOTE_REPOSITORY), "--repo-root", str(task), "--source-branch", "approved"]
     before = run_git(repo, "rev-parse", "release/local").stdout.strip()
     destination = tmp_path / "installed package"
-    parameters = ["--parameter", "target=native", "--parameter", "destination=" + str(destination)]
+    check_parameters = ["--parameter", "source_profile=lint", "--parameter", "package_profile=installed contents"]
+    build_parameters = ["--parameter", "build_profile=beta build", *check_parameters]
+    parameters = [*build_parameters, "--parameter", "target=native", "--parameter", "destination=" + str(destination)]
     review = subprocess.run([*command, "--run-operation", operation, *parameters], capture_output=True, text=True, check=False)
     assert review.returncode == 2, (review.stdout, review.stderr)
     decision = json.loads(review.stdout)
@@ -786,12 +797,28 @@ def test_promotion_passes_accepted_package_to_install(tmp_path, monkeypatch):
     assert not (task / ".build-count").exists()
     assert "next_command" in decision
     command.extend(["--version-choices", json.dumps({"deliverables.packages.claims": {"version": "1.2.19b1"}})])
-    plain = subprocess.run([*command, "--no-run-operation"], capture_output=True, text=True, check=False)
+    plain = subprocess.run([*command, "--no-run-operation", "--parameter", "source_profile=lint"],
+                           capture_output=True, text=True, check=False)
     assert plain.returncode == 0, plain.stderr
     assert json.loads(plain.stdout)["operations"] is None
     assert not (task / ".build-count").exists()
+    (task / "src/claims.py").write_text("print('updated claims')\n", encoding="utf-8")
+    assert run_git(task, "commit", "-am", "change the package source").returncode == 0
+    before_build = run_git(repo, "rev-parse", "release/local").stdout.strip()
+    missing = subprocess.run([*command, "--no-run-operation", *check_parameters], capture_output=True, text=True, check=False)
+    assert missing.returncode == 1, missing.stdout
+    message = json.loads(missing.stderr)["message"]
+    assert "deliverables.packages.claims.actions.build" in message and "missing build_profile" in message
+    assert run_git(repo, "rev-parse", "release/local").stdout.strip() == before_build
+    assert not (task / ".build-count").exists()
+    built = subprocess.run([*command, "--no-run-operation", *build_parameters], capture_output=True, text=True, check=False)
+    assert built.returncode == 0, built.stderr
+    assert json.loads(built.stdout)["operations"] is None
+    assert (task / ".build-count").read_text() == "x"
+    assert not destination.exists()
     both_installs = ["--run-operation", operation, "--run-operation", app_install]
-    promoted = subprocess.run([*command, *both_installs, *parameters], capture_output=True, text=True, check=False)
+    promoted = subprocess.run([*command, *both_installs, *parameters, "--parameter", "version=1.2.19b1"],
+                              capture_output=True, text=True, check=False)
     assert promoted.returncode == 0, promoted.stderr
     payload = json.loads(promoted.stdout)
     assert payload["status"] == "ready"
