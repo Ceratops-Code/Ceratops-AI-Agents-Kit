@@ -35,8 +35,9 @@ credential-bound fixes precisely.
   the audit cannot establish appear under review.
 - The merge-source rule checks a required status bound to a dedicated GitHub App.
   The health target settings accept `release_source_app` (its slug) and
-  `release_source_check` (its status name). A pass is meaningful when that App reports it
-  only for the same repository’s `release/local` pull request into `main`.
+  `release_source_check` (its status name). A pass is meaningful when that App
+  reports it only for the same repository’s `release/local` pull request into
+  `main`.
   A skipped CI job can report success on GitHub. Its name alone cannot establish
   that the source branch was eligible.
 - SDLC package artifact fields describe build outputs. Supply
