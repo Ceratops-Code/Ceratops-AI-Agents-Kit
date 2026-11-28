@@ -289,8 +289,7 @@
           "method": "GET",
           "endpoint": "/repos/${owner}/${repo}/code-scanning/default-setup",
           "covers_checks": [
-            "actions.pull_request_workflow_policy",
-            "security.code_scanning_default_setup_or_custom"
+            "actions.pull_request_workflow_policy"
           ],
           "applies_when": "repo.archived == false"
         },
