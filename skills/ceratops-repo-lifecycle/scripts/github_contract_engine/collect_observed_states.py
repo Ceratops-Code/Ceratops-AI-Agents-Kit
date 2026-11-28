@@ -92,8 +92,6 @@ RUNTIME_PARAMETER_NAMES = frozenset(
         "publish_authorized",
         "publish_requested",
         "repo",
-        "release_source_app",
-        "release_source_check",
         "repository_validation_evidence_file",
     }
 )

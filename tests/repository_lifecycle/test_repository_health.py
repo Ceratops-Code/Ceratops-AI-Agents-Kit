@@ -174,11 +174,17 @@ class RepositoryHealthTests(unittest.TestCase):
 
         # Use the ordinary contract collector and report comparing GitHub read
         # responses. Both branches share a blob; only one content read is needed.
-        parameters = {"repo": "repo", "owner": "owner", "default_branch": "main",
-                      "release_source_app": "trusted-publisher", "release_source_check": "Release source"}
-        selected = compose_desired_state({"repo": str(contract_path)}, parameters,
-                                         {"repo": {"actions.pull_request_workflow_policy",
-                                                   "process.release_source_required_status"}})
+        parameters = {"repo": "repo", "owner": "owner", "default_branch": "main"}
+        branch_checks = {
+            rule["id"]
+            for rule in contract["checks"]
+            if any(item.get("path", "").startswith("/repository/protection_facts/")
+                   for item in rule.get("assertions", []))
+        }
+        selected = compose_desired_state(
+            {"repo": str(contract_path)}, parameters,
+            {"repo": branch_checks | {"actions.pull_request_workflow_policy"}},
+        )
         api = "/repos/owner/repo"
         tree = {"tree": [{"type": "blob", "path": filename, "sha": "1" * 40}], "truncated": False}
         ci_workflow = ("on: pull_request\njobs:\n  repository-checks:\n"
@@ -187,24 +193,30 @@ class RepositoryHealthTests(unittest.TestCase):
                   "    runs-on: ubuntu-latest\n    steps: [{run: test}]\n")
         blob = ApiResult(True, "GET", "blob", {"encoding": "base64",
                          "content": base64.b64encode(ci_workflow.encode()).decode()})
-        app = ApiResult(True, "GET", "/apps/trusted-publisher", {"id": 17})
-        for issuer, expected in ((17, False), (18, True), (None, True)):
-            protection = {"required_pull_request_reviews": {}, "required_linear_history": {"enabled": False},
-                          "required_status_checks": {"checks": [{"context": "Release source", "app_id": issuer}]}}
-            fetched = {
-                ("GET", api): ApiResult(True, "GET", api, {"archived": False, "default_branch": "main"}),
-                ("GET", api + "/git/trees/main?recursive=1"): ApiResult(True, "GET", "tree", tree),
-                ("GET", api + "/code-scanning/default-setup"): ApiResult(True, "GET", "setup", {"state": "not-configured"}),
-                ("GET", api + "/rules/branches/main?per_page=100"): ApiResult(True, "GET", "rules", []),
-                ("GET", api + "/branches/main/protection"): ApiResult(True, "GET", "protection", protection),
-            }
-            with mock.patch.object(sys.modules[collect_repository.__module__], "run_gh_api",
-                                   side_effect=[blob, ApiResult(True, "GET", "release tree", tree), app]) as github:
-                state = collect_repository(fetched, dict(parameters), {"texts": {}, "files": []}, selected["rules"])
-            self.assertEqual(github.call_count, 3)
-            health_report = compare_states({"repo": {"archived": False}, "repository": state}, selected)
-            self.assertEqual(any(f["level"] == "ERROR" for f in health_report["findings"]), expected)
-            self.assertEqual(state["actions"]["pr_workflows"]["unknown"], [])
+        repo = {"archived": False, "fork": False, "visibility": "public", "default_branch": "main"}
+        protection = {
+            "required_status_checks": {"strict": True, "contexts": ["repository-checks"]},
+            "required_pull_request_reviews": {
+                "required_approving_review_count": 1, "dismiss_stale_reviews": True, "require_code_owner_reviews": True,
+            },
+            "required_conversation_resolution": {"enabled": True}, "enforce_admins": {"enabled": True},
+            "allow_force_pushes": {"enabled": False}, "allow_deletions": {"enabled": False},
+        }
+        fetched = {
+            ("GET", api): ApiResult(True, "GET", api, repo),
+            ("GET", api + "/git/trees/main?recursive=1"): ApiResult(True, "GET", "tree", tree),
+            ("GET", api + "/code-scanning/default-setup"): ApiResult(True, "GET", "setup", {"state": "not-configured"}),
+            ("GET", api + "/branches/main/protection"): ApiResult(True, "GET", "protection", protection),
+        }
+        with mock.patch.object(
+            sys.modules[collect_repository.__module__], "run_gh_api",
+            side_effect=[blob, ApiResult(True, "GET", "release tree", tree)],
+        ) as github:
+            state = collect_repository(fetched, dict(parameters), {"texts": {}, "files": []}, selected["rules"])
+        self.assertEqual(github.call_count, 2)
+        health_report = compare_states({"repo": repo, "repository": state}, selected)
+        self.assertEqual({finding["level"] for finding in health_report["findings"]}, {"PASS"})
+        self.assertEqual(state["actions"]["pr_workflows"]["unknown"], [])
         workflows_only = [r for r in selected["rules"] if r["id"] == "actions.pull_request_workflow_policy"]
         for setup, violates, unreadable in (
             (ApiResult(True, "GET", "setup", {"state": "configured"}), True, False),
@@ -225,16 +237,6 @@ class RepositoryHealthTests(unittest.TestCase):
                 self.assertTrue(any(item.startswith("release/local:") for item in observed[key]))
                 self.assertEqual(any("GitHub-managed CodeQL" in item for item in observed[key]), violates)
             self.assertEqual(any("GitHub-managed CodeQL" in item for item in observed["unknown"]), unreadable)
-        unsupported = ApiResult(False, "GET", "protection", status=403,
-                                message="Upgrade to GitHub Pro or make this repository public to enable this feature.")
-        gate_only = [r for r in selected["rules"] if r["id"] == "process.release_source_required_status"]
-        for reason, response in (("plan_limit", unsupported),
-                                 ("unavailable", ApiResult(False, "GET", "protection", status=403,
-                                                          message="Resource not accessible by integration"))):
-            fetched[("GET", api + "/branches/main/protection")] = response
-            fetched[("GET", api + "/rules/branches/main?per_page=100")] = response
-            state = collect_repository(fetched, dict(parameters), {"texts": {}, "files": []}, gate_only)
-            self.assertTrue(state["protection_facts"]["release_source"][reason])
 
     def test_health_queue_keeps_archived_evidence_out_of_empty_batch(self) -> None:
         scope_config = repository_scopes.RepositoryScopeConfig(
@@ -514,13 +516,9 @@ class RepositoryHealthTests(unittest.TestCase):
                 "local_path_exists": True,
                 "git_origin_matches_repo": True,
                 "artifact_contracts": selected,
-                "release_source_app": "trusted-merger",
-                "release_source_check": "Release source",
             },
             validation_evidence,
         )
-        self.assertIn("release_source_app=trusted-merger", command)
-        self.assertIn("release_source_check=Release source", command)
         parameter = command[command.index("--param") + 1]
         self.assertEqual(
             json.loads(parameter.removeprefix("artifact_contracts=")), selected

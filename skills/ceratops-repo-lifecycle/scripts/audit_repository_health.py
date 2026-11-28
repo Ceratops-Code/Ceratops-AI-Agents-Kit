@@ -430,8 +430,6 @@ def build_queue(config: dict[str, Any], projects_root: Path) -> dict[str, Any]:
                 "git_origin": origin,
                 "git_origin_matches_repo": origin_matches,
                 "artifact_contracts": artifact_contracts.get(repo_key, []),
-                "release_source_app": config.get("release_source_app"),
-                "release_source_check": config.get("release_source_check"),
                 "is_fork": bool(entry.get("fork")),
                 "is_private": bool(entry.get("private")),
             }
@@ -517,9 +515,6 @@ def health_command(
                 + json.dumps(repo["artifact_contracts"], separators=(",", ":")),
             )
         )
-    for setting in ("release_source_app", "release_source_check"):
-        if repo.get(setting):
-            command.extend(("--param", f"{setting}={repo[setting]}"))
     return command
 
 

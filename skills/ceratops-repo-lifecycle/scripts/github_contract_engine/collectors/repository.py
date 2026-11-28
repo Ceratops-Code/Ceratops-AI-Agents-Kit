@@ -1101,54 +1101,8 @@ def collect_repository(
     if not protection.ok:
         protection_facts.update(_ruleset_protection_facts(active_rulesets, default_branch))
 
-    # GitHub accepts a skipped required job as success. Only an explicitly
-    # trusted source-only issuer can establish the branch restriction; a job's
-    # display name or an unbound required context does not establish it.
     effective = _result(fetched, "/repos/${owner}/${repo}/rules/branches/${default_branch}?per_page=100", parameters)
     merge_policy = _merge_policy_facts(effective, protection)
-    source_gate: dict[str, list[str]] = {"missing": [], "unavailable": [], "plan_limit": []}
-    if not repo.get("archived") and _uses_state_path(rules, "/repository/protection_facts/release_source/"):
-        required_name = str(parameters.get("release_source_check") or "").strip()
-        app_slug = str(parameters.get("release_source_app") or "").strip().lower()
-        rules_data = effective.data if effective.ok and isinstance(effective.data, list) else []
-        classic = required_status_checks.get("checks") or []
-        bound_checks = [(item.get("context"), item.get("app_id")) for item in classic if isinstance(item, dict)]
-        requires_pr = isinstance(protection_data.get("required_pull_request_reviews"), dict)
-        for rule in rules_data:
-            if not isinstance(rule, dict):
-                continue
-            requires_pr |= rule.get("type") == "pull_request"
-            if rule.get("type") == "required_status_checks" and isinstance(rule.get("parameters"), dict):
-                bound_checks.extend((item.get("context"), item.get("integration_id"))
-                              for item in rule["parameters"].get("required_status_checks", [])
-                              if isinstance(item, dict))
-        if merge_policy["supported"] is False and merge_policy["classic_protection_supported"] is False:
-            source_gate["plan_limit"].append("The GitHub plan does not provide branch protection for this repository.")
-        else:
-            rules_known = (effective.ok and isinstance(effective.data, list)) or merge_policy["supported"] is False
-            classic_known = (protection.ok and isinstance(protection.data, dict)) or (
-                protection.status == 404 and merge_policy["classic_protection_supported"] is True
-            ) or merge_policy["classic_protection_supported"] is False
-            absence = "missing" if rules_known and classic_known else "unavailable"
-            if not rules_known or not classic_known:
-                source_gate["unavailable"].append(
-                    f"Cannot read all {default_branch} protection settings: rules HTTP {effective.status} "
-                    f"({effective.message}); classic protection HTTP {protection.status} ({protection.message})"
-                )
-            if not requires_pr:
-                source_gate[absence].append(f"GitHub does not show a required pull request for {default_branch}.")
-            if not app_slug or not required_name:
-                source_gate["unavailable"].append("Specify the required release-source status and the dedicated GitHub App that issues it.")
-            elif app_slug == "github-actions" or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", app_slug):
-                source_gate["unavailable"].append("The source-only issuer cannot be established from a shared Actions identity or an invalid App slug.")
-            elif rules_known or classic_known:
-                app = run_gh_api("GET", f"/apps/{app_slug}")
-                app_id = app.data.get("id") if app.ok and isinstance(app.data, dict) else None
-                if not isinstance(app_id, int) or app_id <= 0:
-                    source_gate["unavailable"].append(f"Cannot identify the configured App {app_slug}: {app.message or app.status}")
-                elif (required_name, app_id) not in bound_checks:
-                    source_gate[absence].append(f"Expected {required_name} from GitHub App {app_slug} on {default_branch}.")
-        protection_facts["release_source"] = source_gate
 
     dependabot_prs = (
         _search_dependabot_prs(parameters)

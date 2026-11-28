@@ -27,14 +27,6 @@
       "required": false,
       "default_from": "repo.default_branch"
     },
-    "release_source_app": {
-      "type": "string",
-      "required": false
-    },
-    "release_source_check": {
-      "type": "string",
-      "required": false
-    },
     "local_repo_path": {
       "type": "string",
       "required": false
@@ -166,8 +158,7 @@
           "endpoint": "/repos/${owner}/${repo}/rules/branches/${default_branch}?per_page=100",
           "paginate": true,
           "covers_checks": [
-            "process.default_branch_merge_only_rulesets",
-            "process.release_source_required_status"
+            "process.default_branch_merge_only_rulesets"
           ]
         },
         {
@@ -186,8 +177,7 @@
             "process.default_branch_name_and_protection_indicator",
             "process.default_branch_enforcement_present",
             "process.branch_protection_or_ruleset_posture",
-            "process.default_branch_merge_commit_classic_protection",
-            "process.release_source_required_status"
+            "process.default_branch_merge_commit_classic_protection"
           ]
         },
         {
@@ -599,27 +589,6 @@
         {
           "path": "/repository/enforcement",
           "operator": "any_true"
-        }
-      ]
-    },
-    {
-      "id": "process.release_source_required_status",
-      "kind": "api_composite",
-      "applies_when": "repo.archived == false",
-      "assertions": [
-        {
-          "path": "/repository/protection_facts/release_source/missing",
-          "operator": "empty"
-        },
-        {
-          "path": "/repository/protection_facts/release_source/unavailable",
-          "operator": "empty",
-          "level": "NEEDS_AI_AGENT_REVIEW"
-        },
-        {
-          "path": "/repository/protection_facts/release_source/plan_limit",
-          "operator": "empty",
-          "level": "WARN"
         }
       ]
     },
