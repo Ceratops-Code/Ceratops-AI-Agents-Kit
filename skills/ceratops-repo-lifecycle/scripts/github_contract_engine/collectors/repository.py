@@ -633,10 +633,11 @@ def assess_workflow_triggers(
             # The branch being audited holds the workflow. Its PR may target
             # any base allowed by this trigger, including a future branch.
             bases = filters.get("branches")
-            simple_bases = isinstance(bases, list) and bool(bases) and all(
+            if not isinstance(bases, list) or not bases or not all(
                 isinstance(b, str) and re.fullmatch(r"[\w./-]+", b) for b in bases
-            )
-            for base in (bases if simple_bases else ["any matching branch"]):
+            ):
+                bases = ["any matching branch"]
+            for base in bases:
                 for bot in DEPENDENCY_PR_AUTHORS:
                     for actor, rerunner in (("", ""), (bot, bot), (bot, "<human>"), ("<human>", "<human>")):
                         scenarios.append((name, event, base, bot, actor, rerunner, ()))
