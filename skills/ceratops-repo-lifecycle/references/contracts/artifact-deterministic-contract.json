@@ -170,8 +170,7 @@
         "id": "audit_only_may_skip_publish_steps",
         "when": "audit_only == true",
         "allowed_checks": [
-          "common.publish_guard",
-          "common.live_registry_verification"
+          "common.publish_guard"
         ]
       }
     ]
@@ -851,7 +850,7 @@
       "id": "common.live_registry_verification",
       "category": "common",
       "kind": "registry_api_or_cli",
-      "applies_when": "detected_external_artifact_count > 0 && (artifact_was_published == true || final_answer_makes_artifact_claim == true || audit_only == false)",
+      "applies_when": "detected_external_artifact_count > 0 && (artifact.live_metadata.identity_count > 0 || artifact_was_published == true || final_answer_makes_artifact_claim == true || audit_only == false)",
       "assertions": [
         {
           "path": "/artifact/live_metadata/all_resolved",

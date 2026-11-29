@@ -99,6 +99,7 @@ RUNTIME_PARAMETER_NAMES = frozenset(
 IMPLEMENTED_DEFAULT_FROM = {"repo.default_branch": "default_branch"}
 CONDITION_STATE_PATTERNS = (
     "api.dependabot.repository_access.ok",
+    "artifact.live_metadata.identity_count",
     "artifact_category",
     "artifact_type",
     "artifact_type_system",
@@ -444,7 +445,17 @@ def collect_observed_states(desired_state: dict[str, Any]) -> dict[str, Any]:
         "no_artifact"
     }
     artifact_candidates = list(repository_types.get("artifact_candidates", []))
-    registry_lookup_types = sorted(initially_confirmed | set(artifact_candidates))
+    registry_types = {
+        artifact_type
+        for category in artifact_type_system.get("categories", [])
+        if category["id"] in {
+            "container_images", "language_packages", "github_packages", "iac_and_modules"
+        }
+        for artifact_type in category["artifact_types"]
+    }
+    registry_lookup_types = sorted(
+        registry_types.intersection(initially_confirmed | set(artifact_candidates))
+    )
     registries = (
         collect_registries(
             parameters, local, registry_lookup_types, rules, repository

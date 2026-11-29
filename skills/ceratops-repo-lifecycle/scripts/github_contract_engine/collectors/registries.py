@@ -182,7 +182,7 @@ def collect_registries(
 ) -> dict[str, Any]:
     """Fetch selected identities once and retain each artifact type that owns them."""
 
-    identities = _manifest_identities(local)
+    identities: dict[str, list[str]] = {}
     explicit_registries: dict[tuple[str, str], str] = {}
     for item in parameters.get("artifact_contracts", []):
         if not isinstance(item, dict):
@@ -195,12 +195,23 @@ def collect_registries(
             explicit_registries[(artifact_type, identity)] = str(
                 item.get("registry") or ""
             ).lower()
+    # A checkout may contain tools with a different package name. Use a
+    # manifest to discover an identity only when the repository hasn't named one.
+    for artifact_type, names in _manifest_identities(local).items():
+        identities.setdefault(artifact_type, names)
+    types = (repository or {}).get("types", {})
+    candidates_only = set(types.get("artifact_candidates", [])) - set(
+        types.get("artifact_surface", [])
+    )
     needed_paths = {
         str(assertion.get("path", ""))
         for rule in rules
         for assertion in rule.get("assertions", [])
     }
     live_metadata_needed = "/artifact/live_metadata/all_resolved" in needed_paths
+    unread_identities = {
+        key for key in explicit_registries if live_metadata_needed and key[0] in artifact_types
+    }
     state: dict[str, Any] = {name: {} for name, _fetcher in FETCHERS.values()}
     for artifact_type in artifact_types:
         if artifact_type not in FETCHERS:
@@ -220,13 +231,61 @@ def collect_registries(
                     "dockerhub",
                 }:
                     continue
+            unread_identities.discard((artifact_type, name))
             metadata = state[registry].get(name)
             if metadata is None:
                 metadata = {**fetcher(name), "artifact_types": []}
+                # A registry hit can establish that a manifest-only candidate
+                # is published. A failed probe leaves publication unconfirmed.
+                if (
+                    not metadata.get("ok")
+                    and artifact_type in candidates_only
+                    and (artifact_type, name) not in explicit_registries
+                ):
+                    continue
                 state[registry][name] = metadata
             owners = metadata["artifact_types"]
             if artifact_type not in owners:
                 owners.append(artifact_type)
+    github_types = {
+        "github_container_registry_image": "container",
+        "github_packages_container": "container",
+        "github_packages_npm": "npm",
+        "github_packages_maven": "maven",
+        "github_packages_gradle": "maven",
+        "github_packages_nuget": "nuget",
+        "github_packages_rubygems": "rubygems",
+    }
+    package_types = {
+        github_types[item] for item in artifact_types
+        if item in github_types and item not in candidates_only
+    }
+    github_identities: dict[str, set[str]] = {}
+    for (artifact_type, name), registry_host in explicit_registries.items():
+        if artifact_type not in artifact_types:
+            continue
+        if registry_host == "ghcr.io":
+            package_type = "container"
+        elif artifact_type in github_types and (
+            registry_host in {"github", "github_packages"}
+            or registry_host.endswith(".pkg.github.com")
+        ):
+            package_type = github_types[artifact_type]
+        else:
+            continue
+        package_types.add(package_type)
+        github_identities.setdefault(package_type, set()).add(name)
+        unread_identities.discard((artifact_type, name))
+
+    # Every declared registry identity must contribute its own outcome even
+    # when no collector supports its registry.
+    for artifact_type, name in sorted(unread_identities):
+        host = explicit_registries[(artifact_type, name)]
+        state.setdefault(artifact_type, {})[name] = {
+            "ok": False,
+            "artifact_types": [artifact_type],
+            "error": f"No metadata reader for {artifact_type} at {host or 'unspecified registry'}.",
+        }
     for registry, values in state.items():
         for metadata in values.values():
             metadata["artifact_types"].sort()
@@ -239,34 +298,6 @@ def collect_registries(
             "all_resolved": bool(values)
             and all(metadata.get("ok") for metadata in values.values()),
         }
-    github_types = {
-        "github_container_registry_image": "container",
-        "github_packages_container": "container",
-        "github_packages_npm": "npm",
-        "github_packages_maven": "maven",
-        "github_packages_gradle": "maven",
-        "github_packages_nuget": "nuget",
-        "github_packages_rubygems": "rubygems",
-    }
-    package_types = {
-        github_types[item] for item in artifact_types if item in github_types
-    }
-    github_identities: dict[str, set[str]] = {}
-    for (artifact_type, name), registry_host in explicit_registries.items():
-        if registry_host == "ghcr.io":
-            package_types.add("container")
-            github_identities.setdefault("container", set()).add(name)
-        elif (
-            registry_host in {"github", "github_packages"}
-            and artifact_type in github_types
-        ):
-            package_types.add(github_types[artifact_type])
-            github_identities.setdefault(github_types[artifact_type], set()).add(name)
-        elif (
-            registry_host.endswith(".pkg.github.com") and artifact_type in github_types
-        ):
-            package_types.add(github_types[artifact_type])
-            github_identities.setdefault(github_types[artifact_type], set()).add(name)
     github_results: list[dict[str, Any]] = []
     github_packages: dict[str, dict[str, Any]] = {}
     queried_package_types = (

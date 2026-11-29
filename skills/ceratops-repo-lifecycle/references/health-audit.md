@@ -35,7 +35,10 @@ credential-bound fixes precisely.
   the audit cannot establish appear under review.
 - SDLC package artifact fields describe build outputs. Supply
   `artifact_contracts` for external registry, version, changelog, and
-  release-policy checks when applicable.
+  release-policy checks when applicable. Routine health reads registry metadata
+  for identified packages and images. A missing package and an unavailable
+  registry both appear in the report. Publication, builds and installs have
+  their own triggers.
 - Report each `content.sdlc_migration` finding as an advisory proposal naming
   the repository, current and recommended SDLC versions, and reason.
   Supported contracts remain usable; automatic migration is outside this action.

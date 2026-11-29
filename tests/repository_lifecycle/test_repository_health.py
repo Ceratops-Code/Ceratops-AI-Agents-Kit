@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from urllib.error import HTTPError
 from unittest import mock
 
 
@@ -488,7 +489,13 @@ class RepositoryHealthTests(unittest.TestCase):
                     self.assertEqual(retained.read_text(encoding="utf-8"), "keep")
 
 
-    def test_health_command_passes_configured_repository_contracts(self) -> None:
+    def test_health_checks_configured_registry_packages(self) -> None:
+        with mock.patch.object(sys, "path", [str(HEALTH_TARGETS_PATH.parent), *sys.path]):
+            from github_contract_engine import repository_validator
+            from github_contract_engine.collectors import registries
+
+            observations = importlib.import_module("github_contract_engine.collect_observed_states")
+
         config = self.health_config()
         config["artifact_contracts"] = {
             "Ceratops-Code/example": [
@@ -527,7 +534,91 @@ class RepositoryHealthTests(unittest.TestCase):
             pathlib.Path(command[command.index("--evidence-file") + 1]),
             validation_evidence,
         )
+        # Use the normal health arguments and restrict the report to the
+        # related checks. Only the source of the external observations is fake.
+        args = command[command.index("repo") + 1:]
+        args[args.index("--levels") + 1] = "PASS,ERROR,SKIP"
+        registry_check = "common.live_registry_verification"
+        release_checks = (
+            "common.local_build_package_consume",
+            "pypi.live_version_install_smoke",
+            "common.publish_guard",
+        )
+        for check_id in (registry_check, "common.audit_only_no_publish", *release_checks):
+            args.extend(("--check-id", check_id))
+        url = "https://pypi.org/pypi/example/json"
+        local = {
+            "files": ["pyproject.toml", "package.json"],
+            "texts": {
+                "pyproject.toml": '[project]\nname = "local-tool"\nversion = "1.0"\n',
+                "package.json": '{"name":"docs-tools","version":"1.0.0"}',
+            },
+            "manifests": {"pypi": {"name_present": True}, "npm": {"name": "docs-tools"}},
+        }
+        chart = {
+            **selected[0],
+            "artifact_type": "helm_chart",
+            "registry": "charts.example.invalid",
+            "package_or_image_name": "example-chart",
+        }
+        for status, include_chart in ((200, False), (404, False), (503, False), (200, True), (200, False)):
+            case_args = list(args)
+            if include_chart:
+                case_args.extend(("--param", "artifact_contracts=" + json.dumps([*selected, chart])))
+            all_resolved = status == 200 and not include_chart
+            npm = mock.Mock(return_value={"ok": False, "status": 503, "error": "unavailable"})
+            with (
+                self.subTest(status=status, include_chart=include_chart),
+                mock.patch.object(observations, "_fetch_all", return_value={}),
+                mock.patch.object(observations, "collect_local_repository", return_value=local),
+                mock.patch.dict(registries.FETCHERS, {"npm_package": ("npm", npm)}),
+                mock.patch.object(registries, "http_json") as get_package,
+                mock.patch.object(repository_validator, "apply_remediations") as apply,
+                mock.patch.object(repository_validator, "write_json") as report,
+            ):
+                if status == 200:
+                    get_package.return_value = {"info": {"name": "example", "version": "1.0"}, "urls": []}
+                else:
+                    reason = "missing" if status == 404 else "unavailable"
+                    get_package.side_effect = HTTPError(url, status, reason, mock.Mock(), None)
+                self.assertEqual(repository_validator.main(case_args), 0 if all_resolved else 2)
+                get_package.assert_called_once_with(url)
+                npm.assert_called_once_with("docs-tools")
+                apply.assert_not_called()
+                summary = report.call_args.args[0]
+                self.assertEqual(summary["approved_drift"], [])
+                findings = {finding["check_id"]: finding for finding in summary["findings"]}
+                self.assertEqual(findings["common.audit_only_no_publish"]["level"], "PASS")
+                self.assertTrue(all(findings[check_id]["level"] == "SKIP" for check_id in release_checks))
+                finding = findings[registry_check]
+                self.assertEqual(finding["level"], "PASS" if all_resolved else "ERROR")
+                if status == 404:
+                    self.assertIs(finding["actual"], False)
+                    self.assertNotIn("kind", finding)
+                elif status == 503:
+                    self.assertEqual(finding["kind"], "collection_error")
+                    source = finding["source_error"]["sample"][0]
+                    self.assertEqual((source["identity"], source["status"]), ("example", 503))
+                elif include_chart:
+                    self.assertEqual(finding["kind"], "collection_error")
+                    source = finding["source_error"]["sample"][0]
+                    self.assertEqual(source["identity"], "example-chart")
+                    self.assertIn("charts.example.invalid", source["error"])
 
+        binary = {**selected[0], "artifact_type": "github_release_binary", "registry": "github.com"}
+        for declarations in ([], [binary]):
+            with (
+                self.subTest(declarations=declarations),
+                mock.patch.object(observations, "_fetch_all", return_value={}),
+                mock.patch.object(observations, "collect_local_repository", return_value={"files": [], "texts": {}}),
+                mock.patch.object(registries, "http_json") as get_package,
+                mock.patch.object(repository_validator, "write_json") as report,
+            ):
+                case_args = [*args, "--param", "artifact_contracts=" + json.dumps(declarations)]
+                self.assertEqual(repository_validator.main(case_args), 0)
+                findings = {finding["check_id"]: finding for finding in report.call_args.args[0]["findings"]}
+                self.assertEqual(findings[registry_check]["level"], "SKIP")
+                get_package.assert_not_called()
 
     def test_health_command_resolves_local_path_before_runner_changes_cwd(self) -> None:
         relative_repo = pathlib.Path(os.path.relpath(REPO_ROOT, pathlib.Path.cwd()))
