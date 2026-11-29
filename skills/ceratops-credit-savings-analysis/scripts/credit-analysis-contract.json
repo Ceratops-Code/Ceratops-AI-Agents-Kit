@@ -1,6 +1,11 @@
 {
   "schema": "ceratops-credit-analysis-contract.v1",
   "surface_contract_version": 9,
+  "quick_follow_up_limits": {
+    "leads": 3,
+    "examples_per_lead": 2,
+    "analysis_calls": 10
+  },
   "request_schema": "ceratops-credit-analysis-request.v1",
   "evidence_schema": "ceratops-credit-analysis-evidence.v3",
   "canonical_state_schema": "ceratops-credit-analysis-canonical-state.v1",

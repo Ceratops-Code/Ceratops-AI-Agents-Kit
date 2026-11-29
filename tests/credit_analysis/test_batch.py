@@ -784,7 +784,7 @@ def _quick_batch_case(tmp_path, monkeypatch):
 
 
 def _quick_classifications(batch):
-    return {"schema": "ceratops-credit-quick-classifications.v1", "threads": [
+    return {"schema": "ceratops-credit-quick-classifications.v2", "follow_up": {"leads": [], "analysis_calls": []}, "threads": [
         {"thread_id": item["thread_id"], "classification": {
             "schema": "ceratops-model-call-classifications.v1",
             "session": item["ledger"]["session"],
@@ -1081,7 +1081,7 @@ def _quick_command_case(tmp_path, monkeypatch):
     path = tmp_path / "batch.json"
     cli.command_quick_collect(selection, path)
     batch = json.loads(path.read_text())
-    decisions = {"schema": "ceratops-credit-quick-decisions.v1", "threads": [
+    decisions = {"schema": "ceratops-credit-quick-decisions.v2", "follow_up": {"leads": [], "analysis_calls": []}, "threads": [
         {"thread_id": item["thread_id"], "runs": item["classification"]["runs"]}
         for item in _quick_classifications(batch)["threads"]
     ]}
@@ -1094,10 +1094,10 @@ def test_quick_call_views_page_retained_evidence_with_bounded_stdout(tmp_path, m
     cli, path, batch, _, _ = _quick_command_case(tmp_path, monkeypatch)
     item = batch["threads"][0]
     run = item["semantic"]["selected_runs"][0]
-    run["user_messages"] = [{"message_id": "prompt-1", "text": "界" * 1_000}]
+    run["user_messages"] = [{"message_id": "prompt-1", "text": "ç•Œ" * 1_000}]
     for call in run["calls"]:
         call["user_message_ids"] = ["prompt-1"]
-        call["semantic_actions"] = [{"kind": "message", "name": "assistant", "summary": "界" * 1_000}] * 12
+        call["semantic_actions"] = [{"kind": "message", "name": "assistant", "summary": "ç•Œ" * 1_000}] * 12
     write_json_file(path, batch)
     monkeypatch.setattr(cli, "_quick_snapshot", lambda *_: pytest.fail("reader reopened live evidence"))
     args = ["inspect-quick-calls", "--batch", str(path), "--thread", item["thread_id"],
@@ -1119,10 +1119,71 @@ def test_quick_call_views_page_retained_evidence_with_bounded_stdout(tmp_path, m
     assert {p: p.read_bytes() for p in before} == before
 
 
-@pytest.mark.parametrize("case", ["thread", "turn", "range", "count", "text", "bytes", "budget", "gap", "broken"])
+@pytest.mark.parametrize("case", ["thread", "turn", "range", "count", "text", "bytes", "budget", "gap", "broken",
+                                  "lead-full", "lead-missing-source", "lead-bad-id", "lead-offset", "lead-middle-change"])
 def test_quick_call_views_keep_bad_ranges_and_gaps_explicit(tmp_path, monkeypatch, capsys, case):
-    cli, path, batch, _, _ = _quick_command_case(tmp_path, monkeypatch)
+    cli, path, batch, decision_path, decisions = _quick_command_case(tmp_path, monkeypatch)
     item = batch["threads"][0]
+    if case.startswith("lead-"):
+        source = pathlib.Path(item["ledger"]["session"])
+        rows = [json.loads(line) for line in source.read_text().splitlines()]
+        for row in rows:
+            payload = row.get("payload", {})
+            if payload.get("type") == "function_call_output" and payload.get("call_id") == "read-1":
+                payload["output"] = json.dumps({"original_result": "COMPLETE_RESULT_" + "界" * 2_500})
+        source.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+        path = tmp_path / "full-batch.json"
+        cli.command_quick_collect(tmp_path / "selection.json", path)
+        batch = json.loads(path.read_text())
+        decisions["follow_up"]["leads"] = [{
+            "id": "lead-a", "control": "inspect producer", "question": "Which producer failed?",
+            "calls": [{"thread_id": item["thread_id"], "turn_id": "turn-1", "index": 1}],
+            "missing_evidence": ["exact producer source"],
+        }]
+        write_json_file(decision_path, decisions)
+        if case in {"lead-missing-source", "lead-middle-change"}:
+            if case == "lead-missing-source":
+                source.unlink()
+            else:
+                for row in rows:
+                    payload = row.get("payload", {})
+                    if payload.get("type") == "function_call_output" and payload.get("call_id") == "read-1":
+                        payload["output"] = json.dumps({"original_result": "COMPLETE_RESULT_" + "界" * 1_250 + "甲" + "界" * 1_249})
+                source.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+            result = cli.command_inspect_quick_calls(path, decisions_path=decision_path, lead_id="lead-a")
+            assert result["status"] == "unassessed" and result["error"]
+            assert result["operation"] == "inspect-quick-calls"
+            return
+        if case in {"lead-bad-id", "lead-offset"}:
+            with pytest.raises(cli.CreditAnalysisError, match="outside"):
+                cli.command_inspect_quick_calls(path, decisions_path=decision_path,
+                                               lead_id="unknown" if case == "lead-bad-id" else "lead-a",
+                                               evidence_offset=999_999 if case == "lead-offset" else 0)
+            return
+        originals = {p: p.read_bytes() for p in (path, decision_path, source)}
+        pages = []
+        offset = 0
+        while True:
+            page = cli.command_inspect_quick_calls(path, decisions_path=decision_path,
+                                                  lead_id="lead-a", evidence_offset=offset, max_bytes=1_000)
+            assert len(json.dumps(page, separators=(",", ":")).encode()) + 1 <= 1_000
+            assert page == cli.command_inspect_quick_calls(path, decisions_path=decision_path,
+                                                         lead_id="lead-a", evidence_offset=offset, max_bytes=1_000)
+            pages.append(page["evidence_text"])
+            if page["next_offset"] is None:
+                break
+            assert page["next_offset"] > offset
+            offset = page["next_offset"]
+        complete = "".join(pages)
+        evidence = json.loads(complete)
+        assert len(evidence["examples"]) == 1
+        original_result = next(record for record in evidence["examples"][0]["records"]
+                               if record["kind"] == "tool-result" and record["call_id"] == "read-1")
+        assert json.loads(original_result["content"]["output"])["original_result"] == "COMPLETE_RESULT_" + "界" * 2_500
+        assert "synthetic-user-secret" not in complete and "PRIVATE_REASONING_SENTINEL" not in complete
+        assert evidence["examples"][0]["user_messages"]
+        assert {p: p.read_bytes() for p in originals} == originals
+        return
     thread, turn, extra = item["thread_id"], "turn-1", []
     if case == "thread":
         thread = "00000000-0000-4000-8000-000000000999"
@@ -1149,11 +1210,76 @@ def test_quick_call_views_keep_bad_ranges_and_gaps_explicit(tmp_path, monkeypatc
         }
     else:
         assert code == 2 and not output.out and output.err.startswith("error:")
+        assert "operation=inspect-quick-calls" in output.err and "target=" + str(path) in output.err
 
 
-def test_quick_assembly_and_totals_keep_model_judgments_and_unique_call_owners(tmp_path, monkeypatch):
-    cli, path, batch, decisions, _ = _quick_command_case(tmp_path, monkeypatch)
+@pytest.mark.parametrize("follow_up_case", ["empty", "rank", "budget", "confirmed", "dismissed",
+                                             "call-cap", "duplicate-call", "missing-evidence", "foreign-lead",
+                                             "duplicate-control", "category-status"])
+def test_quick_assembly_and_totals_keep_model_judgments_and_unique_call_owners(tmp_path, monkeypatch, follow_up_case):
+    cli, path, batch, decisions, decision_input = _quick_command_case(tmp_path, monkeypatch)
     classifications, result_path = tmp_path / "classifications.json", tmp_path / "result.json"
+    if follow_up_case != "empty":
+        refs = [{"thread_id": item["thread_id"], "turn_id": run["turn_id"], "index": call["index"]}
+                for item in batch["threads"] for run in item["ledger"]["runs"] for call in run["calls"]]
+        leads = [{"id": "lead-" + letter, "control": "reuse the read" if letter == "a" else "candidate-" + letter,
+                  "question": "What caused this episode?", "calls": calls,
+                  "missing_evidence": ["exact producer source and prevention point"]}
+                 for letter, calls in (("a", refs[:3]), ("b", [refs[0], refs[3], refs[5]]),
+                                       ("c", [refs[0], refs[3]]), ("d", refs[-1:]))]
+        follow_up = decision_input["follow_up"]
+        follow_up["leads"] = leads
+        if follow_up_case != "rank":
+            follow_up["analysis_calls"] = [{"id": "analysis-" + str(index), "lead_ids": ["lead-a", "lead-b", "lead-c"]}
+                                           for index in range(10)]
+        if follow_up_case in {"confirmed", "dismissed", "missing-evidence", "category-status"}:
+            leads[0]["missing_evidence"] = []
+            leads[0]["assessment"] = {
+                "status": "dismissed" if follow_up_case == "dismissed" else "confirmed",
+                "implementation_status": "implemented",
+                **dict.fromkeys(("cause", "prevention_point", "recurrence", "existing_correction",
+                                 "original_evidence", "producer_evidence"), "Exact fixture evidence supports this answer."),
+            }
+        if follow_up_case == "call-cap":
+            follow_up["analysis_calls"].append({"id": "extra", "lead_ids": ["lead-a"]})
+        elif follow_up_case == "duplicate-call":
+            follow_up["analysis_calls"][-1] = follow_up["analysis_calls"][0]
+        elif follow_up_case == "missing-evidence":
+            del leads[0]["assessment"]["original_evidence"]
+        elif follow_up_case == "foreign-lead":
+            follow_up["analysis_calls"][0]["lead_ids"] = ["lead-d"]
+        elif follow_up_case == "duplicate-control":
+            leads[1]["control"] = " reuse the read "
+        elif follow_up_case == "category-status":
+            leads[0]["assessment"]["implementation_status"] = "unimplemented"
+        write_json_file(decisions, decision_input)
+        original = decisions.read_bytes()
+        if follow_up_case in {"call-cap", "duplicate-call", "missing-evidence", "foreign-lead", "duplicate-control"}:
+            with pytest.raises(cli.CreditAnalysisError):
+                cli.command_build_quick_classifications(path, decisions, classifications)
+            assert not classifications.exists() and decisions.read_bytes() == original
+            return
+        receipt = cli.command_build_quick_classifications(path, decisions, classifications)
+        if follow_up_case == "rank":
+            plan = receipt["follow_up"]
+            assert receipt["status"] == "follow-up-required" and not classifications.exists()
+            assert [lead["id"] for lead in plan["leads"] if lead["selected"]] == ["lead-b", "lead-a", "lead-c"]
+            assert len(plan["leads"][0]["examples"]) == 2 and plan["remaining_calls"] == 10
+            assert plan["leads"][-1]["disposition"] == "deferred-lead-limit"
+            assert receipt == cli.command_build_quick_classifications(path, decisions, classifications)
+            assert decisions.read_bytes() == original
+            return
+        cli.command_quick_validate(path, classifications, result_path)
+        result = json.loads(result_path.read_text())
+        assert result["selection"] == batch["selection"] and result["selection"]["days"] == 3
+        assert result["follow_up"]["remaining_calls"] == 0
+        assert len(result["follow_up"]["leads"]) == 4
+        assert result["totals"]["model_calls"] == (12 if follow_up_case == "confirmed" else 0)
+        assert all(lead["missing_evidence"] for lead in result["follow_up"]["leads"] if lead["status"] == "unresolved")
+        if follow_up_case == "budget":
+            assert all(lead["status"] == "unresolved" for lead in result["follow_up"]["leads"])
+        assert decisions.read_bytes() == original
+        return
     receipt = cli.command_build_quick_classifications(path, decisions, classifications)
     assert receipt["threads"] == 2 and receipt["unclassified_threads"] == 0
     assert json.loads(classifications.read_text()) == _quick_classifications(batch)
@@ -1326,7 +1452,7 @@ def test_quick_assembly_and_correction_totals_preserve_nonready_coverage(tmp_pat
 def test_quick_gap_view_bounds_escaped_error_text(tmp_path, monkeypatch, capsys):
     cli, path, batch, _, _ = _quick_command_case(tmp_path, monkeypatch)
     item = batch["threads"][0]
-    item.update(status="unassessed", error="\x00界" * 2_000)
+    item.update(status="unassessed", error="\x00ç•Œ" * 2_000)
     write_json_file(path, batch)
     assert cli.main(["inspect-quick-calls", "--batch", str(path), "--thread", item["thread_id"],
                      "--turn", "turn-1", "--max-bytes", "1000", "--text-limit", "2000"]) == 0
@@ -1336,11 +1462,20 @@ def test_quick_gap_view_bounds_escaped_error_text(tmp_path, monkeypatch, capsys)
 
 
 @pytest.mark.parametrize("after", [False, True])
-def test_quick_view_stdout_interruptions_are_safe_to_repeat(tmp_path, monkeypatch, capsys, after):
-    cli, path, batch, _, _ = _quick_command_case(tmp_path, monkeypatch)
+@pytest.mark.parametrize("lead_view", [False, True])
+def test_quick_view_stdout_interruptions_are_safe_to_repeat(tmp_path, monkeypatch, capsys, after, lead_view):
+    cli, path, batch, decisions, decision_input = _quick_command_case(tmp_path, monkeypatch)
     before = path.read_bytes()
     args = ["inspect-quick-calls", "--batch", str(path), "--thread", batch["threads"][0]["thread_id"],
             "--turn", "turn-1", "--call-count", "1"]
+    if lead_view:
+        decision_input["follow_up"]["leads"] = [{
+            "id": "lead-a", "control": "inspect producer", "question": "What failed?",
+            "calls": [{"thread_id": batch["threads"][0]["thread_id"], "turn_id": "turn-1", "index": 1}],
+            "missing_evidence": ["exact producer source"],
+        }]
+        write_json_file(decisions, decision_input)
+        args = ["inspect-quick-calls", "--batch", str(path), "--decisions", str(decisions), "--lead", "lead-a"]
     original = print
 
     def interrupted(*args, **kwargs):
@@ -1355,6 +1490,9 @@ def test_quick_view_stdout_interruptions_are_safe_to_repeat(tmp_path, monkeypatc
     interrupted_output = capsys.readouterr().out
     assert cli.main(args) == 0
     fresh = capsys.readouterr().out
-    assert json.loads(fresh)["calls"][0]["index"] == 1
+    if lead_view:
+        assert json.loads(fresh)["lead_id"] == "lead-a"
+    else:
+        assert json.loads(fresh)["calls"][0]["index"] == 1
     assert not interrupted_output if not after else interrupted_output == fresh
     assert path.read_bytes() == before
