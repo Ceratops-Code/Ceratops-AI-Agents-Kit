@@ -101,12 +101,15 @@ def test_saved_success_finishes_report_cleanup_without_repeating_tests(
         assert test_runner_module.execute(arguments, repo_root=root) == 0
         assert not diagnostic.exists()
     assert counter.read_text().splitlines() == ["cleanup"]
-    # A successful collection or a different check must not erase this failure.
+    # Inspecting the runner leaves the report alone. Reusing a successful
+    # test command clears it even if a different test wrote it.
     diagnostic.parent.mkdir(parents=True, exist_ok=True)
     diagnostic.write_text(json.dumps({"schema": test_runner_module.PYTEST_DIAGNOSTIC_SCHEMA,
         "cwd": str(root), "request": {"targets": ["unrelated"]}, "exit_code": 1}))
-    assert test_runner_module.execute(arguments, repo_root=root) == 0
+    assert test_runner_module.execute(["--describe-test-results"], repo_root=root) == 0
     assert diagnostic.exists()
+    assert test_runner_module.execute(arguments, repo_root=root) == 0
+    assert not diagnostic.parent.exists() and counter.read_text().splitlines() == ["cleanup"]
 
 
 def _current_outcome(identity: str, status: str = "passed") -> dict[str, Any]:

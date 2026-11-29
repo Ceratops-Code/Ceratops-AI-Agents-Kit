@@ -770,20 +770,18 @@ acceptance intact; directly requested checks still use normal result reuse.
 The test runner owns
 `.test-diagnostics/pytest-failure.json`. Its shared
 support module stores current failure IDs and deduplicated full, redacted command
-details. Newer local passes remove their failures. Following a successful pytest
-session, the same owner removes cases absent from completely collected,
-unchanged test files, including deleted parameter cases. It removes those cases
-from the current target's saved results and managed diagnostic together. Filters,
-collection errors/skips, interrupts and failed sessions leave missing cases alone.
-Other files and targets remain untouched. Cleanup also reads failure IDs from
-the report so interruption after removing a saved result cannot strand its
-diagnostic. Repeated calls reuse applicable passes. Report replacement uses a
+details. After any successful test run, the runner removes the checkout's
+managed reports, including reports written for other tests. A run satisfied by
+saved passes finishes the same cleanup. Listing tests or running a compatibility
+probe leaves reports available. Individual failure records remain in the result
+store. A successful pytest session retires deleted cases only within completely
+collected, unchanged test files or removed files in the requested scope. Filters,
+collection errors, skips, interrupts and failed sessions cannot establish that a
+case disappeared. Report replacement uses a
 fixed `.in_process.json` sibling, flushed before replacement and removed on
 completion or next startup, including a write interrupted before the first report
-exists. The report disappears when no failure
-still needs attention. Startup finishes report cleanup from newer saved passes
-without tests. A lifecycle caller retires its separate operation report;
-caller-retained external reports and completed builds' Git summaries are preserved.
+exists. A lifecycle caller retires its separate operation report. Callers retain
+external reports, and completed builds keep their Git summaries.
 The writer removes its own partial-write file even beside an external report.
 
 `execute_worktree_build.execute_build()` is the common public Build callable.

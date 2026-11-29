@@ -15,7 +15,7 @@ a worktree lock or per-execution history.
 
 from __future__ import annotations
 
-import datetime
+import errno
 import hashlib
 import importlib.metadata
 import inspect
@@ -142,61 +142,46 @@ def save_test_diagnostic(path: pathlib.Path, payload: Mapping[str, Any], *,
     return _write_test_diagnostic(path, report)
 
 
-def remove_test_diagnostic(path: pathlib.Path, *, root: pathlib.Path, current: Any = None,
-                           successful_request: Mapping[str, Any] | None = None,
-                           retired_checks: set[str] | None = None,
-                           retired_scope: Mapping[str, Any] | None = None) -> None:
-    """Remove a managed report after its own failures have newer saved passes.
-
-    Caller-selected reports outside .test-diagnostics are user-retained.
-    Startup uses only current local results; an old tagged pass never clears a
-    later failure. A complete successful command can clear an earlier launch or
-    collection error for that same request, which has no individual test result.
-    """
-    # The writer owns its partial file even beside a user-retained report.
-    try:
-        path.with_name(f".{path.stem}.in_process.json").unlink(missing_ok=True)
-    except NotADirectoryError:
-        # Neither report exists below a non-directory ancestor. If a later
-        # failure needs a report, its writer can explain why saving it failed.
+def remove_test_diagnostic(path: pathlib.Path, *, root: pathlib.Path, test_run_passed: bool = False) -> None:
+    """Discard an interrupted write on startup and this checkout's reports on success."""
+    if not test_run_passed:
+        # The writer owns its partial file even beside a caller-retained report.
+        try:
+            path.with_name(f".{path.stem}.in_process.json").unlink(missing_ok=True)
+        except NotADirectoryError:
+            pass
         return
-    if not path.resolve().is_relative_to((root / ".test-diagnostics").resolve()):
+    managed = root / ".test-diagnostics"
+    if not managed.is_dir() or managed.is_symlink() or managed.is_junction():
         return
-    report = _read_test_diagnostic(path, root)
-    if report is None:
-        return
-    unknown = report.get("unrepresented_failure", not report.get("saved_failures"))
-    remaining = {nodeid: failure for nodeid, failure in _unresolved_test_failures(report, current).items()
-                 if nodeid not in (retired_checks or set()) or failure.get("scope") != retired_scope}
-    changed = remaining != report.get("saved_failures", {})
-    if changed:
-        report["saved_failures"] = remaining
-        referenced = {item.get("diagnostic_id") for item in remaining.values()}
-        report["diagnostics"] = {key: value for key, value in report.get("diagnostics", {}).items()
-                                 if key in referenced}
-        report["unrepresented_failure"] = unknown
-    if remaining:
-        if changed:
-            _write_test_diagnostic(path, report)
-        return
-    if unknown and current is not None and report.get("result_request") is not None:
-        for record in current.records("repository-check"):
-            finished = record.get("execution", {}).get("finishedAt")
-            if (record.get("status") == "passed" and record.get("invocation") == report["result_request"]
-                    and finished and int(datetime.datetime.fromisoformat(finished).timestamp() * 1_000_000_000)
-                    > report.get("recorded_ns", 0)):
-                unknown = False
-                break
-    if unknown and not (successful_request is not None and report.get("request") == successful_request):
-        if changed:
-            _write_test_diagnostic(path, report)
-        return
-    path.unlink(missing_ok=True)
-    try:
-        path.parent.rmdir()
-    except OSError:
-        if path.parent.exists() and not any(path.parent.iterdir()):
-            raise
+    # The default file has a reserved path. Named reports can outlive the run
+    # that selected them, so identify those by the writer's existing format.
+    folders = [managed]
+    for folder in folders:
+        try:
+            entries = list(folder.iterdir())
+        except FileNotFoundError:
+            continue
+        for entry in entries:
+            if entry.is_symlink() or entry.is_junction():
+                continue
+            if entry.is_dir():
+                folders.append(entry)
+            elif entry.is_file():
+                if entry != managed / "pytest-failure.json" and not entry.match(".*.in_process.json"):
+                    report = _read_test_diagnostic(entry, root)
+                    if not report or report.get("schema") not in {
+                        "ceratops-ai-agents-kit-pytest-diagnostic.v1",
+                        "ceratops-ai-agents-kit-test-runner-diagnostic.v1",
+                    }:
+                        continue
+                entry.unlink(missing_ok=True)
+    for folder in reversed(folders):
+        try:
+            folder.rmdir()
+        except OSError as exc:
+            if exc.errno not in {errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST}:
+                raise
 
 
 def measure_selected_artifacts(root: pathlib.Path, selected: Mapping[str, Any]) -> dict[str, Any]:
@@ -389,7 +374,6 @@ def result_environment(
     if request := CHECK_REQUEST_INPUTS.get():
         context["checkGroup"] = request.get("checkGroup")
         context["artifacts"] = measure_selected_artifacts(root, request.get("artifacts", {}))
-        context["diagnosticPath"] = request.get("diagnosticPath")
     if raw := environ.get("CERATOPS_REPOSITORY_CHECK_CONTEXT"):
         owner = json.loads(raw)
         if (not isinstance(owner, dict) or owner.get("schema") != "ceratops-repository-check-inputs.v1"
@@ -466,9 +450,6 @@ class ResultStore:
         self.directory = self.current.path.parent
         self.target = {"platform": platform.system(), "architecture": platform.machine()}
         self.checkout = _digest(str(self.root))
-        # Diagnostic location is observational, never a test acceptance input.
-        self.diagnostic_path = pathlib.Path(context.get("diagnosticPath") or
-                                            self.root / ".test-diagnostics/pytest-failure.json")
         self.unsaved_reasons: dict[str, str] = {}
         self.qualification_level = context.get("qualificationLevel")
         if self.qualification_level is not None and self.qualification_level not in LEVELS:
@@ -638,16 +619,11 @@ class ResultStore:
 
         The plugin supplies files whose collection was complete and unchanged.
         Missing files can also be retired inside an explicitly requested folder.
-        Read diagnostic IDs too so interruption between the two cleanup effects
-        does not strand a report after its current-result entry was removed.
         """
         covered = [(self.root / value).resolve() for value in selectors if "::" not in value]
         scope = _failure_scope({"inputs": self.context})
         known = {row["nodeid"] for row in self.current.records("pytest", target=self.target)
                  if _failure_scope(row) == scope}
-        report = _read_test_diagnostic(self.diagnostic_path, self.root) or {}
-        known.update(nodeid for nodeid, failure in report.get("saved_failures", {}).items()
-                     if failure["scope"] == scope)
         deleted = {
             nodeid for nodeid in known if nodeid not in collected
             and ((nodeid.split("::", 1)[0] in (complete_files or set())) or (
@@ -657,9 +633,6 @@ class ResultStore:
         self.current.remove_deleted("pytest", deleted, self.target)
         for nodeid in deleted:
             self.records_by_check.pop((self.checkout, nodeid), None)
-        if deleted:
-            remove_test_diagnostic(self.diagnostic_path, root=self.root, current=self.current,
-                                   retired_checks=deleted, retired_scope=scope)
 
     @staticmethod
     def _stat(path: pathlib.Path) -> tuple[int, int] | None:

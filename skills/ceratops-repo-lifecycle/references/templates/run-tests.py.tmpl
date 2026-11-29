@@ -1130,7 +1130,6 @@ def execute_check(args: argparse.Namespace, targets: list[str], inherited: list[
         )))
         environment[reuse_test_results.RESULT_SUMMARY_ENV] = str(temporary / "pytest-results.json")
         command[3:3] = ["-p", "reuse_test_results"]
-    args.executed = True
     launch_error = None
     try:
         result = subprocess.run(command, cwd=ROOT, env=environment, check=False,
@@ -1158,7 +1157,8 @@ def execute_check(args: argparse.Namespace, targets: list[str], inherited: list[
             "command": command, "runtime": sys.executable, "request": args.invocation,
             "result_request": args.invocation, "exit_code": None if launch_error else result.returncode,
             "stdout": result.stdout, "stderr": result.stderr,
-        }, root=ROOT, current=args.current_results, summary=args.check_summary)
+        }, root=ROOT, current=CurrentCheckResults(ROOT) if (ROOT / ".git").exists() else None,
+            summary=args.check_summary)
     return result.returncode if result.returncode >= 0 else 1
 
 
@@ -1190,11 +1190,9 @@ def main(argv: list[str] | None = None) -> int:
             support.measure_selected_artifacts(ROOT, args.artifacts)
         args.observed_checks = []
         args.check_summary = None
-        args.executed = False
         args.diagnostic_path = (ROOT / (args.diagnostic_output or pathlib.Path(".test-diagnostics/pytest-failure.json"))).resolve()
-        args.current_results = CurrentCheckResults(ROOT) if support is not None and (ROOT / ".git").exists() else None
         if support is not None:
-            support.remove_test_diagnostic(args.diagnostic_path, root=ROOT, current=args.current_results)
+            support.remove_test_diagnostic(args.diagnostic_path, root=ROOT)
         if args.probe_command is not None:
             args.probe_command = json.loads(args.probe_command)
             if (not isinstance(args.probe_command, list) or not args.probe_command
@@ -1220,13 +1218,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.check_group or args.artifacts:
             invocation.update(check_group=args.check_group, artifacts=args.artifacts)
         args.invocation = invocation
-        token = support.CHECK_REQUEST_INPUTS.set({"checkGroup": args.check_group, "artifacts": args.artifacts,
-                                                 "diagnosticPath": str(args.diagnostic_path)}) if support else None
-        request_executed = False
+        token = support.CHECK_REQUEST_INPUTS.set({"checkGroup": args.check_group, "artifacts": args.artifacts}) if support else None
 
         def execute_request() -> int:
-            nonlocal request_executed
-            request_executed = True
             return execute_check(args, targets, inherited)
 
         try:
@@ -1234,9 +1228,9 @@ def main(argv: list[str] | None = None) -> int:
                 code = run_recorded_check(execute_request, args, invocation, repo_root=ROOT,
                                          checks=(lambda: args.observed_checks) if args.probe_command is None else None,
                                          summary=(lambda: args.check_summary) if args.probe_command is None else None)
-            if support is not None:
-                support.remove_test_diagnostic(args.diagnostic_path, root=ROOT, current=args.current_results,
-                                               successful_request=invocation if code == 0 and (args.executed or not request_executed) else None)
+            collect_only = {"--collect-only", "--collectonly", "--co"}.intersection([*inherited, *args.pytest_arg])
+            if code == 0 and args.probe_command is None and not collect_only:
+                support.remove_test_diagnostic(args.diagnostic_path, root=ROOT, test_run_passed=True)
             return code
         finally:
             if support is not None:
