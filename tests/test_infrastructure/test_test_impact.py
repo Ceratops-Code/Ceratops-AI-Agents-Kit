@@ -74,6 +74,10 @@ def test_domain_source_change_selects_only_mapped_suite(test_runner_module: Any)
 
 
 @pytest.mark.parametrize("source,affected,unaffected", [
+    pytest.param("codex-pet/Trixie/spritesheet.png", {"codex-pet-trixie"},
+                 {"skill-installation", "repository-promotion", "test-runner"}, id="trixie-art"),
+    pytest.param("codex-pet/Trixie/install.sh", {"codex-pet-trixie"},
+                 {"skill-installation", "repository-promotion", "test-runner"}, id="trixie-installer"),
     ("skills/ceratops-repo-lifecycle/scripts/sdlc_results.py",
      {"artifact-storage", "check-result-reuse", "repository-operations", "repository-promotion", "pytest-reuse"},
      {"github-contracts", "repository-compatibility", "repository-health", "skill-checkpoints"}),

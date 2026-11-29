@@ -289,6 +289,10 @@ repository:
         tests:
           check-results:
             product-inputs:
+              - codex-pet/Trixie/pet.json
+              - codex-pet/Trixie/*.png
+              - codex-pet/Trixie/install.*
+              - .gitattributes
               - skills/**
               - tools/**
               - mcp-servers/**

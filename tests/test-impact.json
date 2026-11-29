@@ -1,6 +1,13 @@
 {
   "version": 1,
   "suites": {
+    "codex-pet-trixie": {
+      "pytest": ["tests/test_trixie.py"],
+      "depends_on": [],
+      "packages": [],
+      "tools": ["git", "bash", "powershell"],
+      "environment": ["PATH", "CI", "PYTEST_ADDOPTS"]
+    },
     "ceratops-design-document-lifecycle": {
       "pytest": [
         "tests/design_document_lifecycle"
@@ -1090,6 +1097,17 @@
     }
   },
   "rules": [
+    {
+      "id": "trixie-package",
+      "paths": [
+        ".gitattributes",
+        "codex-pet/Trixie/pet.json",
+        "codex-pet/Trixie/*.png",
+        "codex-pet/Trixie/install.ps1",
+        "codex-pet/Trixie/install.sh"
+      ],
+      "suites": ["codex-pet-trixie"]
+    },
     {
       "id": "ceratops-design-document-lifecycle-source",
       "paths": [
@@ -2252,6 +2270,7 @@
         "Ceratops-Logo/*.png",
         "Ceratops-Logo/resized/*.png",
         "CHANGELOG.md",
+        "codex-pet/Trixie/README.md",
         "CONTRIBUTING.md",
         "docs/design-draft.md",
         "LICENSE",

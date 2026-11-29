@@ -6,6 +6,10 @@ The [design draft](docs/design-draft.md) records decisions from the repository
 lifecycle discussion. It is a thread-scoped draft, not an architecture review
 or another governing contract.
 
+## Codex pet: Trixie
+
+The [Trixie pet package and installation guide](codex-pet/Trixie/README.md) contains both transparent sprite atlases, the v2 pet definition, and the installation scripts.
+
 ## Skills
 
 | Skill | Purpose |
