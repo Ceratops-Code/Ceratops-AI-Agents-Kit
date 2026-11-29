@@ -7,6 +7,7 @@ import urllib.request
 from typing import Any
 
 from ..github_api import ApiResult, substitute
+from .collect_actions_policies import collect_actions_event_policies
 
 
 def collect_organization(
@@ -14,7 +15,9 @@ def collect_organization(
     parameters: dict[str, Any],
     rules: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Collect the organization avatar bytes once when selected assertions need them."""
+    """Collect selected avatar and inherited Actions-policy facts without writes."""
+
+    state = {"event_policies": collect_actions_event_policies(fetched, parameters, rules, scope="org")}
 
     avatar_needed = any(
         str(assertion.get("path", "")).startswith("/organization/avatar/")
@@ -22,7 +25,7 @@ def collect_organization(
         for assertion in rule.get("assertions", [])
     )
     if not avatar_needed:
-        return {"avatar": {"collected": False}}
+        return {**state, "avatar": {"collected": False}}
     endpoint = str(substitute("/orgs/${org_login}", parameters))
     response = fetched.get(("GET", endpoint))
     org = (
@@ -33,6 +36,7 @@ def collect_organization(
     avatar_url = org.get("avatar_url")
     if not avatar_url:
         return {
+            **state,
             "avatar": {
                 "collected": False,
                 "error": "organization response has no avatar_url",
@@ -47,6 +51,7 @@ def collect_organization(
             content = stream.read()
             content_type = stream.headers.get("Content-Type")
         return {
+            **state,
             "avatar": {
                 "collected": True,
                 "url": avatar_url,
@@ -56,4 +61,4 @@ def collect_organization(
             }
         }
     except Exception as exc:
-        return {"avatar": {"collected": False, "url": avatar_url, "error": str(exc)}}
+        return {**state, "avatar": {"collected": False, "url": avatar_url, "error": str(exc)}}

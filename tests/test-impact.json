@@ -251,6 +251,7 @@
     "github-contracts": {
       "pytest": [
         "tests/repository_lifecycle/test_contract_engine.py",
+        "tests/repository_lifecycle/test_action_policies.py",
         "tests/repository_lifecycle/test_code_scanning.py"
       ],
       "depends_on": [],
@@ -1224,6 +1225,7 @@
         "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/collect_observed_states.py",
         "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/collectors/__init__.py",
         "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/collectors/organization.py",
+        "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/collectors/collect_actions_policies.py",
         "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/collectors/registries.py",
         "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/operations.py",
         "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/organization_validator.py",

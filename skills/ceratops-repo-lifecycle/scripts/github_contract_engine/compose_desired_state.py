@@ -99,7 +99,11 @@ def validate_parameters(
             continue
         expected_type = specification.get("type")
         predicate = PARAMETER_TYPES.get(str(expected_type))
-        if predicate is None or not predicate(parameters[name]):
+        if expected_type == "object":
+            matches_type = isinstance(parameters[name], dict)
+        else:
+            matches_type = predicate is not None and predicate(parameters[name])
+        if not matches_type:
             raise ValueError(
                 f"contract parameter {name} must have type {expected_type}"
             )

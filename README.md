@@ -187,6 +187,18 @@ Reusable skill-runtime helper logic lives in skill-local lifecycle scripts
 under `skills/*/scripts/`, not in an installed Python package. User-global
 operational hooks that are not owned by one managed skill live under `hooks/`.
 Contract sources live inside their owning lifecycle skill.
+GitHub review evidence includes the engine's `deterministic_results` from its
+single state read. Review checks name their `deterministic_check_ids`; agents
+consume those results and assess purpose, undeclared policy, and exceptions.
+The shared collector `github_contract_engine/collectors/collect_actions_policies.py`
+reads inherited Actions policies for repository and organization checks. It
+preserves inaccessible or unsupported policy data as blocking evidence.
+`expected_actions_event_policies` supplies declared configuration subsets keyed
+by policy ID. In repository scope, `required_actions_workflow_events` maps
+workflow paths to required events. Supply either through the existing
+`--param KEY=JSON` option. Active-policy denials block those requirements;
+evaluate-mode denials are informational. Missing intent remains a review
+decision. Contract collection rejects mutating API methods before any request.
 `skills/ceratops-repo-lifecycle/references/` owns GitHub org, GitHub repo,
 repo-code, PR readiness, artifact, release, code-comment, and CodeQL disposition
 contracts. Publication and health checks require enabled CodeQL for active public

@@ -24,6 +24,7 @@ PRODUCER_REGISTRY = {
         "/organization/avatar/bytes",
         "/organization/avatar/sha256",
         "/organization/avatar/error",
+        "/organization/event_policies/*",
     ),
     "repository": (
         "/repository/repo/*",
@@ -81,6 +82,8 @@ RUNTIME_PARAMETER_NAMES = frozenset(
         "default_branch",
         "docker_build_push_action_default_provenance_applies",
         "expected_maintainer_bypass_actors",
+        "expected_actions_event_policies",
+        "required_actions_workflow_events",
         "final_answer_makes_artifact_claim",
         "final_answer_makes_no_artifact_claim",
         "linked_artifacts_claimed",
@@ -209,6 +212,14 @@ def _planned_requests(desired_state: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _fetch_all(desired_state: dict[str, Any]) -> dict[tuple[str, str], ApiResult]:
     parameters = desired_state["parameters"]
+    # Contract collection is observational even when a supplied contract is bad.
+    # Reject the whole request plan before the first service call.
+    requests = _planned_requests(desired_state)
+    for request in requests:
+        if str(request.get("method", "GET")).upper() != "GET":
+            raise ValueError(
+                f"contract collection forbids {request.get('method')} {request['endpoint']}"
+            )
     fetched: dict[tuple[str, str], ApiResult] = {}
     repository_seed: dict[str, Any] | None = None
     if parameters.get("owner") and parameters.get("repo"):
@@ -225,7 +236,7 @@ def _fetch_all(desired_state: dict[str, Any]) -> dict[tuple[str, str], ApiResult
         **parameters,
         "repo": repository_seed or {},
     }
-    for request in _planned_requests(desired_state):
+    for request in requests:
         # Request conditions may depend only on parameters and the repository seed,
         # which is fetched first so inapplicable paid or visibility-bound APIs are
         # never called. If the seed failed, keep collecting to preserve the error.
