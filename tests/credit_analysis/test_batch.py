@@ -804,10 +804,8 @@ def _quick_classifications(batch):
 def test_quick_batch_collects_and_validates_without_model_processes(tmp_path, monkeypatch):
     selection, sessions = _quick_batch_case(tmp_path, monkeypatch)
     original = [session.read_bytes() for session in sessions]
-    load_credit_analysis_workflow_module()
+    cli = load_credit_analysis_workflow_module()._command_line_interface
     import subprocess
-
-    from credit_analysis import command_line_interface as cli
 
     def no_process(*args, **kwargs):
         pytest.fail("quick batch must not launch model or helper processes")
@@ -1070,8 +1068,7 @@ def test_quick_window_cli_preserves_exact_run_ids_and_input_validation(tmp_path)
 def _quick_command_case(tmp_path, monkeypatch):
     import subprocess
 
-    load_credit_analysis_workflow_module()
-    from credit_analysis import command_line_interface as cli
+    cli = load_credit_analysis_workflow_module()._command_line_interface
 
     def no_process(*args, **kwargs):
         pytest.fail("quick commands must not launch model or helper processes")
