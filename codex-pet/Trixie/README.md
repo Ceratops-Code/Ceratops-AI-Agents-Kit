@@ -9,7 +9,9 @@ Trixie is an emerald triceratops companion packaged in the Codex v2 pet format.
 
 Both files have 8 columns and 11 rows. The first nine rows hold 57 animation frames. The third row uses the previous Trixie's eight-frame leftward run, with only the purple edge tint removed. The second row mirrors each frame separately for rightward movement, in the same order. The last two rows hold 16 look directions, clockwise from up in 22.5° steps. Unused cells are transparent.
 
-The previous run was available at the native 192 × 208 cell size. Its pixels are preserved as 4 × 4 blocks in the large sheet, like the other rows. To reproduce the runtime atlas from this master, reduce it to 1536 × 2288 with nearest-neighbor sampling.
+Row 4 is the four-frame paw wave. Row 5 uses Codex’s five-frame `jumping` slot for a different gesture: Trixie looks at you, sticks out her tongue, and pulls it back in without leaving the ground. The first and last frames match. All five share the same four back spikes.
+
+Row 5 was assembled in the master from the 2172 × 724 tongue artwork, not enlarged from the runtime PNG. To export it at runtime size, reduce each occupied cell separately with Lanczos filtering and premultiplied alpha, removing faint detached edge specks and clearing RGB in fully transparent pixels. The other ten rows, including the original run, preserve each runtime pixel as a 4 × 4 block; use nearest-neighbor sampling for those rows.
 
 ## Install
 
