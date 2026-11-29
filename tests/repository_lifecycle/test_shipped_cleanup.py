@@ -10,7 +10,6 @@ from types import ModuleType, SimpleNamespace
 from typing import Any, Self
 
 import pytest
-from filelock import FileLock
 
 from tests.repository_lifecycle import test_shipping as shipping_cases
 from tests.repository_lifecycle.support import (
@@ -201,7 +200,7 @@ def test_repository_wide_cleanup_conditions(
     assert repository.is_dir()
     assert git(repository, "branch", "--show-current") == "main"
     assert not (
-        repository / ".git" / "codex" / "repository-lifecycle" / "shipped-cleanup"
+        repository / ".git" / "ceratops" / "repository-lifecycle" / "shipped-cleanup"
     ).exists()
     repeated = cleanup.retire_shipped_work(repository, "main", apply=True, **options)
     assert repeated["status"] == "completed" and not repeated["removed"]
@@ -327,7 +326,7 @@ def test_selected_worktree_preserves_unrelated_unfinished_removal(
     )
     assert first["status"] == "blocked" and not other.exists()
     monkeypatch.setattr(cleanup, "_remove_branch", original)
-    records = repository / ".git" / "codex" / "repository-lifecycle" / "shipped-cleanup"
+    records = repository / ".git" / "ceratops" / "repository-lifecycle" / "shipped-cleanup"
     record = next(records.glob("*.json"))
     before = record.read_bytes()
     orphan = records / ("a" * 64 + ".tmp")
@@ -599,7 +598,7 @@ def test_cleanup_resumes_after_worktree_removal_without_repeating_it(
     first = cleanup.retire_shipped_work(repository, "main", apply=True)
     assert first["status"] == "blocked"
     assert not worktree.exists()
-    records = repository / ".git" / "codex" / "repository-lifecycle" / "shipped-cleanup"
+    records = repository / ".git" / "ceratops" / "repository-lifecycle" / "shipped-cleanup"
     assert len(list(records.glob("*.json"))) == 1
     monkeypatch.setattr(cleanup, "_remove_branch", original)
     resumed = cleanup.retire_shipped_work(repository, "main", apply=True)
@@ -676,7 +675,7 @@ def test_task_temp_failure_keeps_removal_record_for_resume(
     assert first["status"] == "blocked"
     assert not worktree.exists()
     assert all(directory.exists() for directory in owned_temp)
-    records = repository / ".git" / "codex" / "repository-lifecycle" / "shipped-cleanup"
+    records = repository / ".git" / "ceratops" / "repository-lifecycle" / "shipped-cleanup"
     assert len(list(records.glob("*.json"))) == 1
     assert git(repository, "rev-parse", "codex/candidate") == git(
         repository, "rev-parse", "main"
@@ -751,20 +750,23 @@ def test_native_worktree_removal_residual_is_bound_to_original_directory(
     assert not worktree.exists()
 
 
-def test_cleanup_owner_busy_preserves_work(
+def test_cleanup_waits_for_release_and_repeated_removal_succeeds(
     cleanup: ModuleType,
     repository: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     worktree = task(repository)
     threads(cleanup, monkeypatch, [])
-    owner = repository / ".git" / "codex" / "repository-lifecycle"
-    owner.mkdir(parents=True)
-    with FileLock(str(owner / "shipped-cleanup.lock"), timeout=0):
-        result = cleanup.retire_shipped_work(repository, "main", apply=True)
-    assert result["status"] == "blocked"
-    assert result["errors"][0]["reason"] == "cleanup_busy"
-    assert worktree.exists()
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with cleanup.release_write_context(repository, operation="promotion"):
+            first = pool.submit(cleanup.retire_shipped_work, repository, "main", apply=True)
+            with pytest.raises(TimeoutError):
+                first.result(timeout=0.15)
+            assert worktree.exists()
+        assert first.result(timeout=15)["status"] == "completed"
+    assert not worktree.exists()
+    assert cleanup.retire_shipped_work(repository, "main", apply=True)["removed"] == []
 
 
 def test_atomic_branch_deletion_preserves_a_concurrently_advanced_ref(
@@ -867,7 +869,7 @@ def test_startup_removes_only_an_owned_orphan_atomic_sibling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     threads(cleanup, monkeypatch, [])
-    records = repository / ".git" / "codex" / "repository-lifecycle" / "shipped-cleanup"
+    records = repository / ".git" / "ceratops" / "repository-lifecycle" / "shipped-cleanup"
     records.mkdir(parents=True)
     atomic = records / ("a" * 64 + ".tmp")
     atomic.write_text("incomplete atomic write", encoding="utf-8")
@@ -943,7 +945,8 @@ def test_repository_cleanup_retires_only_its_exact_promotion_source(
             target_commit=original_head,
         )
         assert checked["status"] == "ready"
-        assert checked["pending_work_scope"] == ""
+        assert checked["pending_work_scope"] == str(scope)
+        assert json.loads(scope.read_text(encoding="utf-8")) == {**before, "sources": []}
         monkeypatch.setattr(cleanup, "_retire_promotion_source", retire)
         resumed = cleanup.retire_shipped_work(repository, "main", apply=True)
         assert resumed["status"] == "completed"
@@ -957,6 +960,8 @@ def test_repository_cleanup_retires_only_its_exact_promotion_source(
             for value in before["sources"]
             if value["branch"] == "codex/live-other"
         ]
+    elif condition == "interrupted":
+        assert json.loads(scope.read_text(encoding="utf-8")) == {**before, "sources": []}
     else:
         assert not scope.exists()
 
@@ -974,7 +979,7 @@ def test_repository_cleanup_retires_only_its_exact_promotion_source(
         (True, "stale-upstream"),
     ],
 )
-def test_ship_finalization_removes_shipped_unarchived_worktrees(
+def test_ship_finalization_removes_only_eligible_recorded_worktrees(
     cleanup: ModuleType,
     repository: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1032,6 +1037,12 @@ def test_ship_finalization_removes_shipped_unarchived_worktrees(
             source_branches=["codex/selected"],
         )
         scope = pathlib.Path(recorded["pending_work_scope"])
+    from github_pr_workflow.command import write_failure_report
+    orphan = task(repository, "vanished")
+    orphan_report = write_failure_report(None, repo_root=orphan, action="promote", failures={"old": "failed"})
+    git(repository, "worktree", "remove", str(orphan))
+    selected_report = write_failure_report(None, repo_root=selected, action="deploy", failures={"other": "failed"})
+    primary_report = write_failure_report(None, repo_root=repository, action="promote", failures={"primary": "failed"})
     result = cleanup.finalize_shipping(
         repository,
         scope,
@@ -1041,10 +1052,12 @@ def test_ship_finalization_removes_shipped_unarchived_worktrees(
         current_commit=head,
     )
     assert result["status"] == "finalized"
-    assert not older.exists()
-    assert selected.exists() is (condition == "locked")
+    assert not orphan_report.parent.parent.exists()
+    assert primary_report.exists() and selected_report.exists() == selected.exists()
+    assert older.exists()
+    assert selected.exists() is (not with_scope or condition == "locked")
     assert selected_results.exists() is selected.exists()
-    assert not older_results.parent.exists()
+    assert older_results.exists()
     assert primary_results.read_bytes() == primary_original
     assert temp.exists() is selected.exists()
     assert scope is None or not scope.exists()
@@ -1113,20 +1126,19 @@ def test_ship_finalization_uses_live_head_after_selected_source_moves(
 
     completed = finalize()
     assert completed["status"] == "finalized"
-    assert completed["removed"] == [branch]
-    assert completed["repository_cleanup"]["removed"][0]["head"] == head
+    assert completed["removed"] == []
+    assert git(repository, "rev-parse", branch) == head
     assert not scope.exists()
     assert finalize()["removed"] == []
 
 
-def test_ship_finalization_command_without_scope_calls_repository_cleanup(
+def test_ship_finalization_without_scope_leaves_worktrees_in_place(
     cleanup: ModuleType,
     repository: pathlib.Path,
 ) -> None:
     wrapper = shipping_cases._load_ship()
     head = git(repository, "rev-parse", "HEAD")
-    command = wrapper["_pending_command"](
-        "finalize",
+    command = wrapper["_finalize_cleanup_command"](
         repo_root=repository,
         scope=None,
         target_branch="release/local",
@@ -1201,7 +1213,7 @@ def test_cli_rejects_removed_worktree_retention_option_before_effects(
         assert result.returncode == 2, result.stderr
         assert "unrecognized arguments: --preserve-worktree" in result.stderr
         assert git(repository, "worktree", "list", "--porcelain") == before
-        assert not (repository / ".git" / "codex" / "repository-lifecycle").exists()
+        assert not (repository / ".git" / "ceratops" / "repository-lifecycle").exists()
 
 
 def test_shipping_requires_caller_outside_selected_worktree(
@@ -1222,8 +1234,8 @@ def test_shipping_requires_caller_outside_selected_worktree(
             wrapper["_require_cleanup_safe_caller"](repository, scope, [])
     monkeypatch.chdir(tmp_path)
     wrapper["_require_cleanup_safe_caller"](repository, scope, [])
-    command = wrapper["_pending_command"](
-        "finalize", repo_root=repository, scope=scope, target_branch="release/local",
+    command = wrapper["_finalize_cleanup_command"](
+        repo_root=repository, scope=scope, target_branch="release/local",
         target_commit=head, current_branch="main", current_commit=head,
     )
     result = subprocess.run(command, cwd=repository, capture_output=True, text=True, check=False)
@@ -1254,7 +1266,7 @@ def test_callable_interfaces_reject_removed_worktree_retention_parameter(
                     current_branch="main", current_commit=head, preserve_worktrees=(repository,),
                 )
         assert git(repository, "rev-parse", "HEAD") == head
-        assert not (repository / ".git" / "codex" / "repository-lifecycle").exists()
+        assert not (repository / ".git" / "ceratops" / "repository-lifecycle").exists()
 
 
 @pytest.mark.parametrize("scope_present", [False, True])
@@ -1266,13 +1278,14 @@ def test_repository_ship_missing_contract_blocks_remote_work(
     repo, loaded, args, log, state, _ = shipping_cases._setup(
         tmp_path, contract=False
     )
+    args.sdlc_contract = pathlib.Path(".ceratops/sdlc/missing.yml")
+    args.deploy_operation = [shipping_cases.LOCAL]
     state["scope"] = scope_present
     for _ in range(2):
         with pytest.raises(loaded["RepositoryShipError"], match="contract"):
             loaded["ship_repository"](args)
         assert state["calls"] == 0
         assert not log.exists() or not log.read_text()
-    pending_scope = tmp_path / "scope.json" if scope_present else None
     received = []
 
     def receive(request):
@@ -1281,108 +1294,20 @@ def test_repository_ship_missing_contract_blocks_remote_work(
 
     monkeypatch.setattr(loaded["github_ship"], "ship", receive)
     args.review_replies_request = tmp_path / "review-replies.json"
-    loaded["_call_github_ship"](args, repo, pending_scope, None)
+    loaded["_call_github_ship"](args, repo, None)
     assert received[0].review_replies_request == args.review_replies_request
-    assert received[0].pending_work_check is scope_present
+    assert not hasattr(received[0], "pending_work_scope")
 
 
-def test_repository_ship_prevalidates_and_executes_ordered_phase_selections(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_repository_ship_runs_only_requested_deployment_after_merge(tmp_path: pathlib.Path) -> None:
     _, loaded, args, log, _, commands = shipping_cases._setup(tmp_path)
-    prepare_calls = []
-    execute_builds = loaded["execute_build"]
-
-    def track_builds(*positional, **keywords):
-        if keywords.get("prepare_only"):
-            prepare_calls.append(keywords)
-        return execute_builds(*positional, **keywords)
-
-    monkeypatch.setitem(loaded["ship_repository"].__globals__, "execute_build", track_builds)
-    args.publish_operation = [shipping_cases.PUBLIC, shipping_cases.PUBLIC]
     result = loaded["ship_repository"](args)
-    assert log.read_text().splitlines() == [
-        "check",
-        "remote",
-        "check",
-        "publish",
-        "publish",
-        "check",
-        "deploy",
-        "finalize",
-    ]
-    assert result["release_publication"]["completed_operations"] == [
-        shipping_cases.PUBLIC,
-        shipping_cases.PUBLIC,
-    ]
+    assert log.read_text().splitlines() == ["remote", "deploy", "finalize"]
     assert result["deployment"]["completed_operations"] == [shipping_cases.LOCAL]
-    assert prepare_calls
-    assert "repository.actions.pre-build-checks.check-groups.source" in next(
-        command for command in commands if "repository.actions.pre-build-checks.check-groups.source" in command
-    )
+    assert all(pathlib.Path(command[1]) != OPERATION_RUNNER for command in commands)
 
 
-@pytest.mark.parametrize("gate", ["validate", "tests"])
-def test_failed_checks_prevent_remote_work_and_succeed_after_committed_repair(
-    tmp_path: pathlib.Path,
-    gate: str,
-) -> None:
-    repo, loaded, args, log, state, _ = shipping_cases._setup(tmp_path)
-    if gate == "tests":
-        import yaml
-
-        path = repo / ".ceratops/sdlc/sdlc.yml"
-        document = yaml.safe_load(path.read_text())
-        groups = document["repository"]["actions"]["pre-build-checks"]["check-groups"]
-        groups["tests"] = groups["source"]
-        groups["source"] = {
-            "requires": {"capabilities": []},
-            "no-op": "Fixture has no validation command.",
-        }
-        path.write_text(yaml.safe_dump(document))
-    (repo / "code.txt").write_text("broken", encoding="utf-8")
-    broken = shipping_cases._commit(repo)
-    with pytest.raises(loaded["RepositoryShipError"]) as failure:
-        loaded["ship_repository"](args)
-    assert failure.value.payload["status"] == "validation_failed"
-    assert failure.value.payload["phase"] == "before_remote"
-    assert failure.value.payload["commit"] == broken
-    assert failure.value.payload["diagnostic"]["stderr_tail"] == [
-        "ordinary check failure"
-    ]
-    assert failure.value.payload["remote_mutation"] is False
-    assert state["calls"] == 0 and log.read_text().splitlines() == ["check"]
-    (repo / "code.txt").write_text("good", encoding="utf-8")
-    repaired = shipping_cases._commit(repo)
-    result = loaded["ship_repository"](args)
-    assert result["commit"] == repaired != broken
-    assert result["status"] == "shipped"
-    assert log.read_text().splitlines()[-2:] == ["deploy", "finalize"]
-
-
-def test_synchronized_source_is_checked_before_publication_or_deployment(
-    tmp_path: pathlib.Path,
-) -> None:
-    repo, loaded, args, log, state, _ = shipping_cases._setup(tmp_path)
-    state["break_after_remote"] = True
-    with pytest.raises(loaded["RepositoryShipError"]) as failure:
-        loaded["ship_repository"](args)
-    payload = failure.value.payload
-    assert payload["status"] == "validation_failed"
-    assert payload["phase"] == "release_publication"
-    assert payload["remote_mutation"] is True
-    assert payload["commit"] == run_git(repo, "rev-parse", "HEAD").stdout.strip()
-    assert log.read_text().splitlines() == ["check", "remote", "check"]
-    state["break_after_remote"] = False
-    (repo / "code.txt").write_text("good", encoding="utf-8")
-    shipping_cases._commit(repo)
-    result = loaded["ship_repository"](args)
-    assert result["status"] == "already_shipped"
-    assert log.read_text().splitlines()[-2:] == ["deploy", "finalize"]
-
-
-def test_composed_promotion_and_shipping_each_run_their_validation_boundary(
+def test_composed_promotion_and_shipping_run_checks_only_in_promotion(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1417,22 +1342,12 @@ def test_composed_promotion_and_shipping_each_run_their_validation_boundary(
     original_shipping = shipping["run_command_for_json"]
 
     def ship_json(command: list[str], **kwargs: Any) -> tuple[int, dict[str, Any]]:
-        if pathlib.Path(command[1]) in (
-            OPERATION_RUNNER,
-            SHIP_REPOSITORY.with_name("retire_shipped_work.py"),
-        ):
-            return original_shipping(command, **kwargs)
-        if "prepare" in command:
-            return 0, {
-                "status": "ready",
-                "pending_work_scope": "",
-                "source_branches": [],
-            }
-        raise AssertionError(command)
+        assert pathlib.Path(command[1]) != OPERATION_RUNNER
+        return original_shipping(command, **kwargs)
 
-    def github_ship(_args, repo_root, _scope, _commit):
+    def github_ship(_args, repo_root, _commit):
         assert repo_root == repo
-        assert log.read_text().splitlines() == ["checked", "checked"]
+        assert log.read_text().splitlines() == ["checked"]
         assert run_git(repo, "switch", "main").returncode == 0
         assert run_git(repo, "merge", "--ff-only", head).returncode == 0
         assert run_git(repo, "update-ref", "refs/remotes/origin/main", head).returncode == 0
@@ -1451,5 +1366,5 @@ def test_composed_promotion_and_shipping_each_run_their_validation_boundary(
     )
     result = promotion["promote"](args)
     assert result["status"] == "shipped"
-    assert log.read_text().splitlines() == ["checked", "checked"]
-    assert not active.exists()
+    assert log.read_text().splitlines() == ["checked"]
+    assert active.exists()  # Only the approved branch was submitted to Promote.

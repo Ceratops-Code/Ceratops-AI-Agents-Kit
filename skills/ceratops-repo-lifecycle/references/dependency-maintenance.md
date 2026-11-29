@@ -42,7 +42,11 @@ first.
   from the default branch to the repository's published `release/local`.
   It refreshes the moved PRs before collecting readiness evidence. Use this
   option when the caller authorizes the target changes.
-  The automation entrypoint enables this option during review.
+  The automation entrypoint enables this option during review. It also closes
+  an existing bot PR when GitHub's complete list of changes consists of known
+  upstream imports. It checks both names of a renamed file, posts one
+  explanation on the PR, and includes the closure in the report. A PR that
+  also changes maintained files or whose paths are uncertain stays open.
 - Queue review owns dependency and exact-CI evidence. Finalization binds
   each approval to its exact PR head, stages eligible updates through
   `release/local`, and delegates publication to the repository's shipping
@@ -87,6 +91,21 @@ first.
   continue authorized independent actions whose evidence passes. When the
   helper cannot establish the affected scope, block all edits and merges.
   Keep unresolved alerts visible, including those with no patched version.
+- The weekly review reads Renovate's GitHub Dependency Dashboard for the files
+  it detected and any lookup or configuration errors. An unchanged dashboard
+  can describe an up-to-date repository. The report includes an informational
+  finding when the owner policy ignores a repository's own settings.
+- Once per weekly run, the report compares GitHub's published package ecosystems
+  with the repository setup rules. It also identifies native Renovate managers
+  that need enabling or filename patterns in the shared policy. A newly added
+  manager with working defaults is picked up automatically. For maintained
+  manifests listed on a dashboard, the report names missing Dependabot version
+  update entries. An unavailable catalog appears in the report and PR
+  processing continues.
+- In the managed repositories, the shared Renovate policy enables supported
+  language and toolchain upgrades. Dependabot handles supported libraries and
+  security updates. The fork-specific rules exclude upstream files from routine
+  update PRs.
 - Treat Dependabot or Renovate PRs as first-class queue items even when no
   security alert is open.
 - For each queued PR or alert, capture whether it is security-linked or routine,

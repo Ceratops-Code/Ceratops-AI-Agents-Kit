@@ -14,7 +14,7 @@ import pytest
 def _allow_build_records(root):
     path = root / "tests/test-impact.json"
     manifest = json.loads(path.read_text())
-    manifest["ignored_paths"].append({"id": "build-records", "paths": [".build/**"], "reason": "Produced check summaries."})
+    manifest["ignored_paths"].append({"id": "build-records", "paths": [".ceratops/build/**"], "reason": "Produced check summaries."})
     path.write_text(json.dumps(manifest))
 
 
@@ -88,7 +88,7 @@ def test_imported_baseline_keeps_original_results_and_skips(tmp_path):
         assert reference["completed_ns"] == 1234 and reference["qualificationLevel"] == "beta"
         assert reference["check_version"] == summary["checks"][0]["check_version"]
         assert fresh.reuse_reasons[original["nodeid"]]["reason"] == "Current worktree result."
-    completed = completion.compose_build_check_summary(
+    completed = completion.compose_check_summary(
         {"sourceChecks": [], "artifactTests": []}, [compact_results([reference])], source_root=root,
     )
     _tag_summary(root, "1.0.0b1", completed)
@@ -232,11 +232,12 @@ def test_tagged_pass_keeps_its_original_level(tmp_path, original_level, requeste
     node = "tests/a/test_value.py::test_value"
     store = _level_store(root, original_level)
     record = store.save(node, store.inputs(node))
-    _tag_summary(root, "1.0.0", compact_results([store.reference(record, reused=False)]))
+    version = {"alpha": "1.0.0a1", "beta": "1.0.0b1", "rc": "1.0.0rc1", "final": "1.0.0"}[original_level]
+    _tag_summary(root, version, compact_results([store.reference(record, reused=False)]))
     store.current.path.unlink()
     fresh = _level_store(root, requested_level)
     selected = fresh.matching(node, fresh.inputs(node))
-    assert (selected is not None) == (LEVELS.index(original_level) >= LEVELS.index(requested_level))
+    assert (selected is not None) == (requested_level == "beta" or LEVELS.index(original_level) >= LEVELS.index(requested_level))
     if selected:
         assert selected["result_id"] == record["result_id"]
         assert fresh.reference(selected, reused=True)["qualificationLevel"] == original_level
@@ -286,7 +287,7 @@ def test_auto_uses_successive_unpromoted_builds_without_package_or_log_reads(tes
     assert test_runner_module.execute(["--auto"], repo_root=root, text_runner=execute) == 0
     first = json.loads(capsys.readouterr().out)
     assert first["mode"] == "build-history" and first["pytest"]["checks"]["executed"] == 4
-    assert not (root / ".build").exists()
+    assert not (root / ".git/ceratops/artifacts").exists()
     tag, _ = _tag_summary(root, "1.0.0a1", summaries[-1])
     for path in (root / ".git/ceratops/results/repository-checks").glob("*/check_results.json"):
         path.unlink()
@@ -438,15 +439,20 @@ def test_dependency_input_diamond_invalidates_only_consumers(tmp_path, changed, 
     assert changed_inputs == set(affected) == set(selected.suites)
 
 
-@pytest.mark.parametrize("tagged", [False, True])
+@pytest.mark.parametrize("history", ["local", "tagged", "promoted", "release-tag"])
 @pytest.mark.parametrize("previously_shared", [False, True])
-def test_reporting_helper_edit_reuses_unrelated_original_passes(tmp_path, tagged, previously_shared):
+def test_reporting_helper_edit_reuses_unrelated_original_passes(tmp_path, monkeypatch, history, previously_shared):
+    import subprocess
+    from unittest.mock import Mock
+
     from reuse_test_results import compact_results
+    from select_test_groups import ChangedFile, load_manifest, selection_from_changes
 
     from tests.repository_lifecycle.test_completed_builds import (
         _tag_summary,
         completion,
     )
+    from tests.support.repositories import run_git
 
     root = _mapped_repository(tmp_path)
     _allow_build_records(root)
@@ -460,34 +466,98 @@ def test_reporting_helper_edit_reuses_unrelated_original_passes(tmp_path, tagged
         manifest["rules"].append(owner)
     path.write_text(json.dumps(manifest))
     nodes = {name: f"tests/{name}/test_value.py::test_value" for name in "abcd"}
-    original = _level_store(root, "alpha")
+    level = "final" if history == "release-tag" else "alpha"
+    original = _level_store(root, level)
     records = {name: original.save(node, original.inputs(node)) for name, node in nodes.items()}
     references = {name: original.reference(record, reused=False) for name, record in records.items()}
-    if tagged:
+    if history == "tagged":
         _tag_summary(root, "1.0.0a1", compact_results(list(references.values())))
         original.current.path.unlink()
+    elif history in {"promoted", "release-tag"}:
+        if history == "release-tag":
+            monkeypatch.setenv("GITHUB_ACTIONS", "true")
+            monkeypatch.setenv("GITHUB_REPOSITORY", "fixtures/repo")
+        else:
+            monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+        summary_path = ".ceratops/check_summary.json"
+        arguments: tuple[str, ...]
+        for arguments in (
+            ("config", "core.autocrlf", "false"),
+            ("config", "user.name", "Fixture"),
+            ("config", "user.email", "fixture@example.invalid"),
+            ("add", "."),
+            ("commit", "-m", "Source under test"),
+            ("branch", "-M", "release/local"),
+        ):
+            result = run_git(root, *arguments)
+            assert result.returncode == 0, result.stderr
+        checkout = tmp_path / "new-worktree"
+        result = run_git(root, "worktree", "add", "-b", "topic", str(checkout), "release/local")
+        assert result.returncode == 0, result.stderr
+        summary = json.dumps(compact_results(list(references.values())))
+        if history == "release-tag":
+            for arguments in (("commit", "--allow-empty", "-m", "Release source"), ("tag", "v1.0.0")):
+                result = run_git(root, *arguments)
+                assert result.returncode == 0, result.stderr
+            release_cli = Mock(side_effect=[
+                "2001-01-01T00:00:00Z\tv2.0.0\t80\n2000-01-01T00:00:00Z\tv1.0.0\t42\n", summary.encode(),
+            ] * 3)
+            monkeypatch.setattr(subprocess, "check_output", release_cli)
+        else:
+            blob = subprocess.run(
+                ["git", "hash-object", "-w", "--stdin"], cwd=root, check=True,
+                input=summary, text=True, capture_output=True,
+            ).stdout.strip()
+            for arguments in (
+                ("update-index", "--add", "--cacheinfo", f"100644,{blob},{summary_path}"),
+                ("commit", "-m", "Record the completed checks"),
+                ("branch", "main", "release/local"),
+            ):
+                result = run_git(root, *arguments)
+                assert result.returncode == 0, result.stderr
+        before_ship = _level_store(checkout, level)
+        assert before_ship.matching(nodes["a"], before_ship.inputs(nodes["a"])) is None
+        result = run_git(checkout, "merge", "--ff-only", "release/local")
+        assert result.returncode == 0, result.stderr
+        if history == "release-tag":
+            for arguments in (("commit", "--allow-empty", "-m", "Another release source"), ("tag", "v2.0.0")):
+                result = run_git(root, *arguments)
+                assert result.returncode == 0, result.stderr
+        root, helper, path = checkout, checkout / helper.name, checkout / "tests/test-impact.json"
+        fresh = _level_store(root, level)
+        assert fresh.current.records("pytest") == []
+        assert summary_path not in fresh.files
+        selected = selection_from_changes(load_manifest(path), (ChangedFile("A", (summary_path,)),))
+        assert selected.suites == () and not selected.full_suite
     if previously_shared:
         manifest["rules"].append(owner)
         path.write_text(json.dumps(manifest))
     helper.write_text("FORMAT = 2\n")
     for _ in range(2):
-        current = _level_store(root, "alpha")
+        current = _level_store(root, level)
         current.context["producer"] = "new-reporting-implementation"
         reused = []
         for name in "abc":
             selected = current.matching(nodes[name], current.inputs(nodes[name]))
-            assert selected is not None
+            assert selected is not None, current.reuse_reasons[nodes[name]]
             reference = current.reference(selected, reused=True)
             assert reference["result_id"] == references[name]["result_id"]
             assert reference["check_version"] == references[name]["check_version"]
+            if history == "promoted":
+                assert current.reuse_reasons[nodes[name]]["reason"] == "Committed repository check summary."
+            elif history == "release-tag":
+                assert current.reuse_reasons[nodes[name]]["reason"] == "Published release check summary (v1.0.0)."
             reused.append(reference)
         assert current.matching(nodes["d"], current.inputs(nodes["d"])) is None
-        completed = completion.compose_build_check_summary(
+        completed = completion.compose_check_summary(
             {"sourceChecks": [], "artifactTests": []}, [compact_results(reused)], source_root=root,
         )
         assert {check["result_id"] for check in completed["checks"]} == {
             references[name]["result_id"] for name in "abc"
         }
+    if history == "release-tag":
+        assets = [call.args[0][-1] for call in release_cli.call_args_list if "-H" in call.args[0]]
+        assert assets == ["repos/fixtures/repo/releases/assets/42"] * 3
 
 
 @pytest.mark.parametrize("change", ["added", "deleted", "renamed", "data", "helper"])
@@ -1009,7 +1079,7 @@ def test_deleted_case_cleanup_resumes_between_effects(tmp_path, monkeypatch, eff
     a, b = "tests/a/test_value.py::old_case", "tests/b/test_value.py::test_value"
     failed = store.save(a, store.inputs(a), outcome="failed", phases={"call": "failed"})
     other = store.save(b, store.inputs(b), outcome="failed", phases={"call": "failed"})
-    report = root / ".build/test-diagnostics/pytest-failure.json"
+    report = root / ".test-diagnostics/pytest-failure.json"
     support.save_test_diagnostic(report, {"cwd": str(root), "exit_code": 1, "stdout": "original failure", "stderr": ""},
                                 root=root, current=store.current, summary=support.compact_results([
                                     store.reference(row, reused=False) for row in [failed, other]
@@ -1062,11 +1132,11 @@ def test_deleted_case_cleanup_resumes_between_effects(tmp_path, monkeypatch, eff
 
 def test_runner_cleans_aborted_first_report_write_before_tests(test_runner_module, tmp_path, capsys):
     root = _acceptance_repository(tmp_path)
-    (root / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n.build/\n")
-    pending = root / ".build/test-diagnostics/.pytest-failure.in_process.json"
+    (root / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n")
+    pending = root / ".test-diagnostics/.pytest-failure.in_process.json"
     (root / "tests/test_report.py").write_text(
         "from pathlib import Path\ndef test_no_partial_report():\n"
-        "    assert not Path('.build/test-diagnostics/.pytest-failure.in_process.json').exists()\n")
+        "    assert not Path('.test-diagnostics/.pytest-failure.in_process.json').exists()\n")
     for _ in range(2):
         pending.parent.mkdir(parents=True, exist_ok=True)
         pending.write_text('{"incomplete":')
@@ -1421,7 +1491,7 @@ def _qualified_acceptance_run(runner, root, monkeypatch, level):
 
 
 @pytest.mark.parametrize("original,requested,executed", [
-    (None, "beta", 1), ("alpha", "beta", 1), ("beta", "alpha", 0),
+    (None, "beta", 0), ("alpha", "beta", 0), ("beta", "alpha", 0),
     ("beta", "beta", 0), ("rc", "beta", 0), ("final", "rc", 0), ("beta", "final", 1),
 ])
 def test_qualified_pytest_cache_preserves_original_level_and_identity(
@@ -1433,11 +1503,12 @@ def test_qualified_pytest_cache_preserves_original_level_and_identity(
     first = _qualified_acceptance_run(test_runner_module, root, monkeypatch, original)
     assert first.returncode == 0, first.stdout + first.stderr
     initial = first.accepted_result_references[0]
+    assert initial["qualificationLevel"] == (original or "alpha")
     second = _qualified_acceptance_run(test_runner_module, root, monkeypatch, requested)
     assert second.returncode == 0, second.stdout + second.stderr
     assert second.accepted_checks == {"collected": 1, "executed": executed, "reused": 1 - executed}
     reference = second.accepted_result_references[0]
-    assert reference["qualificationLevel"] == (requested if executed else original)
+    assert reference["qualificationLevel"] == (requested if executed else initial["qualificationLevel"])
     assert (reference["result_id"] == initial["result_id"]) == (not executed)
     assert reference["reused"] == (not executed)
     assert len(counter.read_text().splitlines()) == 1 + executed
@@ -1507,11 +1578,11 @@ def test_release_checkout_requests_beta_without_relabeling_alpha(test_runner_mod
     assert run_git(root, "symbolic-ref", "HEAD", "refs/heads/release/local").returncode == 0
     second = _acceptance_run(test_runner_module, root)
     assert second.returncode == 0, second.stdout + second.stderr
-    beta = second.accepted_result_references[0]
-    assert beta["qualificationLevel"] == "beta"
-    assert beta["result_id"] != alpha["result_id"]
-    assert counter.read_text().splitlines() == ["example", "example"]
-    assert [record["result_id"] for record in _level_store(root, "beta").current.records("pytest")] == [beta["result_id"]]
+    reused = second.accepted_result_references[0]
+    assert reused["qualificationLevel"] == "alpha" and reused["reused"] is True
+    assert reused["result_id"] == alpha["result_id"]
+    assert counter.read_text().splitlines() == ["example"]
+    assert [record["result_id"] for record in _level_store(root, "beta").current.records("pytest")] == [alpha["result_id"]]
 
 @pytest.mark.parametrize("boundary", ["after_durable_pass", "partial_pass", "incomplete_phases"])
 def test_pytest_interrupt_hook_preserves_completed_pass_and_incomplete_failure(

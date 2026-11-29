@@ -20,6 +20,11 @@ from .sdlc_contract_validation import load_contract, tools_key, validation_error
 
 BUNDLE_ROOT = pathlib.Path(__file__).resolve().parents[2]
 CONTRACT_NAME = "ceratops-compatibility-deterministic-contract.json"
+DEPENDENCY_PR_AUTHORS = ("dependabot", "dependabot[bot]", "renovate", "renovate[bot]")
+PR_PAYLOAD_EVENTS = frozenset({
+    "pull_request", "pull_request_target", "pull_request_review",
+    "pull_request_review_comment", "pull_request_review_thread",
+})
 
 
 def _managed_skill_record(

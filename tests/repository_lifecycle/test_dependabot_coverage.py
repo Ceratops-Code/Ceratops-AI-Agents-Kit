@@ -23,6 +23,8 @@ from github_contract_engine.collectors.repository import (  # noqa: E402
     collect_repository,
 )
 from github_contract_engine.compare_states import compare_states  # noqa: E402
+from github_contract_engine.github_api import ApiResult  # noqa: E402
+from github_contract_engine.remediations import apply_remediations  # noqa: E402
 
 
 class DependabotCoverageTests(unittest.TestCase):
@@ -102,6 +104,9 @@ class DependabotCoverageTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            # These are compiler pins. Adding a pin alone must not schedule a package job.
+            (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.80.0"\n')
+            (root / "global.json").write_text('{"sdk":{"version":"10.0.100"}}')
             pip_only = collect_local_repository(temporary_directory, [])
             self.assertEqual(
                 pip_only["dependabot"]["ecosystems"],
@@ -194,6 +199,10 @@ class DependabotCoverageTests(unittest.TestCase):
         facts = self.coverage({"requirements.txt": "pytest"}, config)
         self.assertEqual(facts["missing_ecosystems"], ["pip"])
         self.assertEqual(facts["missing_manifest_directories"], ["pip: /"])
+        self.assertEqual(facts["uncovered_manifests"], [("pip", "requirements.txt")])
+        security_only = self.entry("cargo", directory="/tools/helper", **{"open-pull-requests-limit": 0})
+        facts = self.coverage({"tools/helper/Cargo.toml": ""}, [security_only])
+        self.assertEqual(facts["uncovered_manifests"], [("cargo", "tools/helper/Cargo.toml")])
 
     def test_invalid_yaml_and_directory_shapes_fail_closed(self):
         cases = ["updates: [", "[]", {"directory": "tools"},
@@ -272,7 +281,7 @@ class DependabotCoverageTests(unittest.TestCase):
                                "src/Demo.csproj": "<Project/>"}, [self.entry("nuget", directory="/")])
         self.assertEqual(facts["missing_manifest_directories"], [])
 
-    def test_directory_finding_reaches_repository_contract_evaluation(self):
+    def test_repository_health_reports_dependabot_settings(self):
         local = self.facts({"tools/demo/requirements.txt": "pytest"}, [self.entry("pip", directory="/")])
         contract = json.loads((SCRIPTS.parent / "references/contracts/code-repo-deterministic-contract.json").read_text())
         rule = next(rule for rule in contract["checks"] if rule["id"] == "security.dependabot_config_file")
@@ -281,7 +290,54 @@ class DependabotCoverageTests(unittest.TestCase):
         self.assertTrue(any(finding["path"].endswith("/missing_manifest_directories")
                             and finding["level"] == "WARN" for finding in result["findings"]))
 
+        contract_path = SCRIPTS.parent / "references/contracts/github-repo-deterministic-contract.json"
+        contract = json.loads(contract_path.read_text(encoding="utf-8"))
+        rule = next(
+            rule for rule in contract["checks"]
+            if rule["id"] == "security.dependabot_security_updates_enabled"
+        )
+        disabled = {"enabled": False, "paused": False}
+        for name, fork, archived, ok, body, level, kind in (
+            ("demo", False, False, True, {"enabled": True}, "PASS", None),
+            ("demo", False, False, True, disabled, "ERROR", None),
+            ("AuTopsy", True, False, True, disabled, "ERROR", None),
+            ("AuTopsy", True, False, True, {"enabled": True}, "PASS", None),
+            ("mirror", True, False, True, disabled, "ERROR", None),
+            ("mirror", True, False, True, {"enabled": True}, "PASS", None),
+            ("AuTopsy", True, True, True, disabled, "SKIP", None),
+            ("AuTopsy", True, False, True, {}, "ERROR", "collection_error"),
+            ("AuTopsy", True, False, False, {"message": "Forbidden"}, "ERROR", "collection_error"),
+        ):
+            with self.subTest(name=name, fork=fork, archived=archived, ok=ok, body=body):
+                parameters = {"owner": "Ceratops-Code", "repo": name, "default_branch": "main"}
+                slug = f"/repos/Ceratops-Code/{name}"
+                endpoint = f"{slug}/automated-security-fixes"
+                response = ApiResult(ok, "GET", endpoint, body, status=200 if ok else 403)
+                repo = {"archived": archived, "fork": fork}
+                repository = collect_repository({
+                    ("GET", slug): ApiResult(True, "GET", slug, repo),
+                    ("GET", endpoint): response,
+                }, parameters, local, [rule])
+                observed = {
+                    "repo": repo,
+                    "repository": repository,
+                    "api": {rule["id"]: response.state()},
+                }
+                desired = {"rules": [{**rule, "endpoint": endpoint}], "contracts": [contract], "parameters": parameters}
+                findings = compare_states(observed, desired)["findings"]
+                self.assertEqual([(row["level"], row.get("kind")) for row in findings], [(level, kind)])
+                with patch("github_contract_engine.remediations.repository.run_gh_api") as request:
+                    apply_remediations(desired, findings)
+                    if level == "ERROR" and kind is None:
+                        request.assert_called_once_with("PUT", endpoint)
+                    else:
+                        request.assert_not_called()
+
     def test_version_updates_target_release_and_security_only_entries_use_main(self):
+        from filelock import FileLock
+
+        from tests.support.repositories import prepare_linked_worktree, run_git
+
         module = "github_contract_engine.collectors.local_repository"
         declaration = {"extends": ["github>owner/policy"], "includePaths": ["scripts/**"]}
         effective = {**declaration, "baseBranchPatterns": ["release/local"],
@@ -295,15 +351,24 @@ class DependabotCoverageTests(unittest.TestCase):
                 {"depType": "engines", "depName": "node", "currentValue": ">=24 <25", "datasource": "node-version"},
             ]}]}},
         ]
-        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {"RENOVATE_GITHUB_COM_TOKEN": "fixture-preset-token"}):
-            root = pathlib.Path(temporary)
+        with tempfile.TemporaryDirectory() as temporary, patch.object(os, "environ", {**os.environ, "RENOVATE_GITHUB_COM_TOKEN": "fixture-preset-token"}):
+            linked = pathlib.Path(temporary) / "topic"
+            linked.mkdir()
+            prepare_linked_worktree(linked)
+            git_args = ["rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir"]
+            linked_dirs = run_git(linked, *git_args)
+            self.assertEqual(linked_dirs.returncode, 0, linked_dirs.stderr)
+            common, private = map(pathlib.Path, linked_dirs.stdout.splitlines())
+            root = common.parent
+            cache = run_git(root, *git_args)
+            self.assertEqual(cache.returncode, 0, cache.stderr)
             config = root / "renovate.json5"
             config.write_text('// JSON5 belongs to Renovate\n{extends: ["github>owner/policy"],}', encoding="utf-8")
             successful = subprocess.CompletedProcess(["renovate"], 0, "\n".join(json.dumps(event) for event in events), "")
-            cache = subprocess.CompletedProcess(["git"], 0, str(root / ".git/ceratops/renovate-cache"), "")
             with patch(module + ".shutil.which", return_value="npm"), patch(module + ".subprocess.run", side_effect=[cache, successful] * 2) as command:
                 first = read_renovate_configuration(root)
                 second = read_renovate_configuration(root)
+            self.assertEqual(command.call_args_list[0].args[0], ["git", *git_args])
             self.assertEqual(first, second)
             self.assertEqual(first["status"], "ok")
             self.assertEqual(first["declarations"]["renovate.json5"], declaration)
@@ -317,7 +382,7 @@ class DependabotCoverageTests(unittest.TestCase):
             self.assertEqual(command.call_args.kwargs["env"]["RENOVATE_BINARY_SOURCE"], "global")
             self.assertEqual(command.call_args.kwargs["env"]["RENOVATE_GITHUB_COM_TOKEN"], "fixture-preset-token")
             self.assertNotIn("fixture-preset-token", json.dumps(first))
-            with patch.dict(os.environ, {"RENOVATE_GITHUB_COM_TOKEN": "", "GH_TOKEN": "", "GITHUB_TOKEN": ""}), \
+            with patch.object(os, "environ", {**os.environ, "RENOVATE_GITHUB_COM_TOKEN": "", "GH_TOKEN": "", "GITHUB_TOKEN": ""}), \
                     patch(module + ".shutil.which", return_value="tool"), \
                     patch(module + ".subprocess.run", side_effect=[cache,
                         subprocess.CompletedProcess(["gh"], 0, "private-preset-token\n", ""), successful] * 2) as authenticated:
@@ -328,14 +393,49 @@ class DependabotCoverageTests(unittest.TestCase):
                 self.assertEqual(authenticated.call_args.kwargs["env"]["RENOVATE_GITHUB_COM_TOKEN"], "private-preset-token")
                 self.assertEqual(authenticated.call_args_list[1].args[0][1:], ["auth", "token", "--hostname", "github.com"])
             self.assertEqual(config.read_text(), '// JSON5 belongs to Renovate\n{extends: ["github>owner/policy"],}')
-            global_config = root / ".git/ceratops/renovate-cache/global-config.json"
+            cache_root = common / "ceratops/renovate-cache"
+            global_config = cache_root / "primary/global-config.json"
+            self.assertTrue(global_config.is_file())
+            linked_config = linked / config.name
+            linked_config.write_bytes(config.read_bytes())
+            linked_cache = cache_root / "worktree-topic"
+            private_contents = set(private.rglob("*"))
+            with patch(module + ".shutil.which", return_value="npm"), patch(
+                module + ".subprocess.run", side_effect=[linked_dirs, successful, cache, successful],
+            ) as switch_checkouts:
+                self.assertEqual(read_renovate_configuration(linked)["status"], "ok")
+                git_call, native_call = switch_checkouts.call_args_list
+                self.assertEqual(git_call.args[0], ["git", *git_args])
+                self.assertEqual(git_call.kwargs["cwd"], linked.resolve())
+                self.assertEqual(native_call.kwargs["env"]["RENOVATE_CONFIG_FILE"], (linked_cache / "global-config.json").as_posix())
+                self.assertEqual(native_call.kwargs["env"]["RENOVATE_BASE_DIR"], linked_cache.as_posix())
+                self.assertEqual(native_call.kwargs["env"]["RENOVATE_CACHE_DIR"], (linked_cache / "cache").as_posix())
+                self.assertEqual(read_renovate_configuration(root)["status"], "ok")
+            self.assertTrue((linked_cache / "global-config.json").is_file())
+            self.assertEqual(set(private.rglob("*")), private_contents)
+            unrelated = cache_root / "unrelated"
+            unrelated.mkdir()
+            linked_config.unlink()
+            removed = run_git(root, "worktree", "remove", str(linked))
+            self.assertEqual(removed.returncode, 0, removed.stderr)
+            with patch(module + ".shutil.which", return_value="npm"), patch(
+                module + ".subprocess.run", side_effect=[cache, successful] * 2,
+            ):
+                with FileLock(str(linked_cache / "configuration.lock")):
+                    self.assertEqual(read_renovate_configuration(root)["status"], "ok")
+                    self.assertTrue(linked_cache.is_dir())
+                self.assertEqual(read_renovate_configuration(root)["status"], "ok")
+            self.assertFalse(linked_cache.exists())
+            self.assertTrue(unrelated.is_dir())
             for boundary in ("before_replace", "after_replace"):
                 global_config.unlink(missing_ok=True)
-                target = module + ".os.replace" if boundary == "before_replace" else "filelock.FileLock.__exit__"
-                with patch(module + ".shutil.which", return_value="npm"), patch(module + ".subprocess.run", side_effect=[cache]), patch(target, side_effect=OSError("interrupted config publication")):
+                error = OSError("interrupted config publication")
+                with patch(module + ".shutil.which", return_value="npm"), patch(
+                    module + ".subprocess.run", side_effect=[cache, error],
+                ), patch(module + ".os.replace", wraps=os.replace, side_effect=error if boundary == "before_replace" else None):
                     interrupted = read_renovate_configuration(root)
                 self.assertEqual(interrupted["status"], "blocked")
-                self.assertIn("interrupted config publication", str(interrupted["errors"]))
+                self.assertIn("interrupted config publication", str(interrupted))
                 self.assertEqual(global_config.exists(), boundary == "after_replace")
                 self.assertFalse(global_config.with_name(".global-config.tmp").exists())
                 with patch(module + ".shutil.which", return_value="npm"), patch(module + ".subprocess.run", side_effect=[cache, successful]):
@@ -356,10 +456,10 @@ class DependabotCoverageTests(unittest.TestCase):
             ]
             for failure in failures:
                 with self.subTest(failure=type(failure).__name__), patch(module + ".shutil.which", return_value="npm"), patch(module + ".subprocess.run", side_effect=[cache, failure, cache, successful]):
-                    failed = read_renovate_configuration(root, lookup=True)
+                    failed = read_renovate_configuration(root)
                     self.assertEqual(failed["status"], "blocked")
                     self.assertTrue(failed["errors"])
-                    self.assertIn("--dry-run=lookup", failed["command_failure"]["command"])
+                    self.assertIn("--dry-run=extract", failed["command_failure"]["command"])
                     self.assertIn("stderr", failed["command_failure"])
                     self.assertEqual(read_renovate_configuration(root)["status"], "ok")
             with patch(module + ".read_renovate_configuration", return_value=first):
@@ -389,25 +489,29 @@ class DependabotCoverageTests(unittest.TestCase):
         self.assertEqual(config_only["config_errors"], [])
         self.assertEqual(config_only["policy_errors"], [])
 
-        # Explicit integration run exercises Renovate's real JSON5 and built-in
-        # preset support. Routine runs retain deterministic fault cases above.
-        if os.environ.get("CERATOPS_RUN_NATIVE_RENOVATE") == "1":
-            with tempfile.TemporaryDirectory() as temporary:
-                native = pathlib.Path(temporary)
-                subprocess.run(["git", "init", "--quiet", str(native)], check=True)
-                config = native / "renovate.json5"
-                config.write_text('{extends: ["config:recommended"], enabledManagers: ["npm"],}', encoding="utf-8")
-                (native / "package.json").write_text(json.dumps({"name": "native-reader-test", "private": True, "engines": {"node": ">=24 <25"}, "dependencies": {"is-number": "7.0.0"}}), encoding="utf-8")
-                subprocess.run(["git", "add", "package.json", "renovate.json5"], cwd=native, check=True)
-                for _ in range(2):
-                    actual = read_renovate_configuration(native)
-                    self.assertEqual(actual["status"], "ok", actual["errors"])
-                    self.assertEqual(actual["dependency_files"], ["package.json"], actual)
-                    self.assertTrue(any(dep["depName"] == "node" for dep in actual["dependencies"]))
-                config.write_text('{extends: ["not-a-real-preset-for-this-test"],}', encoding="utf-8")
-                failed = read_renovate_configuration(native)
-                self.assertEqual(failed["status"], "blocked")
-                self.assertTrue(failed["errors"])
+        # A central-only installation uses the owner policy whether a local
+        # config exists or not. An ignored local file may even be malformed.
+        import base64
+        from types import SimpleNamespace
+
+        shared = {"requireConfig": "ignored", "enabledManagers": ["pyenv"], "packageRules": [{"matchManagers": ["pyenv"], "enabled": True}]}
+        response = SimpleNamespace(ok=True, data={"content": base64.b64encode(json.dumps(shared).encode()).decode()})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            subprocess.run(["git", "init", "--quiet", str(root)], check=True)
+            (root / ".python-version").write_text("3.13.4")
+            subprocess.run(["git", "add", ".python-version"], cwd=root, check=True)
+            with patch(module + ".run_gh_api", return_value=response), patch(module + ".subprocess.run") as probe:
+                for local_present in (False, True):
+                    if local_present:
+                        (root / "renovate.json").write_text("this is deliberately invalid")
+                    central = read_renovate_configuration(root, repository="RomanOstr/example", is_fork=False)
+                    self.assertEqual(central["status"], "ok", central["errors"])
+                    self.assertEqual(central["ignored_local_configs"], ["renovate.json"] if local_present else [])
+                    self.assertTrue(central["central_only"])
+                    self.assertEqual(central["mode"], "hosted")
+                    self.assertEqual(collect_dependency_coverage({"files": [".python-version"], "renovate": central})["uncovered_dependency_sources"], [])
+                probe.assert_not_called()
 
         version_entry = self.entry("pip", directory="/")
         security_entry = {**version_entry, "open-pull-requests-limit": 0}
@@ -419,3 +523,74 @@ class DependabotCoverageTests(unittest.TestCase):
         ])
         self.assertEqual(facts["version_update_target_errors"], [])
         self.assertEqual(facts["missing_manifest_directories"], [])
+
+    def test_native_renovate_dependency_coverage(self):
+        """Run the pinned dependency readers on staged files in a local Git repository."""
+        with tempfile.TemporaryDirectory() as temporary:
+            native = pathlib.Path(temporary)
+            subprocess.run(["git", "init", "--quiet", str(native)], check=True)
+            config = native / "renovate.json5"
+            config.write_text('{extends: ["config:recommended"], enabledManagers: ["npm", "rust-toolchain", "cargo", "conan"],}', encoding="utf-8")
+            (native / "package.json").write_text(json.dumps({"name": "native-reader-test", "private": True, "engines": {"node": ">=24 <25"}, "dependencies": {"is-number": "7.0.0"}}), encoding="utf-8")
+            (native / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.87.0"\n', encoding="utf-8")
+            (native / "Cargo.toml").write_text('[package]\nname="demo"\nversion="0.1.0"\n[dependencies]\nserde="1.0.0"\n', encoding="utf-8")
+            (native / "conanfile.py").write_text('from conan import ConanFile\nclass Project(ConanFile):\n    def requirements(self):\n        self.requires("ffmpeg/8.1.2")\n        self.requires("zlib/1.3.1")\n', encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=native, check=True)
+            for _ in range(2):
+                actual = read_renovate_configuration(native)
+                self.assertEqual(actual["status"], "ok", actual["errors"])
+                discovered = {(dep["manager"], dep.get("depName")) for dep in actual["dependencies"]}
+                self.assertTrue({("npm", "node"), ("npm", "is-number"), ("rust-toolchain", "rust"),
+                                 ("cargo", "serde"), ("conan", "ffmpeg"), ("conan", "zlib")} <= discovered, discovered)
+            config.write_text('{extends: ["not-a-real-preset-for-this-test"],}', encoding="utf-8")
+            failed = read_renovate_configuration(native)
+            self.assertEqual(failed["status"], "blocked")
+            self.assertTrue(failed["errors"])
+
+        # The weekly review can read the ignored config paths directly on
+        # GitHub even when this machine has no checkout for the repository.
+        import base64
+        from types import SimpleNamespace
+
+        module = "github_contract_engine.collectors.local_repository"
+        policy: dict[str, object] = {"requireConfig": "ignored", "baseBranchPatterns": ["release/local"]}
+        inherited = SimpleNamespace(ok=True, data={"content": base64.b64encode(json.dumps(policy).encode()).decode()})
+        remote = {"f0": {"__typename": "Blob"}, "f13": {"__typename": "Blob", "text": '{"renovate":{"extends":["ignored"]}}'}}
+        response = SimpleNamespace(ok=True, data={"data": {"repository": remote}})
+        with patch(module + ".run_gh_api", return_value=inherited), patch(module + ".run_gh_graphql", return_value=response) as files, patch(module + ".subprocess.run") as local:
+            first = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True)
+            self.assertEqual(first["ignored_local_configs"], ["renovate.json", "package.json"])
+            self.assertEqual(first["effective_settings"], {"baseBranchPatterns": ["release/local"]})
+            self.assertEqual(first["status"], "ok")
+            self.assertIn('object(expression: "HEAD:renovate.json") { __typename }', files.call_args.args[0])
+            defaults: dict[str, dict[str, object]] = {
+                "new-default": {"managerFilePatterns": ["project.new"]},
+                "new-opt-in": {"managerFilePatterns": []},
+                "disabled-default": {"enabled": False, "managerFilePatterns": ["project.disabled"]},
+            }
+            remote["db0"] = {"text": "version: 2\nupdates:\n- {package-ecosystem: cargo, directory: /, target-branch: release/local, schedule: {interval: weekly}}\n- {package-ecosystem: npm, directory: /, open-pull-requests-limit: 0, schedule: {interval: weekly}}"}
+            active = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True, manager_defaults=defaults)
+            self.assertEqual(active["inactive_managers"], ["disabled-default", "new-opt-in"])
+            self.assertEqual(active["dependabot_version_ecosystems"], ["cargo"])
+            policy.update({"disabled-default": {"enabled": True}, "new-opt-in": {"managerFilePatterns": ["*.new"]}})
+            inherited.data["content"] = base64.b64encode(json.dumps(policy).encode()).decode()
+            active = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True, manager_defaults=defaults)
+            self.assertEqual(active["inactive_managers"], [])
+            policy["enabledManagers"] = ["new-opt-in", "disabled-default"]
+            inherited.data["content"] = base64.b64encode(json.dumps(policy).encode()).decode()
+            remote["db0"]["text"] = "invalid: ["
+            active = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True, manager_defaults=defaults)
+            self.assertEqual(active["inactive_managers"], ["new-default"])
+            self.assertTrue(active["dependabot_config_errors"])
+            policy["enabledManagers"] = "invalid"
+            inherited.data["content"] = base64.b64encode(json.dumps(policy).encode()).decode()
+            bad_settings = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True, manager_defaults=defaults)
+            self.assertIn("unexpected format", bad_settings["manager_coverage_error"])
+            remote.clear()
+            second = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True)
+            self.assertEqual(second["ignored_local_configs"], [])
+            self.assertEqual(second["effective_settings"], first["effective_settings"])
+            files.return_value = SimpleNamespace(ok=False, message="GitHub access denied")
+            denied = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True)
+            self.assertEqual(denied["errors"], ["GitHub access denied"])
+            local.assert_not_called()

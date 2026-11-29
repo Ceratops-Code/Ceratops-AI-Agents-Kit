@@ -1,103 +1,32 @@
 """Provide disposable pytest environments without changing caller configuration.
 
-The runner and its pytest subprocess share an operating-system lease. Exit and
-startup cleanup remove only idle, runner-owned scratch in the private namespace.
+Each checkout owns a disposable pytest directory. Nested commands use separate
+subdirectories. The top-level caller waits for its workers before starting again.
 This module is internal test infrastructure, with no independent entrypoint.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import pathlib
-import re
-import secrets
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
-import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any
-
-# A lease is registered before its directory exists. The namespace lock makes
-# registration and retirement atomic to other runners. A child inherits the
-# lease handle, so losing its launcher cannot make live scratch collectible.
-_SCRATCH_SIGNATURE = b"ceratops-test-scratch-v1\n"
-_SCRATCH_NAME = re.compile(r"[0-9a-f]{8}\.lease\Z")
 
 
-def _scratch_entry(path: pathlib.Path, *, directory: bool) -> os.stat_result | None:
+def _scratch_entry(path: pathlib.Path) -> os.stat_result | None:
     try:
         entry = path.lstat()
     except FileNotFoundError:
         return None
-    expected = stat.S_ISDIR if directory else stat.S_ISREG
-    if (not expected(entry.st_mode)
-            or getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-            or (not directory and entry.st_nlink != 1)):
-        raise OSError(f"Unsafe test scratch path: {path}")
+    if not stat.S_ISDIR(entry.st_mode) or getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise OSError(f"Unsafe test scratch directory: {path}")
     return entry
-
-
-def _acquire_scratch_lease(path: pathlib.Path, *, create: bool = False) -> int | None:
-    """Return a kernel-owned lease, or None only for a competing open."""
-    _scratch_entry(path, directory=False)
-    if sys.platform == "win32":
-        import ctypes
-        import msvcrt
-        from ctypes import wintypes
-
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        open_file = kernel.CreateFileW
-        open_file.argtypes = [
-            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
-        ]
-        open_file.restype = wintypes.HANDLE
-        close_handle = kernel.CloseHandle
-        close_handle.argtypes = [wintypes.HANDLE]
-        close_handle.restype = wintypes.BOOL
-        # Read/write access, no sharing, OPEN_ALWAYS or OPEN_EXISTING.
-        # OPEN_REPARSE_POINT keeps an unexpected link from redirecting the open.
-        handle = open_file(str(path), 0xC0000000, 0, None, 4 if create else 3, 0x00200000, None)
-        if handle == ctypes.c_void_p(-1).value:
-            error = ctypes.get_last_error()
-            if error == 32:  # ERROR_SHARING_VIOLATION
-                return None
-            raise OSError(f"Cannot open test scratch lease {path}: {ctypes.WinError(error)}")
-        try:
-            return msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY | os.O_NOINHERIT)
-        except BaseException:
-            close_handle(handle)
-            raise
-
-    import fcntl
-
-    descriptor = os.open(path, os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if create else 0), 0o600)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(descriptor)
-        return None
-    except BaseException:
-        os.close(descriptor)
-        raise
-    return descriptor
-
-
-@contextmanager
-def _scratch_registry(scope: pathlib.Path) -> Iterator[None]:
-    deadline = time.monotonic() + 30
-    while (descriptor := _acquire_scratch_lease(scope / ".registry", create=True)) is None:
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"Timed out acquiring test scratch registry {scope}")
-        time.sleep(0.05)
-    try:
-        yield
-    finally:
-        os.close(descriptor)
 
 
 if sys.platform == "win32":
@@ -157,107 +86,66 @@ def _remove_readonly_scratch(
     raise error
 
 
-def _reclaim_test_scratch(record: pathlib.Path) -> None:
-    """Reclaim exactly the directory paired with an idle runner-owned lease."""
-    descriptor = _acquire_scratch_lease(record)
-    if descriptor is None:
+def _remove_test_scratch(directory: pathlib.Path) -> None:
+    """Remove this runner's private directory without following a redirected path."""
+    if any(path.is_symlink() or path.is_junction() for path in directory.parents):
+        raise OSError(f"Test scratch has a linked parent: {directory}")
+    entry = _scratch_entry(directory)
+    if entry is None:
         return
-    directory = record.with_suffix("")
+    if sys.platform != "win32" and (entry.st_uid != os.getuid() or entry.st_mode & 0o077):
+        raise OSError(f"Test scratch must be private to the current user: {directory}")
     try:
-        signature = os.read(descriptor, len(_SCRATCH_SIGNATURE) + 1)
-        if signature != _SCRATCH_SIGNATURE:
-            # An interruption can leave a partial record before mkdir.
-            if not _SCRATCH_SIGNATURE.startswith(signature) or os.path.lexists(directory):
-                return
-        elif _scratch_entry(directory, directory=True) is not None:
-            shutil.rmtree(directory, onexc=_remove_readonly_scratch)
+        shutil.rmtree(directory, onexc=_remove_readonly_scratch)
     except OSError as exc:
-        raise OSError(f"Cannot reclaim test scratch {directory}: {exc}") from exc
-    finally:
-        os.close(descriptor)
-    record.unlink()
-
-
-class _TestScratch:
-    def __init__(self, path: pathlib.Path, descriptor: int) -> None:
-        self.path = path
-        self.descriptor = descriptor
-
-    @contextmanager
-    def child_options(self) -> Iterator[dict[str, Any]]:
-        if sys.platform != "win32":
-            yield {"pass_fds": (self.descriptor,)}
-            return
-
-        import msvcrt
-
-        handle = msvcrt.get_osfhandle(self.descriptor)
-        startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
-        os.set_handle_inheritable(handle, True)
-        try:
-            yield {"startupinfo": startup}
-        finally:
-            os.set_handle_inheritable(handle, False)
+        raise OSError(f"Cannot remove test scratch {directory}: {exc}") from exc
 
 
 @contextmanager
-def _owned_test_scratch(parent: pathlib.Path, name: str) -> Iterator[_TestScratch]:
-    """Own a private namespace and converge after normal exit or interruption.
-
-    One permanent registry lock per selected temp parent protects the paired
-    lease records and disposable run directories. A subsequent run retires
-    idle records, including incomplete allocations, before creating its own.
-    """
-    owner: int | None = None
-    if sys.platform != "win32":
-        owner = os.getuid()
-        name = f"{name}-{owner}"
-    scope = parent / name
-    scope.mkdir(mode=0o700, exist_ok=True)
-    entry = _scratch_entry(scope, directory=True)
-    if entry is None or (owner is not None and (entry.st_uid != owner or entry.st_mode & 0o077)):
-        raise OSError(f"Test scratch namespace must be private: {scope}")
-    with _scratch_registry(scope):
-        failures = []
-        for record in scope.iterdir():
-            if _SCRATCH_NAME.fullmatch(record.name):
-                try:
-                    _reclaim_test_scratch(record)
-                except OSError as exc:
-                    failures.append(str(exc))
-        if failures:
-            raise OSError("\n".join(failures))
-        while True:
-            directory = scope / secrets.token_hex(4)
-            record = directory.with_suffix(".lease")
-            if not os.path.lexists(directory) and not os.path.lexists(record):
-                break
-        descriptor = _acquire_scratch_lease(record, create=True)
-        if descriptor is None:
-            raise OSError(f"Cannot register test scratch {directory}")
-        try:
-            if os.write(descriptor, _SCRATCH_SIGNATURE) != len(_SCRATCH_SIGNATURE):
-                raise OSError(f"Cannot write test scratch lease {record}")
-            directory.mkdir(mode=0o700)
-        except BaseException:
-            os.close(descriptor)
-            raise
+def _owned_test_scratch(
+    checkout: pathlib.Path, parent: pathlib.Path | None, environ: Mapping[str, str],
+) -> Iterator[pathlib.Path]:
+    """One top-level test tree owns this checkout's scratch until its workers exit."""
+    checkout = checkout.resolve()
+    linked = checkout.parent.parent.name.casefold() == "worktrees"
+    project = checkout.parent.name if linked else checkout.name
+    projects = checkout.parents[2] if linked else checkout.parent
+    configured_temp = pathlib.Path(environ.get("CERATOPS_TASK_TEMP_ROOT") or projects / "tmp")
+    parent = pathlib.Path(os.path.abspath(checkout / (parent or environ.get("PYTEST_DEBUG_TEMPROOT") or configured_temp)))
+    project_temp = configured_temp / project
+    # SDLC can pass an already-qualified task directory. Always take the
+    # checkout identity from the working tree, including on the release branch.
+    base = configured_temp if parent == project_temp or parent.parent == project_temp else parent
+    key = checkout.name
+    configured_projects = environ.get("CERATOPS_PROJECTS_ROOT")
+    if ((configured_projects and projects != pathlib.Path(configured_projects).resolve())
+            or (not configured_projects and (base != configured_temp or configured_temp.parent != projects))
+            or (linked and key.casefold() == project.casefold())):
+        # A caller can share a temp base across unrelated same-named clones.
+        key = hashlib.sha256(os.fsencode(os.path.normcase(str(checkout)))).hexdigest()[:16]
+    scope = base / project / key / ".pytest-scratch"
+    inherited = environ.get("CERATOPS_PYTEST_SCRATCH_ROOT")
+    active = pathlib.Path(inherited) if inherited else None
+    owner = next((p for p in (active, *active.parents) if p.name == ".pytest-scratch"), None) if active else None
+    nested = active is not None and owner is not None and (
+        parent == active or scope == owner or parent == owner.parent.parent.parent
+    )
+    target = active if nested and active is not None else scope
+    for path in (parent, *parent.parents, target, *target.parents):
+        if path.is_symlink() or path.is_junction():
+            raise OSError(f"Test scratch cannot pass through a linked directory: {path}")
+    if nested:
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="_nested-", dir=target))
+    else:
+        directory = scope
+        _remove_test_scratch(directory)
+        directory.mkdir(parents=True, mode=0o700)
     try:
-        yield _TestScratch(directory, descriptor)
+        yield directory
     finally:
-        # Close rather than unlock: an inherited descriptor can still be live.
-        os.close(descriptor)
-        with _scratch_registry(scope):
-            if os.path.lexists(record):
-                _reclaim_test_scratch(record)
-
-
-class PytestEnvironment(dict[str, str]):
-    """Child environment and the lease inherited by its pytest subprocess."""
-
-    def __init__(self, values: Mapping[str, str], scratch: _TestScratch) -> None:
-        super().__init__(values)
-        self.scratch = scratch
+        # Test commands join their workers before returning. After a hard stop,
+        # the next top-level invocation runs only once that worker tree has exited.
+        _remove_test_scratch(directory)
 
 
 class PytestEnvironmentError(RuntimeError):
@@ -353,36 +241,22 @@ def isolated_environment(
     environ: Mapping[str, str] | None = None,
     windows: bool | None = None,
     temporary_root: pathlib.Path | None = None,
-) -> Iterator[PytestEnvironment]:
+) -> Iterator[dict[str, str]]:
     """Yield child-only defaults and clean up on success, failure or interruption.
 
-    Respect a caller-selected pytest temp parent; otherwise use the normal system
-    temp location. Nested invocations get distinct roots. Explicit pytest options
-    remain untouched, as do unrelated environment variables and non-Windows Git.
-    Cleanup errors propagate so the runner can retain command output and report
-    incomplete cleanup instead of silently claiming success.
+    A supplied temp base still isolates each checkout. Child processes receive
+    private pytest, Python and Git settings; the caller's environment is untouched.
     """
     child = dict(os.environ if environ is None else environ)
-    # Fixture repositories own their roots. Host/CI storage settings must not
-    # redirect fixture writes or cleanup into the caller's real directories.
-    for variable in ("CERATOPS_PROJECTS_ROOT", "CERATOPS_TASK_TEMP_ROOT"):
-        child.pop(variable, None)
-    parent = temporary_root or pathlib.Path(child.get("PYTEST_DEBUG_TEMPROOT") or tempfile.gettempdir())
-    parent = (cwd / parent).resolve()
-    # Inherited pytest temp points into the enclosing run. Nested runs use
-    # sibling leases so an abandoned outer run cannot remove live nested work.
-    inherited_parent = child.get("CERATOPS_PYTEST_SCRATCH_PARENT")
-    if temporary_root is None and inherited_parent and child.get("CERATOPS_PYTEST_SCRATCH_ROOT") == str(parent):
-        parent = pathlib.Path(inherited_parent).resolve()
-    parent.mkdir(parents=True, exist_ok=True)
-    with _owned_test_scratch(parent, ".aa") as scratch:
-        root = scratch.path
+    with _owned_test_scratch(cwd, temporary_root, child) as root:
+        for variable in ("CERATOPS_PROJECTS_ROOT", "CERATOPS_TASK_TEMP_ROOT"):
+            child.pop(variable, None)
         child["CERATOPS_PYTEST_SCRATCH_ROOT"] = str(root)
-        child["CERATOPS_PYTEST_SCRATCH_PARENT"] = str(parent)
+        child["PYTHONPYCACHEPREFIX"] = str(root / "python-cache")
         for variable in ("TMP", "TEMP", "TMPDIR", "PYTEST_DEBUG_TEMPROOT"):
             child[variable] = str(root)
         if windows is None:
             windows = os.name == "nt"
         if windows:
             _windows_git_environment(root, cwd, child)
-        yield PytestEnvironment(child, scratch)
+        yield child

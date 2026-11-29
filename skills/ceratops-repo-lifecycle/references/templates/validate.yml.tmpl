@@ -1,32 +1,23 @@
 name: Validate
 
 on:
-  push:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
 
 permissions:
   contents: read
 
 jobs:
   repository-checks:
-    name: repository-checks
+    name: validate-repository
+    if: >-
+      github.event_name == 'pull_request' && github.base_ref == 'main' &&
+      github.head_ref == 'release/local' && github.event.pull_request.head.repo.full_name == github.repository &&
+      __PULL_REQUEST_AUTHOR_CONDITION__
     runs-on: __RUNNER__
     timeout-minutes: 90
     steps:
-      - name: Check pull request source for main
-        if: github.event_name == 'pull_request' && github.base_ref == 'main'
-        shell: bash
-        env:
-          PR_HEAD_BRANCH: ${{ github.head_ref }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          PR_BASE_REPO: ${{ github.repository }}
-        run: |
-          if [[ "$PR_HEAD_BRANCH" != release/local || "$PR_HEAD_REPO" != "$PR_BASE_REPO" ]]; then
-            echo "::error::Pull requests to main must come from this repository's release/local."
-            exit 1
-          fi
-
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Begin generated repository steps

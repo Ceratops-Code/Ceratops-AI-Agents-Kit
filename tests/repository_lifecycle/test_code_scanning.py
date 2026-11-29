@@ -1,4 +1,4 @@
-"""Exercise public CodeQL enablement through publication and health checks."""
+"""Check the CodeQL pause during publication and health audits."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def github(monkeypatch):
     state: dict[str, Any] = {
         "visibility": "public", "archived": False, "setup": "not-configured",
         "workflows": [], "workflow_text": CODEQL_WORKFLOW,
-        "setup_error": None, "workflow_error": None, "interrupt": None,
+        "setup_error": None, "workflow_error": None,
         "effects": 0, "requests": [],
     }
 
@@ -55,15 +55,9 @@ def github(monkeypatch):
             }
         elif endpoint == SETUP_ENDPOINT:
             if method == "PATCH":
-                if state["interrupt"] == "before":
-                    state["interrupt"] = None
-                    raise KeyboardInterrupt("before the setup change")
                 assert body == {"state": "configured"}
                 state["setup"] = "configured"
                 state["effects"] += 1
-                if state["interrupt"] == "after":
-                    state["interrupt"] = None
-                    raise KeyboardInterrupt("after the setup change")
                 return ApiResult(True, method, endpoint, data={"run_id": 42}, status=202)
             if state["setup_error"]:
                 return ApiResult(False, method, endpoint, status=403, message=state["setup_error"])
@@ -107,24 +101,24 @@ def github(monkeypatch):
 @pytest.mark.parametrize(
     ("setup", "workflow_state", "workflow_path", "text", "expected"),
     [
-        ("configured", None, WORKFLOW_PATH, CODEQL_WORKFLOW, "PASS"),
-        ("not-configured", None, WORKFLOW_PATH, CODEQL_WORKFLOW, "WARN"),
-        ("not-configured", "active", WORKFLOW_PATH, CODEQL_WORKFLOW, "PASS"),
-        ("not-configured", "disabled_manually", WORKFLOW_PATH, CODEQL_WORKFLOW, "WARN"),
-        ("not-configured", "active", "dynamic/github-code-scanning/codeql", CODEQL_WORKFLOW, "WARN"),
-        ("not-configured", "active", WORKFLOW_PATH, "# github/codeql-action/analyze@v4", "WARN"),
+        ("configured", None, WORKFLOW_PATH, CODEQL_WORKFLOW, "WARN"),
+        ("not-configured", None, WORKFLOW_PATH, CODEQL_WORKFLOW, "PASS"),
+        ("not-configured", "active", WORKFLOW_PATH, CODEQL_WORKFLOW, "WARN"),
+        ("not-configured", "disabled_manually", WORKFLOW_PATH, CODEQL_WORKFLOW, "PASS"),
+        ("not-configured", "active", "dynamic/github-code-scanning/codeql", CODEQL_WORKFLOW, "PASS"),
+        ("not-configured", "active", WORKFLOW_PATH, "# github/codeql-action/analyze@v4", "PASS"),
         ("not-configured", "active", WORKFLOW_PATH, CODEQL_WORKFLOW.replace(
             "github/codeql-action/analyze", "example/another-scanner"
-        ), "WARN"),
+        ), "PASS"),
         ("not-configured", "active", WORKFLOW_PATH, CODEQL_WORKFLOW.replace(
             "runs-on:", "if: false\n    runs-on:"
-        ), "WARN"),
+        ), "PASS"),
         ("not-configured", "active", WORKFLOW_PATH, CODEQL_WORKFLOW.replace(
             "on: [push, pull_request]", ""
-        ), "WARN"),
+        ), "PASS"),
     ],
 )
-def test_public_setup_requires_enabled_codeql(
+def test_public_setup_expects_codeql_paused(
     github, subset, setup, workflow_state, workflow_path, text, expected
 ):
     github.state.update(setup=setup, workflow_text=text)
@@ -147,29 +141,27 @@ def test_inapplicable_repositories_skip_codeql_reads_and_writes(github, visibili
     assert github.state["effects"] == 0
 
 
-@pytest.mark.parametrize("interruption", [None, "before", "after"])
-def test_setup_repair_converges_after_interruption_and_repetition(github, interruption):
-    github.state["interrupt"] = interruption
-    if interruption:
-        with pytest.raises(KeyboardInterrupt, match="the setup change"):
-            github.evaluate(subset="create", apply=True)
-    else:
-        status, _ = github.evaluate(subset="create", apply=True)
-        assert status == 0
+@pytest.mark.parametrize(("setup", "expected"), [
+    ("not-configured", "PASS"),
+    ("configured", "WARN"),
+])
+def test_repeated_apply_keeps_codeql_setup_unchanged(github, setup, expected):
+    github.state["setup"] = setup
     for _ in range(2):
         status, report = github.evaluate(subset="create", apply=True)
-        assert status == 0
-        assert [item["level"] for item in report["findings"]] == ["PASS"]
-    assert github.state["setup"] == "configured"
-    assert github.state["effects"] == 1
+        assert status == (0 if expected == "PASS" else 2)
+        assert [item["level"] for item in report["findings"]] == [expected]
+    assert github.state["setup"] == setup
+    assert github.state["effects"] == 0
+    assert not any(method == "PATCH" for method, _, _ in github.state["requests"])
 
 
 def test_active_custom_codeql_avoids_default_setup_changes(github):
     github.state["workflows"] = [{"state": "active", "path": WORKFLOW_PATH}]
     for _ in range(2):
         status, report = github.evaluate(apply=True)
-        assert status == 0
-        assert [item["level"] for item in report["findings"]] == ["PASS"]
+        assert status == 2
+        assert [item["level"] for item in report["findings"]] == ["WARN"]
     assert github.state["setup"] == "not-configured"
     assert github.state["effects"] == 0
 

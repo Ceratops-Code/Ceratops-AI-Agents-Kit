@@ -519,7 +519,7 @@ def _read_residual_cleanup_record(
         raise PendingWorkError("Residual-cleanup record has an unexpected path.")
     promotions = (
         _common_git_dir(repo_root)
-        / "codex"
+        / "ceratops"
         / "repository-lifecycle"
         / "promotions"
     ).resolve()

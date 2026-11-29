@@ -8,11 +8,15 @@ source copy or saved execution cursor is created here.
 
 from __future__ import annotations
 
+import configparser
 import hashlib
 import json
 import os
 import pathlib
+import re
 import subprocess
+import tomllib
+import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
@@ -22,6 +26,7 @@ from typing import Any
 import reuse_operation_checks
 import sdlc_results
 import store_artifacts
+import yaml
 from ceratops_repo_compatibility_engine.sdlc_contract_validation import (
     deliverable_source_files,
     load_contract,
@@ -31,6 +36,8 @@ from github_pr_workflow.command import (
     release_write_context,
     report_failure,
 )
+from packaging.specifiers import SpecifierSet
+from read_check_environment import PLACEHOLDER_RE
 
 
 @contextmanager
@@ -75,7 +82,7 @@ def build_dependencies(item: Any) -> set[str]:
 
 def prepare_build_operations(root, requests, contract_path=None, *, context="skill", artifacts=None,
                              qualification_level="alpha", validation_operations=None, include_checks=True,
-                             optional_builds=(), source_base=None, build_decisions=None):
+                             optional_builds=(), source_base=None, build_decisions=None, promotion_parameters=None):
     """Expand requested actions only through declared builds and required tests.
 
     Repository checks retain their existing scope. An artifact test that needs a
@@ -88,13 +95,14 @@ def prepare_build_operations(root, requests, contract_path=None, *, context="ski
     entries = operation_entries(contract)
     requested = {request.operation: request for request in requests}
     optional = set(optional_builds)
+    promotion_receipts: dict[str, dict[str, dict[str, Any]]] = {}
     if any(request != requested[request.operation] for request in requests):
         raise operations.OperationError("Repeated actions in one target must use the same parameters.")
     direct_checks = all(operations.operation_category(name) in {"pre-build-checks", "post-build-checks"}
                         for name in requested)
     pending = list(requested.values())
     prepared: dict[str, list[Any]] = {}
-    checked: set[tuple[str, str | None]] = set()
+    checked: set[str] = set()
     while pending:
         request = pending.pop(0)
         action = entries.get(request.operation, {})
@@ -133,7 +141,8 @@ def prepare_build_operations(root, requests, contract_path=None, *, context="ski
                          build_target=dict(item.parameters).get("target", "native"),
                          current_version=current_version, version_explicit=version_explicit) for item in items]
         if request.operation in optional:
-            comparison = recorded_build(items[0], artifacts or {}, require_artifacts=False, source_base=source_base)
+            comparison = recorded_build(items[0], artifacts or {}, require_artifacts=False, source_base=source_base,
+                                        promotion_receipts=promotion_receipts, supplier_parameters=promotion_parameters)
             if build_decisions is not None:
                 build_decisions[request.operation] = {
                     "needed": comparison.get("build_needed", True),
@@ -151,15 +160,15 @@ def prepare_build_operations(root, requests, contract_path=None, *, context="ski
         for reference in sorted(references):
             location = reference + ".actions.build"
             if reference not in (artifacts or {}) and location in entries and location not in requested:
-                # Parameters explicitly supplied for delivery retain their error
-                # checking there. Dependency builds receive only declared ones.
-                request_parameters = {key: value for key, value in {
-                    **(request.parameters_if_declared or {}), **(request.parameters or {})}.items()
-                    if key not in {"version", "artifact_directory"}}
+                # Each supplier owns its version and output directory. Only an
+                # accepted-package selector pins its own producer to an exact version.
+                caller_values = {**(request.parameters_if_declared or {}), **(request.parameters or {})}
+                request_parameters = {key: value for key, value in caller_values.items()
+                                      if key not in {"version", "artifact_directory"}}
                 if (action.get("install-inputs") == "accepted-build"
                         and reference == request.operation.rsplit(".actions.", 1)[0]
-                        and "version" in (request.parameters or {})):
-                    request_parameters["version"] = request.parameters["version"]
+                        and "version" in caller_values):
+                    request_parameters["version"] = caller_values["version"]
                 dependency = operations.OperationRequest(location, parameters_if_declared=request_parameters)
                 optional.discard(location)
                 if build_decisions is not None:
@@ -169,26 +178,46 @@ def prepare_build_operations(root, requests, contract_path=None, *, context="ski
         if include_checks and not pending:
             build_owners = {name.rsplit(".actions.", 1)[0] for name in requested
                             if operations.operation_category(name) == "build"}
+            skipped_owners = {name.rsplit(".actions.", 1)[0] for name in optional
+                              if name in prepared and name not in requested}
             for name in operations.validation_operations(root, list(requested), validation_operations, contract_path):
                 if name in requested:
                     continue
+                category = operations.operation_category(name)
+                explicit = name in (validation_operations or ())
+                owner = name.rsplit(".actions.", 1)[0]
+                if category == "pre-build-checks" and not explicit and owner in skipped_owners:
+                    # An unchanged package doesn't need its build prerequisites.
+                    continue
                 # A direct check of supplied files needs no sibling checks.
                 # Newly required builds still bring their pre-build checks.
-                if direct_checks and name not in (validation_operations or ()):
-                    owner = name.rsplit(".actions.", 1)[0]
-                    if (not build_owners or operations.operation_category(name) == "post-build-checks"
+                if direct_checks and not explicit:
+                    if (not build_owners or category == "post-build-checks"
                             or (owner != "repository" and owner not in build_owners)):
                         continue
-                parameters = {**(request.parameters_if_declared or {}), **(request.parameters or {})}
-                check_request = operations.OperationRequest(name, parameters_if_declared=parameters)
-                checks = operations.prepare_operations(root, [check_request], contract_path, context=context, artifacts=artifacts)
-                if not checks:
-                    raise operations.OperationError(f"Required check was not prepared: {name}")
-                members = {name.rsplit(".actions.", 1)[0] for name in requested}
-                checks = [item for item in checks if (name, item.check_group) not in checked
-                          and (item.category == "pre-build-checks" or not item.artifact_references
-                               or set(item.artifact_references) & members)]
-                checked.update((name, item.check_group) for item in checks)
+                locations = [location for location in entries
+                             if location == name or location.startswith(name + ".check-groups.")]
+                if not locations:
+                    raise operations.OperationError(f"SDLC operation is not declared: {name}")
+                parameters = {**(request.parameters_if_declared or {}), **(request.parameters or {}),
+                              **(promotion_parameters or {})}
+                check_requests = []
+                for location in locations:
+                    if location in checked:
+                        continue
+                    # Decide applicability before resolving command parameters.
+                    # Unselected artifact checks may require builder-only inputs.
+                    if category == "post-build-checks" and not explicit:
+                        prerequisites = operations.operation_prerequisites(contract, location)
+                        references = prerequisites["post-build-checks-uses-artifacts"][location]
+                        members = {operation.rsplit(".actions.", 1)[0] for operation in requested}
+                        if references and members.isdisjoint(references):
+                            continue
+                    check_requests.append(operations.OperationRequest(location, parameters_if_declared=parameters))
+                if not check_requests:
+                    continue
+                checks = operations.prepare_operations(root, check_requests, contract_path, context=context, artifacts=artifacts)
+                checked.update(item.operation for item in checks)
                 prepared.setdefault(name, []).extend(replace(item, qualification_level=qualification_level, automatic_check=True) for item in checks)
                 for item in checks:
                     for reference in item.artifact_references:
@@ -260,7 +289,90 @@ def _completed_checks(value: Any):
 
 
 
-def collect_build_details(item):
+def check_required_tool_version(
+    root: pathlib.Path, name: str, source: Mapping[str, str], installed: str,
+) -> None:
+    """Compare an explicitly observed tool with the repository's native requirement.
+
+    A pin, including a vendor-specific version, compares directly. Ordered
+    requirements use the native comparison grammar, including npm engine ranges.
+    A symbolic channel alone cannot identify a matching installed version.
+    """
+    path = root / source["file"]
+    key = source.get("key")
+    location = source["file"] + (f" ({key})" if key else "")
+    required = None
+    try:
+        if not path.resolve().is_relative_to(root.resolve()):
+            raise ValueError("the file resolves outside the repository")
+        text = path.read_text(encoding="utf-8-sig").strip()
+        value: Any = text
+        if key:
+            suffix = path.suffix.lower()
+            parts = key.split(".")
+            if suffix == ".xml":
+                node = ET.fromstring(text)
+                if parts[0] == node.tag.rsplit("}", 1)[-1]:
+                    parts = parts[1:]
+                for position, part in enumerate(parts):
+                    children = node.findall("{*}" + part)
+                    if not children and position == len(parts) - 1 and part.removeprefix("@") in node.attrib:
+                        value = node.attrib[part.removeprefix("@")]
+                        break
+                    if len(children) != 1:
+                        raise ValueError(f"expected one XML element for {part}")
+                    node = children[0]
+                else:
+                    value = node.text
+            elif suffix == ".ini":
+                document = configparser.ConfigParser(interpolation=None)
+                document.read_string(text)
+                section, _, option = key.rpartition(".")
+                value = document[section or document.default_section][option]
+            else:
+                if suffix == ".json":
+                    value = json.loads(text, parse_float=str)
+                elif suffix == ".toml":
+                    value = tomllib.loads(text, parse_float=str)
+                elif suffix in {".yaml", ".yml"}:
+                    value = yaml.load(text, Loader=yaml.BaseLoader)
+                else:
+                    raise ValueError(f"unsupported structured metadata format {suffix!r}")
+                for part in parts:
+                    if not isinstance(value, Mapping) or part not in value:
+                        raise ValueError(f"missing field {key}")
+                    value = value[part]
+        if isinstance(value, bool) or not isinstance(value, (str, int)) or not str(value).strip():
+            raise ValueError("expected a version or version range")
+        required = str(value).strip()
+        if required == installed:
+            return
+        npm_range = (path.name in {".nvmrc", ".node-version"}
+                     or (path.name == "package.json" and key is not None and key.startswith("engines.")))
+        if npm_range:
+            from semantic_version import NpmSpec
+            from semantic_version import Version as SemVer
+
+            try:
+                spec = NpmSpec(required)
+            except ValueError as exc:
+                raise ValueError(f"{required!r} does not identify a concrete version or npm range") from exc
+            if spec.match(SemVer(installed.removeprefix("v"))):
+                return
+        elif required.startswith(("<", ">", "=", "!", "~=")):
+            comparators = re.sub(r"(?<=[^,\s])\s+(?=[<>=!~])", ",", required)
+            if SpecifierSet(comparators).contains(installed):
+                return
+        message = f"Build tool {name} requires {required} from {location}; installed version is {installed}."
+    except (OSError, ValueError, KeyError, configparser.Error, ET.ParseError, yaml.YAMLError) as exc:
+        message = f"Cannot check build tool {name} against {location}: {exc}. Installed version is {installed}."
+    error = store_artifacts.OperationError(message)
+    error.__dict__["payload"] = {"tool_failure": {
+        "tool": name, "version": installed, "required": required, "version-from": dict(source), "error": message}}
+    raise error
+
+
+def collect_build_details(item, *, recorded_parameters=None):
     """Record the prepared builder and its effective tools, without running a build.
 
     Output location and the newly allocated version are not reasons to allocate
@@ -274,7 +386,8 @@ def collect_build_details(item):
     action = operation_entries(contract)[item.operation]
     required = item.prerequisites.get("tools", item.prerequisites.get("capabilities", {}))
     declaration = {
-        "tools": [tool["executable"] for tool in required.values()],
+        "tools": list(required),
+        "tool-declarations": required,
         "environment": action.get("environment-variables", []),
     }
     settings = {
@@ -285,18 +398,24 @@ def collect_build_details(item):
                        if key not in {"artifact_directory", "version"}},
         "environment": {},
     }
+    # Builder-only parameters may be omitted while deciding whether to build.
+    # Compare their accepted values until a new build actually requires them.
+    if recorded_parameters:
+        settings["parameters"].update({name: recorded_parameters[name] for name in item.deferred_parameters
+                                       if name in recorded_parameters})
     runtimes, tools = [], []
-    platform = None
-    for index, step in enumerate(item.steps):
-        argv = step.argv
-        if argv is None:
-            continue
-        observation = reuse_operation_checks._environment(item.repo_root, argv, declaration)
-        # A direct Python builder must be observed inside that Python, too.
-        if pathlib.Path(argv[0]).stem.lower().startswith("python"):
+    executable_steps = [(f"step-{i + 1}", step) for i, step in enumerate(item.steps) if step.argv is not None]
+    for prefix, step in executable_steps or [("build", None)]:
+        # A handoff has no local command. Only explicitly declared observers
+        # supply tool versions for that build in the calling environment.
+        if step is None:
+            names = [name for name, tool in required.items() if "version" in tool]
+            observation = reuse_operation_checks.read_environment(
+                item.repo_root, {**declaration, "tools": names}, runtime=False)
+        elif pathlib.Path(step.argv[0]).stem.lower().startswith("python"):
             reader = pathlib.Path(__file__).with_name("read_check_environment.py")
             result = run_protected_command(
-                [argv[0], str(reader)], cwd=step.cwd, capture_output=True, text=True, check=False,
+                [step.argv[0], str(reader)], cwd=step.cwd, capture_output=True, text=True, check=False,
                 input=json.dumps({"root": str(item.repo_root), "declaration": declaration}),
                 env=dict(os.environ),
             )
@@ -310,30 +429,31 @@ def collect_build_details(item):
                 error = operations.OperationError("Builder environment reader returned malformed output.")
                 error.__dict__["payload"] = {"command_failure": command_failure_details(result, target=item.operation)}
                 raise error from exc
+        else:
+            observation = reuse_operation_checks._environment(item.repo_root, step.argv, declaration)
         platform = observation
         settings["environment"] = observation["variables"]
-        for name, executable in required.items():
-            tool = observation["tools"].get(executable["executable"])
+        for name, declaration_entry in required.items():
+            tool = observation["tools"].get(name)
             if tool is None:
-                # The shared reader deliberately omits Git from execution inputs.
+                # Git and tools outside this observation have no entry.
                 continue
             if tool["version"] is None:
                 error = operations.OperationError(
                     f"Cannot read required build tool {name} for {item.operation}: {tool['error']}")
                 error.__dict__["payload"] = {"tool_failure": {"tool": name, **tool}}
                 raise error
-            tools.append({"id": f"step-{index + 1}-tool-{name}", "version": tool["version"]})
+            if "version" in declaration_entry and (source := declaration_entry.get("version-from")):
+                check_required_tool_version(item.repo_root, name, source, tool["version"])
+            tools.append({"id": f"{prefix}-tool-{name}", "version": tool["version"]})
         runtime = observation.get("runtime", {})
         if runtime:
             runtimes.extend([
-                {"id": f"step-{index + 1}-python", "version": runtime["python"]},
-                {"id": f"step-{index + 1}-python-environment",
+                {"id": f"{prefix}-python", "version": runtime["python"]},
+                {"id": f"{prefix}-python-environment",
                  "version": "sha256:" + hashlib.sha256(
                      json.dumps(runtime, sort_keys=True, separators=(",", ":")).encode()).hexdigest()},
             ])
-    if platform is None:
-        platform = reuse_operation_checks.read_environment(item.repo_root, declaration, runtime=False)
-        settings["environment"] = platform["variables"]
     return {
         "commandsAndSettings": settings,
         "platformAndTools": {
@@ -342,7 +462,8 @@ def collect_build_details(item):
         },
     }
 
-def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True, source_base=None):
+def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True, source_base=None,
+                   promotion_receipts=None, supplier_parameters=None):
     """Compare this worktree's last completed package with the requested build.
 
     Git compares tracked sources against the recorded source commit. Generated
@@ -364,17 +485,102 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
     if not item.commit:
         reasons.append("No Git source commit is available for recorded build reuse.")
         return decision
+    from packaging.version import Version
+
+    if not require_artifacts and source_base is not None:
+        # Promotion selects products changed by the submitted work. Checking
+        # cached packages and supplier bytes belongs to a requested build.
+        root = item.repo_root
+        relative = (root / (item.contract_path or operations.DEFAULT_CONTRACT)).resolve().relative_to(root).as_posix()
+        historical = sdlc_results._result_git(
+            root, "ls-tree", "-r", "--name-only", source_base, "--", relative, "sdlc/sdlc.yml",
+        ).decode().splitlines()
+        old_path = relative if relative in historical else next(iter(historical), None)
+        previous = load_contract(root / old_path, repo_root=root, commit=source_base) if old_path else {}
+        old_repository = previous.get("repository", {})
+        old_tools = old_repository.get("tools", old_repository.get("capabilities", {}))
+        changes = set(reuse_operation_checks._git(
+            root, "diff", "--name-only", "--no-renames", "-z", source_base, "--",
+        ).split("\0"))
+        changes.update(reuse_operation_checks._git(
+            root, "ls-files", "--others", "--exclude-standard", "-z",
+        ).split("\0"))
+
+        pending_sources = [reference]
+        compared: set[str] = set()
+        changed_sources: set[str] = set()
+        while pending_sources:
+            provider = pending_sources.pop()
+            if provider in compared:
+                continue
+            compared.add(provider)
+            _, kind, name = provider.split(".")
+            product = contract["deliverables"][kind][name]
+            old_product = previous.get("deliverables", {}).get(kind, {}).get(name, {})
+            build = product.get("actions", {}).get("build", {})
+            pending_sources.extend(build.get("uses-artifacts", []))
+            prerequisites = operations.operation_prerequisites(contract, provider + ".actions.build")
+            required = prerequisites.get("tools", prerequisites.get("capabilities", {}))
+            sources = set(deliverable_source_files(root, product, include_deleted=True))
+            sources.update(tool["version-from"]["file"] for tool in required.values() if "version-from" in tool)
+            if "root-dir" in old_product:
+                old_sources = set(deliverable_source_files(root, old_product, commit=source_base))
+                if any(old_product.get(key) != product.get(key) for key in ("root-dir", "additional-source-files")):
+                    retained = set(deliverable_source_files(root, product, commit=source_base))
+                    if retained and retained < old_sources:
+                        old_sources = retained
+                    else:
+                        reasons.append("Changed declared build source scope: " + provider)
+                sources.update(old_sources)
+            changed_sources.update(sources & changes)
+            if (old_product.get("actions", {}).get("build", {}) != build
+                    or old_product.get("build-after", []) != product.get("build-after", [])
+                    or old_product.get("version") != product.get("version")):
+                reasons.append("Changed declared build command or settings: " + provider)
+            if any(old_tools.get(tool_name) != tool for tool_name, tool in required.items()):
+                reasons.append("Changed declared build tools: " + provider)
+        reasons.extend("Changed build source: " + name for name in sorted(changed_sources))
+        if not reasons:
+            # Git cannot see a changed environment variable, installed tool or
+            # caller parameter. Compare the most recent recorded builder for
+            # each input package. No package files are needed for this decision.
+            if promotion_receipts is None:
+                promotion_receipts = {}
+            if target not in promotion_receipts:
+                by_operation: dict[str, dict[str, Any]] = {}
+                for entry in sdlc_results.select_build_check_summaries(root, target=target):
+                    receipt = entry["receipt"]
+                    operation = receipt.get("commandsAndSettings", {}).get("operation")
+                    previous_receipt = by_operation.get(operation)
+                    if operation and (previous_receipt is None or Version(receipt["identity"]["version"])
+                                      > Version(previous_receipt["identity"]["version"])):
+                        by_operation[operation] = receipt
+                promotion_receipts[target] = by_operation
+            for provider in sorted(compared):
+                operation = provider + ".actions.build"
+                receipt = promotion_receipts[target].get(operation)
+                if receipt is None:
+                    continue
+                builder = item
+                if operation != item.operation:
+                    builder, = operations.prepare_operations(root, [
+                        operations.OperationRequest(operation, parameters_if_declared={**parameters, **(supplier_parameters or {})})
+                    ], item.contract_path, context=item.handoff_mode, artifacts=inputs, defer_build_parameters=True)
+                details = collect_build_details(builder, recorded_parameters=receipt["commandsAndSettings"].get("parameters"))
+                for key, facts in details.items():
+                    for field in sorted(receipt[key].keys() | facts.keys()):
+                        if receipt[key].get(field) != facts.get(field):
+                            reasons.append(f"Changed {provider} {key}.{field}")
+        decision["build_needed"] = bool(reasons)
+        return decision
     current_results = reuse_operation_checks.CheckResultStore(item.repo_root).current
     waiting = next((record for record in current_results.records("pending-build", target={"target": target})
                     if record["operation"] == item.operation), None)
-    requests = current_results.records("check-decision") if waiting else []
-    if (waiting and "source_definition" in waiting and ("completed_checks" in waiting or any(
-            reference in record["inputs"]["scope"].get("artifacts", {}) for record in requests))
+    if (waiting and "source_definition" in waiting
             and not store_artifacts._artifact_tag_exists(item.repo_root,
                 sdlc_results.artifact_storage_key(deliverable=reference), waiting["version"])):
-        # Reopen output awaiting a check answer or final receipt/tag completion.
-        # Compare its recorded bytes before using it in this fresh call. Once
-        # tagged, the immutable receipt below supplies its original acceptance.
+        # The builder has finished even if a check failed or was interrupted.
+        # Check the saved output before reusing it. A tag carries its original acceptance.
         owner = reference.split(".")
         product = contract["deliverables"][owner[1]][owner[2]]
         paths = tuple(deliverable_source_files(item.repo_root, product, include_deleted=True))
@@ -396,75 +602,24 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
         except (OSError, ValueError, KeyError, store_artifacts.OperationError):
             matches = False
         if matches:
+            decision["build_details"] = waiting["inputs"]
             decision["result"] = {**waiting["result"], "pending_acceptance": True,
                                   "source_commit": waiting["source_commit"],
                                   "source_definition": waiting["source_definition"],
-                                  **({"completed_checks": waiting["completed_checks"]}
-                                     if "completed_checks" in waiting else {}),
                                   "build_decision": "awaiting_check", "commit": item.commit}
             return decision
-        decision["abandoned_decisions"] = [record["decision_id"] for record in requests
+        decision["abandoned_decisions"] = [record["decision_id"] for record in current_results.records("check-decision")
                                           if reference in record["inputs"]["scope"].get("artifacts", {})]
     candidates = [
         build for build in sdlc_results.select_build_check_summaries(
-            item.repo_root, qualification_level=item.qualification_level, target=target)
+            item.repo_root, qualification_level=item.qualification_level, target=target, require_package_level=True)
         if build["receipt"].get("commandsAndSettings", {}).get("operation") == item.operation
     ]
     if not candidates:
-        if not require_artifacts and source_base is not None:
-            owner = reference.split(".")
-            product = contract["deliverables"][owner[1]][owner[2]]
-            sources = set(deliverable_source_files(item.repo_root, product, include_deleted=True))
-            needed = list(item.artifact_references)
-            covered: set[str] = set()
-            while needed:
-                dependency = needed.pop()
-                if dependency in covered:
-                    continue
-                covered.add(dependency)
-                parts = dependency.split(".")
-                declaration = contract["deliverables"][parts[1]][parts[2]]
-                sources.update(deliverable_source_files(item.repo_root, declaration, include_deleted=True))
-                needed.extend(declaration.get("actions", {}).get("build", {}).get("uses-artifacts", []))
-            required = item.prerequisites.get("tools", {})
-            for name in required:
-                version_source = contract.get("repository", {}).get("tools", {}).get(name, {}).get("version-from")
-                if version_source:
-                    sources.add(version_source["file"])
-            changes = set(reuse_operation_checks._git(
-                item.repo_root, "diff", "--name-only", "--no-renames", "-z", source_base, "--").split("\0"))
-            changes.update(reuse_operation_checks._git(
-                item.repo_root, "ls-files", "--others", "--exclude-standard", "-z").split("\0"))
-            reasons.extend("Changed build source: " + name for name in sorted(sources & changes))
-            # Compare the build declaration at the release commit, independently
-            # of checks and repository metadata. This is a Git history read, not
-            # a fallback for the current configuration location.
-            relative = (item.repo_root / (item.contract_path or operations.DEFAULT_CONTRACT)).resolve().relative_to(item.repo_root).as_posix()
-            historical = sdlc_results._build_git(
-                item.repo_root, "ls-tree", "-r", "--name-only", source_base, "--",
-                relative, "sdlc/sdlc.yml").decode().splitlines()
-            old_path = relative if relative in historical else next(iter(historical), None)
-            previous = load_contract(item.repo_root / old_path, repo_root=item.repo_root, commit=source_base) if old_path else {}
-            old_product = previous.get("deliverables", {}).get(owner[1], {}).get(owner[2], {})
-            if any(old_product.get(key) != product.get(key) for key in ("root-dir", "additional-source-files", "version")):
-                reasons.append("Changed declared build source scope.")
-            if "root-dir" in old_product:
-                old_sources = set(deliverable_source_files(item.repo_root, old_product, commit=source_base))
-                reasons.extend("Changed previous build source: " + name for name in sorted((old_sources - sources) & changes))
-            if (old_product.get("actions", {}).get("build") != product["actions"]["build"]
-                    or old_product.get("build-after", []) != product.get("build-after", [])):
-                reasons.append("Changed declared build command or settings.")
-            old_tools = previous.get("repository", {}).get("tools", {})
-            new_tools = contract.get("repository", {}).get("tools", {})
-            if any(old_tools.get(name) != new_tools.get(name) for name in required):
-                reasons.append("Changed declared build tools.")
-            decision["build_needed"] = bool(reasons)
-            return decision
         reasons.append("No completed build with the required format, target and level in this worktree.")
         return decision
     # Each producer has one current history key. During adoption an earlier
     # supported layout can coexist; compare the newest completed version.
-    from packaging.version import Version
     build = max(candidates, key=lambda value: Version(value["receipt"]["identity"]["version"]))
     receipt = build["receipt"]
     decision["previous_receipt"] = receipt
@@ -505,12 +660,7 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
     ).split("\0")
     for name in sorted((set(changed) | set(untracked)) & (current | previous_sources)):
         reasons.append("Changed build source: " + name)
-    details = collect_build_details(item)
-    # An omitted builder-only argument retains its previously accepted value
-    # for comparison. It must be supplied before any new builder is invoked.
-    old_parameters = receipt["commandsAndSettings"].get("parameters", {})
-    details["commandsAndSettings"]["parameters"].update({
-        name: old_parameters[name] for name in item.deferred_parameters if name in old_parameters})
+    details = collect_build_details(item, recorded_parameters=receipt["commandsAndSettings"].get("parameters"))
     for key in ("commandsAndSettings", "platformAndTools"):
         old, new = receipt[key], details[key]
         for field in sorted(old.keys() | new.keys()):
@@ -631,7 +781,7 @@ def execute_sdlc_operations(
                     record = current._expand(entry["record"], current.value["inputGroups"])
                     arguments = record.get("inputs", {}).get("arguments", [])
                     if any(len(argv) == len(arguments) and all(
-                        token == old or operations.PLACEHOLDER_RE.fullmatch(token)
+                        token == old or PLACEHOLDER_RE.fullmatch(token)
                         for token, old in zip(argv, arguments, strict=True)
                     ) for argv in commands_now):
                         continue  # A moved command retains its original pass.
@@ -821,7 +971,8 @@ def execute_sdlc_operations(
                 ], item.contract_path, context=item.handoff_mode, artifacts=available)[0]
                 refreshed = replace(refreshed, qualification_level=item.qualification_level, build_target=target,
                     source_input_paths=transaction.declared_input_paths, current_version=transaction.version,
-                    check_answers=item.check_answers, test_context=item.test_context)
+                    check_answers=item.check_answers, test_context=item.test_context,
+                    build_details=comparison["build_details"])
                 commands[item.operation] = refreshed
                 by_reference[reference] = refreshed
                 build_context["transactions"][key] = transaction
@@ -831,17 +982,11 @@ def execute_sdlc_operations(
     def run_check(item):
         owner = item.operation.split(".actions.", 1)[0]
         producer = by_reference.get(owner)
-        if (item.automatic_check and producer is not None
+        previous = prepare_build_or_reuse(producer)["result"] if producer is not None else None
+        pending = previous is not None and previous.get("pending_acceptance")
+        if (item.automatic_check and producer is not None and previous is not None and not pending
                 and not (set(item.artifact_references) - {owner})
-                and not (set(producer.artifact_references) - available.keys())
-                and (previous := prepare_build_or_reuse(producer)["result"]) is not None
-                and (not previous.get("pending_acceptance") or "completed_checks" in previous)):
-            if "completed_checks" in previous:
-                original = next((check for check in previous["completed_checks"]
-                                 if check.get("operation") == item.operation), None)
-                if original is not None:
-                    results.append(original)
-                    return original
+                and not (set(producer.artifact_references) - available.keys())):
             # The original artifact acceptance remains attached to its original
             # check versions. This records a skipped automatic gate, not a new pass.
             automatic_result: dict[str, Any] = {"operation": item.operation, "status": "no_op",
@@ -849,13 +994,13 @@ def execute_sdlc_operations(
             results.append(automatic_result)
             return automatic_result
         original = source_results.get((item.operation, item.check_group))
-        if (item.check_results is None and not item.artifact_references and original
+        # Pending package bytes may be reusable even when its test inputs changed.
+        # Let the check runner select a pass against this checkout's declared inputs.
+        if (not pending and item.check_results is None and not item.artifact_references and original
                 and original.get("commit") == item.commit and sufficient_level(original, item)
                 and original.get("parameters", {}) == dict(item.parameters)):
             results.append(original)
             return original
-        if producer is not None:
-            prepare_build_or_reuse(producer)
         current_commit = operations.repository_commit(item.repo_root)
         if item.commit != current_commit:
             item = replace(item, commit=current_commit)
@@ -935,6 +1080,14 @@ def execute_sdlc_operations(
                     result = {**original, "build_decision": "reused"}
                     results.append(result)
                 else:
+                    target_key = (reference, item.build_target or dict(item.parameters).get("target", "native"))
+                    records_receipt = build_context is not None and target_key in build_context["prepared"]
+                    required_tools = item.prerequisites.get("tools", item.prerequisites.get("capabilities", {}))
+                    if records_receipt or any("version" in tool for tool in required_tools.values()):
+                        # Bind the measured compiler to this attempt before it produces files.
+                        item = replace(item, build_details=collect_build_details(item))
+                        if records_receipt:
+                            build_context["prepared"][target_key] = item
                     result = run(item)
                     if comparison is not None:
                         result["rebuild_reasons"] = comparison["rebuild_reasons"]
@@ -959,7 +1112,8 @@ def execute_sdlc_operations(
                     available.update(produced)
                     completed_work.add(operation)
                     if (build_context and key in build_context["transactions"]
-                            and not result.get("build_tag") and not result.get("prepared_receipt")):
+                            and not result.get("build_tag") and not result.get("prepared_receipt")
+                            and not result.get("pending_acceptance")):
                         transaction = build_context["transactions"][key]
                         reuse_operation_checks.CheckResultStore(item.repo_root).current.put(
                             "pending-build", item.operation, {"target": key[1]}, {
@@ -970,9 +1124,7 @@ def execute_sdlc_operations(
                                                  ).relative_to(item.repo_root).as_posix(),
                                     "deliverable": reference,
                                 },
-                                **({"completed_checks": result["completed_checks"]}
-                                   if "completed_checks" in result else {}),
-                                "inputs": collect_build_details(item), "dependencies": inputs,
+                                "inputs": item.build_details, "dependencies": inputs,
                                 "files": reuse_operation_checks.artifact_inputs(item.repo_root, produced),
                                 "result": result,
                             })
@@ -1014,12 +1166,7 @@ def execute_sdlc_operations(
                     results.append({"operation": item.operation, "status": "no_op",
                                     "no_op": "no_deliverable_change", "steps": []})
                     continue
-            references = build_dependencies(item) | {reference}
-            files = {
-                **(item.with_artifacts(available).selected_artifacts or {}),
-                **{key: available[key] for key in references if key in available},
-            }
-            if run(replace(item, selected_artifacts=files or item.selected_artifacts))["status"] in operations.FAILED_STATUSES:
+            if run(item.with_artifacts(available))["status"] in operations.FAILED_STATUSES:
                 break
     # An operation can finish only by returning its outcome. Missing outcomes
     # must not turn an incomplete batch into an accepted source commit.

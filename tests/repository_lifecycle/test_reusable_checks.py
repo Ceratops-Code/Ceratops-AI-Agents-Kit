@@ -73,7 +73,12 @@ def test_qualification_matrix_keeps_original_identity(check_store, earlier, cand
     path, original = attempt(check_store, context(earlier))
     selected = check_store.select(context(candidate, workVersion="7" * 40),
                                   check_id="repository.actions.pre-build-checks.check-groups.tests")
-    eligible = store.LEVELS.index(earlier) >= store.LEVELS.index(candidate)
+    eligible = earlier in {
+        "alpha": {"alpha", "beta", "rc", "final"},
+        "beta": {"alpha", "beta", "rc", "final"},
+        "rc": {"rc", "final"},
+        "final": {"final"},
+    }[candidate]
     assert selected["decision"] == ("reuse" if eligible else "execute")
     if eligible:
         assert {key: selected["record"][key] for key in original} == original

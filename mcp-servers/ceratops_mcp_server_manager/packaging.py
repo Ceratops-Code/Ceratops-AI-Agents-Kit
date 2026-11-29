@@ -39,7 +39,7 @@ from .contracts import (
     token,
 )
 from .engine import Engine, global_runtime, preflight_release, run, wheel_metadata
-from .storage import Layout
+from .storage import PUBLISH_STAGING_DIRECTORY, Layout
 
 
 @dataclass(frozen=True)
@@ -356,15 +356,28 @@ def package(source: Path, *, lock_only: bool = False,
             if version in versions and versions[version] != release_hash:
                 raise DeploymentError("version already identifies another artifact; publish a new version")
             target = layout.path("artifacts", version, release_hash)
+            staged = layout.path("artifacts", version, PUBLISH_STAGING_DIRECTORY)
+            if staged.exists():
+                layout._remove_tree(staged)
             if not target.exists():
                 layout.directory("artifacts", version)
-                # Source is the verified temporary root; destination cannot be
-                # caller-selected and the registry is committed only afterwards.
-                staged = temporary / "release"
-                staged.mkdir()
-                for file in [*wheels, manifest_path]:
-                    shutil.copyfile(file, staged / file.name)
-                os.replace(staged, target)
+                # Create the sibling with the cache parent's permissions.
+                # Renaming a directory from private staging carries its ACL along.
+                try:
+                    staged.mkdir()
+                    for file in [*wheels, manifest_path]:
+                        shutil.copyfile(file, staged / file.name)
+                    os.replace(staged, target)
+                except BaseException as exc:
+                    if staged.exists():
+                        try:
+                            layout._remove_tree(staged)
+                        except (DeploymentError, OSError) as cleanup_error:
+                            raise DeploymentError(
+                                f"publish artifact {target}: {exc}\n"
+                                f"remove publication staging {staged}: {cleanup_error}"
+                            ) from exc
+                    raise
             for file in [*wheels, manifest_path]:
                 if digest(layout.path("artifacts", version, release_hash, file.name)) != digest(file):
                     raise DeploymentError("existing immutable artifact is incomplete or changed")

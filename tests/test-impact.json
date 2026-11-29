@@ -587,6 +587,7 @@
         "uv",
         "node",
         "npm",
+        "rg",
         "powershell"
       ],
       "environment": [
@@ -1247,6 +1248,7 @@
       "suites": [
         "repository-compatibility",
         "repository-checks",
+        "repository-health",
         "repository-operations",
         "mcp-identities",
         "artifact-storage",
@@ -1330,7 +1332,6 @@
         "skills/ceratops-repo-lifecycle/scripts/repository_operation.py",
         "skills/ceratops-repo-lifecycle/scripts/run_build_operations.py",
         "skills/ceratops-repo-lifecycle/scripts/execute_skill_actions.py",
-        "skills/ceratops-repo-lifecycle/scripts/check_deployment_receipts.py",
         "skills/ceratops-repo-lifecycle/references/schemas/sdlc.v*.schema.json"
       ],
       "suites": [
@@ -1554,11 +1555,20 @@
         "skills/ceratops-repo-lifecycle/references/contracts/github-org-deterministic-contract.json",
         "skills/ceratops-repo-lifecycle/references/contracts/github-org-nondeterministic-contract.json",
         "skills/ceratops-repo-lifecycle/references/contracts/github-pr-readiness-nondeterministic-contract.json",
-        "skills/ceratops-repo-lifecycle/references/contracts/github-repo-deterministic-contract.json",
         "skills/ceratops-repo-lifecycle/references/contracts/github-repo-nondeterministic-contract.json"
       ],
       "suites": [
         "github-contracts"
+      ]
+    },
+    {
+      "id": "repository-health-contract",
+      "paths": [
+        "skills/ceratops-repo-lifecycle/references/contracts/github-repo-deterministic-contract.json"
+      ],
+      "suites": [
+        "github-contracts",
+        "repository-health"
       ]
     },
     {
@@ -2145,6 +2155,8 @@
       ],
       "suites": [
         "github-contracts",
+        "repository-health",
+        "repository-checks",
         "dependabot-coverage",
         "github-workflows"
       ]
@@ -2239,7 +2251,7 @@
     {
       "id": "completed-build-records",
       "paths": [
-        ".build/**"
+        ".ceratops/build/**"
       ],
       "reason": "Build receipts and compact outcomes select reuse; they are not executable inputs to the checks they record."
     },

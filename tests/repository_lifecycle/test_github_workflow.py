@@ -9,7 +9,6 @@ import tempfile
 import threading
 import unittest
 from contextlib import nullcontext
-from typing import Any
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -431,14 +430,6 @@ class ShipTests(unittest.TestCase):
     commit = "a" * 40
 
     def setUp(self) -> None:
-        """Keep legacy ship tests focused below checkpoint recovery ownership."""
-
-        recovery = mock.patch.object(
-            ship.merge,
-            "restore_unfinished_checkpoints",
-        )
-        recovery.start()
-        self.addCleanup(recovery.stop)
         actions_status = mock.patch.object(
             ship.actions_availability,
             "confirmed_actions_outage",
@@ -476,8 +467,6 @@ class ShipTests(unittest.TestCase):
             title=None,
             body=None,
             merge_method="merge",
-            pending_work_check=False,
-            pending_work_scope=None,
             delete_branch=False,
             reusable_head=True,
             ci_wait_seconds=30,
@@ -538,81 +527,6 @@ class ShipTests(unittest.TestCase):
             target_commit,
         )
 
-    def checkpoint_repository(
-        self,
-        temporary_directory: str,
-        *,
-        phase: str = "prepared",
-        release_moved: bool = True,
-        remote_contains: bool = True,
-    ) -> tuple[pathlib.Path, pathlib.Path, str, str]:
-        """Create one local/remote graph and its exact ship checkpoint."""
-
-        root = pathlib.Path(temporary_directory)
-        remote = root / "remote.git"
-        repo_root = root / "project"
-        remote.mkdir()
-        repo_root.mkdir()
-        self.git(remote, "init", "--bare")
-        self.git(repo_root, "init")
-        self.git(repo_root, "config", "user.email", "test@example.invalid")
-        self.git(repo_root, "config", "user.name", "Test Agent")
-        (repo_root / "tracked.txt").write_text(
-            "base\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        self.git(repo_root, "add", "tracked.txt")
-        self.git(repo_root, "commit", "-m", "base")
-        self.git(repo_root, "branch", "-M", "main")
-        base = self.git(repo_root, "rev-parse", "HEAD")
-        if remote_contains:
-            checkpoint_commit = base
-        else:
-            self.git(repo_root, "switch", "-c", "checkpoint-work")
-            (repo_root / "tracked.txt").write_text(
-                "base\ncheckpoint\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            self.git(repo_root, "add", "tracked.txt")
-            self.git(repo_root, "commit", "-m", "checkpoint")
-            checkpoint_commit = self.git(repo_root, "rev-parse", "HEAD")
-            self.git(repo_root, "switch", "main")
-        (repo_root / "tracked.txt").write_text(
-            "base\nremote main\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        self.git(repo_root, "add", "tracked.txt")
-        self.git(repo_root, "commit", "-m", "remote main")
-        current_commit = self.git(repo_root, "rev-parse", "HEAD")
-        release_commit = current_commit if release_moved else checkpoint_commit
-        self.git(repo_root, "branch", "release/local", release_commit)
-        self.git(repo_root, "remote", "add", "origin", str(remote))
-        self.git(repo_root, "push", "origin", "main")
-        checkpoint = ship._checkpoint_path(
-            repo_root,
-            "owner/repo",
-            checkpoint_commit,
-        )
-        checkpoint.parent.mkdir(parents=True)
-        checkpoint.write_text(
-            json.dumps(
-                {
-                    "version": 1,
-                    "repository": "owner/repo",
-                    "commit": checkpoint_commit,
-                    "head_branch": "release/local",
-                    "base_branch": "main",
-                    "pending_work": {"enabled": False},
-                    "phase": phase,
-                }
-            ),
-            encoding="utf-8",
-            newline="\n",
-        )
-        return repo_root, checkpoint, checkpoint_commit, current_commit
 
     def pending_scope(self, target_commit: str) -> dict[str, object]:
         return {
@@ -701,100 +615,25 @@ class ShipTests(unittest.TestCase):
 
         self.assertEqual(findings, [])
 
-    def test_pending_work_blocks_before_ensure_pr(self) -> None:
-        state = {
-            "version": 1,
-            "repository": "owner/repo",
-            "commit": self.commit,
-            "head_branch": "release/local",
-            "base_branch": "main",
-            "pending_work": {
-                "enabled": True,
-                "scope_sha256": "b" * 64,
-            },
-            "phase": "prepared",
-        }
-        finding = {
-            "kind": "dirty_worktree",
-            "subject": "selected",
-            "detail": "1 status entry",
-        }
+    def test_pr_creation_runs_without_promotion_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root = pathlib.Path(temporary_directory)
-            args = self.args(repo_root)
-            args.pending_work_check = True
-            args.pending_work_scope = repo_root / "scope.json"
-            checkpoint = repo_root / "checkpoint.json"
+            repo = pathlib.Path(temporary_directory)
+            args = self.args(repo)
             with (
-                mock.patch.object(
-                    ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"
-                ),
-                mock.patch.object(ship, "_resolve_commit", return_value=self.commit),
-                mock.patch.object(
-                    ship,
-                    "load_pending_work_scope",
-                    return_value=(
-                        state["pending_work"],
-                        self.pending_scope(self.commit),
-                    ),
-                ),
-                mock.patch.object(
-                    ship,
-                    "_load_or_create_checkpoint",
-                    return_value=(checkpoint, state),
-                ),
-                mock.patch.object(
-                    ship,
-                    "_pending_work_findings",
-                    return_value=[finding],
-                ),
-                mock.patch.object(ship.ensure_pr, "ensure_pr") as ensure,
-                mock.patch.object(ship, "_live_pr") as live_pr,
-                mock.patch.object(ship, "run_parallel_gates") as gates,
-                mock.patch.object(ship.merge, "merge_verified_pr") as merge_pr,
-                mock.patch.object(ship.sync, "sync_main") as sync_main,
+                mock.patch.object(ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"),
+                mock.patch.object(ship.ensure_pr, "ensure_pr", side_effect=ValueError("reached PR creation")) as ensure,
+                mock.patch.object(ship, "_fresh_remote_base_head", return_value=self.commit),
+                mock.patch.object(ship.git_branches, "_is_ancestor", return_value=False),
+                self.assertRaisesRegex(ValueError, "reached PR creation"),
             ):
-                result = ship.ship(args)
+                ship.ship(args)
+            ensure.assert_called_once()
 
-        self.assertEqual(
-            result,
-            {
-                "status": "pending_work",
-                "phase": "prepared",
-                "repository": "owner/repo",
-                "commit": self.commit,
-                "remote_mutation": False,
-                "findings": [finding],
-            },
-        )
-        ensure.assert_not_called()
-        live_pr.assert_not_called()
-        gates.assert_not_called()
-        merge_pr.assert_not_called()
-        sync_main.assert_not_called()
+    def test_ship_cli_accepts_the_release_branch_alone(self) -> None:
+        self.assertEqual(ship_pull_request.build_parser().parse_args(
+            ["--head-branch", "release/local"]).head_branch, "release/local")
 
-    def test_pending_work_flags_are_explicit_and_consistent(self) -> None:
-        parser = ship_pull_request.build_parser()
-        with self.assertRaises(SystemExit):
-            parser.parse_args(["--head-branch", "release/local"])
-
-        args = self.args(pathlib.Path.cwd())
-        args.pending_work_check = True
-        with self.assertRaisesRegex(
-            ship.ShipError,
-            "requires --pending-work-scope",
-        ):
-            ship.load_pending_work_scope(args, pathlib.Path.cwd(), self.commit, ship.ShipError)
-
-        args.pending_work_check = False
-        args.pending_work_scope = pathlib.Path("scope.json")
-        with self.assertRaisesRegex(
-            ship.ShipError,
-            "cannot be used",
-        ):
-            ship.load_pending_work_scope(args, pathlib.Path.cwd(), self.commit, ship.ShipError)
-
-    def test_pending_work_scope_is_normalized_and_hashed(self) -> None:
+    def test_promotion_scope_returns_recorded_branch_tips(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             repo_root = pathlib.Path(temporary_directory)
             scope_path = repo_root / "scope.json"
@@ -820,20 +659,10 @@ class ShipTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            args = self.args(repo_root)
-            args.pending_work_check = True
-            args.pending_work_scope = scope_path
-
-            identity, scope = ship.load_pending_work_scope(
-                args,
-                repo_root,
-                self.commit,
-                ship.ShipError,
+            scope = preserve_check_references.parse_promotion_scope(
+                json.loads(scope_path.read_text()), repo_root, "release/local", self.commit, ship.ShipError,
             )
 
-        self.assertTrue(identity["enabled"])
-        self.assertRegex(identity["scope_sha256"], r"^[0-9a-f]{64}$")
-        assert scope is not None
         self.assertEqual(
             scope["sources"],
             [
@@ -850,254 +679,17 @@ class ShipTests(unittest.TestCase):
             ],
         )
 
-    def test_pending_work_mode_is_pinned_in_checkpoint(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root = pathlib.Path(temporary_directory)
-            self.git(repo_root, "init")
-            self.git(repo_root, "config", "user.email", "test@example.invalid")
-            self.git(repo_root, "config", "user.name", "Test Agent")
-            (repo_root / "tracked.txt").write_text(
-                "base\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            self.git(repo_root, "add", "tracked.txt")
-            self.git(repo_root, "commit", "-m", "base")
-            self.git(repo_root, "branch", "-M", "release/local")
-            commit = self.git(repo_root, "rev-parse", "HEAD")
-            args = self.args(repo_root)
-            args.commit = commit
-            first_identity = {"enabled": False}
-            checkpoint, _ = ship._load_or_create_checkpoint(
-                args,
-                repo_root,
-                "owner/repo",
-                commit,
-                first_identity,
-            )
-            with self.assertRaisesRegex(
-                ship.ShipError,
-                "checkpoint identity drift",
-            ):
-                ship._load_or_create_checkpoint(
-                    args,
-                    repo_root,
-                    "owner/repo",
-                    commit,
-                    {
-                        "enabled": True,
-                        "scope_sha256": "c" * 64,
-                    },
-                )
 
-            checkpoint.unlink()
-
-    def test_obsolete_prepared_checkpoint_is_removed_before_resume(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root, checkpoint, _commit, _ = self.checkpoint_repository(
-                temporary_directory
-            )
-            api_result = mock.Mock(ok=True, data=[])
-            with mock.patch.object(
-                ship,
-                "run_gh_api",
-                return_value=api_result,
-            ) as lookup:
-                selected = ship._find_incomplete_commit(
-                    repo_root,
-                    "owner/repo",
-                    "release/local",
-                    "main",
-                    "origin",
-                )
-
-            self.assertIsNone(selected)
-            self.assertFalse(checkpoint.exists())
-            lookup.assert_called_once_with(
-                "GET",
-                "/repos/owner/repo/pulls?state=all&per_page=100",
-                paginate=True,
-                cwd=repo_root,
-            )
-
-    def test_checkpoint_cleanup_requires_prepared_phase(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root, checkpoint, commit, _ = self.checkpoint_repository(
-                temporary_directory,
-                phase="pr_ready",
-            )
-            with mock.patch.object(ship, "run_gh_api") as lookup:
-                selected = ship._find_incomplete_commit(
-                    repo_root,
-                    "owner/repo",
-                    "release/local",
-                    "main",
-                    "origin",
-                )
-
-            self.assertEqual(selected, commit)
-            self.assertTrue(checkpoint.is_file())
-            lookup.assert_not_called()
-
-    def test_checkpoint_cleanup_requires_moved_local_head(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root, checkpoint, commit, _ = self.checkpoint_repository(
-                temporary_directory,
-                release_moved=False,
-            )
-            with mock.patch.object(ship, "run_gh_api") as lookup:
-                selected = ship._find_incomplete_commit(
-                    repo_root,
-                    "owner/repo",
-                    "release/local",
-                    "main",
-                    "origin",
-                )
-
-            self.assertEqual(selected, commit)
-            self.assertTrue(checkpoint.is_file())
-            lookup.assert_not_called()
-
-    def test_checkpoint_cleanup_requires_remote_base_containment(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root, checkpoint, commit, _ = self.checkpoint_repository(
-                temporary_directory,
-                remote_contains=False,
-            )
-            with mock.patch.object(ship, "run_gh_api") as lookup:
-                selected = ship._find_incomplete_commit(
-                    repo_root,
-                    "owner/repo",
-                    "release/local",
-                    "main",
-                    "origin",
-                )
-
-            self.assertEqual(selected, commit)
-            self.assertTrue(checkpoint.is_file())
-            lookup.assert_not_called()
-
-    def test_checkpoint_cleanup_requires_no_exact_head_pr(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root, checkpoint, commit, _ = self.checkpoint_repository(
-                temporary_directory
-            )
-            api_result = mock.Mock(
-                ok=True,
-                data=[{"number": 17, "head": {"sha": commit}}],
-            )
-            with mock.patch.object(
-                ship,
-                "run_gh_api",
-                return_value=api_result,
-            ):
-                selected = ship._find_incomplete_commit(
-                    repo_root,
-                    "owner/repo",
-                    "release/local",
-                    "main",
-                    "origin",
-                )
-
-            self.assertEqual(selected, commit)
-            self.assertTrue(checkpoint.is_file())
-
-    def test_checkpoint_cleanup_preserves_state_when_github_is_unavailable(
-        self,
-    ) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root, checkpoint, _, _ = self.checkpoint_repository(
-                temporary_directory
-            )
-            api_result = mock.Mock(
-                ok=False,
-                data=None,
-                message="offline",
-                status=503,
-            )
-            with (
-                mock.patch.object(
-                    ship,
-                    "run_gh_api",
-                    return_value=api_result,
-                ),
-                self.assertRaisesRegex(ship.ShipError, "repository PR lookup failed"),
-            ):
-                ship._find_incomplete_commit(
-                    repo_root,
-                    "owner/repo",
-                    "release/local",
-                    "main",
-                    "origin",
-                )
-
-            self.assertTrue(checkpoint.is_file())
-
-    def test_checkpoint_cleanup_keeps_multiple_survivors_blocking(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root, first, _, current_commit = self.checkpoint_repository(
-                temporary_directory,
-                phase="pr_ready",
-            )
-            second = ship._checkpoint_path(
-                repo_root,
-                "owner/repo",
-                current_commit,
-            )
-            second.write_text(
-                json.dumps(
-                    {
-                        "version": 1,
-                        "repository": "owner/repo",
-                        "commit": current_commit,
-                        "head_branch": "release/local",
-                        "base_branch": "main",
-                        "pending_work": {"enabled": False},
-                        "phase": "pr_ready",
-                    }
-                ),
-                encoding="utf-8",
-                newline="\n",
-            )
-            with (
-                mock.patch.object(ship, "run_gh_api") as lookup,
-                self.assertRaisesRegex(
-                    ship.ShipError,
-                    "Multiple incomplete checkpoints",
-                ),
-            ):
-                ship._find_incomplete_commit(
-                    repo_root,
-                    "owner/repo",
-                    "release/local",
-                    "main",
-                    "origin",
-                )
-
-            self.assertTrue(first.is_file())
-            self.assertTrue(second.is_file())
-            lookup.assert_not_called()
-
-    def test_pending_work_cli_result_is_nonzero(self) -> None:
-        pending = {
-            "status": "pending_work",
-            "phase": "prepared",
-            "remote_mutation": False,
-            "findings": [],
-        }
+    def test_ship_cli_reports_the_merged_commit(self) -> None:
+        merged = {"status": "shipped", "commit": self.commit}
         with (
-            mock.patch.object(ship, "ship", return_value=pending),
-            mock.patch("builtins.print"),
+            mock.patch.object(ship, "ship", return_value=merged),
+            mock.patch("builtins.print") as output,
         ):
-            exit_code = ship_pull_request.main(
-                [
-                    "--head-branch",
-                    "release/local",
-                    "--no-pending-work-check",
-                ]
-            )
+            exit_code = ship_pull_request.main(["--head-branch", "release/local"])
 
-        self.assertEqual(exit_code, 2)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(json.loads(output.call_args.args[0]), merged)
 
     def test_passing_mergeability_is_not_treated_as_pending(self) -> None:
         findings = [
@@ -1473,546 +1065,137 @@ class ShipTests(unittest.TestCase):
 
         resolution_required.assert_called_once_with("main", args.repo_root)
 
-    def test_ship_removes_only_completed_same_pr_checkpoints(self) -> None:
-        state = {
-            "version": 1,
-            "repository": "owner/repo",
-            "commit": self.commit,
-            "head_branch": "release/local",
-            "base_branch": "main",
-            "phase": "prepared",
-        }
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root = pathlib.Path(temporary_directory)
-            args = self.args(repo_root)
-            checkpoint = repo_root / "checkpoint.json"
-            checkpoint.write_text("checkpoint", encoding="utf-8")
-            checkpoint_temporary = checkpoint.with_suffix(".tmp")
-            checkpoint_temporary.write_text("stale", encoding="utf-8")
-            same_pr_checkpoint = repo_root / "same-pr.json"
-            same_pr_checkpoint.write_text(
-                json.dumps(
-                    {
-                        **state,
-                        "commit": "c" * 40,
-                        "phase": "pr_ready",
-                        "pr": 17,
-                    }
-                ),
-                encoding="utf-8",
-            )
-            same_pr_temporary = same_pr_checkpoint.with_suffix(".tmp")
-            same_pr_temporary.write_text("stale", encoding="utf-8")
-            unrelated_checkpoint = repo_root / "unrelated.json"
-            unrelated_checkpoint.write_text(
-                json.dumps(
-                    {
-                        **state,
-                        "commit": "d" * 40,
-                        "phase": "pr_ready",
-                        "pr": 99,
-                    }
-                ),
-                encoding="utf-8",
-            )
-            unrelated_temporary = unrelated_checkpoint.with_suffix(".tmp")
-            unrelated_temporary.write_text("retained", encoding="utf-8")
-            unidentifiable_checkpoint = repo_root / "unidentifiable.json"
-            unidentifiable_checkpoint.write_text("invalid", encoding="utf-8")
-            with (
-                mock.patch.object(
-                    ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"
-                ),
-                mock.patch.object(ship, "_resolve_commit", return_value=self.commit),
-                mock.patch.object(
-                    ship,
-                    "_load_or_create_checkpoint",
-                    return_value=(checkpoint, state),
-                ),
-                mock.patch.object(ship, "_write_checkpoint"),
-                mock.patch.object(
-                    ship.ensure_pr,
-                    "ensure_pr",
-                    return_value={
-                        "pr": 17,
-                        "url": "https://example.test/pr/17",
-                    },
-                ) as ensure,
-                mock.patch.object(
-                    ship,
-                    "_live_pr",
-                    return_value={
-                        "state": "OPEN",
-                        "headRefOid": self.commit,
-                    },
-                ),
-                mock.patch.object(
-                    ship,
-                    "run_parallel_gates",
-                    return_value={
-                        "disposition": "passed",
-                        "authorization_required": False,
-                        "ci": {
-                            "base": "main",
-                            "head_oid": self.commit,
-                            "review_required": False,
-                        },
-                    },
-                ) as gates,
-                mock.patch.object(
-                    ship.merge,
-                    "merge_verified_pr",
-                    return_value={
-                        "status": "merged",
-                        "merged_at": "2026-07-25T00:00:00Z",
-                        "merge_commit": "b" * 40,
-                    },
-                ) as merge_pr,
-                mock.patch.object(
-                    ship.sync,
-                    "sync_main",
-                    return_value={"head": "b" * 40},
-                ) as sync_main,
-                mock.patch.object(
-                    ship,
-                    "restore_reusable_branch",
-                    return_value={
-                        "branch": "release/local",
-                        "status": "restored",
-                        "head": "b" * 40,
-                    },
-                ),
-            ):
-                result = ship.ship(args)
-            checkpoint_removed = not checkpoint.exists()
-            checkpoint_temporary_removed = not checkpoint_temporary.exists()
-            same_pr_removed = not same_pr_checkpoint.exists()
-            same_pr_temporary_removed = not same_pr_temporary.exists()
-            unrelated_retained = unrelated_checkpoint.exists()
-            unrelated_temporary_retained = unrelated_temporary.exists()
-            unidentifiable_retained = unidentifiable_checkpoint.exists()
-
-        self.assertEqual(result["status"], "shipped")
-        self.assertEqual(
-            result["changes"],
-            [
-                "pr_ready",
-                "gates_passed",
-                "merged",
-                "reusable_branch_restored",
-                "synchronized",
-            ],
-        )
-        self.assertTrue(checkpoint_removed)
-        self.assertTrue(checkpoint_temporary_removed)
-        self.assertTrue(same_pr_removed)
-        self.assertTrue(same_pr_temporary_removed)
-        self.assertTrue(unrelated_retained)
-        self.assertTrue(unrelated_temporary_retained)
-        self.assertTrue(unidentifiable_retained)
-        self.assertEqual(result["removed_checkpoints"], 2)
-        ensure.assert_called_once()
-        self.assertEqual(gates.call_count, 2)
-        merge_pr.assert_called_once()
-        self.assertEqual(merge_pr.call_args.args[0].wait_seconds, 0)
-        self.assertTrue(merge_pr.call_args.args[0].admin)
-        sync_main.assert_called_once()
 
     def test_ship_required_review_admin_merges_without_handoff(self) -> None:
-        merge_commit = "b" * 40
-        state = {
-            "version": 1,
-            "repository": "owner/repo",
-            "commit": self.commit,
-            "head_branch": "release/local",
-            "base_branch": "main",
-            "phase": "pr_ready",
-            "pr": 17,
-            "url": "https://example.test/pr/17",
-        }
         with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root = pathlib.Path(temporary_directory)
-            args = self.args(repo_root)
-            checkpoint = repo_root / "checkpoint.json"
-            checkpoint.write_text("checkpoint", encoding="utf-8")
+            repo = pathlib.Path(temporary_directory)
+            args = self.args(repo)
+            args.reusable_head = False
+            head = self.git(repo, "rev-parse", "HEAD")
+            answered = {"disposition": "admin_authorized", "ci": {"head_oid": head, "base": "main"}}
             with (
-                mock.patch.object(
-                    ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"
-                ),
-                mock.patch.object(ship, "_resolve_commit", return_value=self.commit),
-                mock.patch.object(
-                    ship,
-                    "_load_or_create_checkpoint",
-                    return_value=(checkpoint, state),
-                ),
-                mock.patch.object(ship, "_write_checkpoint") as write_checkpoint,
-                mock.patch.object(
-                    ship,
-                    "_live_pr",
-                    return_value={
-                        "state": "OPEN",
-                        "headRefOid": self.commit,
-                    },
-                ),
-                mock.patch.object(
-                    ship,
-                    "run_parallel_gates",
-                    return_value={
-                        "disposition": "admin_authorized",
-                        "authorization_required": False,
-                        "ci": {
-                            "base": "main",
-                            "head_oid": self.commit,
-                            "review_required": True,
-                        },
-                    },
-                ) as gates,
-                mock.patch.object(
-                    ship.merge,
-                    "merge_verified_pr",
-                    return_value={
-                        "status": "merged",
-                        "merged_at": "2026-07-25T00:00:00Z",
-                        "merge_commit": merge_commit,
-                    },
-                ) as merge_pr,
-                mock.patch.object(
-                    ship.sync,
-                    "sync_main",
-                    return_value={"head": merge_commit},
-                ) as sync_main,
-                mock.patch.object(
-                    ship,
-                    "restore_reusable_branch",
-                    return_value={
-                        "branch": "release/local",
-                        "status": "aligned",
-                        "head": merge_commit,
-                    },
-                ),
+                mock.patch.object(ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"),
+                mock.patch.object(ship, "_fresh_remote_base_head", return_value=head),
+                mock.patch.object(ship.git_branches, "_is_ancestor", return_value=False),
+                mock.patch.object(ship.ensure_pr, "ensure_pr", return_value={"pr": 17, "url": "https://example.test/pr/17"}),
+                mock.patch.object(ship, "_live_pr", return_value={"state": "OPEN", "headRefOid": head}),
+                mock.patch.object(ship, "run_parallel_gates", side_effect=[answered, answered]) as gates,
+                mock.patch.object(ship.merge, "merge_verified_pr", return_value={"status": "merged", "merge_commit": head}) as merge_pr,
+                mock.patch.object(ship.sync, "sync_main", return_value={"head": head}) as sync_main,
             ):
                 result = ship.ship(args)
+                self.assertEqual(result["status"], "shipped")
+                self.assertEqual(gates.call_count, 2)
+                self.assertTrue(merge_pr.call_args.args[0].admin)
+                self.assertEqual(merge_pr.call_args.kwargs["expected_head"], head)
+                sync_main.assert_called_once()
 
-        self.assertEqual(result["status"], "shipped")
-        self.assertEqual(result["phase"], "synchronized")
-        self.assertEqual(result["gate_disposition"], "admin_authorized")
-        self.assertNotIn("next_argv", result)
-        self.assertNotIn("next_cwd", result)
-        self.assertEqual(gates.call_count, 2)
-        self.assertEqual(write_checkpoint.call_count, 3)
-        merge_pr.assert_called_once()
-        self.assertTrue(merge_pr.call_args.args[0].admin)
-        sync_main.assert_called_once()
 
-    def test_gates_passed_resume_rechecks_once_then_completes(self) -> None:
-        merge_commit = "b" * 40
-        state = {
-            "version": 1,
-            "repository": "owner/repo",
-            "commit": self.commit,
-            "head_branch": "release/local",
-            "base_branch": "main",
-            "phase": "gates_passed",
-            "pr": 17,
-            "url": "https://example.test/pr/17",
-            "gate_disposition": "admin_authorized",
-        }
+    def test_ship_stops_before_merge_on_failed_checks(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root = pathlib.Path(temporary_directory)
-            args = self.args(repo_root)
-            checkpoint = repo_root / "checkpoint.json"
-            checkpoint.write_text("checkpoint", encoding="utf-8")
+            repo = pathlib.Path(temporary_directory)
+            args = self.args(repo)
+            args.reusable_head = False
+            head = self.git(repo, "rev-parse", "HEAD")
             with (
-                mock.patch.object(
-                    ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"
-                ),
-                mock.patch.object(ship, "_resolve_commit", return_value=self.commit),
-                mock.patch.object(
-                    ship,
-                    "_load_or_create_checkpoint",
-                    return_value=(checkpoint, state),
-                ),
-                mock.patch.object(ship, "_write_checkpoint"),
-                mock.patch.object(
-                    ship,
-                    "_live_pr",
-                    return_value={
-                        "state": "OPEN",
-                        "headRefOid": self.commit,
-                    },
-                ),
-                mock.patch.object(
-                    ship,
-                    "run_parallel_gates",
-                    return_value={
-                        "disposition": "admin_authorized",
-                        "authorization_required": False,
-                        "ci": {
-                            "base": "main",
-                            "head_oid": self.commit,
-                            "review_required": True,
-                        },
-                    },
-                ) as gates,
-                mock.patch.object(
-                    ship.merge,
-                    "merge_verified_pr",
-                    return_value={
-                        "status": "merged",
-                        "merged_at": "2026-07-25T00:00:00Z",
-                        "merge_commit": merge_commit,
-                    },
-                ) as merge_pr,
-                mock.patch.object(
-                    ship.sync,
-                    "sync_main",
-                    return_value={"head": merge_commit},
-                ),
-                mock.patch.object(
-                    ship,
-                    "restore_reusable_branch",
-                    return_value={
-                        "branch": "release/local",
-                        "status": "aligned",
-                        "head": merge_commit,
-                    },
-                ),
+                mock.patch.object(ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"),
+                mock.patch.object(ship, "_fresh_remote_base_head", return_value=head),
+                mock.patch.object(ship.git_branches, "_is_ancestor", return_value=False),
+                mock.patch.object(ship.ensure_pr, "ensure_pr", return_value={"pr": 17, "url": "https://example.test/pr/17"}),
+                mock.patch.object(ship, "_live_pr", return_value={"state": "OPEN", "headRefOid": head}),
+                mock.patch.object(ship, "run_parallel_gates", side_effect=[ship.ShipError("failed check")]),
+                mock.patch.object(ship.merge, "merge_verified_pr", return_value={"status": "merged", "merge_commit": head}) as merge_pr,
+                mock.patch.object(ship.sync, "sync_main", return_value={"head": head}) as sync_main,
             ):
-                result = ship.ship(args)
-
-        self.assertEqual(result["status"], "shipped")
-        self.assertEqual(result["phase"], "synchronized")
-        self.assertEqual(result["gate_disposition"], "admin_authorized")
-        self.assertFalse(result["authorization_required"])
-        gates.assert_called_once()
-        merge_pr.assert_called_once()
-        self.assertTrue(merge_pr.call_args.args[0].admin)
-
-    def test_ship_retains_checkpoint_when_a_gate_fails(self) -> None:
-        state = {
-            "version": 1,
-            "repository": "owner/repo",
-            "commit": self.commit,
-            "head_branch": "release/local",
-            "base_branch": "main",
-            "phase": "pr_ready",
-            "pr": 17,
-            "url": "https://example.test/pr/17",
-        }
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root = pathlib.Path(temporary_directory)
-            args = self.args(repo_root)
-            checkpoint = repo_root / "checkpoint.json"
-            checkpoint.write_text("checkpoint", encoding="utf-8")
-            with (
-                mock.patch.object(
-                    ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"
-                ),
-                mock.patch.object(ship, "_resolve_commit", return_value=self.commit),
-                mock.patch.object(
-                    ship,
-                    "_load_or_create_checkpoint",
-                    return_value=(checkpoint, state),
-                ),
-                mock.patch.object(
-                    ship,
-                    "_live_pr",
-                    return_value={
-                        "state": "OPEN",
-                        "headRefOid": self.commit,
-                    },
-                ),
-                mock.patch.object(
-                    ship,
-                    "run_parallel_gates",
-                    side_effect=ship.ShipError("gate failed"),
-                ),self.assertRaisesRegex(ship.ShipError, "gate failed")
-            ):
-                ship.ship(args)
-
-            self.assertTrue(checkpoint.exists())
+                with self.assertRaisesRegex(ship.ShipError, "failed check"):
+                    ship.ship(args)
+                merge_pr.assert_not_called()
+                sync_main.assert_not_called()
 
     def test_ship_stops_when_final_gate_reread_finds_pending_checks(self) -> None:
-        state = {
-            "version": 1,
-            "repository": "owner/repo",
-            "commit": self.commit,
-            "head_branch": "release/local",
-            "base_branch": "main",
-            "phase": "pr_ready",
-            "pr": 17,
-            "url": "https://example.test/pr/17",
-        }
         with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root = pathlib.Path(temporary_directory)
-            args = self.args(repo_root)
-            checkpoint = repo_root / "checkpoint.json"
-            checkpoint.write_text("checkpoint", encoding="utf-8")
+            repo = pathlib.Path(temporary_directory)
+            args = self.args(repo)
+            args.reusable_head = False
+            head = self.git(repo, "rev-parse", "HEAD")
+            answered = {"disposition": "admin_authorized", "ci": {"head_oid": head, "base": "main"}}
             with (
-                mock.patch.object(
-                    ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"
-                ),
-                mock.patch.object(ship, "_resolve_commit", return_value=self.commit),
-                mock.patch.object(
-                    ship,
-                    "_load_or_create_checkpoint",
-                    return_value=(checkpoint, state),
-                ),
-                mock.patch.object(
-                    ship,
-                    "_live_pr",
-                    return_value={
-                        "state": "OPEN",
-                        "headRefOid": self.commit,
-                    },
-                ),
-                mock.patch.object(
-                    ship,
-                    "run_parallel_gates",
-                    side_effect=[
-                        {
-                            "disposition": "passed",
-                            "authorization_required": False,
-                        },
-                        ship.ShipError("pending checks appeared"),
-                    ],
-                ) as gates,
-                mock.patch.object(ship.merge, "merge_verified_pr") as merge_pr,
-                self.assertRaisesRegex(ship.ShipError, "pending checks appeared"),
+                mock.patch.object(ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"),
+                mock.patch.object(ship, "_fresh_remote_base_head", return_value=head),
+                mock.patch.object(ship.git_branches, "_is_ancestor", return_value=False),
+                mock.patch.object(ship.ensure_pr, "ensure_pr", return_value={"pr": 17, "url": "https://example.test/pr/17"}),
+                mock.patch.object(ship, "_live_pr", return_value={"state": "OPEN", "headRefOid": head}),
+                mock.patch.object(ship, "run_parallel_gates", side_effect=[answered, ship.ShipError("failed check")]),
+                mock.patch.object(ship.merge, "merge_verified_pr", return_value={"status": "merged", "merge_commit": head}) as merge_pr,
+                mock.patch.object(ship.sync, "sync_main", return_value={"head": head}) as sync_main,
             ):
-                ship.ship(args)
+                with self.assertRaisesRegex(ship.ShipError, "failed check"):
+                    ship.ship(args)
+                merge_pr.assert_not_called()
+                sync_main.assert_not_called()
 
-            self.assertEqual(gates.call_count, 2)
-            merge_pr.assert_not_called()
-            self.assertTrue(checkpoint.exists())
-
-    def test_missing_completed_checkpoint_reconciles_exact_merged_pr(self) -> None:
-        merge_commit = "b" * 40
-        api_result = mock.Mock(
-            ok=True,
-            data=[
-                {
-                    "number": 17,
-                    "url": "https://example.test/pr/17",
-                    "state": "MERGED",
-                    "headRefOid": self.commit,
-                    "baseRefName": "main",
-                    "mergedAt": "2026-07-25T00:00:00Z",
-                    "mergeCommit": {"oid": merge_commit},
-                },
-                {
-                    "number": 16,
-                    "url": "https://example.test/pr/16",
-                    "state": "MERGED",
-                    "headRefOid": "c" * 40,
-                    "baseRefName": "main",
-                    "mergedAt": "2026-07-24T00:00:00Z",
-                    "mergeCommit": {"oid": "d" * 40},
-                },
-            ],
-            message=None,
-            status=200,
-        )
-        args = self.args(pathlib.Path.cwd())
-        with mock.patch.object(
-            ship, "run_json_command", return_value=api_result
-        ) as lookup:
-            state = ship._merged_pr_checkpoint(
-                args,
-                pathlib.Path.cwd(),
-                "owner/repo",
-                self.commit,
-                {"enabled": False},
-            )
-
-        self.assertIsNotNone(state)
-        assert state is not None
-        self.assertEqual(state["phase"], "merged")
-        self.assertEqual(state["pr"], 17)
-        self.assertEqual(state["merge_commit"], merge_commit)
-        command = lookup.call_args.args[0]
-        self.assertIn("pr", command)
-        self.assertIn("list", command)
-        self.assertIn(self.commit, str(api_result.data))
-
-    def test_completed_retry_reconciles_syncs_and_removes_checkpoint(self) -> None:
-        merge_commit = "b" * 40
-        merged_state = {
-            "version": 1,
-            "repository": "owner/repo",
-            "commit": self.commit,
-            "head_branch": "release/local",
-            "base_branch": "main",
-            "pending_work": {"enabled": False},
-            "phase": "merged",
-            "pr": 17,
-            "url": "https://example.test/pr/17",
-            "merged_at": "2026-07-25T00:00:00Z",
-            "merge_commit": merge_commit,
-        }
+    def test_ship_finds_merged_pr_by_source_or_merge_commit(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root = pathlib.Path(temporary_directory)
-            args = self.args(repo_root)
-            checkpoint = repo_root / "checkpoint.json"
+            repo = pathlib.Path(temporary_directory)
+            args = self.args(repo)
+            head = self.git(repo, "rev-parse", "HEAD")
+            record = {"number": 17, "url": "https://example.test/pr/17", "state": "MERGED",
+                      "mergeCommit": {"oid": "b" * 40}, "headRefOid": head, "headRefName": "release/local",
+                      "baseRefName": "main", "headRepository": {"nameWithOwner": "Owner/Repo"},
+                      "repository": {"nameWithOwner": "owner/repo"}}
+            excluded = [{**record, **item} for item in (
+                {"headRepository": {"nameWithOwner": "fork/repo"}}, {"headRepository": None},
+                {"repository": {"nameWithOwner": "other/repo"}}, {"state": "OPEN"},
+                {"headRefName": "task"}, {"baseRefName": "other"},
+            )]
+            pages = [mock.Mock(ok=True, data={"data": {"repository": {"object": {"associatedPullRequests": page}}}})
+                     for page in ({"nodes": excluded, "pageInfo": {"hasNextPage": True, "endCursor": "next"}},
+                                  {"nodes": [record], "pageInfo": {"hasNextPage": False, "endCursor": None}})]
+            for selected, expected in ((head, record), ("b" * 40, record), ("f" * 40, None)):
+                with mock.patch.object(ship, "run_gh_graphql", side_effect=pages) as lookup:
+                    self.assertEqual(ship._find_merged_pull_request(args, repo, "owner/repo", selected), expected)
+                    self.assertEqual([item.args[1]["cursor"] for item in lookup.call_args_list], [None, "next"])
+
+            page = pages[-1].data["data"]["repository"]["object"]["associatedPullRequests"]
+            with mock.patch.object(ship, "run_gh_graphql", return_value=pages[-1]):
+                page["nodes"] = [record, {**record, "number": 18}]
+                with self.assertRaisesRegex(ship.ShipError, "Multiple merged pull requests"):
+                    ship._find_merged_pull_request(args, repo, "owner/repo", head)
+                page["nodes"] = [{**record, "mergeCommit": None}]
+                with self.assertRaisesRegex(ship.ShipError, "merge commit for owner/repo PR #17"):
+                    ship._find_merged_pull_request(args, repo, "owner/repo", head)
+                page.update(nodes=[], pageInfo={"hasNextPage": True, "endCursor": "stuck"})
+                with self.assertRaisesRegex(ship.ShipError, "new cursor"):
+                    ship._find_merged_pull_request(args, repo, "owner/repo", head)
+
+    def test_ship_retries_local_sync_without_repeating_remote_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            repo = pathlib.Path(temporary_directory)
+            args = self.args(repo)
+            args.reusable_head = False
+            head = self.git(repo, "rev-parse", "HEAD")
+            answered = {"disposition": "admin_authorized", "ci": {"head_oid": head, "base": "main"}}
+            accepted = {"number": 17, "url": "https://example.test/pr/17", "mergeCommit": {"oid": head}, "headRefOid": head}
             with (
-                mock.patch.object(
-                    ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"
-                ),
-                mock.patch.object(ship, "_resolve_commit", return_value=self.commit),
-                mock.patch.object(
-                    ship, "_checkpoint_path", return_value=checkpoint
-                ),
-                mock.patch.object(
-                    ship,
-                    "_new_checkpoint",
-                    side_effect=ship.ShipError(
-                        "checkout is no longer on the shipped head"
-                    ),
-                ),
-                mock.patch.object(
-                    ship,
-                    "_merged_pr_checkpoint",
-                    return_value=merged_state,
-                ) as reconcile,
-                mock.patch.object(ship.ensure_pr, "ensure_pr") as ensure,
-                mock.patch.object(ship, "run_parallel_gates") as gates,
-                mock.patch.object(ship.merge, "merge_verified_pr") as merge_pr,
-                mock.patch.object(
-                    ship.sync,
-                    "sync_main",
-                    return_value={"head": merge_commit},
-                ) as sync_main,
-                mock.patch.object(
-                    ship,
-                    "restore_reusable_branch",
-                    return_value={
-                        "branch": "release/local",
-                        "status": "aligned",
-                        "head": merge_commit,
-                    },
-                ),
+                mock.patch.object(ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"),
+                mock.patch.object(ship, "_fresh_remote_base_head", return_value=head),
+                mock.patch.object(ship.git_branches, "_is_ancestor", return_value=True),
+                mock.patch.object(ship, "_find_merged_pull_request", return_value=accepted),
+                mock.patch.object(ship.ensure_pr, "ensure_pr", return_value={"pr": 17, "url": accepted["url"]}) as publish,
+                mock.patch.object(ship, "_live_pr", return_value={"state": "OPEN", "headRefOid": head}),
+                mock.patch.object(ship, "run_parallel_gates", side_effect=[answered, answered]) as gates,
+                mock.patch.object(ship.merge, "merge_verified_pr", return_value={"status": "merged", "merge_commit": head}) as merge_pr,
+                mock.patch.object(ship.sync, "sync_main", return_value={"head": head}) as sync_main,
             ):
-                result = ship.ship(args)
-            checkpoint_removed = not checkpoint.exists()
+                for _ in range(2):
+                    result = ship.ship(args)
+                    self.assertEqual((result["status"], result["pr"]), ("already_shipped", 17))
+                publish.assert_not_called()
+                gates.assert_not_called()
+                merge_pr.assert_not_called()
+                self.assertEqual(sync_main.call_count, 2)
 
-        self.assertEqual(result["status"], "shipped")
-        self.assertEqual(
-            result["changes"], ["reusable_branch_aligned", "synchronized"]
-        )
-        self.assertTrue(checkpoint_removed)
-        reconcile.assert_called_once_with(
-            args,
-            repo_root,
-            "owner/repo",
-            self.commit,
-            {"enabled": False},
-        )
-        ensure.assert_not_called()
-        gates.assert_not_called()
-        merge_pr.assert_not_called()
-        sync_main.assert_called_once()
-
-    def test_deleted_reusable_remote_branch_is_restored(self) -> None:
+    def test_reusable_branch_restoration_preserves_new_work(self) -> None:
         with (
             mock.patch.object(ship, "require_output", return_value="b" * 40),
             mock.patch.object(ship, "_remote_head", return_value=None),
@@ -2028,6 +1211,18 @@ class ShipTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "restored")
         self.assertIn("release/local:release/local", push.call_args.args[0])
+
+        with (
+            mock.patch.object(ship, "require_output", return_value="b" * 40),
+            mock.patch.object(ship, "_remote_head", return_value="c" * 40),
+            mock.patch.object(ship, "require_success") as push,
+            self.assertRaisesRegex(ship.ShipError, "refusing to overwrite"),
+        ):
+            ship.restore_reusable_branch(
+                pathlib.Path.cwd(), remote_name="origin", branch="release/local",
+                shipped_commit="b" * 40, synchronized_head="b" * 40, merged_pr_head="a" * 40,
+            )
+        push.assert_not_called()
 
     def test_merge_uses_exact_head_precondition(self) -> None:
         args = argparse.Namespace(

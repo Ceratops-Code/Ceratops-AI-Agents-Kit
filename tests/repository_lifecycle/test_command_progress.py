@@ -172,7 +172,7 @@ def test_promotion_streams_real_pytest_progress_through_every_parent(
     """Exercise pytest -> runner -> SDLC -> public promotion -> observer."""
     repo, _, _, environment = prepare_repository_lifecycle_repo(tmp_path)
     (repo / ".gitignore").write_text(
-        "__pycache__/\n.pytest_cache/\n.build/\n", encoding="utf-8",
+        "__pycache__/\n.pytest_cache/\n", encoding="utf-8",
     )
     shutil.copytree(
         ROOT / "scripts" / "testing", repo / "scripts" / "testing",

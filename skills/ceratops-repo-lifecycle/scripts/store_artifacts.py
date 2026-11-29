@@ -435,7 +435,8 @@ def _input_paths(repo_root: pathlib.Path, declared: Sequence[str]) -> tuple[str,
         raise OperationError(f"Git could not list build inputs: {result.stderr.strip()}")
     # Result receipts are not source inputs for the next build.
     return tuple(sorted(path for path in result.stdout.split("\0")
-                        if path and not path.startswith((".ceratops/build/", ".ceratops/results/"))))
+                        if path and path != ".ceratops/check_summary.json"
+                        and not path.startswith((".ceratops/build/", ".ceratops/results/"))))
 
 
 def _inputs_match_commit(root: pathlib.Path, commit: str, paths: Sequence[str]) -> bool:

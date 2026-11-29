@@ -20,8 +20,28 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
+
+PLACEHOLDER_RE = re.compile(r"^\{(?P<name>[a-z][a-z0-9_]*)\}$")
+
+
+def _substitute_command_parameters(
+    argv: Sequence[str], parameters: Mapping[str, str], *, error_type: type[Exception] = ValueError,
+) -> tuple[str, ...]:
+    """Substitute only whole-argument declared placeholders."""
+
+    expanded: list[str] = []
+    for value in argv:
+        match = PLACEHOLDER_RE.fullmatch(value)
+        if match is None:
+            expanded.append(value)
+            continue
+        name = match.group("name")
+        if name not in parameters:
+            raise error_type(f"Missing SDLC parameter: {name}")
+        expanded.append(parameters[name])
+    return tuple(expanded)
 
 
 def canonical(value: Any) -> bytes:
@@ -54,6 +74,74 @@ def environment_files(declaration: dict[str, Any], root: pathlib.Path) -> dict[s
         return {"GITHUB_EVENT_PATH": hashlib.file_digest(stream, "sha256").hexdigest()}
 
 
+def redact_test_diagnostic(value: Any, secrets: Sequence[str] = ()) -> Any:
+    """Preserve full diagnostic streams while removing supplied credential values."""
+    if isinstance(value, dict):
+        return {key: redact_test_diagnostic(item, secrets) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_test_diagnostic(item, secrets) for item in value]
+    if not isinstance(value, str):
+        return value
+    for secret in secrets:
+        if secret:
+            value = value.replace(secret, "[REDACTED]")
+    for key, secret in os.environ.items():
+        if len(secret) >= 4 and re.search(r"TOKEN|PASSWORD|SECRET|API_KEY|CREDENTIAL", key, re.I):
+            value = value.replace(secret, "[REDACTED]")
+    value = re.sub(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@", r"\1[REDACTED]@", value)
+    return re.sub(r"(?i)((?:token|password|secret|api[_-]?key|authorization)[\s:=]+)(?:bearer\s+)?[^\s,;]+",
+                  r"\1[REDACTED]", value)
+
+
+def read_command_version(
+    root: pathlib.Path, command: Sequence[str], *, banner: bool = False,
+    run: Callable[..., Any] = subprocess.run, timeout: float | None = None,
+) -> dict[str, Any]:
+    """Run one read in its owner's environment and return the version or diagnostic.
+
+    Declared commands print exactly one value on stdout. The built-in executable
+    probes also accept native banners on stderr. The Build caller supplies its
+    lock-aware launcher; repository runners can use this module on its own.
+    """
+    argv = list(command)
+    result = None
+    try:
+        argv = list(_substitute_command_parameters(argv, {"python": sys.executable, "repo_root": str(root)}))
+        result = run(argv, cwd=root, capture_output=True, text=True, encoding="utf-8" if banner else None,
+                     errors="replace", check=False, timeout=timeout)
+        if result.returncode:
+            message = "Version command failed."
+        else:
+            if banner:
+                match = re.search(r"(?<![\w.])v?(\d+\.\d+(?:\.\d+)*(?:[-+._a-zA-Z0-9]*))",
+                                  result.stdout + "\n" + result.stderr)
+                version = match[1] if match else ""
+            else:
+                version = result.stdout.strip()
+            if version and not any(char.isspace() for char in version):
+                return {"version": version}
+            message = "Version command must return one version without whitespace."
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        result = exc
+        message = f"{type(exc).__name__}: {exc}"
+    secret_args = []
+    for index, arg in enumerate(argv):
+        option, separator, value = arg.partition("=")
+        if re.fullmatch(r"--?(?:token|password|secret|api[-_]?key|authorization)", option, re.I):
+            if separator:
+                secret_args.append(value)
+            elif index + 1 < len(argv):
+                secret_args.append(argv[index + 1])
+    stdout = getattr(result, "stdout", None)
+    stderr = getattr(result, "stderr", None)
+    return redact_test_diagnostic({
+        "version": None, "error": message, "command": argv, "target": str(root),
+        "exit_code": getattr(result, "returncode", None),
+        "stdout": (stdout.decode("utf-8", errors="replace") if isinstance(stdout, bytes) else stdout) or "[no stdout]",
+        "stderr": (stderr.decode("utf-8", errors="replace") if isinstance(stderr, bytes) else stderr) or "[no stderr]",
+    }, secret_args)
+
+
 def read_environment(root: pathlib.Path, declaration: dict[str, Any], *, runtime: bool) -> dict[str, Any]:
     """Observe the actual executables; requirements are not installed versions.
 
@@ -62,8 +150,18 @@ def read_environment(root: pathlib.Path, declaration: dict[str, Any], *, runtime
     Git still discovers source files but has no entry in these execution inputs.
     """
     tools: dict[str, dict[str, Any]] = {}
+    declared = declaration.get("tool-declarations", {})
     for name in declaration.get("tools", []):
-        expanded = re.sub(r"\$\{([^}]+)\}", lambda match: os.environ.get(match[1], ""), name)
+        tool = declared.get(name)
+        if tool is None:
+            # Test manifests may name the executable; SDLC builds name the tool.
+            matches = [entry for entry in declared.values() if entry["executable"] == name]
+            if len(matches) > 1 and any(entry != matches[0] for entry in matches[1:]):
+                tools[name] = {"version": None, "error": "Several version commands match this executable. Use the SDLC tool name."}
+                continue
+            tool = matches[0] if matches else {}
+        executable = tool.get("executable", name)
+        expanded = re.sub(r"\$\{([^}]+)\}", lambda match: os.environ.get(match[1], ""), executable)
         identity = pathlib.PureWindowsPath(expanded).stem.lower()
         if identity == "git":
             continue
@@ -77,25 +175,16 @@ def read_environment(root: pathlib.Path, declaration: dict[str, Any], *, runtime
         if path is None or not path.is_file():
             tools[name] = {"version": None, "error": "Tool is not installed or not a regular file."}
             continue
+        custom = tool.get("version", {}).get("read")
+        if custom is not None:
+            tools[name] = read_command_version(root, custom, timeout=15)
+            continue
         arguments = [str(path), "--version"]
         if identity in {"powershell", "pwsh"}:
             arguments = [str(path), "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()"]
         elif identity in {"java", "javac"}:
             arguments[-1] = "-version"
-        try:
-            result = subprocess.run(arguments, cwd=root, capture_output=True, text=True,
-                                    encoding="utf-8", errors="replace", check=False, timeout=15)
-        except (OSError, subprocess.SubprocessError) as exc:
-            tools[name] = {"version": None, "error": type(exc).__name__ + ": " + str(exc)}
-            continue
-        output = result.stdout + "\n" + result.stderr
-        match = re.search(r"(?<![\w.])v?(\d+\.\d+(?:\.\d+)*(?:[-+._a-zA-Z0-9]*))", output)
-        tools[name] = {"version": match[1] if result.returncode == 0 and match else None}
-        if tools[name]["version"] is None:
-            tools[name].update({"error": "Tool did not report a readable version.",
-                               "command": arguments, "exit_code": result.returncode,
-                               "stdout": result.stdout[-2000:] or "<absent>",
-                               "stderr": result.stderr[-2000:] or "<absent>"})
+        tools[name] = read_command_version(root, arguments, banner=True, timeout=15)
     return {
         "platform": platform.system(), "architecture": platform.machine(),
         "variables": {name: hashlib.sha256(canonical(scoped_variable(os.environ.get(name), root))).hexdigest()

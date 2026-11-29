@@ -23,12 +23,13 @@ import sdlc_results
 import store_artifacts
 import tomlkit
 from github_pr_workflow.command import release_lock_module
+from read_check_environment import _substitute_command_parameters, read_command_version
 
 
-def _git(root: pathlib.Path, *arguments: str, input: str | None = None):
+def _git(root: pathlib.Path, *arguments: str, input: str | None = None, raw_output: bool = False):
     return release_lock_module().run_protected_command(
         ['git', '--literal-pathspecs', '-C', str(root), *arguments],
-        cwd=root, capture_output=True, text=True, encoding='utf-8', check=False, input=input,
+        cwd=root, capture_output=True, encoding=None if raw_output else 'utf-8', check=False, input=input,
     )
 
 
@@ -65,14 +66,15 @@ def read_declared_version(root: pathlib.Path, declaration: Mapping[str, Any], *,
                 raise store_artifacts.OperationError(f"{reference}: missing version field {source['field']}.")
             value = value[part]
     else:
-        import repository_operation as operations
-
-        argv = operations._substitute_command_parameters(source['read'], {'python': sys.executable, 'repo_root': str(root)})
-        result = release_lock_module().run_protected_command(
-            argv, cwd=root, capture_output=True, text=True, check=False,
-        )
-        _require_command(result, root=root)
-        value = result.stdout.strip()
+        observation = read_command_version(root, source['read'], run=release_lock_module().run_protected_command)
+        if observation['version'] is not None:
+            return observation['version']
+        message = observation['error']
+        detail = {key: observation[key] for key in ('command', 'target', 'stdout', 'stderr')}
+        detail['returncode'] = observation['exit_code']
+        error = store_artifacts.OperationError(f'{reference}: {message}')
+        error.__dict__['payload'] = {'command_failure': {**detail, 'error': message}}
+        raise error
     # Native metadata may use an integer, four components or a vendor suffix.
     # Reading/writing the declaration must not impose the artifact allocator's
     # release numbering on repositories whose builders own another format.
@@ -134,11 +136,9 @@ def write_declared_version(root: pathlib.Path, declaration: Mapping[str, Any], v
                 temporary.unlink(missing_ok=True)
         paths = [source['file']]
     else:
-        import repository_operation as operations
-
-        argv = operations._substitute_command_parameters(source['write'], {
+        argv = _substitute_command_parameters(source['write'], {
             'version': version, 'python': sys.executable, 'repo_root': str(root),
-        })
+        }, error_type=store_artifacts.OperationError)
         result = release_lock_module().run_protected_command(argv, cwd=root, capture_output=True, text=True, check=False)
         _require_command(result, root=root)
         paths = list(source['files'])
@@ -514,6 +514,7 @@ def execute_build(
     bundles: Sequence[str] = (), version_choices: Mapping[str, Mapping[str, str]] | None = None,
     version_source_commit: str | None = None,
     compare_builds_from: str | None = None,
+    promotion_parameters: Mapping[str, str] | None = None,
     check_answers: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one fresh build/delivery request against source read under its lock.
@@ -537,7 +538,10 @@ def execute_build(
     root = pathlib.Path(repo_root).resolve()
     requested_operations = [item.operation for item in requests]
     finished: list[dict[str, Any]] = []
-    result: dict[str, Any]
+    result: dict[str, Any] = {}
+    standalone_deploy = run_delivery and any(operations.operation_category(name) == "deploy-local" for name in requested_operations)
+    if standalone_deploy and (diagnostic_owner is None or diagnostic_owner[1] == "operation"):
+        diagnostic_owner = (diagnostic_owner[0] if diagnostic_owner else root, "deploy")
     try:
         with build_operation_context(root, confirm_stopped=confirm_stopped, wait_seconds=wait_seconds):
             declaration = operations.read_repository_contract(root, contract_path)
@@ -548,11 +552,12 @@ def execute_build(
             build_decisions: dict[str, Any] = {}
             if compare_builds_from is not None and not requests and not bundles:
                 optional_builds = {name for name in entries if name.endswith(".actions.build")}
-                requests = [operations.OperationRequest(name) for name in sorted(optional_builds)]
+                requests = [operations.OperationRequest(name, parameters_if_declared=promotion_parameters)
+                            for name in sorted(optional_builds)]
             bundle_targets = dict.fromkeys(
                 {**(request.parameters_if_declared or {}), **(request.parameters or {})}.get('target', 'native')
                 for request in requests
-            ) or {'native': None}
+            ) or {(promotion_parameters or {}).get('target', 'native'): None}
             for name in dict.fromkeys(bundles):
                 if name not in bundle_declarations:
                     raise operations.OperationError(f'Unknown release bundle: {name}')
@@ -562,9 +567,8 @@ def execute_build(
                         if not any(request.operation == location and
                                    {**(request.parameters_if_declared or {}), **(request.parameters or {})}.get('target', 'native') == target
                                    for request in requests):
-                            # Every target needs the whole bundle. Versions stay
-                            # member-owned; only the requested target is inherited.
-                            requests.append(operations.OperationRequest(location, parameters_if_declared={'target': target}))
+                            requests.append(operations.OperationRequest(location, parameters_if_declared={
+                                **(promotion_parameters or {}), 'target': target}))
             requested_operations = [item.operation for item in requests]
             if run_delivery and requests and all(
                     entries.get(request.operation, {}).get("install-inputs") == "accepted-build" for request in requests):
@@ -578,12 +582,14 @@ def execute_build(
                         if item.install_input_file is not None:
                             item.install_input_file.unlink(missing_ok=True)
                     return {"status": "prepared", "operations": requested_operations}
-                return operations.execute_prepared_operations(installs, report_directory=report_directory,
+                result = operations.execute_prepared_operations(installs, report_directory=report_directory,
                     diagnostic_owner=diagnostic_owner, successful_results=successful_results)
+                return result
             reuse_operation_checks.artifact_inputs(root, artifacts or {})
             if not requests and include_checks:
-                requests = [operations.OperationRequest(name) for name in operations.validation_operations(
-                    root, (), validation_operations, contract_path) if name.startswith("repository.")]
+                requests = [operations.OperationRequest(name, parameters_if_declared=promotion_parameters)
+                            for name in operations.validation_operations(root, (), validation_operations, contract_path)
+                            if name.startswith("repository.") or name in (validation_operations or ())]
             groups: dict[str | None, list[Any]] = {}
             for request in requests:
                 parameters = {**(request.parameters_if_declared or {}), **(request.parameters or {})}
@@ -595,7 +601,15 @@ def execute_build(
                 qualification_level=qualification_level, validation_operations=validation_operations,
                 include_checks=include_checks,
                 optional_builds=optional_builds, source_base=compare_builds_from, build_decisions=build_decisions,
+                promotion_parameters=promotion_parameters,
             )) for target, group in groups.items()]
+            if promotion_parameters:
+                # Each prepared action retains only the names its declaration accepts.
+                # A parameter belonging solely to an unselected action is a caller error.
+                unused = set(promotion_parameters).difference(
+                    name for _, batch in batches for item in batch for name, _value in item.parameters)
+                if unused:
+                    raise operations.OperationError("No selected SDLC action declares: " + ", ".join(sorted(unused)))
             # Explicit supplier files suppress their build operation. Read their
             # existing acceptance before effects and retain it for the consumer's
             # receipt; do not invent a supplier build that never ran here.
@@ -698,6 +712,7 @@ def execute_build(
                 # Own version preparation and receipt commits are direct target
                 # state, so retrying the same answer can finish interrupted work.
                 stale_choice = bool(ancestor.returncode or any(path and path not in version_paths
+                    and path != sdlc_results.REPOSITORY_CHECK_SUMMARY_PATH
                     and not path.startswith(('.ceratops/build/', '.ceratops/results/'))
                     for path in changes.stdout.split('\0')))
                 if stale_choice and ancestor.returncode == 0:
@@ -722,7 +737,7 @@ def execute_build(
                         changed = _git(root, 'diff-tree', '--no-commit-id', '--name-only', '--no-renames',
                                        '-r', '-z', commit.strip(), '--')
                         _require_command(changed, root=root)
-                        if any(path and path not in version_paths and not path.startswith(
+                        if any(path and path not in version_paths and path != sdlc_results.REPOSITORY_CHECK_SUMMARY_PATH and not path.startswith(
                                 ('.ceratops/build/', '.ceratops/results/')) for path in changed.stdout.split('\0')):
                             stale_choice = True
                             break
@@ -766,6 +781,9 @@ def execute_build(
                         else:
                             comparison['result'] = None
                             rebuilt.add(reference)
+                            if item.deferred_parameters:
+                                operations._collect_operation_parameters(entries[item.operation],
+                                    operations.OperationRequest(item.operation, parameters=dict(item.parameters)))
                             if stale_choice or (not item.version_explicit and
                                     (not item.current_version or Version(item.current_version).pre is None)):
                                 needs_decision.add(reference)
@@ -816,7 +834,7 @@ def execute_build(
                         _require_command(empty, root=root)
                         base = empty.stdout.strip()
                     files = _git(root, 'diff', '--name-status', '-z', '--no-renames', base, '--')
-                    diff = _git(root, 'diff', '--no-ext-diff', '--no-color', '--no-renames', base, '--')
+                    diff = _git(root, 'diff', '--no-ext-diff', '--no-color', '--no-renames', base, '--', raw_output=True)
                     _require_command(files, root=root)
                     _require_command(diff, root=root)
                     untracked = _git(root, 'ls-files', '--others', '--exclude-standard', '-z')
@@ -826,7 +844,7 @@ def execute_build(
                     changed_files = list(zip(fields[::2], fields[1::2], strict=True))
                     # Both Git views use the same path order. Match patches to
                     # machine-readable names instead of parsing quoted headers.
-                    patches = [part for part in re.split(r'(?m)^(?=diff --git )', diff.stdout) if part]
+                    patches = [part for part in re.split(rb'(?m)^(?=diff --git )', diff.stdout) if part]
                     owned_patches = [patch for (_, path), patch in zip(changed_files, patches, strict=True) if path in owned]
                     new_files = sorted(owned.intersection(name for name in untracked.stdout.split('\0') if name))
                     questions.append({'reference': reference, 'current_version': current_versions[reference],
@@ -835,7 +853,8 @@ def execute_build(
                         'previous_release': None if release is None else {'version': release['receipt']['identity']['version'], 'tag': release['tag']},
                         'changed_files': [status + '\t' + path for status, path in changed_files if path in owned]
                             + ['A\t' + name for name in new_files],
-                        'diff': ''.join(owned_patches), 'new_files': {name: (root / name).read_text(encoding='utf-8', errors='replace')
+                        'diff': b''.join(owned_patches).decode('utf-8', errors='backslashreplace'),
+                        'new_files': {name: (root / name).read_bytes().decode('utf-8', errors='backslashreplace')
                             for name in new_files},
                         'choices': ['keep-base', 'patch', 'minor', 'major', 'exact-version']})
                 return {'status': 'version_decision_required', 'source_commit': current_commit,
@@ -855,10 +874,6 @@ def execute_build(
                         reference = item.operation.split('.actions.', 1)[0]
                         build_context['targets'].setdefault(reference, []).append(
                             target or dict(item.parameters).get('target', 'native'))
-                        if reference in rebuilt and item.deferred_parameters:
-                            operations.prepare_operations(root, [operations.OperationRequest(
-                                item.operation, parameters_if_declared=dict(item.parameters))],
-                                contract_path, context=context, artifacts=artifacts)
             for name, version in bundle_versions.items():
                 reference = 'repository.release-bundles.' + name
                 product = bundle_declarations[name]
@@ -867,7 +882,7 @@ def execute_build(
                 unchanged = True
                 for target in targets:
                     previous_builds = sdlc_results.select_build_check_summaries(root, unit=key, target=target,
-                                                                        qualification_level=qualification_level)
+                        qualification_level=qualification_level, require_package_level=True)
                     old = previous_builds[0]['receipt'] if previous_builds else None
                     unchanged = unchanged and old is not None and (
                         reference not in version_choices or old['identity']['version'] == version)
@@ -922,10 +937,9 @@ def execute_build(
                     current = reuse_operation_checks.CheckResultStore(root).current
                     waiting = next((record for record in current.records("pending-build", target={"target": item.build_target})
                                     if record["operation"] == item.operation), None)
-                    if waiting is not None and "completed_checks" not in waiting:
-                        # These are completed check outcomes, not an execution
-                        # cursor. Keep their original identities until the final
-                        # receipt/tag is stored, including a failed receipt write.
+                    if waiting is not None and waiting.get("completed_checks") != checks:
+                        # Save this selection before writing the receipt. A retry can
+                        # keep the package and select new results for changed checks.
                         current.put("pending-build", item.operation, {"target": item.build_target},
                                     {**waiting, "completed_checks": checks})
                     suppliers = [value for value in result["results"]
@@ -1004,7 +1018,7 @@ def execute_build(
                                     "tag": member_receipt["tag"], "buildReceipt": receipt_record,
                                     "artifacts": member_receipt["artifacts"], "dependencies": member_receipt["dependencies"]})
                             previous = next((value for value in sdlc_results.select_build_check_summaries(
-                                root, qualification_level=qualification_level, target=target)
+                                root, qualification_level=qualification_level, target=target, require_package_level=True)
                                 if sdlc_results.receipt_storage_key(value["receipt"]["identity"]) == bundle_key), None)
                             if (name not in bundle_transactions and previous
                                     and previous["receipt"].get("members") == members):
@@ -1034,7 +1048,7 @@ def execute_build(
                                 "acceptance": {"operation": f"repository.release-bundles.{name}.build", "id": transaction.attempt_id},
                                 "receiptPath": receipt_path, "members": members,
                                 "artifactInputs": [], "checkInputs": [], "dependencies": [], "artifacts": [],
-                                "sourceChecks": [], "artifactTests": [], "requiredChecks": [], "supportingFiles": [],
+                                "sourceChecks": [], "artifactTests": [], "requiredChecks": [],
                                 "committedResultPaths": [receipt_path],
                             }
                             if (root / receipt_path).is_file():
@@ -1114,7 +1128,6 @@ def execute_build(
                                 if_declared=item.no_op_reason == "operation_not_declared")
                                    for item in installs], contract_path, context=context,
                             artifacts=built["artifacts"], accepted_builds=result["accepted_builds"])
-                        refreshed = [replace(item, selected_artifacts=built["artifacts"]) for item in refreshed]
                         delivered = execute_sdlc_operations(
                             refreshed, report_directory=report_directory, diagnostic_owner=diagnostic_owner,
                             successful_results=finished, delivery_baseline=delivery_baseline)
@@ -1145,3 +1158,10 @@ def execute_build(
         if cleanup := getattr(exc, "cleanup_errors", None):
             result["cleanup_errors"] = cleanup
         return result
+    finally:
+        if (standalone_deploy and diagnostic_owner and diagnostic_owner[1] == "deploy"
+                and sys.exc_info()[0] is None and result.get("status") == "completed"
+                and any(outcome.get("status") == "completed" and operations.operation_category(outcome.get("operation", "")) == "deploy-local"
+                        and (not outcome.get("handoff") or outcome.get("handoff_completed")) for outcome in result.get("results", []))):
+            operations.remove_resolved_failures(result, report_directory=report_directory, repo_root=diagnostic_owner[0],
+                                               action="deploy", action_finished=True)

@@ -6,7 +6,7 @@ import pathlib
 import subprocess
 from types import SimpleNamespace
 from typing import Any, Self
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -14,50 +14,86 @@ from tests.repository_lifecycle.support import load_pr_workflow_module
 from tests.support.repositories import run_git
 
 
-@pytest.mark.parametrize("interruption", [None, "before", "after"])
+@pytest.mark.parametrize(("case", "fault"), [
+    ("retarget", None), ("retarget", "before patch"), ("retarget", "after patch"),
+    ("upstream", None), ("upstream", "before comment"), ("upstream", "after comment"),
+    ("upstream", "before patch"), ("upstream", "after patch"),
+    ("mixed", None), ("renamed", None), ("partial", None), ("new head", None),
+    ("closed during review", None), ("new head during review", None),
+])
 @pytest.mark.parametrize("bot", ["dependabot", "renovate"])
-def test_dependency_retarget_reads_current_base_after_interruption(monkeypatch, interruption, bot):
+def test_dependency_pr_policy_after_interruption(monkeypatch, case, fault, bot):
     queue = load_pr_workflow_module(monkeypatch, "dependency_queue")
     repo = "owner/repo"
     key = (repo, 12)
     snapshot = {"queue": [{"repo": repo, "default_branch": "main"}]}
-    live = {"state": "OPEN", "base_ref": "main", "author": "app/" + bot, "is_cross_repository": False}
-    patches = []
+    live = {"state": "OPEN", "base_ref": "main", "author": "app/" + bot,
+            "is_cross_repository": False, "head_oid": "head", "base_oid": "base"}
+    pull: dict[str, Any] = {"state": "open", "changed_files": 2 if case == "partial" else 1,
+            "user": {"login": bot + "[bot]"}, "head": {"repo": {"full_name": repo}, "sha": "head"},
+            "base": {"repo": {"full_name": repo}, "sha": "base", "ref": "main"}}
+    if case == "new head":
+        pull["head"]["sha"] = "another"
+    path = "import/package.json"
+    files = [{"filename": path}]
+    if case == "mixed":
+        files[0]["filename"] = "maintained/package.json"
+    if case == "renamed":
+        files[0].update(status="renamed", previous_filename="maintained/package.json")
+    upstream = {} if case == "retarget" else {key: {path}}
+    comments: list[dict[str, str]] = []
+    patches: list[dict[str, str]] = []
 
-    def api(method, endpoint, body=None):
-        nonlocal interruption
+    def api(method, endpoint, body=None, *, paginate=False):
+        nonlocal fault
         if method == "GET" and endpoint.endswith("/git/ref/heads/release/local"):
             return SimpleNamespace(ok=True, data={"ref": "refs/heads/release/local"})
+        if method == "GET" and endpoint.endswith("/pulls/12"):
+            if comments and case == "closed during review":
+                pull["state"] = "closed"
+            if comments and case == "new head during review":
+                pull["head"]["sha"] = "another"
+            return SimpleNamespace(ok=True, data=pull)
         if method == "GET":
-            assert endpoint == f"repos/{repo}/pulls/12"
-            return SimpleNamespace(ok=True, data={
-                "state": "open", "user": {"login": bot + "[bot]"},
-                "head": {"repo": {"full_name": repo}},
-                "base": {"repo": {"full_name": repo}, "ref": live["base_ref"]},
-            })
-        assert (method, endpoint, body) == ("PATCH", f"repos/{repo}/pulls/12", {"base": "release/local"})
-        if interruption == "before":
-            interruption = None
-            raise OSError("interrupted before write")
-        live["base_ref"] = "release/local"
-        patches.append(endpoint)
-        if interruption == "after":
-            interruption = None
-            raise OSError("interrupted after write")
+            assert paginate
+            if endpoint.endswith("/pulls/12/files?per_page=100"):
+                return SimpleNamespace(ok=True, data=files)
+            assert endpoint.endswith("/issues/12/comments?per_page=100")
+            return SimpleNamespace(ok=True, data=comments)
+        effect = "comment" if method == "POST" else "patch"
+        if fault == "before " + effect:
+            fault = None
+            raise OSError("interruption before " + effect)
+        if effect == "comment":
+            assert endpoint.endswith("/issues/12/comments") and "upstream" in body["body"]
+            comments.append(body)
+        else:
+            assert (method, endpoint) == ("PATCH", f"repos/{repo}/pulls/12")
+            if case == "retarget":
+                assert body == {"base": "release/local"}
+                live["base_ref"] = pull["base"]["ref"] = "release/local"
+            else:
+                assert body == {"state": "closed"}
+                pull["state"] = "closed"
+            patches.append(body)
+        if fault == "after " + effect:
+            fault = None
+            raise OSError("interruption after " + effect)
         return SimpleNamespace(ok=True)
 
     monkeypatch.setattr(queue, "run_gh_api", api)
     monkeypatch.setattr(queue, "fetch_pr_batch", lambda requested: ({key: dict(live)}, []))
-    initial_fault = interruption
-    details, blockers = queue.retarget_dependency_prs(snapshot, {key: dict(live)})
-    assert bool(blockers) == bool(initial_fault)
-    if not initial_fault:
-        assert details[key]["base_ref"] == "release/local"
-    for _ in range(2):
-        details, blockers = queue.retarget_dependency_prs(snapshot, {key: dict(live)})
-        assert blockers == []
-        assert details[key]["base_ref"] == "release/local"
-    assert len(patches) == 1
+    for _ in range(3):
+        expected_block = bool(fault) or case in {"mixed", "renamed", "partial", "new head", "new head during review"}
+        details, blockers = queue.apply_dependency_pr_policy(snapshot, {key: dict(live)}, upstream_manifests=upstream)
+        assert bool(blockers) == expected_block
+        if not expected_block:
+            if case == "retarget":
+                assert details[key]["base_ref"] == "release/local"
+            else:
+                assert details[key]["closed_as_upstream"]
+    assert len(comments) == int(case in {"upstream", "closed during review", "new head during review"})
+    assert len(patches) == int(case in {"retarget", "upstream"})
 
 
 @pytest.mark.parametrize(("current_base", "auto_merge", "message"), [
@@ -85,7 +121,7 @@ def test_dependabot_retarget_preserves_existing_pr_controls(
         })
 
     monkeypatch.setattr(queue, "run_gh_api", api)
-    _, blockers = queue.retarget_dependency_prs(snapshot, {key: live})
+    _, blockers = queue.apply_dependency_pr_policy(snapshot, {key: live})
     assert len(blockers) == 1
     assert message in blockers[0]["message"]
 
@@ -120,7 +156,7 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
         "rebase_wait": {"status": wait_status},
     }
     pr = {"repo": "owner/repo", "number": 1, "title": old["title"]}
-    snapshot = {
+    snapshot: dict[str, Any] = {
         "outcome": {"blocked": False}, "summary": {"org": "owner"},
         "open_dependabot_prs": [pr] if has_prs else [], "open_dependabot_alerts": [],
     }
@@ -139,21 +175,26 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
             {"number": 3, "title": "Dependency Dashboard", "user": {"login": "renovate[bot]"},
              "html_url": "https://github.com/owner/repo/issues/3", "updated_at": "2026-11-01T00:00:00Z",
              "body": ("## Configuration Errors\nInvalid registry setting\n" if bot_state == "renovate" else "")
-                      + "## Open\nTwo PRs"},
+                      + "## Detected Dependencies\n<details><summary>rust-toolchain.toml (1)</summary>\n\n - `rust 1.87.0`\n\n</details>\n## Open\nTwo PRs"},
         ]
         if not has_prs:
             observed = [issue for issue in observed if "pull_request" not in issue]
     if bot_state in {"configured", "configuration_failed", "lookup_failed"}:
         (tmp_path / "renovate.json").write_text('{"extends":["config:recommended"]}')
+    if bot_state == "lookup_failed":
+        observed.append({"number": 3, "title": "Dependency Dashboard", "user": {"login": "renovate[bot]"},
+                         "body": "## Dependency Lookup Warnings\nRegistry lookup failed"})
     api = Mock(return_value=SimpleNamespace(ok=bot_state != "unavailable", data=observed,
         state=Mock(return_value={"error": "GitHub access denied", "exit_code": 1})))
     monkeypatch.setattr(queue, "run_gh_api", api)
-    native_read = Mock(return_value={"status": "ok", "errors": [], "declarations": {}, "dependency_files": []})
+    config_files = ["renovate.json"] if (tmp_path / "renovate.json").is_file() else []
+    native_read = Mock(return_value={"status": "ok", "config_paths": config_files, "errors": [],
+                                     "declarations": {}, "dependency_files": [], "effective_settings": {
+                                         "baseBranchPatterns": ["release/local"], "vulnerabilityAlerts": {"enabled": False},
+                                         "osvVulnerabilityAlerts": False, "dependencyDashboard": {"enabled": True},
+                                     }})
     if bot_state == "configuration_failed":
         native_read.return_value = {"status": "blocked", "errors": ["Preset loading failed"]}
-    elif bot_state == "lookup_failed":
-        native_read.side_effect = [native_read.return_value,
-            {"status": "blocked", "errors": ["Registry lookup failed"]}] * 3
     monkeypatch.setattr(queue, "read_renovate_configuration", native_read)
     monkeypatch.setattr(queue, "fetch_pr_batch", lambda *_: ({("owner/repo", number): old
         for number in (([1, 2] if bot_state in {"renovate", "renovate_clean"} else [1]) if has_prs else [])}, []))
@@ -209,7 +250,7 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
 
     monkeypatch.setattr(queue, "dependency_tree_evidence", tree)
     monkeypatch.setattr(queue, "emit_result", lambda *_: None)
-    monkeypatch.setattr(queue, "retarget_dependency_prs", lambda *_: pytest.fail(
+    monkeypatch.setattr(queue, "apply_dependency_pr_policy", lambda *_, **__: pytest.fail(
         "Standalone review must not retarget without explicit authorization.",
     ))
     output = tmp_path / "review.json"
@@ -237,8 +278,10 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
     assert queue.prepare_dependency_review(args) == 0
     payload = json.loads(output.read_text(encoding="utf-8"))
     repository = payload["repositories"][0]
-    assert repository["checkout"]["explicit"] is True
+    if not has_prs:
+        assert repository["checkout"] == repository["exact_ci"] == {"status": "not_required"}
     if has_prs:
+        assert repository["checkout"]["explicit"] is True
         result_pr = repository["pull_requests"][0]
         assert result_pr["live"]["head_oid"] == "b" * 40
         assert result_pr["decision_gates"]["rebase_repair_required"] == (wait_status == "timed_out")
@@ -254,17 +297,18 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
     assert payload["outcome"]["queue_present"] == has_prs
     assert payload["outcome"]["attention_required"] == (has_prs or payload["outcome"]["blocked"])
     assert payload["outcome"]["routine"] == (not has_prs and not payload["outcome"]["blocked"])
-    assert order == ["wait", "ci"] + ["tree"] * count
+    assert order == ["wait"] + (["ci"] if has_prs else []) + ["tree"] * count
     assert payload["summary"]["open_dependency_prs"] == count
     assert payload["summary"]["open_renovate_prs"] == int(has_prs and bot_state in {"renovate", "renovate_clean"})
     if bot_state not in {"absent", "unavailable"}:
         processing = payload["dependency_processing"]["owner/repo"]
         assert {"hosted_job_status", "job_log_links", "reason", "next_action"}.isdisjoint(processing)
         assert processing["configuration"]["status"] == ("blocked" if bot_state == "configuration_failed" else "ok")
-        if bot_state in {"configured", "configuration_failed", "lookup_failed"}:
-            assert processing["local_lookup"]["status"] == ("ok" if bot_state == "configured" else "blocked")
-            assert any(call.kwargs.get("lookup") for call in native_read.call_args_list)
-        assert bool(processing["problems"]) == (bot_state == "renovate")
+        assert native_read.call_count == 1 + (interruption != "none")
+        assert native_read.call_args.args == (None,)
+        assert bool(processing["problems"]) == (bot_state in {"renovate", "lookup_failed"})
+        if bot_state in {"renovate", "renovate_clean"}:
+            assert processing["dashboard"]["dependency_files"] == ["rust-toolchain.toml"]
         assert repository["dependency_processing"] == processing
         if has_prs and bot_state in {"renovate", "renovate_clean"}:
             assert repository["pull_requests"][1]["provider"] == "renovate"
@@ -272,8 +316,10 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
             assert "Invalid registry setting" in processing["problems"][0]
         elif bot_state in {"configuration_failed", "lookup_failed"}:
             failure = next(item for item in payload["blockers"] if item["check"] == "renovate_processing")
-            name = "configuration" if bot_state == "configuration_failed" else "local_lookup"
-            assert failure["evidence"][name]["errors"] == processing[name]["errors"]
+            if bot_state == "configuration_failed":
+                assert failure["evidence"]["configuration"]["errors"] == ["Preset loading failed"]
+            else:
+                assert "Registry lookup failed" in failure["problems"][0]
         else:
             assert not any(item["check"] == "renovate_processing" for item in payload["blockers"])
     elif bot_state == "unavailable":
@@ -286,11 +332,20 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
     assert repeated["repositories"] == payload["repositories"]
     assert repeated["summary"] == payload["summary"]
     assert repeated["outcome"] == payload["outcome"]
+    if not has_prs and (bot_state, wait_status, annotation_state, interruption) == ("configured", "ready", "clear", "none"):
+        order.clear()
+        native_read.return_value.update(ignored_local_configs=["renovate.json"])
+        assert queue.prepare_dependency_review(args) == 0
+        reviewed = json.loads(output.read_text())
+        assert reviewed["outcome"]["routine"] and not reviewed["outcome"]["blocked"]
+        assert reviewed["summary"]["dependency_findings"] == [{"repo": "owner/repo", "kind": "information",
+            "message": "The shared Renovate policy ignores the local settings in renovate.json."}]
+
     if (bot_state, wait_status, annotation_state, interruption) == ("absent", "ready", "clear", "none"):
         snapshot["repositories"] = [{"full_name": "owner/repo", "name": "repo", "fork": True}]
         args.retarget_dependency_prs = True
         retarget = Mock(return_value=({("owner/repo", 1): old}, []))
-        monkeypatch.setattr(queue, "retarget_dependency_prs", retarget)
+        monkeypatch.setattr(queue, "apply_dependency_pr_policy", retarget)
         for scope in (["old.txt"], ["owned/**"], []):
             native_read.return_value = {"status": "ok", "errors": [], "declarations": {
                 "renovate.json": {"forkProcessing": "enabled", "includePaths": scope}}}
@@ -303,6 +358,74 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
             else:
                 retarget.assert_not_called()
                 assert any(item["check"] == "dependency_ownership" for item in scoped["blockers"])
+
+        # The weekly report consumes the PR disposition before planning work on a checkout.
+        repo = "romanostr/codex-desktop-app-patcher"
+        key = (repo, 12)
+        args.automation_dir = tmp_path
+        catalog = MagicMock()
+        article = b"\n## `package-ecosystem`\n| npm | `npm` | 1 |\n| pip | `pip` | 1 |\n| Rust Toolchain | `rust-toolchain` | 1 |\n"
+        catalog.return_value.__enter__.return_value.read.return_value = article
+        monkeypatch.setattr(queue.urllib.request, "urlopen", catalog)
+        schema = Mock(return_value={"definitions": {"enabledManagers": {"items": {"enum": ["npm", "custom.regex"]}},
+                                                      "npm": {"default": {"managerFilePatterns": ["package.json"]}}}})
+        monkeypatch.setattr(queue, "http_json", schema)
+        snapshot["repositories"] = [{"full_name": repo, "default_branch": "main"}]
+        snapshot["open_dependabot_prs"] = [{"repo": repo, "number": 12}]
+        snapshot["outcome"]["queue_present"] = True
+        snapshot["summary"].update(open_dependabot_prs=1, repositories_with_work=1)
+        native_read.return_value = {"status": "ok", "central_only": True}
+        imported = {"files": [{"path": "app/code/asar/package.json"}]}
+        monkeypatch.setattr(queue, "fetch_pr_batch", Mock(return_value=({key: imported}, [])))
+        wait_empty = Mock(return_value=({}, []))
+        monkeypatch.setattr(queue, "wait_for_dependency_rebases", wait_empty)
+        monkeypatch.setattr(queue, "queued_repositories", Mock(return_value=[{"repo": repo}]))
+        retarget.return_value = ({key: {"state": "CLOSED", "closed_as_upstream": True}}, [])
+        retarget.reset_mock()
+        assert queue.prepare_dependency_review(args) == 0
+        assert retarget.call_args.kwargs["upstream_manifests"] == {key: {"app/code/asar/package.json"}}
+        wait_empty.assert_called_once_with({})
+        report = json.loads(output.read_text())
+        assert report["outcome"]["routine"]
+        assert not report["outcome"]["queue_present"]
+        assert report["summary"]["open_dependabot_prs"] == report["summary"]["open_dependency_prs"] == 0
+        assert report["summary"]["repositories_with_work"] == 0
+        assert report["repositories"][0]["checkout"] == {"status": "not_required"}
+        assert report["summary"]["dependency_findings"] == [{"repo": repo, "kind": "information",
+            "message": "Closed dependency PR #12. All its changed files come from upstream."}]
+        assert catalog.call_count == schema.call_count == 1
+
+        # Each vendor's catalog is read once across repositories. Surface only
+        # unassigned ecosystems and missing registrations in maintained paths.
+        catalog.return_value.__enter__.return_value.read.return_value = article + b"| New | `new-ecosystem` | 1 |\n"
+        second_repo = "romanostr/example"
+        snapshot["open_dependabot_prs"] = []
+        snapshot["outcome"]["queue_present"] = False
+        monkeypatch.setattr(queue, "fetch_pr_batch", Mock(return_value=({}, [])))
+        snapshot["repositories"].append({"full_name": second_repo, "default_branch": "main"})
+        native_read.return_value.update(require_config="ignored", inherited_policy="shared/renovate-config",
+            config_paths=[], inactive_managers=["new-opt-in"], dependabot_version_ecosystems=["uv"])
+        api.return_value.data = [{"number": 3, "title": "Dependency Dashboard", "user": {"login": "renovate[bot]"},
+            "body": "## Detected Dependencies\n<details><summary>cargo (1)</summary>\n<blockquote>\n"
+                    "<details><summary>scripts/Cargo.toml (1)</summary>\n\n - `serde 1`\n</details>\n</blockquote>\n"
+                    "<details><summary>scripts/pyproject.toml (1)</summary>\n\n - `python 3.14`\n"
+                    "<details><summary>vendor/pom.xml (1)</summary>\n\n - `imported 1`\n"}]
+        assert queue.prepare_dependency_review(args) == 0
+        assert catalog.call_count == schema.call_count == 2
+        changed = json.loads(output.read_text())
+        findings = [(f["repo"], f["message"]) for f in changed["summary"]["dependency_findings"]]
+        assert sum("new-ecosystem" in msg for _, msg in findings) == 1
+        assert sum("new-opt-in" in msg for _, msg in findings) == 1
+        assert any(name == repo and "scripts/Cargo.toml" in msg for name, msg in findings)
+        assert all("vendor/pom.xml" not in msg for name, msg in findings if name == repo)
+        assert all("pyproject.toml" not in msg for _, msg in findings)
+        assert changed["outcome"]["attention_required"] and not changed["outcome"]["blocked"]
+        catalog.return_value.__enter__.return_value.read.return_value = b"page layout changed"
+        schema.side_effect = OSError("service unavailable")
+        assert queue.prepare_dependency_review(args) == 0
+        unavailable = json.loads(output.read_text())
+        assert sum(f["kind"] == "catalog_unavailable" for f in unavailable["summary"]["dependency_findings"]) == 2
+        assert not unavailable["outcome"]["blocked"]
 
 
 @pytest.mark.parametrize("head_ref,expected", [

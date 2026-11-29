@@ -29,24 +29,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--remote-name", default="origin")
     parser.add_argument("--confirm-previous-commands-stopped", action="store_true",
                         help="Recover an unfinished release run after confirming its commands stopped.")
-    parser.add_argument("--commit", help="full head SHA for exact checkpoint resume")
+    parser.add_argument("--commit", help="exact local source commit; defaults to the selected branch tip")
     parser.add_argument("--title")
     parser.add_argument("--body")
     parser.add_argument(
         "--merge-method", choices=("merge", "squash", "rebase"), default="merge"
     )
-    pending_work = parser.add_mutually_exclusive_group(required=True)
-    pending_work.add_argument(
-        "--pending-work-check",
-        dest="pending_work_check",
-        action="store_true",
-    )
-    pending_work.add_argument(
-        "--no-pending-work-check",
-        dest="pending_work_check",
-        action="store_false",
-    )
-    parser.add_argument("--pending-work-scope", type=pathlib.Path)
     parser.add_argument("--delete-branch", action="store_true")
     parser.add_argument(
         "--reusable-head",
@@ -67,7 +55,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         result = ship.ship(args)
         print(json.dumps(result, separators=(",", ":"), ensure_ascii=True))
-        return 2 if result.get("status") == "pending_work" else 0
+        return 0
     except ship.wait_pr_checks.ShipBlocked as exc:
         print(
             json.dumps(

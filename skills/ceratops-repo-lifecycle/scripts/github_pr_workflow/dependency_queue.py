@@ -10,14 +10,17 @@ import re
 import subprocess
 import sys
 import time
+import urllib.request
 from collections import defaultdict
 from typing import Any
 
 from github_contract_engine.collectors.local_repository import (
+    DEPENDABOT_PATTERNS,
+    _dependabot_ecosystems,
     collect_dependency_coverage,
     read_renovate_configuration,
 )
-from github_contract_engine.github_api import run_gh_api
+from github_contract_engine.github_api import http_json, run_gh_api
 
 from .dependency_common import (
     RELEASE_BRANCH,
@@ -183,11 +186,13 @@ def wait_for_dependency_rebases(
     return details, blockers
 
 
-def retarget_dependency_prs(
+def apply_dependency_pr_policy(
     snapshot: dict[str, Any],
     live_details: dict[tuple[str, int], dict[str, Any]],
+    *,
+    upstream_manifests: dict[tuple[str, int], set[str]] | None = None,
 ) -> tuple[dict[tuple[str, int], dict[str, Any]], list[dict[str, Any]]]:
-    """Route open same-repository dependency-bot PRs before collecting acceptance evidence."""
+    """Retarget maintained bot updates and close confirmed upstream imports in the weekly review."""
     repositories = {
         str(repo.get("repo") or repo.get("full_name")).lower(): repo
         for repo in queued_repositories(snapshot)
@@ -195,6 +200,7 @@ def retarget_dependency_prs(
     blockers = []
     changed: dict[str, set[int]] = defaultdict(set)
     destination_errors: dict[str, str | None] = {}
+    closed: set[tuple[str, int]] = set()
 
     for (repo, number), live in live_details.items():
         repository = repositories.get(repo)
@@ -205,22 +211,23 @@ def retarget_dependency_prs(
         is_bot = live.get("author") in {"app/dependabot", "dependabot[bot]", "app/renovate", "renovate[bot]", "renovate"}
         same_repo = live.get("is_cross_repository") is False
         problem: str | None
+        upstream = (upstream_manifests or {}).get((repo, number))
         if not (is_bot and same_repo):
             problem = "live PR is not an open same-repository dependency-bot update"
-        elif base == RELEASE_BRANCH:
+        elif base == RELEASE_BRANCH and not upstream:
             continue
-        elif not default or base != default:
+        elif not default or base not in {default, RELEASE_BRANCH}:
             problem = f"PR targets {base!r}; expected {default!r} or {RELEASE_BRANCH!r}"
         else:
             try:
-                if repo not in destination_errors:
+                if not upstream and repo not in destination_errors:
                     endpoint = f"repos/{repo}/git/ref/heads/{RELEASE_BRANCH}"
                     branch = run_gh_api("GET", endpoint)
                     destination_errors[repo] = (
                         None if branch.ok and as_object(branch.data).get("ref") == f"refs/heads/{RELEASE_BRANCH}"
                         else f"cannot identify published {RELEASE_BRANCH}: {branch.message or branch.status}"
                     )
-                problem = destination_errors[repo]
+                problem = None if upstream else destination_errors[repo]
                 if problem is None:
                     endpoint = f"repos/{repo}/pulls/{number}"
                     current = run_gh_api("GET", endpoint)
@@ -230,6 +237,9 @@ def retarget_dependency_prs(
                     source_repo = as_object(head.get("repo"))
                     target_repo = as_object(target.get("repo"))
                     author = as_object(pull.get("user"))
+                    if current.ok and upstream and pull.get("state") == "closed" and not pull.get("merged_at"):
+                        closed.add((repo, number))
+                        continue
                     if (
                         not current.ok or pull.get("state") != "open"
                         or author.get("login") not in {"dependabot[bot]", "renovate[bot]", "renovate"}
@@ -237,6 +247,51 @@ def retarget_dependency_prs(
                         or str(target_repo.get("full_name") or "").lower() != repo
                     ):
                         problem = f"could not confirm the same open dependency-bot PR: {current.message or current.status}"
+                    elif upstream:
+                        # The list query can truncate files and omits old rename paths.
+                        # Only the complete diff of this exact bot update can authorize closure.
+                        if author.get("login") == "renovate" and author.get("type") != "Bot":
+                            raise WorkflowError("upstream-only closure requires a confirmed dependency bot")
+                        head_sha, base_sha = head.get("sha"), target.get("sha")
+                        if (not head_sha or not base_sha or head_sha != live.get("head_oid")
+                                or base_sha != live.get("base_oid") or target.get("ref") != base):
+                            raise WorkflowError("PR changed since review; upstream-only closure skipped")
+                        files = run_gh_api("GET", endpoint + "/files?per_page=100", paginate=True)
+                        if not files.ok or not isinstance(files.data, list):
+                            raise WorkflowError(f"cannot read PR files: {files.message or files.status}")
+                        if not files.data or len(files.data) != pull.get("changed_files"):
+                            raise WorkflowError("GitHub returned an incomplete list of changed files")
+                        for entry in files.data:
+                            entry = as_object(entry)
+                            if entry.get("filename") not in upstream or (
+                                (entry.get("status") == "renamed" or "previous_filename" in entry)
+                                and entry.get("previous_filename") not in upstream
+                            ):
+                                raise WorkflowError("PR also changes a maintained or unclassified path; kept open")
+                        comment = ("Closing this dependency update because every changed file is imported from upstream. "
+                                   "These files are updated when the repository imports the next upstream version.")
+                        comments_endpoint = f"repos/{repo}/issues/{number}/comments"
+                        comments = run_gh_api("GET", comments_endpoint + "?per_page=100", paginate=True)
+                        if not comments.ok or not isinstance(comments.data, list):
+                            raise WorkflowError(f"cannot read PR comments: {comments.message or comments.status}")
+                        if not any(as_object(item).get("body") == comment for item in comments.data):
+                            posted = run_gh_api("POST", comments_endpoint, {"body": comment})
+                            if not posted.ok:
+                                raise WorkflowError(f"cannot comment on PR: {posted.message or posted.status}")
+                        latest = run_gh_api("GET", endpoint)
+                        fresh = as_object(latest.data)
+                        fresh_base = as_object(fresh.get("base"))
+                        if (not latest.ok or fresh_base.get("ref") != base or fresh_base.get("sha") != base_sha
+                                or as_object(fresh.get("head")).get("sha") != head_sha):
+                            raise WorkflowError("PR changed before closure; its new changes need review")
+                        if fresh.get("state") == "open":
+                            response = run_gh_api("PATCH", endpoint, {"state": "closed"})
+                            if not response.ok:
+                                raise WorkflowError(f"cannot close PR: {response.message or response.status}")
+                        elif fresh.get("state") != "closed" or fresh.get("merged_at"):
+                            raise WorkflowError("PR is no longer an open update")
+                        closed.add((repo, number))
+                        continue
                     elif target.get("ref") == RELEASE_BRANCH:
                         changed[repo].add(number)
                         continue
@@ -250,12 +305,15 @@ def retarget_dependency_prs(
                             changed[repo].add(number)
                             continue
                         problem = f"retarget failed (HTTP {response.status}): {response.message}"
-            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-                problem = f"retarget could not be confirmed: {exc}"
+            except (OSError, ValueError, subprocess.TimeoutExpired, WorkflowError) as exc:
+                problem = f"PR update could not finish: {exc}"
         blockers.append(scoped_blocker({
-            "repo": repo, "pr": number, "check": "dependency_release_target", "message": problem,
+            "repo": repo, "pr": number, "check": "dependency_ownership" if upstream else "dependency_release_target",
+            "message": problem,
         }))
 
+    for identity in closed:
+        live_details[identity] = {**live_details[identity], "state": "CLOSED", "closed_as_upstream": True}
     if changed:
         refreshed, errors = fetch_pr_batch(changed)
         blockers.extend(errors)
@@ -292,23 +350,71 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
     processing: dict[str, dict[str, Any]] = {}
     dependency_prs = [{**item, "provider": "dependabot"} for item in snapshot.get("open_dependabot_prs", [])]
     processing_blockers = []
+    dependency_findings: list[dict[str, str]] = []
     dependency_configurations: dict[str, dict[str, Any]] = {}
+    weekly = bool(getattr(args, "automation_dir", None))
+    manager_defaults: dict[str, dict[str, Any]] = {}
+    reported_policies: set[tuple[str, tuple[str, ...]]] = set()
+    if weekly:
+        # Read each vendor's current catalog once. Discovery uses the dashboard
+        # the bot already produced. Catalog trouble must not stop PR handling.
+        try:
+            reference = ("https://docs.github.com/api/article/body?pathname=/en/code-security/"
+                         "reference/supply-chain-security/dependabot-options-reference&version=free-pro-team%40latest")
+            with urllib.request.urlopen(reference, timeout=20) as response:
+                article = response.read().decode("utf-8")
+            section = article.partition("\n## `package-ecosystem`")[2].split("\n## ", 1)[0]
+            ecosystems = set(re.findall(r"(?m)^\|[^|\r\n]+\|\s*`([a-z0-9-]+)`\s*\|", section))
+            if not {"npm", "pip"} <= ecosystems:
+                raise ValueError("GitHub's package-ecosystem table could not be read")
+            new = sorted(ecosystems - DEPENDABOT_PATTERNS.keys() - {"dotnet-sdk", "rust-toolchain"})
+            if new:
+                dependency_findings.append({"repo": "Shared Dependabot settings", "kind": "ecosystem_coverage",
+                    "message": "GitHub supports additional package ecosystems. Assign their updates and extend repository setup for " + ", ".join(new) + "."})
+        except (OSError, ValueError) as error:
+            dependency_findings.append({"repo": "Shared Dependabot settings", "kind": "catalog_unavailable",
+                                        "message": f"Could not read GitHub's current package ecosystem list ({error})."})
+        try:
+            definitions = http_json("https://docs.renovatebot.com/renovate-schema.json")["definitions"]
+            managers = definitions["enabledManagers"]["items"]["enum"]
+            if not isinstance(managers, list) or "npm" not in managers:
+                raise ValueError("Renovate's list of native managers could not be read")
+            # Custom engines have a prefixed ID and a bare alias. Their file
+            # patterns come from each custom extractor, unlike native managers.
+            custom = {name.removeprefix("custom.") for name in managers if name.startswith("custom.")}
+            manager_defaults = {name: definitions[name].get("default", {}) for name in managers
+                                if not name.startswith("custom.") and name not in custom}
+            if any(not isinstance(defaults, dict) for defaults in manager_defaults.values()):
+                raise ValueError("Renovate manager defaults must be objects")
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            manager_defaults = {}
+            dependency_findings.append({"repo": "Shared Renovate settings", "kind": "catalog_unavailable",
+                                        "message": f"Could not read Renovate's current manager defaults ({error})."})
     for repository in snapshot.get("repositories", []):
         full_name = repository.get("full_name") if isinstance(repository, dict) else None
         if not full_name or repository.get("archived"):
             continue
-        checkout = resolve_checkout(repository, workspace_root, checkout_overrides)
-        configured = checkout.get("status") == "found" and any(
-            (pathlib.Path(str(checkout["path"])) / name).is_file()
-            for name in ("renovate.json", "renovate.jsonc", "renovate.json5", ".github/renovate.json", ".github/renovate.jsonc", ".github/renovate.json5", ".renovaterc", ".renovaterc.json", ".renovaterc.jsonc", ".renovaterc.json5")
-        )
-        # Read the actual settings once for this review; the same root scope is
-        # used below for alert ownership. A local diagnostic cannot establish
-        # whether the hosted bot has successfully processed this repository.
-        configuration: dict[str, Any] = (read_renovate_configuration(pathlib.Path(str(checkout["path"])))
-                         if checkout.get("status") == "found" else
-                         {"status": "unavailable", "errors": ["Local checkout is unavailable"]})
+        configuration = read_renovate_configuration(None, repository=full_name, is_fork=repository.get("fork") is True,
+            **({"manager_defaults": manager_defaults} if weekly else {}))
+        inactive = tuple(configuration.get("inactive_managers", []))
+        policy_name = configuration.get("inherited_policy") if configuration.get("require_config") == "ignored" else None
+        policy_key = (policy_name or full_name, inactive)
+        if inactive and policy_key not in reported_policies:
+            reported_policies.add(policy_key)
+            dependency_findings.append({"repo": policy_key[0], "kind": "ecosystem_coverage",
+                "message": "Enable Renovate discovery or supply matching filenames for " + ", ".join(inactive) + "."})
+        for configuration_error in configuration.get("dependabot_config_errors", []):
+            dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",
+                                        "message": f"Could not establish Dependabot version-update coverage. {configuration_error}"})
+        if configuration.get("manager_coverage_error"):
+            dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",
+                                        "message": configuration["manager_coverage_error"]})
+        configured = bool(configuration.get("inherited_policy") or configuration.get("config_paths")) or configuration.get("status") == "blocked"
         dependency_configurations[full_name.lower()] = configuration
+        ignored = configuration.get("ignored_local_configs", [])
+        if ignored:
+            dependency_findings.append({"repo": full_name, "kind": "information", "message":
+                f"The shared Renovate policy ignores the local settings in {', '.join(ignored)}."})
         observed = run_gh_api("GET", f"repos/{full_name}/issues?state=open&per_page=100&sort=updated&direction=desc", paginate=True)
         if not observed.ok or not isinstance(observed.data, list):
             processing_blockers.append({"repo": full_name, "check": "renovate_processing",
@@ -322,7 +428,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                                        "url": item.get("html_url"), "provider": "renovate"})
         dashboards = [item for item in bot_issues if "pull_request" not in item
                       and ("dashboard" in str(item.get("title", "")).lower()
-                           or "<!-- renovate" in str(item.get("body", "")).lower())]
+                           or "<!-- manual job -->" in str(item.get("body") or ""))]
         if not bot_issues and not configured:
             continue
         latest = None
@@ -332,28 +438,55 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
         details: dict[str, Any] = {"provider": "renovate", "dashboard": None, "problems": []}
         if latest:
             body = str(latest.get("body") or "")
-            sections = re.split(r"(?m)^## ", body)
+            sections = re.split(r"(?m)^## ", body.replace("\r\n", "\n"))
             details["dashboard"] = {"url": latest.get("html_url"), "updated_at": latest.get("updated_at")}
             details["problems"] = [section[:4000] for section in sections
                                    if re.search(r"(?i)^(?:configuration|repository|package lookup|dependency lookup).*(?:error|warning|problem)", section)]
+            for section in sections:
+                if section.startswith("Detected Dependencies\n"):
+                    # Dashboard summary rows precede the packages in each file.
+                    # Preserve the bot's own paths, including nested manifests.
+                    file_row = r"(?m)^<details><summary>([^<>\n]+?) \(\d+\)</summary>\n+(?= - `)"
+                    files = re.findall(file_row, section)
+                    details["dashboard"]["dependency_files"] = files
+                    if weekly and "dependabot_version_ecosystems" in configuration and not configuration.get("dependabot_config_errors"):
+                        scope = collect_dependency_coverage({"files": files, "renovate": configuration},
+                            repository=full_name, is_fork=repository.get("fork") is True)
+                        if scope["ownership_known"]:
+                            groups = re.findall(r"(?ms)^<details><summary>([^<>\n]+?) \(\d+\)</summary>\n<blockquote>\n(.*?)^</blockquote>", section)
+                            by_manager = {name: re.findall(file_row, contents) for name, contents in groups}
+                            detected = _dependabot_ecosystems(scope["owned_files"], native_files=by_manager)
+                            registered = set(configuration["dependabot_version_ecosystems"])
+                            for ecosystem, paths in sorted(detected.items()):
+                                if ecosystem in registered:
+                                    continue
+                                # A dashboard lists manifests, and need not list adjacent locks.
+                                # A shared manifest alone cannot distinguish uv, Bun or OpenTofu.
+                                alternatives = {"pip": ("uv", {"pyproject.toml"}), "npm": ("bun", {"package.json"})}
+                                if ecosystem in alternatives:
+                                    alternate, ambiguous = alternatives[ecosystem]
+                                    if alternate in registered:
+                                        paths = [p for p in paths if pathlib.PurePosixPath(p).name not in ambiguous]
+                                if ecosystem == "terraform" and "opentofu" in registered:
+                                    continue
+                                if paths:
+                                    dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",
+                                        "message": f"Renovate found {paths[0]}. Dependabot has no {ecosystem} version-update entry. Refresh this repository's dependency settings."})
+                if not section.startswith("Pending Approval\n"):
+                    continue
+                for category in re.split(r"(?m)^### ", section)[1:]:
+                    heading, _, items = category.partition("\n")
+                    if heading.strip() != "Downloads requiring matching checksums":
+                        continue
+                    for line in items.splitlines():
+                        if line.startswith((" - [ ]", "- [ ]")):
+                            dependency_findings.append({"repo": full_name, "kind": "download_update",
+                                "url": str(latest.get("html_url") or ""), "message": line.strip()})
         details["configuration"] = configuration
-        # Only the newest dashboard is read. Expand into native lookup when the
-        # dashboard reports a problem, configuration failed, or no current
-        # dashboard supplies even recent activity. No historical-job scan.
-        updated = str((latest or {}).get("updated_at") or "")
-        try:
-            from datetime import UTC, datetime, timedelta
-            stale = not updated or datetime.fromisoformat(updated) < datetime.now(UTC) - timedelta(days=7)
-        except ValueError:
-            stale = True
-        details["dashboard_stale"] = stale
-        if configured and (details["problems"] or stale or configuration.get("status") != "ok"):
-            details["local_lookup"] = read_renovate_configuration(pathlib.Path(str(checkout["path"])), lookup=True)
         processing[full_name.lower()] = details
-        # Report observed failures; access to Mend's separate job service is not
-        # a prerequisite for reviewing dependency PRs and GitHub alerts.
-        failures = {name: details[name] for name in ("configuration", "local_lookup")
-                    if name in details and details[name].get("status") not in {"ok", "not_configured"}}
+        # A quiet dashboard can stay unchanged for weeks. Only actual GitHub
+        # errors and warnings establish processing problems.
+        failures = {"configuration": configuration} if configuration.get("status") == "blocked" else {}
         if details["problems"] or failures:
             processing_blockers.append({
                 "repo": full_name, "check": "renovate_processing",
@@ -368,26 +501,41 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             requested[item["repo"]].add(item["number"])
     live_details, blockers = fetch_pr_batch(requested)
     blockers.extend(processing_blockers)
+    closed: set[tuple[str, int]] = set()
     if getattr(args, "retarget_dependency_prs", False) and not snapshot_blocked:
         eligible = {}
+        upstream_manifests: dict[tuple[str, int], set[str]] = {}
         repos = {str(item.get("full_name") or item.get("repo") or "").lower(): item
                  for item in snapshot.get("repositories", [])}
         for identity, observed_pr in live_details.items():
             repository = repos.get(identity[0].lower(), {})
             configuration = dependency_configurations.get(identity[0].lower(), {"status": "not_configured"})
             changed = [str(item.get("path") or "") for item in observed_pr.get("files", []) if isinstance(item, dict)]
-            coverage = collect_dependency_coverage({"files": changed, "renovate": configuration}, is_fork=repository.get("fork") is True)
-            declared_scope = as_object(as_object(configuration.get("declarations")).get("renovate.json")).get("includePaths")
-            if not coverage["ownership_known"] or declared_scope and (not changed or coverage["outside_owned_scope"]):
+            coverage = collect_dependency_coverage({"files": changed, "renovate": configuration},
+                repository=identity[0], is_fork=repository.get("fork") is True)
+            declared_scope = coverage["owned_paths"]
+            upstream = set(coverage["upstream_dependency_manifests"])
+            if (getattr(args, "automation_dir", None) and coverage["ownership_known"] and not repository.get("archived")
+                    and configuration.get("status") not in {"unavailable", "blocked"}
+                    and changed and not coverage["owned_files"] and set(changed) <= upstream):
+                eligible[identity] = observed_pr
+                upstream_manifests[identity] = upstream
+            elif not coverage["ownership_known"] or declared_scope and (not changed or coverage["outside_owned_scope"]):
                 blockers.append(scoped_blocker({"repo": identity[0], "pr": identity[1], "check": "dependency_ownership",
                     "message": "PR changes are outside the declared owned dependency scope or ownership is unknown; retargeting was skipped"}))
             else:
                 eligible[identity] = observed_pr
         if eligible:
-            refreshed, target_blockers = retarget_dependency_prs(snapshot, eligible)
+            refreshed, target_blockers = apply_dependency_pr_policy(snapshot, eligible, upstream_manifests=upstream_manifests)
             for identity in eligible:
                 live_details.pop(identity, None)
-            live_details.update(refreshed)
+            closed = {key for key, item in refreshed.items() if item.get("closed_as_upstream")}
+            for closed_repo, closed_number in sorted(closed):
+                dependency_findings.append({"repo": closed_repo, "kind": "information",
+                    "message": f"Closed dependency PR #{closed_number}. All its changed files come from upstream."})
+            if closed:
+                dependency_prs[:] = [pr for pr in dependency_prs if (pr["repo"].lower(), pr["number"]) not in closed]
+            live_details.update({key: item for key, item in refreshed.items() if key not in closed})
             blockers.extend(target_blockers)
     live_details, rebase_blockers = wait_for_dependency_rebases(live_details)
     blockers.extend(rebase_blockers)
@@ -436,10 +584,13 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
     for repo in queued_repositories(snapshot):
         full_name = str(repo.get("repo") or repo.get("full_name") or "")
         key = full_name.lower()
-        checkout = resolve_checkout(repo, workspace_root, checkout_overrides)
+        repo_alerts = alerts_by_repo.get(key, [])
+        repo_prs = prs_by_repo.get(key, [])
+        needs_checkout = bool(repo_alerts or repo_prs)
+        checkout = resolve_checkout(repo, workspace_root, checkout_overrides) if needs_checkout else {"status": "not_required"}
         archived = bool(repo.get("archived"))
         repo_blockers: list[dict[str, Any]] = []
-        if checkout.get("status") != "found":
+        if needs_checkout and checkout.get("status") != "found":
             repo_blockers.append(
                 {
                     "repo": full_name,
@@ -447,11 +598,10 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                     "message": f"checkout {checkout.get('status')}: {checkout.get('candidates')}",
                 }
             )
-        ci = (
-            exact_ci_evidence(pathlib.Path(str(checkout["path"])))
-            if checkout.get("status") == "found"
-            else {"status": "unavailable", "reason": "local_checkout_not_found"}
-        )
+        ci = {"status": "not_required"}
+        if needs_checkout:
+            ci = (exact_ci_evidence(pathlib.Path(str(checkout["path"]))) if checkout.get("status") == "found"
+                  else {"status": "unavailable", "reason": "local_checkout_not_found"})
         if ci.get("status") == "blocked":
             repo_blockers.append(
                 {
@@ -461,12 +611,11 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 }
             )
         enriched_alerts = []
-        repo_alerts = alerts_by_repo.get(key, [])
         configuration = dependency_configurations.get(key, {"status": "not_configured"})
         coverage = collect_dependency_coverage({
             "files": [str(alert.get("manifest_path") or "") for alert in repo_alerts],
             "renovate": configuration,
-        }, is_fork=repo.get("fork") is True)
+        }, repository=full_name, is_fork=repo.get("fork") is True)
         scope_known = coverage["ownership_known"]
         # GitHub alerts describe published default-branch content. A local
         # release checkout may intentionally contain a different dependency tree.
@@ -568,7 +717,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 }
             )
         enriched_prs = []
-        for pr in prs_by_repo.get(key, []):
+        for pr in repo_prs:
             number = pr.get("number")
             live = live_details.get((key, int(number))) if isinstance(number, int) else None
             if live is None:
@@ -715,8 +864,10 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             candidates = []
             for pull in enriched_prs:
                 updates = pull["update"].get("updates", [pull["update"]])
-                paths = {item.get("path") for item in pull["live"].get("files", []) if isinstance(item, dict)}
-                if alert.get("manifest_path") in paths and any(
+                pull_request_paths = {
+                    item.get("path") for item in pull["live"].get("files", []) if isinstance(item, dict)
+                }
+                if alert.get("manifest_path") in pull_request_paths and any(
                     update.get("package") == alert.get("package") for update in updates
                 ):
                     candidates.append(pull["number"])
@@ -740,7 +891,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
         )
 
     blockers = [scoped_blocker(item) for item in blockers]
-    summary = {
+    summary: dict[str, Any] = {
         **{
             key: snapshot.get("summary", {}).get(key)
             for key in (
@@ -754,6 +905,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             )
         },
         "open_renovate_prs": sum(item.get("provider") == "renovate" for item in dependency_prs),
+        "dependency_findings": dependency_findings,
         "open_dependency_prs": len(dependency_prs),
         "review_blockers": len(blockers),
         "global_review_blockers": sum(
@@ -775,15 +927,22 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             for repo in repositories for pr in repo["pull_requests"]
         ),
     }
+    if closed:
+        summary["open_dependabot_prs"] = sum(item.get("provider") == "dependabot" for item in dependency_prs)
+        summary["repositories_with_work"] = len({str(record["repo"]).casefold()
+            for record in [*dependency_prs, *snapshot.get("open_dependabot_alerts", [])] if record.get("repo")})
     # Observing a healthy dashboard/configuration does not create dependency work.
-    queue_present = bool(snapshot.get("outcome", {}).get("queue_present")) or bool(dependency_prs)
+    queue_present = bool(dependency_prs or snapshot.get("open_dependabot_alerts"))
+    if not closed:
+        queue_present = queue_present or bool(snapshot.get("outcome", {}).get("queue_present"))
     blocked = snapshot_blocked or bool(blockers)
-    payload = {
+    finding_needs_action = any(item["kind"] != "information" for item in dependency_findings)
+    payload: dict[str, Any] = {
         "schema": "ceratops-repo-lifecycle/dependency-review.v1",
         "generated_at": utc_now(),
         "outcome": {
-            "routine": not queue_present and not blocked,
-            "attention_required": queue_present or blocked,
+            "routine": not queue_present and not blocked and not finding_needs_action,
+            "attention_required": queue_present or blocked or finding_needs_action,
             "blocked": blocked,
             "queue_present": queue_present,
             "initial_attention_required": bool(snapshot.get("outcome", {}).get("initial_attention_required")) or blocked,
@@ -796,7 +955,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
         "blockers": blockers,
     }
     write_json(args.output, payload)
-    emit_result("blocked" if blocked else ("attention" if queue_present else "routine"), args.output, summary, blockers)
+    emit_result("blocked" if blocked else ("attention" if payload["outcome"]["attention_required"] else "routine"), args.output, summary, blockers)
     return 0
 
 def build_parser() -> argparse.ArgumentParser:

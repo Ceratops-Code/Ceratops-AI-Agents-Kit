@@ -38,10 +38,17 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
 
-      - name: Install ripgrep for repository tests
+      - name: Require current main in the promoted commit
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        shell: bash
+        env:
+          PR_BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ripgrep
+          if ! git merge-base --is-ancestor "$PR_BASE_COMMIT" "$PR_HEAD_COMMIT"; then
+            echo "::error::Promote again with the current main before shipping."
+            exit 1
+          fi
 
       - name: Install development validators
         run: |
@@ -60,55 +67,6 @@ jobs:
           uv run --project scripts --locked python -m ruff check --config scripts/pyproject.toml scripts mcp-servers skills/ceratops-repo-lifecycle/references/templates/deploy-skills.py.tmpl 2>&1 | tee -a "$RUNNER_TEMP/repository-validation.log"
           uv run --project scripts --locked python -m mypy --config-file scripts/pyproject.toml --platform linux 2>&1 | tee -a "$RUNNER_TEMP/repository-validation.log"
           uv run --project scripts --locked python -m mypy --config-file scripts/pyproject.toml --platform win32 2>&1 | tee -a "$RUNNER_TEMP/repository-validation.log"
-          uv run --project scripts --locked python scripts/testing/run-tests.py --auto 2>&1 | tee -a "$RUNNER_TEMP/repository-validation.log"
-
-      - name: Set up Node.js for Renovate configuration checks
-        id: renovate_node
-        if: >-
-          hashFiles('renovate.json', 'renovate.jsonc', 'renovate.json5',
-          '.github/renovate.json', '.github/renovate.jsonc', '.github/renovate.json5',
-          '.renovaterc', '.renovaterc.json', '.renovaterc.jsonc', '.renovaterc.json5',
-          'org-inherited-config.json') != '' ||
-          (github.event.repository.name == 'renovate-config' &&
-          hashFiles('**/*.json', '**/*.jsonc', '**/*.json5') != '')
-        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
-        with:
-          node-version: '26.13.1'
-
-      - name: Check Renovate configuration
-        if: steps.renovate_node.outcome == 'success'
-        shell: bash
-        run: |
-          set -euo pipefail
-          config_files=()
-          repository="${GITHUB_REPOSITORY:-}"
-          # Preset repositories own their tracked JSON-family files.
-          if [[ "${repository##*/}" == renovate-config || -f org-inherited-config.json ]]; then
-            while IFS= read -r -d '' config_file; do
-              config_files+=("$config_file")
-            done < <(git ls-files -z -- '*.json' '*.jsonc' '*.json5')
-            wait "$!"
-          else
-            for config_file in renovate.json renovate.jsonc renovate.json5 \
-              .github/renovate.json .github/renovate.jsonc .github/renovate.json5 \
-              .renovaterc .renovaterc.json .renovaterc.jsonc .renovaterc.json5; do
-              if [[ -f "$config_file" ]]; then
-                config_files+=("$config_file")
-              fi
-            done
-          fi
-          if [[ "${#config_files[@]}" -eq 0 ]]; then
-            echo "No repository-owned Renovate configuration files."
-            exit 0
-          fi
-          for config_file in "${config_files[@]}"; do
-            if [[ "$config_file" == *.json ]]; then
-              node -e 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, ""))' "$config_file"
-            fi
-          done
-          # This offline check does not inspect Mend jobs or fetch private presets.
-          npm exec --yes --package=renovate@44.240.0 -- \
-            renovate-config-validator --no-global --strict "${config_files[@]}"
 
       - name: Upload validation evidence
         if: failure()
@@ -117,7 +75,4 @@ jobs:
           if-no-files-found: ignore
           name: repository-validation-evidence
           include-hidden-files: true
-          path: |
-            ${{ runner.temp }}/repository-validation.log
-            .build/deploy-validation/repository-validation.log
-            .build/test-diagnostics/pytest-failure.json
+          path: ${{ runner.temp }}/repository-validation.log

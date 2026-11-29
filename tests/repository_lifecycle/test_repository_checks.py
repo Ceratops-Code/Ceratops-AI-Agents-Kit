@@ -27,6 +27,122 @@ from tests.support.processes import (
 from tests.support.repositories import prepare_linked_worktree, run_repository_ci_checks
 
 
+def test_release_uses_check_results(tmp_path: pathlib.Path) -> None:
+    from github_contract_engine.collectors.repository import stale_release_candidates
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load((root / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+    checks = workflow["jobs"]["release-checks"]
+    publish = workflow["jobs"]["publish"]
+    assert workflow["permissions"] == {"contents": "read"}
+    assert publish["needs"] == "release-checks" and "if" not in publish
+    assert publish["permissions"] == {"contents": "write"}
+    upload = checks["steps"][-1]["with"]
+    assert upload["path"] == ".ceratops/check_summary.json"
+    assert publish["steps"][0]["with"]["name"] == upload["name"]
+    assert upload["retention-days"] == 7
+
+    contracts = root / "skills/ceratops-repo-lifecycle/references/contracts"
+    contract = json.loads((contracts / "github-repo-deterministic-contract.json").read_text(encoding="utf-8"))
+    release_report_settings = next(
+        check["collection"] for check in contract["checks"] if check["id"] == "stale_state.releases"
+    )
+    summary_asset = {"name": "check_summary.json", "state": "uploaded"}
+    releases = [
+        {"tag_name": "older-summary", "prerelease": True, "published_at": "1999-01-01T00:00:00Z", "assets": [summary_asset]},
+        {"tag_name": "newest-summary", "prerelease": True, "published_at": "2000-01-01T00:00:00Z", "assets": [summary_asset]},
+        {"tag_name": "newer-without-summary", "prerelease": True, "published_at": "2001-01-01T00:00:00Z"},
+        {"tag_name": "draft-with-summary", "draft": True, "created_at": "2002-01-01T00:00:00Z", "assets": [summary_asset]},
+    ]
+    tags = [{"name": release["tag_name"]} for release in releases]
+    assert [release["tag_name"] for release in stale_release_candidates(releases, tags, release_report_settings)] == [
+        "older-summary", "newest-summary", "newer-without-summary", "draft-with-summary",
+    ]
+
+    bash = "bash"
+    if sys.platform == "win32":
+        git_exec_path = subprocess.check_output(["git", "--exec-path"], text=True).strip()
+        bash = str(pathlib.Path(git_exec_path).parents[2] / "bin/bash.exe")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(
+        """#!/usr/bin/env bash
+set -e
+case "$1 $2" in
+  "api repos/fixture/repo/git/matching-refs/tags/v1.2.3")
+    if [[ -f tag ]]; then cat tag; fi ;;
+  "api repos/fixture/repo/commits/refs/tags/v1.2.3")
+    cat tag ;;
+  "api --paginate")
+    if [[ -f release ]]; then
+      digest=missing
+      if [[ -f asset ]]; then digest=$(sha256sum asset); digest="sha256:${digest%% *}"; fi
+      printf '%s\\t%s\\t%s\\t%s\\n' "$(cat release)" "$RELEASE_SOURCE" "$digest" "https://example.invalid/release"
+    fi ;;
+  "api repos/fixture/repo/git/refs")
+    [[ "$4" == ref=refs/tags/v1.2.3 && "$6" == sha="$RELEASE_SOURCE" ]]
+    if [[ "$INTERRUPT" == before-tag ]]; then exit 73; fi
+    echo "$RELEASE_SOURCE" > tag
+    echo tag >> effects
+    if [[ "$INTERRUPT" == after-tag ]]; then exit 73; fi ;;
+  "release create")
+    [[ "$3" == v1.2.3 && "$4" == .ceratops/check_summary.json && "$6" == "$RELEASE_SOURCE" ]]
+    echo true > release
+    echo draft >> effects
+    if [[ "$INTERRUPT" == after-draft ]]; then exit 73; fi
+    cp "$4" asset
+    echo upload >> effects
+    if [[ "$INTERRUPT" == after-upload ]]; then exit 73; fi
+    echo false > release
+    echo publish >> effects
+    if [[ "$INTERRUPT" == after-publish ]]; then exit 73; fi ;;
+  "release upload")
+    [[ "$3" == v1.2.3 && "$4" == .ceratops/check_summary.json && "$(cat release)" == true ]]
+    cp "$4" asset
+    echo upload >> effects ;;
+  "release edit")
+    [[ "$3" == v1.2.3 && "$4" == --draft=false && -f asset ]]
+    echo false > release
+    echo publish >> effects ;;
+  *) printf 'Unexpected gh command: %s\\n' "$*" >&2; exit 1 ;;
+esac
+""",
+        encoding="utf-8", newline="\n",
+    )
+    gh.chmod(0o755)
+    command = [bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-s"]
+    script = 'export PATH="$PWD/../bin:/usr/bin:$PATH"\n' + publish["steps"][-1]["run"]
+    source = "a" * 40
+    summary = b'{"checks":[{"status":"passed"}]}\n'
+    environment = {**os.environ, "GH_REPO": "fixture/repo", "RELEASE_SOURCE": source,
+                   "RELEASE_VERSION": "1.2.3", "BASH_ENV": ""}
+    for interruption in ("before-tag", "after-tag", "after-draft", "after-upload", "after-publish", "conflicting-tag"):
+        directory = tmp_path / interruption
+        summary_path = directory / upload["path"]
+        summary_path.parent.mkdir(parents=True)
+        summary_path.write_bytes(summary)
+        if interruption == "conflicting-tag":
+            (directory / "tag").write_text("b" * 40 + "\n", encoding="utf-8")
+        attempt = subprocess.run(command, cwd=directory, env={**environment, "INTERRUPT": interruption},
+                                 input=script, text=True, capture_output=True, check=False)
+        if interruption == "conflicting-tag":
+            assert attempt.returncode == 1 and "already points to a different" in attempt.stdout
+            assert not (directory / "effects").exists()
+            continue
+        assert attempt.returncode == 73, attempt.stdout + attempt.stderr
+        for _ in range(2):
+            attempt = subprocess.run(command, cwd=directory, env={**environment, "INTERRUPT": ""},
+                                     input=script, text=True, capture_output=True, check=False)
+            assert attempt.returncode == 0, attempt.stdout + attempt.stderr
+            assert (directory / "asset").read_bytes() == summary
+            assert (directory / "tag").read_text(encoding="utf-8").strip() == source
+            assert (directory / "release").read_text(encoding="utf-8").strip() == "false"
+            assert (directory / "effects").read_text(encoding="utf-8").splitlines() == [
+                "tag", "draft", "upload", "publish",
+            ]
+
+
 @pytest.mark.parametrize("scenario,passes", [
     ("isolated", True), ("old-node", False), ("old-npm", False),
     ("missing", False), ("later-setup", False), ("node-reset", False),
@@ -369,15 +485,33 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
         assert check["check-results"]["result-owner"] == "operation"
     workflow = repo / ".github/workflows/validate.yml"
     current = workflow.read_text()
+    generated_workflow = yaml.safe_load(current)
+    assert generated_workflow["jobs"]["repository-checks"]["name"] == "validate-repository"
+    assert set(generated_workflow.get("on", generated_workflow.get(True))) == {"pull_request"}
+    collector = importlib.import_module("github_contract_engine.collectors.repository")
+    path_in_repo = ".github/workflows/validate.yml"
+    result_policy = collector.assess_workflow_triggers({path_in_repo: current}, "example/project", "main")
+    assert result_policy["combined_jobs"] and not any(result_policy[key] for key in ("push", "bot_jobs", "unknown"))
     version = generator.load_compatibility_contract()["dependency_maintenance"]["renovate_version"]
     # Setup refreshes native CI checks even when the repository changes other
     # steps outside the generated command block.
     custom = "      - name: Repository custom check\n        run: echo custom\n"
-    workflow.write_text(current.replace("renovate@" + version, "renovate@1.0.0") + custom)
+    # Refresh an older generated workflow, including its former unguarded job.
+    old = current.replace("on:\n", "on:\n  push:\n", 1)
+    start = old.index("    if: >-")
+    old = old[:start] + old[old.index("    runs-on:", start):]
+    old = old.replace("    steps:\n", "    steps:\n      - name: Check pull request source for main\n"
+                      "        env: {PR_HEAD_BRANCH: old, PR_HEAD_REPO: old, PR_BASE_REPO: old}\n"
+                      "        run: echo formerly owned source check\n", 1)
+    workflow.write_text(old.replace("renovate@" + version, "renovate@1.0.0") + custom)
     for _ in range(2):
         result = run_compatibility_engine(REPOSITORY_LIFECYCLE_SCRIPTS, "apply", "--target-repo-root", str(repo))
         assert result.returncode == 0, result.stdout + result.stderr
         updated = workflow.read_text()
+        assert not any(step.get("name") == "Check pull request source for main" for step in
+                       yaml.safe_load(updated)["jobs"]["repository-checks"]["steps"])
+        assessment = collector.assess_workflow_triggers({path_in_repo: updated}, "example/project", "main")
+        assert assessment == result_policy
         steps = yaml.safe_load(updated)["jobs"]["repository-checks"]["steps"]
         native = [step for step in steps if step.get("name") == "Check Renovate configuration"]
         assert len(native) == 1 and "renovate@" + version in native[0]["run"]
@@ -406,6 +540,13 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
     rendered = generator.repository_workflow(repo, [], markdown_files={}, sdlc=sdlc)
     assert rendered is not None
     workflow.write_text(rendered, encoding="utf-8", newline="")
+    central = generator.repository_workflow(repo, [], markdown_files={}, sdlc=sdlc, central_renovate=True)
+    assert central is not None and central.replace("\r\n", "\n").endswith(custom)
+    central_steps = yaml.safe_load(central)["jobs"]["repository-checks"]["steps"]
+    assert all(step.get("id") != "renovate_node" and step.get("name") != "Check Renovate configuration" for step in central_steps)
+    workflow.write_text(central, encoding="utf-8", newline="")
+    assert generator.repository_workflow(repo, [], markdown_files={}, sdlc=sdlc, dependency_policy_only=True, central_renovate=True) is None
+    workflow.write_text(rendered, encoding="utf-8", newline="")
     steps = yaml.safe_load(rendered)["jobs"]["repository-checks"]["steps"]
     generated = [step for step in steps if step.get("name") == "working-directories"]
     assert [step["working-directory"] for step in generated] == list(directories)
@@ -418,6 +559,57 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
     failed = run_repository_ci_checks(repo, tmp_path / "check-result.json")
     assert failed.returncode != 0 and "AssertionError" in failed.stdout + failed.stderr
     assert "directory-0" in failed.stdout and "directory-2" not in failed.stdout
+
+    # Refresh a mixed, custom workflow through the ordinary setup. Its schedule,
+    # manual inputs, publication condition and reusable job must survive.
+    before = (
+        "name: Native jobs\n'on':\n  workflow_dispatch:\n    inputs:\n      target: {type: string}\n"
+        "  push:\n    tags: ['v*']\n  pull_request_target: {branches: [develop]}\n"
+        "  schedule: [{cron: '17 3 * * 1'}]\njobs:\n  publish:\n"
+        "    if: ${{ github.event_name == 'workflow_dispatch' }}\n    runs-on: ubuntu-latest\n"
+        "    steps: [{run: 'echo publish'}]\n  reusable: &shared {uses: ./.github/workflows/reusable.yml}\n"
+        "  second-call: *shared\n"
+        + current[current.index("  repository-checks:"):]
+    )
+    workflow.write_bytes(before.replace("\n", "\r\n").encode())
+    result = run_compatibility_engine(REPOSITORY_LIFECYCLE_SCRIPTS, "apply", "--target-repo-root", str(repo))
+    assert result.returncode == 0, result.stdout + result.stderr
+    refreshed = workflow.read_bytes()
+    assert b"\r\n" in refreshed and b"\n" not in refreshed.replace(b"\r\n", b"")
+    content = yaml.safe_load(refreshed)
+    events = yaml.safe_load(before)["on"]
+    del events["push"]
+    events["pull_request"] = generated_workflow[True]["pull_request"]
+    assert content["on"] == events
+    assert "github.event_name == 'workflow_dispatch'" in content["jobs"]["publish"]["if"]
+    assert content["jobs"]["publish"]["steps"] == [{"run": "echo publish"}]
+    assert content["jobs"]["reusable"]["uses"] == "./.github/workflows/reusable.yml"
+    assert content["jobs"]["second-call"] == content["jobs"]["reusable"]
+    assessed = collector.assess_workflow_triggers({path_in_repo: refreshed.decode()}, "example/project", "main")
+    assert not any(assessed[key] for key in ("push", "bot_jobs", "unknown"))
+    second = run_compatibility_engine(REPOSITORY_LIFECYCLE_SCRIPTS, "apply", "--target-repo-root", str(repo))
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert workflow.read_bytes() == refreshed
+
+    # Push alone must never turn a pre-existing publisher into an automated PR
+    # job when the narrow refresh adds its own PR check. It stays dispatchable.
+    for declaration in ("on: push", "'on': [push]", "on:\n  push:\n    tags: ['v*']",
+                        "on: [workflow_dispatch, push]", "'on': {push: {tags: ['v*']}, workflow_dispatch: {}}",
+                        "on:\n  push:\n    branches: [main]\n  workflow_dispatch:"):
+        source = declaration + "\njobs:\n  publish: {runs-on: ubuntu-latest, steps: [{run: publish}]}\n"
+        workflow.write_text(source, encoding="utf-8")
+        updated = generator.repository_workflow(repo, [], markdown_files={}, sdlc={}, dependency_policy_only=True)
+        assert updated is not None
+        payload = yaml.safe_load(updated)
+        triggers = payload.get("on", payload.get(True))
+        assert set(triggers) == {"pull_request", "workflow_dispatch"}
+        assert triggers["pull_request"] == generated_workflow[True]["pull_request"]
+        assert "github.event_name != 'pull_request'" in payload["jobs"]["publish"]["if"]
+        assessed = collector.assess_workflow_triggers({path_in_repo: updated}, "example/project", "main")
+        assert assessed["combined_jobs"] and all(" / dependency-configuration " in s for s in assessed["combined_jobs"])
+        assert not any(assessed[key] for key in ("push", "bot_jobs", "unknown"))
+        workflow.write_bytes(updated.encode())
+        assert generator.repository_workflow(repo, [], markdown_files={}, sdlc={}, dependency_policy_only=True) is None
 
 
 def test_language_checks_respect_git_vendor_and_generated_attributes(tmp_path: pathlib.Path) -> None:
@@ -670,6 +862,14 @@ def test_tooling_plan_preserves_existing_project_bytes(
             "forkProcessing": "enabled", "includePaths": ["scripts/**"],
         }}})
     monkeypatch.setattr(collector, "read_renovate_configuration", native)
+    for local_paths in ([], ["renovate.json"]):
+        central: dict[str, Any] = {"require_config": "ignored", "inherited_policy": "owner/renovate-config/org-inherited-config.json",
+                   "status": "ok", "config_paths": local_paths, "effective_settings": {}, "dependency_files": ["scripts/.nvmrc"]}
+        if local_paths:
+            central.update(ignored_local_configs=local_paths, mode="hosted", is_fork=False)
+        planned = environment.runtime_files(repo, REPOSITORY_LIFECYCLE_SOURCE, contract, [custom_check], source_id="RomanOstr/example", renovate=central)
+        assert repo / "renovate.json" not in planned
+        assert repo / ".github/dependabot.yml" in planned
     scoped = environment.runtime_files(repo, REPOSITORY_LIFECYCLE_SOURCE, contract, [custom_check])
     updates = yaml.safe_load(scoped[repo / ".github/dependabot.yml"])["updates"]
     assert updates and all(item["directory"] == "/scripts" for item in updates)
@@ -876,8 +1076,8 @@ def test_compatibility_materializer_supports_repositories_without_skills(
         )
         assert workflow is not None
         assert f"{manager} {flag} scripts " in workflow
-        (nested / ".build").mkdir()
-        (nested / ".build/test_diagnostic.py").write_text("raise AssertionError\n", encoding="utf-8")
+        (nested / "build").mkdir()
+        (nested / "build/test_diagnostic.py").write_text("raise AssertionError\n", encoding="utf-8")
         rules = materializer.load_compatibility_contract()["python_test_detection"]
         assert materializer.discover_python_tests(nested, rules) == []
 
@@ -1242,7 +1442,7 @@ def test_compatibility_materializer_supports_repositories_without_skills(
 
 
 def test_generated_scripts_and_skill_owned_ci_keep_environments_and_tests_separate(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def install_npm(target: pathlib.Path) -> None:
         npm = "npm.cmd" if os.name == "nt" else "npm"
@@ -1254,6 +1454,8 @@ def test_generated_scripts_and_skill_owned_ci_keep_environments_and_tests_separa
 
     from tests.repository_lifecycle.test_sdlc_handoffs import _repository
 
+    # Avoid the long test-name prefix for the nested Windows tooling environment.
+    tmp_path = tmp_path_factory.mktemp("ci")
     primary = tmp_path / "primary"
     primary.mkdir()
     (primary / "README.md").write_text("# Test repository\n")
@@ -1474,7 +1676,8 @@ def test_configuration_policy_preserves_nested_projects_and_ignores_dependencies
         "scripts/.markdownlint.json": "{}\n",
         "scripts/node_modules/vendor/requirements.txt": "vendor\n",
         "scripts/.venv/requirements.txt": "third-party\n",
-        ".build/requirements.txt": "output\n",
+        "build/requirements.txt": "output\n",
+        "application/test_application.py": "def test_application():\n    pass\n",
         ".gitignore": ".local-cache/\n",
     }
     for relative, content in files.items():
@@ -1493,9 +1696,14 @@ def test_configuration_policy_preserves_nested_projects_and_ignores_dependencies
         subprocess.run(["git", "add", "."], cwd=repo, check=True)
         (repo / ".local-cache").mkdir()
         (repo / ".local-cache/requirements.txt").write_text("ignored\n")
+        (repo / ".local-cache/test_generated.py").write_text("raise AssertionError\n")
     environment = importlib.import_module("ceratops_repo_compatibility_engine.validation_environment")
     contracts = importlib.import_module("ceratops_repo_compatibility_engine.compatibility_contract")
     contract = contracts.load_compatibility_contract()
+    test_script = importlib.import_module("ceratops_repo_compatibility_engine.generate_test_script")
+    assert test_script.discover_python_tests(repo, contract["python_test_detection"]) == [
+        "application/test_application.py",
+    ]
     for _ in range(2):
         assert environment.repository_configuration_errors(repo, contract) == []
         assert {name: (repo / name).read_text() for name in files} == files

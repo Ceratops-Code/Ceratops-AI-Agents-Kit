@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import argparse
-import hashlib
 import json
 import os
 import pathlib
@@ -165,15 +163,8 @@ def test_pending_work_scope_is_selected_generic_and_finalized_late(
         encoding="utf-8",
         newline="\n",
     )
-    identity, normalized = ship_module.load_pending_work_scope(
-        argparse.Namespace(
-            pending_work_check=True,
-            pending_work_scope=identity_scope,
-            head_branch="release/local",
-        ),
-        repo,
-        target_commit,
-        ship_module.ShipError,
+    normalized = loaded["preserve_check_references"].parse_promotion_scope(
+        json.loads(identity_scope.read_text()), repo, "release/local", target_commit, ship_module.ShipError,
     )
     expected_normalized = {
         "version": 2,
@@ -193,13 +184,6 @@ def test_pending_work_scope_is_selected_generic_and_finalized_late(
         ],
     }
     assert normalized == expected_normalized
-    serialized_scope = json.dumps(
-        expected_normalized, separators=(",", ":"), sort_keys=True
-    ).encode("utf-8")
-    assert identity == {
-        "enabled": True,
-        "scope_sha256": hashlib.sha256(serialized_scope).hexdigest(),
-    }
 
     scope_value = json.loads(scope_path.read_text(encoding="utf-8"))
     scope_value["sources"][0]["state"] = "deleting"
@@ -372,8 +356,9 @@ def test_pending_work_scope_is_selected_generic_and_finalized_late(
         "--target-commit",
         advanced_commit,
     )
-    assert mismatched.returncode == 1
-    assert "does not match" in json.loads(mismatched.stderr)["message"]
+    assert mismatched.returncode == 0, mismatched.stderr
+    assert json.loads(mismatched.stdout)["pending_work_scope"] == ""
+    assert json.loads(scope_path.read_bytes())["target_commit"] == target_commit
     assert (
         run_git(
             repo,
@@ -530,7 +515,9 @@ def test_pending_work_scope_is_selected_generic_and_finalized_late(
 
     assert prepared.returncode == 0, prepared.stderr
     assert json.loads(prepared.stdout)["status"] == "ready"
-    assert not scope_path.exists()
+    assert json.loads(scope_path.read_text(encoding="utf-8")) == {
+        "version": 2, "target_branch": "release/local", "target_commit": descendant_target, "sources": [],
+    }
 
     # An absent branch retires only its saved name, regardless of its state or
     # the availability of its old commit. This does not authorize file cleanup.
@@ -538,14 +525,15 @@ def test_pending_work_scope_is_selected_generic_and_finalized_late(
     manager = runpy.run_path(str(MANAGE_PENDING_WORK))
     remove_missing = manager["_remove_missing_source_records"]
     for state in ("retained", "preserved", "deleting"):
-        record = {"version": 2, "target_branch": "release/local", "target_commit": "f" * 40,
+        record = {"version": 2, "target_branch": "release/local", "target_commit": descendant_target,
                   "sources": [{"branch": "already-gone", "commit": "f" * 40, "state": state},
                               {"branch": "also-gone", "commit": "e" * 40, "state": state}]}
         scope_path.write_text(json.dumps(record), encoding="utf-8")
         for _ in range(2):
-            checked = manager["check_pending_work_before_ship"](repo, target_branch="release/local")
-            assert checked["status"] == "ready" and not checked["pending_work_scope"]
-            assert not scope_path.exists()
+            checked = manager["select_promotion_for_cleanup"](repo, target_branch="release/local")
+            assert checked["status"] == "ready" and checked["source_branches"] == []
+            assert json.loads(scope_path.read_bytes())["sources"] == []
+            assert checked["target_commit"] == record["target_commit"]
         assert unrelated_temp.exists()
         live = {"branch": "unrelated", "commit": run_git(repo, "rev-parse", "unrelated").stdout.strip(), "state": state}
         assert isinstance(record["sources"], list)

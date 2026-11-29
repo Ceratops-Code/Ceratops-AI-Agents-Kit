@@ -125,10 +125,12 @@ CONDITION_STATE_PATTERNS = (
     "repo.delete_branch_on_merge",
     "repo.fork",
     "repo.has_pages",
+    "repo.owner.login",
     "repo.owner.type",
     "repo.visibility",
     "repository.codeowners_present",
     "repository.content.dependabot_label_referenced",
+    "repository.content.dependency_updates.owned_paths",
     "repository.content.dependency_updates.requires_dependabot",
     "repository.private_fork_enabled",
     "repository.pages.build_type",
@@ -406,6 +408,7 @@ def collect_observed_states(desired_state: dict[str, Any]) -> dict[str, Any]:
         rules,
         parameters.get("default_branch"),
         parameters.get("repository_validation_evidence_file"),
+        repository=f"{parameters['owner']}/{parameters['repo']}" if parameters.get("owner") and parameters.get("repo") else None,
     )
     raw_artifact_type_system: Any = next(
         (

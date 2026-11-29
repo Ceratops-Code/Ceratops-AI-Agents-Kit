@@ -7,7 +7,7 @@ chat's task worktree. Run the required SDLC checks and builds there, then advanc
 release to that accepted commit. Reject `refs/heads/release` occupying the branch
 namespace. For `promote-and-deploy`, install the accepted files through the
 requested `deploy-local` actions after release advances. Composed shipping owns
-its remote checks, publication, deployment and shipped-task cleanup.
+its GitHub gates, synchronization and shipped-task cleanup.
 
 ## Context
 
@@ -26,7 +26,8 @@ its remote checks, publication, deployment and shipped-task cleanup.
   `python
   "<skill-root>/scripts/promote-repository.py" --repo-root TASK_WORKTREE
   --source-branch BRANCH [--source-branch BRANCH...] --main-branch main
-  --release-branch release/local --remote-name origin --no-run-operation`.
+  --release-branch release/local --remote-name origin --no-run-operation
+  [--parameter name=value ...]`.
 - (D) Promotion plus deployment:
   `python
   "<skill-root>/scripts/promote-repository.py" --repo-root TASK_WORKTREE
@@ -39,9 +40,9 @@ its remote checks, publication, deployment and shipped-task cleanup.
   different promotion branch.
 - (D) Promotion followed by terminal shipping uses the same command with
   `--ship-after-promotion` as its complete operation choice. Do not add
-  `--run-operation` or `--no-run-operation`; shipping alone publishes or
-  explicitly no-ops the release, then deploys or explicitly no-ops locally
-  after merge.
+  `--run-operation` or `--no-run-operation`; Ship merges the accepted
+  candidate and can perform the requested local deployment after merge.
+  The repository's GitHub Actions Release workflow publishes a version.
 - (D) Fast-change callers may prepare a clean release checkout without
   promotion or deployment:
   `python
@@ -115,36 +116,22 @@ does not change this action's current installation route.
 
 ### Complete failure details
 
-Add `--report-directory TASK_TEMP` to the promotion command. TASK_TEMP is
-`<repo-parent>/tmp/<repo-name>/<calling-worktree-name>/`. The writer chooses
-`TASK_TEMP/_operation-reports/promote/failures.json`. Separate top-level Ship
-reports use their own operation directory; composed Ship retains the original
-request's directory and operation. Retries replace the same report.
-`--result-file PATH` is a separate explicit export outside `_operation-reports`.
+Promote and Deploy each save failures for the checkout that started the command,
+including when the installer runs in the primary checkout. The path is
+`<common-git-dir>/ceratops/_operation-reports/<checkout>/<action>/failures.json`.
+The primary checkout uses `primary`. A linked checkout uses `worktree-` followed
+by its Git registration name. The action is `promote` or `deploy`.
 
-The direct workflow and both operation execution functions forward TASK_TEMP.
-`command.py` atomically writes complete secret-redacted failure details before
-returning a short error and `diagnostic_output`. Successful test/build result
-files are referenced, never copied or deleted by report cleanup. Existing
-complete child reports are referenced unchanged; the child's helper owns their
-deletion. Without a selected path, or after a write error, diagnostics remain
-complete in the returned failure. Report-enabled commands flush phase JSON lines
-to stdout before the terminal result; phase events do not signal completion.
+Each report holds the original redacted errors and references to existing test
+and build results. Promote clears its report as soon as it accepts the release
+commit. Successful deployment, including a standalone repository Install,
+clears that checkout's deployment report even if another package failed earlier.
+Passing individual checks and requests for a version or runtime leave the
+reports in place. Empty report directories are removed. Ship retires both
+reports when the checkout's Git registration has gone.
 
-The requesting workflow decides from matching successful results when every
-failure in a report is resolved; the writing helper removes its exact managed
-file after commands stop. Tests passing can resolve their report before the
-whole promotion finishes. Partial success retains the report; same-work
-replacement carries other unresolved failures forward. Restart, phase advance
-and unlock alone remove nothing. Successful/mixed results, receipts, acceptance
-logs, other actions' reports and unmanaged retained files are excluded.
-4B connects those calls after successful commands, exact reused checks and
-completed operations, before later promotion work. The helper matches
-command/check IDs, not individual error messages. Partial success rewrites only
-the same report, retaining the other failures and successful-result paths.
-Cleanup errors are reported without changing an accepted result into failure.
-6D handles child test-runner reports; 20C/21 connect explicit request
-abandonment/replacement and worktree removal rather than matching-work success.
+The command returns the report path. `--report-directory` enables progress
+output and supplies the task folder for other requested operations.
 
 ### Inputs To Capture
 
@@ -157,9 +144,11 @@ abandonment/replacement and worktree removal rather than matching-work success.
   unchanged to shipping.
 - Ordered complete `deploy-local` locations for `promote-and-deploy`, and
   optional `publish` and `deploy-local` locations for composed shipping.
-- Required `--parameter name=value` values for promotion-time deploy-local
-  operations; the helper forwards them to the declared operation and applies
-  them only when declared by a validation or test check.
+- Read the parameter names from the selected SDLC actions and get their values
+  from the request. Repeat `--parameter name=value` once per supplied name.
+  Each build, pre-build check, post-build check and requested installer
+  receives the values it declares. Promote reports a missing required value
+  or an unused name before advancing `release/local`.
 - Optional ordered `--validation-operation LOCATION` flags name pre-build
   phases or groups. Required repository and deliverable groups remain included.
   The helper passes their complete locations to the operation runner.
@@ -183,13 +172,13 @@ abandonment/replacement and worktree removal rather than matching-work success.
 
 1. Require clean selected worktrees and pass the promoting task's path.
    The helper merges submitted commits and current release, runs required
-   checks/builds, then advances `release/local` to the accepted commit.
+   checks and builds, and commits reusable repository passes to
+   `.ceratops/check_summary.json` before advancing `release/local`.
 2. For `promote`, run the helper with `--no-run-operation`.
+   Supply parameters for the checks and builds this promotion will run.
 3. For `promote-and-deploy`, repeat `--run-operation LOCATION` in order.
-   Repeat `--parameter name=value` for required operation inputs; it is invalid
-   without `--run-operation`.
-   The helper accepts only `deliverables.<kind>.<name>.actions.install`,
-   prepares the requested work, completes its checks/builds in the task worktree,
+   Each location names a `deliverables.<kind>.<name>.actions.install` action.
+   The helper completes the checks and builds in the task worktree
    and installs only after the guarded release update. Installation uses the
    accepted commit and exact returned artifacts. For an Install action
    declaring `install-inputs: accepted-build`, Build also returns the accepted
@@ -210,11 +199,11 @@ abandonment/replacement and worktree removal rather than matching-work success.
    not establish that installation failed.
    Explicit missing locations are errors;
    v4/v5 tests require declared commands, handoffs, or reasoned no-ops.
-4. For composed shipping, use `--ship-after-promotion`, one optional
-   `--sdlc-contract PATH`, and repeated `--publish-operation LOCATION` or
-   `--deploy-operation LOCATION` for requested post-merge work. Omitted mutation
-   selections do nothing. The helper records the exact head and scope, applies
-   its promotion gate, then invokes shipping with the same inputs.
+4. For composed shipping, use `--ship-after-promotion` and optional repeated
+   `--deploy-operation LOCATION` for requested installation after merge.
+   Promote passes the commit it just accepted to Ship. Ship uses the saved list
+   of promoted branches only for local cleanup after GitHub merges that commit.
+   Use the Release action for version publication from GitHub main.
 5. Let the SDLC engine execute registered deterministic skill actions for
    v4/v5 structured handoffs. Resolve any returned judgment-required route
    within the selected skill action; dependent mutation remains blocked. SDLC
@@ -253,60 +242,19 @@ evidence identifies that branch. Combined failures and merge conflicts remain
 with the promoting chat. A fresh call incorporates corrections and current
 release. Installation uses repository-declared operations, never a guessed script.
 
-Use `--result-file PATH` outside the repository to atomically retain the
-JSON outcome, operation receipts and phase durations. The
-helper records successful and failed attempts without replaying operations.
+Promote returns the outcome to its caller. Its existing branch record at
+`<git-common-dir>/ceratops/repository-lifecycle/promotions/sha256-<branch-hash>.json`
+keeps the elapsed seconds for checks and builds, deployment when requested, and
+the total. Older records work with any or all of those measurements absent.
 
-With `--report-directory`, the writer also saves the operation outcome in its
-dedicated directory. Successful outcomes replace `result.json`. Unfinished
-outcomes use `result-<operation-set-digest>.json`, so another attempt for the same
-work replaces that file. No ownership marker or scan of other task files is used.
-Normal successful SDLC operations remove matching unsuccessful reports from
-`_operation-reports` only. Partial completion updates `unresolved_operations`
-and preserves the original error. The writer removes abandoned staging files
-after writers stop. Accepted test/build records remain in their own stores.
-Explicit `--result-file` exports are never included in this automatic cleanup,
-regardless of the temporary-folder setting; their explicit finalizer is unchanged.
-Cleanup never substitutes a model judgment or replays an effect.
-
-When a single-step installation is handed back to the caller, the result's
-`report_completion` descriptor supplies its normal return command and answer
-schema; compact promotion/shipping responses include these in
-`report_completions`. `repository_operation.py --repo-root REPO --operation OPERATION
---retire-handoff-reports PATH` consumes the actual installer's completion JSON
-inside this task's temp tree. It checks the current operation, source commit,
-producer and selected target before retiring obsolete unsuccessful reports and
-the consumed temporary input. It never installs again; an interrupted return
-can use the same call. Other handoff types do not advertise this receiver.
-
-Validate completed operations and their recorded steps. Steps without structured
-output use the recorded command completion evidence.
-
-Finalize a saved result with `--finalize-result --result-file PATH
---task-temp-root ROOT --expected-commit COMMIT --verified-result-sha256 SHA256`.
-ROOT must be one task directory under `<repo-parent>/tmp/<repo-name>/`.
-The digest binds cleanup to the exact saved bytes. Ordinary command receipts
-still require caller validation against their producer contracts.
-
-For a promotion run with `--no-run-operation`, add `--promotion-only` and supply
-the verified digest. Validate the saved promotion status, release head, selected
-branches, and pending-work scope before finalization. The helper requires a
-ready result for the expected commit with no deployment operations or evidence.
-Without `--promotion-only`, deployment completion checks still apply.
-
-The operation runner records the result returned by each requested installation.
-Installers receive installation inputs only; they do not read this report, bind
-its path/hash/file identity, or invoke the repo finalizer. Completion consumes
-those recorded actual outcomes without another promotion-matching stage. A
-pending or failed installation keeps the needed report; no external receipt can
-turn a pending handoff into completion. Use the repo cleanup command above after
-all requested work completes, without reinstalling or replaying promotion.
-Repeating cleanup after the owned report is already absent succeeds without effects.
-
-Finalization deletes only the named promotion record. It preserves failed,
-incomplete, mismatched, changed, linked, and out-of-scope records, other task
-artifacts, and pending-work state. Success prints `OK`; failure reports
-`replay_required: false`. Finalization never executes lifecycle operations.
+For a skill or MCP installation declared with `handoff`, Promote calls the
+installer and receives its result directly. If the installer fails or cannot
+start, fix the reported cause and run the Install command in `next_command`.
+It uses the original checkout, commit and installation inputs.
+The remaining operations in `pending_operations` still need to run.
+A successful repository Install clears the deployment report for that checkout.
+An independently run installer
+returns its result to its own caller.
 
 ## Done When
 

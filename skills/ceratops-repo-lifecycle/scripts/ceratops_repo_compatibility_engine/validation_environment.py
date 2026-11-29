@@ -82,6 +82,7 @@ def runtime_files(
     generate_python_test_runner: bool = False,
     source_id: str | None = None,
     dependency_policy_only: bool = False,
+    renovate: dict[str, Any] | None = None,
 ) -> dict[pathlib.Path, str]:
     """Render repository tooling declarations without copying the SDLC engine."""
 
@@ -153,9 +154,10 @@ def runtime_files(
         existing_root_ignore = planned_files.get(".gitignore")
         if existing_root_ignore is None:
             existing_root_ignore = root_ignore.read_bytes().decode("utf-8") if root_ignore.is_file() else ""
-        if "/.build/" not in existing_root_ignore.splitlines():
+        diagnostic_ignore = "/.test-diagnostics/"
+        if diagnostic_ignore not in existing_root_ignore.splitlines():
             newline = "\r\n" if "\r\n" in existing_root_ignore else "\n"
-            existing_root_ignore += (newline if existing_root_ignore and not existing_root_ignore.endswith("\n") else "") + "/.build/" + newline
+            existing_root_ignore += (newline if existing_root_ignore and not existing_root_ignore.endswith("\n") else "") + diagnostic_ignore + newline
         if ".gitignore" in planned_files or not root_ignore.is_file() or root_ignore.read_bytes().decode("utf-8") != existing_root_ignore:
             files[root_ignore] = existing_root_ignore
     dependabot = root / ".github/dependabot.yml"
@@ -210,17 +212,20 @@ def runtime_files(
     }
     dependency_texts.update(planned_files)
     inventory_names = sorted(set(inventory) | set(planned_files))
-    renovate = read_renovate_configuration(root)
-    if renovate.get("config_paths") and renovate["status"] != "ok":
+    if renovate is None:
+        renovate = read_renovate_configuration(root, repository=source_id)
+    if renovate.get("status") == "blocked" or (renovate.get("config_paths") and renovate["status"] != "ok"):
         raise RuntimeError("Cannot apply dependency settings before Renovate reads the existing policy: " + json.dumps(renovate))
     declarations = renovate.get("declarations", {}).get("renovate.json", {})
-    coverage = collect_dependency_coverage({"files": inventory_names, "renovate": renovate},
-                                         is_fork=declarations.get("forkProcessing") == "enabled")
+    if renovate.get("inherited_policy"):
+        declarations = renovate.get("effective_settings", {})
+    is_fork = renovate.get("is_fork", declarations.get("forkProcessing") == "enabled")
+    coverage = collect_dependency_coverage({"files": inventory_names, "renovate": renovate}, is_fork=is_fork)
     if not coverage["ownership_known"]:
         raise RuntimeError("Cannot apply dependency settings with unknown ownership: " + json.dumps(coverage["policy_errors"]))
-    if declarations.get("forkProcessing") == "enabled" and not declarations.get("includePaths"):
-        raise RuntimeError("Fork dependency setup requires explicit owned includePaths in root renovate.json")
-    if declarations.get("includePaths") and not coverage["owned_files"]:
+    if is_fork and not coverage["owned_paths"]:
+        raise RuntimeError("Fork dependency setup requires explicit owned includePaths in the effective dependency policy")
+    if coverage["owned_paths"] and not coverage["owned_files"]:
         raise RuntimeError("The declared dependency ownership scope contains no repository files")
     owned_names = coverage["owned_files"]
     ecosystems = _dependabot_ecosystems(owned_names, dependency_texts)
@@ -234,7 +239,7 @@ def runtime_files(
             detected.setdefault("uv", []).append(tooling_project)
             if not detected["pip"]:
                 del detected["pip"]
-    if declarations.get("includePaths"):
+    if coverage["owned_paths"]:
         # Dependabot updates complete manifest/workspace directories. Do not
         # pretend its directory setting can restrict individual workflow files
         # or exclude upstream-owned workspace members.
@@ -242,13 +247,14 @@ def runtime_files(
             unowned = set(all_ecosystems.get(ecosystem, [])) - set(manifests)
             if ecosystem == "github-actions" and unowned:
                 raise RuntimeError("Dependabot cannot restrict GitHub Actions updates to individual owned workflows; keep this fork's scoped workflow updates in Renovate")
-            links = _dependabot_project_links(ecosystem, all_ecosystems.get(ecosystem, []), dependency_texts)
-            owned_dirs = {"/" if pathlib.PurePosixPath(name).parent.as_posix() == "." else "/" + pathlib.PurePosixPath(name).parent.as_posix() for name in manifests}
-            unowned_dirs = {"/" if pathlib.PurePosixPath(name).parent.as_posix() == "." else "/" + pathlib.PurePosixPath(name).parent.as_posix() for name in unowned}
-            if any(links.get(directory, set()) & unowned_dirs for directory in owned_dirs):
+            manifest_directories: dict[str, str] = {}
+            links = _dependabot_project_links(ecosystem, all_ecosystems.get(ecosystem, []), dependency_texts, manifest_directories)
+            owned_dirs = {manifest_directories[name] for name in manifests}
+            unowned_dirs = {manifest_directories[name] for name in unowned}
+            if owned_dirs & unowned_dirs or any(links.get(directory, set()) & unowned_dirs for directory in owned_dirs):
                 raise RuntimeError("Dependabot workspace updates would include upstream-owned members; specify a maintenance decision for that workspace")
     dependency_policy = contract["dependency_maintenance"]
-    if source_id and not renovate["config_paths"] and coverage["uncovered_dependency_sources"]:
+    if source_id and renovate.get("require_config", "required") == "required" and not renovate["config_paths"] and coverage["uncovered_dependency_sources"]:
         owner, separator, repository_name = source_id.partition("/")
         if not separator or not owner or not repository_name:
             raise RuntimeError("Dependency policy generation requires owner/repository as the source ID")
@@ -257,9 +263,10 @@ def runtime_files(
         files[root / "renovate.json"] = json.dumps({
             "extends": [f"github>{owner}/{dependency_policy['renovate_preset_repository']}:org-inherited-config"]
         }, indent=2) + "\n"
-    for ecosystem, manifests in ecosystems.items():
-        projects = ({"/": set()} if ecosystem == "github-actions" else
-                    _dependabot_project_links(ecosystem, manifests, dependency_texts))
+    project_directories: dict[str, dict[str, set[str]]] = {name: ({"/": set()} if name == "github-actions" else
+                                  _dependabot_project_links(name, paths, dependency_texts))
+                           for name, paths in ecosystems.items()}
+    for ecosystem, projects in project_directories.items():
         members = set().union(*projects.values()) if projects else set()
         for directory in sorted(set(projects) - members):
             registrations.append({
@@ -269,12 +276,7 @@ def runtime_files(
                 "groups": dependency_policy["compatible_update_groups"],
             })
     registrations = [registration for registration in registrations if (
-        registration["package-ecosystem"] in ecosystems and (
-            registration["package-ecosystem"] == "github-actions" or any(
-                pathlib.PurePosixPath(name).parent == pathlib.PurePosixPath(registration["directory"].lstrip("/"))
-                for name in ecosystems[registration["package-ecosystem"]]
-            )
-        )
+        registration["directory"] in project_directories.get(registration["package-ecosystem"], {})
     )]
     # Planned tooling files participate even before their transaction writes.
     if not dependency_policy_only and not declarations.get("includePaths"):
@@ -297,7 +299,7 @@ def runtime_files(
             del item["open-pull-requests-limit"]
             item.setdefault("groups", {}).update(dependency_policy["compatible_update_groups"])
             changed = True
-        if declarations.get("includePaths"):
+        if coverage["owned_paths"]:
             ecosystem = item.get("package-ecosystem")
             patterns = item.get("directories", [item.get("directory")])
             outside = set(all_ecosystems.get(ecosystem, [])) - set(ecosystems.get(ecosystem, []))

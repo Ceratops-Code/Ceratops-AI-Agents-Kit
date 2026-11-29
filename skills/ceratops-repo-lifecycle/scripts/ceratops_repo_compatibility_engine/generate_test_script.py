@@ -8,29 +8,30 @@ does not establish coverage or require a particular application environment.
 from __future__ import annotations
 
 import fnmatch
-import os
 import pathlib
 import tomllib
 from collections.abc import Mapping
 from typing import Any
 
+from .generate_repository_checks import repository_owned_paths
 from .repository_validation_contract import load_validation_contract
 
 
 def discover_python_tests(root: pathlib.Path, rules: Mapping[str, Any]) -> list[str]:
-    """Return stable repository-relative candidates, skipping linked directories."""
+    """Find tests in repository-owned files, honoring ignored output directories."""
 
     found: list[str] = []
     excluded = set(rules["excluded_directories"])
-    for directory, names, files in os.walk(root, followlinks=False):
-        base = pathlib.Path(directory)
-        names[:] = sorted(name for name in names if name not in excluded and not (base / name).is_symlink())
-        for name in sorted(files):
-            path = base / name
-            if path.is_symlink():
-                continue
-            if any(fnmatch.fnmatchcase(name, pattern) for pattern in rules["patterns"]):
-                found.append(path.relative_to(root).as_posix())
+    for name in repository_owned_paths(root):
+        relative = pathlib.PurePosixPath(name)
+        if excluded.intersection(relative.parts[:-1]):
+            continue
+        if not any(fnmatch.fnmatchcase(relative.name, pattern) for pattern in rules["patterns"]):
+            continue
+        if any(parent.is_symlink() or parent.is_junction()
+               for parent in (root / name).parents if root in parent.parents):
+            continue
+        found.append(name)
     if found:
         return found
     if any((root / name).is_file() for name in rules["configuration_files"]):
@@ -145,9 +146,11 @@ def record_generated_runner(
         if destination.is_symlink() or destination.is_junction():
             raise RuntimeError(f"generated result module must not be a link: {destination}")
         runner = template_path("python_test_runner").read_text(encoding="utf-8")
-        interface = runner.split("# Repository check runner interface\n", 1)[1].split(
-            "# A lease is registered before its directory exists.", 1,
-        )[0]
+        # Both boundaries belong to the result writer. Changes to pytest
+        # scratch or the launcher cannot accidentally enter custom repositories.
+        start = runner.index("# Repository check runner interface\n")
+        end = runner.index("# End of repository check runner interface\n", start)
+        interface = runner[start:end].rstrip()
         planned[destination] = (
             '"""Record check and test outcomes for repository-owned commands.\n\n'
             'Generated from the shared runner template; refresh through repository update.\n'
@@ -156,7 +159,7 @@ def record_generated_runner(
             'import json\nimport os\nimport pathlib\nimport platform\nimport re\nimport runpy\n'
             'import shutil\nimport subprocess\nimport sys\nimport time\n'
             'from collections.abc import Callable, Mapping\nfrom typing import Any\n\n'
-            '# Repository check runner interface\n' + interface.rstrip() + '\n'
+            + interface + '\n'
         )
     for name in ("select_test_groups.py", "reuse_test_results.py"):
         destination = root / "scripts/testing" / name

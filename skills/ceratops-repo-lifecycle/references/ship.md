@@ -2,10 +2,8 @@
 
 ## Goal
 
-Validate staged work locally, ship it through GitHub, synchronize main, then
-run explicitly selected publication and local deployment operations before
-repository-wide shipped-task cleanup. YAML declares capabilities; this action
-owns timing.
+Merge the current commit on `release/local` through the GitHub PR gates.
+Synchronize local main and perform requested installation and task cleanup.
 
 ## Context
 
@@ -26,28 +24,16 @@ owns timing.
   as an input or requested by a repository-discovery blocker. Never search the
   target for this helper; after a terminal blocker, inspect only the exact
   blocker-named surface.
-- Select a contract with `--sdlc-contract PATH`. Repeat
-  `--publish-operation LOCATION` or `--deploy-operation LOCATION` for
-  explicitly requested work; omission runs neither category. Optional repeated
-  `--validation-operation LOCATION` flags name pre-build phases or groups;
-  required repository and deliverable groups remain included.
-- The helper derives the canonical pending-work scope from `--head-branch`.
-  When a retained scope exists, the wrapper reuses its recorded exact target
-  commit; a caller-supplied `--commit` must match it. An absent scope skips checks
-  of selected sources; repository-wide cleanup still runs. Each version-2 source
-  persists its branch, exact recorded tip,
-  and helper-owned `retained`, `preserved`, or `deleting` state. The
-  pending-work manager removes saved entries for absent branches
-  automatically, regardless of saved state or old commit availability. This
-  removes bookkeeping only; it never authorizes filesystem cleanup.
-  A Git lookup failure leaves the record unchanged
-  and remains an error. Before normal
-  validation, the scope manager atomically converts an exact version-1 record
-  to version 2. A missing legacy source is retired; a clean source still
-  contained in the legacy target becomes `retained`; a dirty, unavailable, or
-  advanced source becomes `preserved`, does not block rollout, and remains
-  untouched by scope-driven cleanup. Repository-wide discovery applies current
-  eligibility independently. Other old or malformed formats block.
+- Repeat `--deploy-operation LOCATION` for explicitly requested installation.
+  Use `--sdlc-contract PATH` for its alternate contract when supplied.
+  The Release action owns GitHub version publication.
+- Start a fresh Ship from the clean `release/local` checkout. The helper
+  takes the commit from Git, including a commit made directly on that branch.
+  An explicit `--commit` identifies the exact shipment on retry.
+- After a successful merge, local synchronization and any requested install,
+  Ship looks for Promote's list of task branches. If the shipped commit contains
+  the recorded promotion, Ship can retire the listed branches at their recorded
+  tips. A missing or unrelated record selects no worktrees for removal.
 
 ### Callable implementation and lock lifetime
 
@@ -62,8 +48,7 @@ CI/review waits. Confirmed local command shutdown allows a clean unlock on
 success, failure, exception or a decision return; unknown shutdown retains the
 unfinished flag. Model corrections happen after return, unlocked. The next
 normal call reads current inputs. Local exit does not cancel remote CI, and
-clearing the flag does not accept work or delete checkpoints. Complete diagnostic
-files are implemented; new CI receipt/publication behavior remains later work.
+clearing the flag does not accept work or delete checkpoints.
 
 The current installation call stays inside Ship's outer release protection,
 including when Promote called Ship. Its prepared selection and commit remain
@@ -72,7 +57,7 @@ it before the release lock; it never calls Promote/Ship while holding that
 destination lock. Explicit Python action declarations share outer ownership
 with the same callable used by standalone skill/MCP installation. Those direct
 calls protect release sources, not task worktrees. Installation failure reports
-completed promotion/publication effects and the original cause without undoing
+the completed merge and the original cause without undoing
 them or automatically retrying. Today's installer still reads source; the
 artifact-only switch and earlier release unlock belong to 17–19/22/27B.
 
@@ -96,8 +81,8 @@ adapter now lives in `github_pr_workflow/ship_pull_request.py`.
 TASK_TEMP is `<repo-parent>/tmp/<repo-name>/<calling-worktree-name>/`.
 The writer chooses `_operation-reports/ship/failures.json` beneath it; the
 lower-level GitHub Ship uses the same `ship` directory for the same task.
-Retries replace those files. Composed Ship retains its requesting workflow's
-directory and operation. Cleanup stays inside `_operation-reports`.
+A composed Ship uses the same Ship directory for that task. Cleanup stays inside
+`_operation-reports`.
 
 Direct workflow calls and both operation execution functions forward TASK_TEMP.
 `command.py` atomically writes complete secret-redacted diagnostics
@@ -133,26 +118,24 @@ normal preconditions after acquisition. A timeout returns elapsed waiting and
 the current operation/chat/PID, or `owner unknown`, in the existing command result.
 Owner diagnostics do not replace interrupted-operation recovery requirements.
 
-- Repository checkout, staged promotion branch, base branch, remote, merge
+- Repository checkout, release branch, base branch, remote, merge
   method,
   and optional PR `--title`/`--body` overrides.
 - New PRs derive omitted metadata from the staged commits relative to the base.
   Preserve supplied fields exactly and existing PR fields without overrides.
 - Whether the head is reusable after merge.
-- Optional SDLC path and ordered complete YAML locations for requested work.
-  Run repository and selected-deliverable validation and tests in declaration
-  order. SDLC v4/v5 explicit selections retain every applicable gate.
+- Optional SDLC path and ordered complete YAML locations for installation.
+  Ship uses the GitHub checks required for the PR. Local source checks run
+  during Promote.
 
 ## Constraints
 
 ### Boundaries
 
-- Ship only the clean `release/local` branch selected during promotion; an
-  existing `refs/heads/release` is an incompatible repository state, not an
-  alternate branch selection.
-- Repair ordinary check failures under the parent's repair/retry rule without
-  expanding the selected change scope; restart shipping after committing the
-  fix.
+- Ship the clean `release/local` branch. Git also requires the `refs/heads/release`
+  name to be free so that it can store `refs/heads/release/local`.
+- If GitHub requests a correction, include it on `release/local` and retry
+  with that branch's new tip. Promote integrates corrections made in task branches.
 - Keep standalone merge behavior under `merge-pr`; its admin choice is
   unchanged.
 
@@ -167,84 +150,39 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
    helper with `--review-replies-request REQUEST`. Its closed
    `ceratops-review-thread-replies.v1` request binds repository, PR, head,
    thread and top-comment identities to prepared replies; the helper pushes the
-   exact head, verifies, posts and resolves every reply, checkpoints the
-   handoff, consumes its canonical task-temp request, and continues the same
-   gate and ship workflow.
-2. Before automatically selecting an incomplete checkpoint to resume, the
-   GitHub workflow removes a matching checkpoint only when its phase is exactly
-   `prepared`, the local head branch has moved, a fresh fetch proves the commit
-   is contained in the remote base branch, and a paginated repository-wide PR
-   lookup proves no PR has that exact head. Missing or uncertain evidence
-   retains the checkpoint and resumes or blocks. This checkpoint logic receives
-   the exact commit already selected by the wrapper.
-3. Before the first remote push, the scope manager atomically normalizes an
-   exact version-1 record, then the helper checks the canonical version-2 scope.
-   Prevalidate all selected entries, parameters, exact argv and
-   repository-bounded working directories from `.ceratops/sdlc/sdlc.yml`, then run
-   applicable validation and tests. Reject SDLC v1-v3 before executing any
-   operation; v4/v5 preserve declared commands, handoffs, and reasoned no-ops.
-   Only `validate` and `test` entries may be selected as checks; missing
-   locations are errors.
-   Registered skill actions execute through the SDLC engine. An unresolved
-   handoff blocks dependent mutation; CI never executes skill handoffs.
-   Before the first push, run declared `repository.test-selection` operations
-   with the freshly fetched base commit and current head commit as `base` and
-   `head`. Selection failures block the push; absent test-selection operations
-   add no work.
-   During the same preflight it validates every registered selected worktree's
-   resolved path. A worktree is cleanup-eligible only when its parent chain
-   contains a case-insensitive `worktrees` directory component; otherwise the
-   helper returns its branch and exact path in non-blocking
-   `preserved_worktrees` while continuing all selected-branch content checks.
-   It atomically removes a missing `deleting` source only when its recorded
-   commit exists and is an ancestor of the recorded target. A missing
-   `retained` source or an unproven `deleting` source remains `pending_work` and
-   performs no remote mutation. A `preserved` legacy source is outside
-   pending-work blockers and scope-driven cleanup. An absent or proven-empty
-   scope skips only checks of selected sources; repository-wide cleanup still runs.
+   exact head and addresses the requested threads. GitHub records posted replies
+   and resolved threads. The helper removes the consumed request.
+2. Fetch the current base branch. For a commit already included there, look up
+   its merged PR on GitHub by repository, branch and commit, then finish local
+   synchronization. For a release tip still ahead, reuse its open PR or publish
+   it and open one. A fresh call reads the current PR and its checks.
+3. Use the selected release commit for the PR. Prepare any requested Install
+   declarations before opening it.
 4. (D) The delegated GitHub workflow must resolve exact-head gates with bounded,
    shell-safe evidence. A confirmed Actions outage must stop shipping with
    `external_service_outage`; gates are never bypassed.
    GitHub reads that fail with HTTP 502, 503, or 504 retry once after ten
    seconds. PR creation uses the same delay and retries only after a fresh
    lookup confirms the intended PR is absent.
-5. Only after those gates pass, integrated ship delegates the final exact-head
-   merge to `merge.merge_verified_pr(admin=True)`. It inherits the shared
-   merge action's checkpointed dedicated-endpoint bypass, restoration, read-back,
-   and critical recovery semantics; ship contains no independent toggle logic.
+5. After those gates pass, fetch the current GitHub base. If main has changes
+   outside the selected release commit, return the branches that need integration.
+   Incorporate those changes in `release/local` and retry. Merge the exact PR head.
+   The shared merge command supplies the approved head to `gh pr merge --admin`.
 6. After merge, the helper synchronizes local main and restores a reusable
    integration branch when selected.
-7. After synchronization and selected-work recheck, run applicable validation
-   and tests before each pending publication or deployment batch.
-   Failed checks stop the batch before any later side effect. Keep the action
-   active for repair and a fresh committed attempt; repository scripts need
-   only normal exit codes and diagnostics, not special JSON.
-   Then the wrapper invokes `retire_shipped_work.py finalize` with the optional
-   scope and synchronized branch/commit identities. It first finalizes the
-   selected scope, preserving worktrees outside the canonical repository
-   worktree root, then discovers registered task worktrees and
-   unchecked-out local `codex/` task branches throughout the repository.
-   Remove work only when Git state is clean including untracked files and its
-   exact head is an ancestor of the synchronized shipped commit. Thread archive
-   status and thread-catalog availability do not determine cleanup eligibility.
-   Preserve the primary checkout, main/master, reusable `release/local` and
-   locked worktrees. Thread metadata may identify
-   task-temp owners only through an exact worktree marker or working-directory
-   match; missing metadata leaves unidentified thread-temp directories untouched.
-   Before each deletion, recheck worktree registration, exact head, cleanliness,
-   ancestry and the canonical path boundary. Branch deletion uses
-   the expected head atomically; native Git worktree removal never uses force.
-   Repository-wide unfinished removals belong to
-   `<common-git-dir>/codex/repository-lifecycle/shipped-cleanup/`, with one
-   record per exact target. Resume them before discovering new candidates;
-   replaced residual directories block removal. Delete successful records and
-   their exact atomic-write siblings; retain unfinished evidence and a single
-   native cleanup lock, without retaining completed history.
-   Selected-scope cleanup retains its existing source states, path-bound
-   residual recovery, matching task-temp cleanup, Windows sharing-violation
-   handling and empty-parent boundaries. Report preserved paths and blocking
-   failures; cleanup-only recovery never repeats publication or deployment.
-8. After each declared release publication or deployment operation succeeds,
+7. After synchronization, run explicitly requested Install operations. Then look
+   for Promote's record. Use its task branches only when its recorded commit
+   belongs to the shipped history, even if later direct commits also shipped.
+   Remove listed worktrees only while clean, unlocked, inside the repository's
+   task-worktree directory and still at their recorded commits. Drop entries
+   for branches already gone. Preserve advanced, dirty or protected work.
+   Ship also removes Promote and Deploy failure reports for worktrees Git no
+   longer registers, including after a Ship with no promotion record. A damaged
+   record or removal
+   failure reports the completed merge and the remaining local cleanup.
+   The separate `retire_shipped_work.py cleanup` command owns repository-wide
+   worktree discovery and its unfinished removals.
+8. After each declared deployment operation succeeds,
    the helper checkpoints its result independently against the exact target,
    ordered position, operation ID, and resolved contract before continuing. A
    retry reuses the completed ordered prefix while later work remains pending
@@ -252,11 +190,11 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
    terminal blocker after remote mutation returns
    the phases proven complete, the exact remaining phase, and a structured
    `resume_action` containing the owning ship helper's argv and working
-   directory; consumed review-reply input is excluded. A publication failure
-   blocks deployment and finalization; a deployment failure blocks finalization.
+   directory; consumed review-reply input is excluded. A deployment failure
+   blocks finalization.
    Terminal success also removes every exact helper-owned atomic-write `.tmp`
-   sibling for retired scopes, residual-cleanup records, operation checkpoints,
-   and PR checkpoints; it never scans for or removes unrelated temporary files.
+   sibling for retired scopes, residual-cleanup records and delivery records; it
+   never scans for or removes unrelated temporary files.
    Every selected operation must remain retry-safe across interruption.
 9. Use returned advisory handoffs for requested domain work against synchronized
    main. They neither invoke another skill automatically nor require a receipt;
@@ -266,13 +204,10 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
 
 ### Completion Gate
 
-- Local validation, GitHub gates, exact-head merge, synchronization and selected
-  deterministic operations completed in order; advisory routing was not treated
-  as proof of completed domain work.
-- Every existing cleanup-selected source branch passed pending-work checks;
-  repository-wide cleanup ran even when that scope was absent or empty.
-- Only an evidence-proven interrupted `deleting` record was recovered
-  automatically; every missing `retained` source remained blocking.
+- GitHub merged the selected release commit, local branches were synchronized
+  and explicitly requested installations finished.
+- Ship processed the applicable promotion's recorded branches, if any.
+- Absent task branch names were retired from the cleanup scope.
 - Dirty, unavailable, or advanced work, locked worktrees, and protected checkouts
   or branches were retained with reasons.
 - Every removed task worktree or branch was clean and had its exact head included
@@ -283,7 +218,7 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
 Report only:
 
 - PR URL and merge outcome
-- synchronized main, release-publication outcome, and local deployment outcome
-- finalized or retained selected scope, repository-wide removal outcomes and
-  retained reasons, exact preserved worktree paths, and phase-aware recovery data
+- synchronized main and requested local deployment outcome
+- cleanup outcome for recorded branches, reasons and paths for preserved worktrees,
+  and recovery data
   for terminal post-mutation blockers

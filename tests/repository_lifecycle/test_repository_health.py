@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 import csv
 import importlib.util
@@ -74,11 +75,13 @@ class RepositoryHealthTests(unittest.TestCase):
         targets.write_text('{}', encoding='utf-8')
         return health_targets.load_config(targets, scopes)
 
-    def test_health_warns_when_active_repositories_auto_delete_branches(self) -> None:
+    def test_health_reports_active_repository_branch_and_workflow_policies(self) -> None:
         scripts = HEALTH_TARGETS_PATH.parent
         with mock.patch.object(sys, "path", [str(scripts), *sys.path]):
+            from github_contract_engine.collectors.repository import assess_workflow_triggers, collect_repository
             from github_contract_engine.compare_states import compare_states
             from github_contract_engine.compose_desired_state import compose_desired_state, repo_subset_ids
+            from github_contract_engine.github_api import ApiResult
 
         contract_path = scripts.parent / "references" / "contracts" / "github-repo-deterministic-contract.json"
         contract = json.loads(contract_path.read_text(encoding="utf-8"))
@@ -109,6 +112,131 @@ class RepositoryHealthTests(unittest.TestCase):
                     if finding["path"] == "/repository/repo/delete_branch_on_merge"
                 ]
                 self.assertEqual(levels, ["WARN"] if warns else [])
+
+        filename = ".github/workflows/test.yml"
+        authors = ("dependabot", "dependabot[bot]", "renovate", "renovate[bot]")
+        author_guard = "!contains(fromJSON('" + json.dumps(authors) + "'), github.event.pull_request.user.login)"
+        for header in ("on: push", "'on': [push, pull_request]", '"on": {push: {tags: ["v*"]}}',
+                       'on: {push: {branches: [main]}}'):
+            with self.subTest(header=header):
+                report = assess_workflow_triggers(
+                    {filename: header + "\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps: [{run: test}]\n"},
+                    "owner/repo", "main",
+                )
+                self.assertEqual(report["push"], [filename])
+        reusable = ".github/workflows/called.yml"
+        original = ("on: [pull_request, pull_request_target]\njobs:\n  route:\n"
+                    "    uses: ./.github/workflows/called.yml\n")
+        called = ("on: workflow_call\njobs:\n  checks:\n    runs-on: ubuntu-latest\n"
+                  "    if: github.actor != 'dependabot[bot]' && github.actor != 'renovate[bot]'\n"
+                  "    steps: [{run: test}]\n")
+        for _ in range(2):
+            result = assess_workflow_triggers({filename: original, reusable: called}, "owner/repo", "main")
+            for bot in authors:
+                self.assertTrue(any(f"into any matching branch): {bot}" in item for item in result["bot_jobs"]))
+            guarded_call = original.replace("    uses:", f"    if: >-\n      {author_guard}\n    uses:")
+            changed = called.replace("github.actor != 'dependabot[bot]' && github.actor != 'renovate[bot]'",
+                                     author_guard).replace("    if: !", "    if: >-\n      !")
+            result = assess_workflow_triggers({filename: guarded_call, reusable: changed}, "owner/repo", "main")
+            self.assertEqual(result["bot_jobs"], [])
+            self.assertEqual(result["unknown"], [])
+            self.assertTrue(result["combined_jobs"])
+            hidden = changed.replace(author_guard, "contains(vars.allowed, github.actor)")
+            result = assess_workflow_triggers({filename: guarded_call, reusable: hidden}, "owner/repo", "main")
+            self.assertTrue(result["unknown"])
+            self.assertEqual(result["combined_jobs"], [])
+            unavailable = changed.replace("on: workflow_call", "on: workflow_dispatch")
+            result = assess_workflow_triggers({filename: guarded_call, reusable: unavailable}, "owner/repo", "main")
+            self.assertTrue(result["unknown"])
+            self.assertEqual(result["combined_jobs"], [])
+
+        # These PRs can run on branches unrelated to the branch storing the YAML.
+        header = "on: {pull_request_target: {branches: [develop, 'team/**'], types: [edited]}}\n"
+        job = "jobs:\n  publish:\n    runs-on: ubuntu-latest\n    steps: [{run: publish}]\n"
+        unguarded = assess_workflow_triggers({filename: header + job}, "owner/repo", "main")
+        self.assertEqual(len(unguarded["bot_jobs"]), len(authors))
+        for condition, safe in (
+            (author_guard, True),
+            (f"({author_guard}) && startsWith(github.head_ref, 'team/')", True),
+            (f"(github.run_attempt > 1 || contains(needs.*.result, 'failure')) && ({author_guard})", True),
+            (author_guard.replace("github.event.pull_request.user.login", "github.triggering_actor"), False),
+            (f"({author_guard}) || github.base_ref == 'develop'", False),
+            ("github.head_ref == 'release/local'", False),
+            ("'github.event.pull_request.user.login' != 'ignored'", False),
+        ):
+            source = header + job.replace("    runs-on:", "    if: >-\n      " + condition + "\n    runs-on:")
+            result = assess_workflow_triggers({filename: source}, "owner/repo", "main")
+            self.assertEqual(not (result["bot_jobs"] or result["unknown"]), safe, condition)
+        branch_guard = header.replace("[develop, 'team/**']", "[develop]") + job.replace(
+            "    runs-on:", f"    if: >-\n      ({author_guard}) || github.base_ref == 'develop'\n    runs-on:",
+        )
+        self.assertTrue(assess_workflow_triggers({filename: branch_guard}, "owner/repo", "main")["bot_jobs"])
+
+        # Use the ordinary contract collector and report comparing GitHub read
+        # responses. Both branches share a blob; only one content read is needed.
+        parameters = {"repo": "repo", "owner": "owner", "default_branch": "main"}
+        branch_checks = {
+            rule["id"]
+            for rule in contract["checks"]
+            if any(item.get("path", "").startswith("/repository/protection_facts/")
+                   for item in rule.get("assertions", []))
+        }
+        selected = compose_desired_state(
+            {"repo": str(contract_path)}, parameters,
+            {"repo": branch_checks | {"actions.pull_request_workflow_policy"}},
+        )
+        api = "/repos/owner/repo"
+        tree = {"tree": [{"type": "blob", "path": filename, "sha": "1" * 40}], "truncated": False}
+        ci_workflow = ("on: pull_request\njobs:\n  repository-checks:\n"
+                  "    if: github.head_ref == 'release/local' && github.base_ref == 'main' && "
+                  f"github.event.pull_request.head.repo.full_name == github.repository && {author_guard}\n"
+                  "    runs-on: ubuntu-latest\n    steps: [{run: test}]\n")
+        blob = ApiResult(True, "GET", "blob", {"encoding": "base64",
+                         "content": base64.b64encode(ci_workflow.encode()).decode()})
+        repo = {"archived": False, "fork": False, "visibility": "public", "default_branch": "main"}
+        protection = {
+            "required_status_checks": {"strict": True, "contexts": ["repository-checks"]},
+            "required_pull_request_reviews": {
+                "required_approving_review_count": 1, "dismiss_stale_reviews": True, "require_code_owner_reviews": True,
+            },
+            "required_conversation_resolution": {"enabled": True}, "enforce_admins": {"enabled": True},
+            "allow_force_pushes": {"enabled": False}, "allow_deletions": {"enabled": False},
+        }
+        fetched = {
+            ("GET", api): ApiResult(True, "GET", api, repo),
+            ("GET", api + "/git/trees/main?recursive=1"): ApiResult(True, "GET", "tree", tree),
+            ("GET", api + "/code-scanning/default-setup"): ApiResult(True, "GET", "setup", {"state": "not-configured"}),
+            ("GET", api + "/branches/main/protection"): ApiResult(True, "GET", "protection", protection),
+        }
+        with mock.patch.object(
+            sys.modules[collect_repository.__module__], "run_gh_api",
+            side_effect=[blob, ApiResult(True, "GET", "release tree", tree)],
+        ) as github:
+            state = collect_repository(fetched, dict(parameters), {"texts": {}, "files": []}, selected["rules"])
+        self.assertEqual(github.call_count, 2)
+        health_report = compare_states({"repo": repo, "repository": state}, selected)
+        self.assertEqual({finding["level"] for finding in health_report["findings"]}, {"PASS"})
+        self.assertEqual(state["actions"]["pr_workflows"]["unknown"], [])
+        workflows_only = [r for r in selected["rules"] if r["id"] == "actions.pull_request_workflow_policy"]
+        for setup, violates, unreadable in (
+            (ApiResult(True, "GET", "setup", {"state": "configured"}), True, False),
+            (ApiResult(False, "GET", "setup", status=403, message="Advanced Security must be enabled"), False, False),
+            (ApiResult(False, "GET", "setup", status=404, message="Not Found"), False, True),
+            (ApiResult(False, "GET", "setup", status=403, message="Resource not accessible by integration"), False, True),
+        ):
+            fetched[("GET", api + "/code-scanning/default-setup")] = setup
+            release_workflow = "on: {push: {tags: ['v*']}, pull_request: {branches: [dev]}}\n" + job
+            release_blob = ApiResult(True, "GET", "blob", {"encoding": "base64",
+                                     "content": base64.b64encode(release_workflow.encode()).decode()})
+            release_tree = {"tree": [{"type": "blob", "path": filename, "sha": "2" * 40}]}
+            with mock.patch.object(sys.modules[collect_repository.__module__], "run_gh_api",
+                                   side_effect=[blob, ApiResult(True, "GET", "release tree", release_tree), release_blob]):
+                state = collect_repository(fetched, dict(parameters), {"texts": {}, "files": []}, workflows_only)
+            observed = state["actions"]["pr_workflows"]
+            for key in ("push", "bot_jobs"):
+                self.assertTrue(any(item.startswith("release/local:") for item in observed[key]))
+                self.assertEqual(any("GitHub-managed CodeQL" in item for item in observed[key]), violates)
+            self.assertEqual(any("GitHub-managed CodeQL" in item for item in observed["unknown"]), unreadable)
 
     def test_health_queue_keeps_archived_evidence_out_of_empty_batch(self) -> None:
         scope_config = repository_scopes.RepositoryScopeConfig(
@@ -162,7 +290,7 @@ class RepositoryHealthTests(unittest.TestCase):
         self.assertEqual(compact["repo_count"], 0)
 
     def test_skill_runner_uses_its_own_bundle(self) -> None:
-        with mock.patch.dict(os.environ, {"CODEX_HOME": "unrelated-location"}):
+        with mock.patch.object(os, "environ", {**os.environ, "CODEX_HOME": "unrelated-location"}):
             self.assertEqual(health_targets.health_scripts_dir(), HEALTH_TARGETS_PATH.parent)
 
     def test_scope_queue_preserves_archive_exclusions_and_checkout_blockers(self) -> None:
@@ -360,7 +488,7 @@ class RepositoryHealthTests(unittest.TestCase):
                     self.assertEqual(retained.read_text(encoding="utf-8"), "keep")
 
 
-    def test_health_command_passes_configured_artifact_contracts(self) -> None:
+    def test_health_command_passes_configured_repository_contracts(self) -> None:
         config = self.health_config()
         config["artifact_contracts"] = {
             "Ceratops-Code/example": [

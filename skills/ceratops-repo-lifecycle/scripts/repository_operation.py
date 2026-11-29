@@ -47,17 +47,16 @@ from github_pr_workflow.command import (
     CommandError,
     completed_operation_report_ids,
     failure_excerpt,
-    handoff_report_completion,
     project_task_temp_root,
     release_lock_module,
     remove_resolved_failures,
     report_failure,
     report_phase,
-    retire_handoff_reports_cli,
     run_progress_command,
     update_failure_export,
     write_operation_report,
 )
+from read_check_environment import _substitute_command_parameters
 from retain_check_results import check_inputs_match_for_reuse
 from run_build_operations import build_operation_context as build_operation_context
 from run_build_operations import execute_sdlc_operations
@@ -71,7 +70,6 @@ RecoveryRequired = store_artifacts.RecoveryRequired
 
 DEFAULT_CONTRACT = pathlib.Path(".ceratops/sdlc/sdlc.yml")
 PARAMETER_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
-PLACEHOLDER_RE = re.compile(r"^\{(?P<name>[a-z][a-z0-9_]*)\}$")
 FAILURE_TAIL_LINES = 8
 FAILURE_TAIL_CHARS = 4096
 FAILED_STATUSES = frozenset(
@@ -138,12 +136,14 @@ class PreparedOperation:
     build_check_artifacts: Mapping[str, dict[str, list[str]]] | None = None
     build_source_files: tuple[str, ...] = ()
     build_target: str | None = None
+    build_details: Mapping[str, Any] | None = None
     automatic_check: bool = False
     current_version: str | None = None
     version_explicit: bool = False
     install_from_build: bool = False
     installation: Mapping[str, Any] | None = None
     install_input_file: pathlib.Path | None = None
+    build_receipt_file: pathlib.Path | None = None
     deferred_parameters: tuple[str, ...] = ()
     check_answers: Mapping[str, Any] | None = None
 
@@ -180,12 +180,17 @@ class PreparedOperation:
         return packages
 
     def with_artifacts(self, available: Mapping[str, list[str]]) -> PreparedOperation:
-        """Give each command and each internal check just the files it declared."""
-        references = (*self.artifact_references,
-                      *(f"deliverables.packages.{name}" for name in self.mcp_package_records()))
+        """Bind the accepted files this command can use, including its installation packages."""
+        references = set(self.artifact_references)
+        references.update(f"deliverables.packages.{name}" for name in self.mcp_package_records())
+        if self.category in {"deploy-local", "publish", "verify-publish"}:
+            # Delivery commands can consume their own outputs and the packages
+            # prepared for them. Build and check inputs keep their declared scope.
+            references.add(self.operation.rsplit(".actions.", 1)[0])
+            references.update(self.prerequisites.get("build-after", ()))
         return replace(
             self,
-            selected_artifacts={ref: available[ref] for ref in references if ref in available},
+            selected_artifacts={ref: available[ref] for ref in sorted(references) if ref in available},
             build_check_artifacts={
                 group: {ref: available[ref] for ref in refs if ref in available}
                 for group, refs in self.build_check_references.items()
@@ -264,28 +269,10 @@ def _collect_operation_parameters(
             detail.append("missing " + ", ".join(missing))
         if extra:
             detail.append("unexpected " + ", ".join(extra))
-        raise OperationError("SDLC parameter mismatch: " + "; ".join(detail))
+        raise OperationError(f"{request.operation}: SDLC parameter mismatch: " + "; ".join(detail))
     if any(not isinstance(value, str) or not value.strip() for value in supplied.values()):
         raise OperationError("SDLC parameter values must be nonempty strings.")
     return supplied
-
-
-def _substitute_command_parameters(
-    argv: Sequence[str], parameters: Mapping[str, str]
-) -> tuple[str, ...]:
-    """Substitute only whole-argument declared placeholders."""
-
-    expanded: list[str] = []
-    for value in argv:
-        match = PLACEHOLDER_RE.fullmatch(value)
-        if match is None:
-            expanded.append(value)
-            continue
-        name = match.group("name")
-        if name not in parameters:
-            raise OperationError(f"Missing SDLC parameter: {name}")
-        expanded.append(parameters[name])
-    return tuple(expanded)
 
 
 def _working_directory(repo_root: pathlib.Path, raw: str) -> pathlib.Path:
@@ -307,7 +294,7 @@ def _prepared_step(
         return PreparedStep(position, None, repo_root, dict(step["handoff"]))
     return PreparedStep(
         step.get("id", position),
-        _substitute_command_parameters(step["run"], parameters),
+        _substitute_command_parameters(step["run"], parameters, error_type=OperationError),
         _working_directory(repo_root, step.get("cwd", ".")),
     )
 
@@ -362,7 +349,7 @@ def prepare_operations(
     Results and JUnit keep their independently declared output locations.
     """
 
-    if context not in {"skill", "ci", "return"}:
+    if context not in {"skill", "ci"}:
         raise OperationError("Unknown SDLC execution context")
     root = repo_root.expanduser().resolve(strict=True)
     contract = read_repository_contract(root, contract_path)
@@ -392,6 +379,7 @@ def prepare_operations(
             install_from_build = selected.get("install-inputs") == "accepted-build"
             installation: dict[str, Any] | None = None
             input_file = None
+            build_receipt_file = None
             derived_parameters: dict[str, str] = {}
             if install_from_build and not defer_install_inputs:
                 reference = location.rsplit(".actions.", 1)[0]
@@ -422,17 +410,18 @@ def prepare_operations(
                     raise OperationError(f"Invalid Install version: {version}")
                 tag = tag or key + "/" + version
                 if record is None:
-                    # The tag fixes the receipt, including its repository identity.
-                    # No latest-version search or installed-version fallback occurs.
-                    commit_at_tag = sdlc_results._resolve_git_tag(root, tag)
-                    # Read this exact tag's paths, including records moved in
-                    # later checkouts. Never search an old checkout directory.
-                    paths = sdlc_results._build_git(root, "ls-tree", "-r", "--name-only", commit_at_tag,
-                                                   "--").decode().splitlines()
-                    suffixes = (f"/{key}/{version}/build_receipt.json",
-                                f"/{key}/{version}/{target}/build_receipt.json")
-                    paths = [path for path in paths if path.endswith(suffixes)
-                             and path.startswith((".ceratops/build/", ".build/"))]
+                    # Find the exact version in this checkout's committed
+                    # records, then use its own Git reference for the tag.
+                    directory = f".ceratops/build/{tag}"
+                    expected_paths = {
+                        f"{directory}/build_receipt.json",
+                        f"{directory}/{target}/build_receipt.json",
+                    }
+                    paths = sdlc_results._result_git(
+                        root, "ls-tree", "-r", "-z", "--name-only", "HEAD",
+                        "--", f":(literal){directory}",
+                    ).decode().split("\0")
+                    paths = [path for path in paths if path in expected_paths]
                     if len(paths) != 1:
                         raise OperationError(f"Install receipt is missing or ambiguous for {tag} on {target}.")
                     saved = sdlc_results.read_build_check_summary(root, tag, paths[0])
@@ -475,7 +464,8 @@ def prepare_operations(
             command_parameters = {**parameters, **derived_parameters, "artifacts": "{artifacts}"}
             if defer_builder:
                 command_parameters.update({name: "{" + name + "}" for name in deferred_parameters})
-            if any("{temporary_root}" in step.get("run", []) for step in selected.get("steps", [])):
+            arguments = {arg for step in selected.get("steps", []) for arg in step.get("run", [])}
+            if {"{temporary_root}", "{build_receipt}"} & arguments:
                 if temporary_root is None:
                     # Linked worktrees share the primary repository's temp base;
                     # their own folder names keep test scratch in separate tasks.
@@ -487,6 +477,12 @@ def prepare_operations(
                         raise OperationError("Test temporary root must be an unredirected directory outside the checkout: "
                                              + str(temporary_root))
                 command_parameters["temporary_root"] = str(temporary_root)
+                if "{build_receipt}" in arguments:
+                    target = parameters.get("target", "default")
+                    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", target):
+                        target = hashlib.sha256(target.encode()).hexdigest()
+                    build_receipt_file = temporary_root / f"_build-receipt-{location}-{target}.json"
+                    command_parameters["build_receipt"] = str(build_receipt_file)
             if group:
                 command_parameters["check_group"] = group
             steps = () if install_from_build and defer_install_inputs else tuple(
@@ -503,7 +499,7 @@ def prepare_operations(
                 mcp_source=deliverable.get("root-dir") if owner[:2] == ["deliverables", "mcp-servers"] else None,
                 check_group=group,
                 install_from_build=install_from_build, installation=installation, install_input_file=input_file,
-                deferred_parameters=deferred_parameters,
+                deferred_parameters=deferred_parameters, build_receipt_file=build_receipt_file,
                 check_phase=category.removesuffix("-checks") if category in {"pre-build-checks", "post-build-checks"} else None,
                 build_source_files=tuple(deliverable_source_files(root, deliverable))
                 if category == "build" and commit else (),
@@ -705,6 +701,10 @@ def execute_prepared_operation(
         completed: list[int | str] = []
         step_results: list[dict[str, Any]] = []
         operation_records_check = (prepared.check_results or {}).get("result-owner") == "operation"
+        if prepared.build_receipt_file is not None:
+            # One build runs per checkout. A fresh attempt discards its abandoned report.
+            prepared.build_receipt_file.parent.mkdir(parents=True, exist_ok=True)
+            prepared.build_receipt_file.unlink(missing_ok=True)
         for step in prepared.steps:
             if step.handoff is not None:
                 if prepared.commit and prepared.category in MUTATION_CATEGORIES:
@@ -717,16 +717,12 @@ def execute_prepared_operation(
                             "status": "state_changed",
                             "message": str(exc),
                         }, **report_options)
-                if prepared.handoff_mode != "skill":
+                if prepared.handoff_mode == "ci":
                     return {
                         **base,
                         "steps": completed,
-                        "status": "deferred_handoff"
-                        if prepared.handoff_mode == "ci"
-                        else "handoff_required",
+                        "status": "deferred_handoff",
                         "handoff": dict(step.handoff),
-                        **(handoff_report_completion(prepared)
-                           if prepared.handoff_mode == "return" else {}),
                     }
                 route = f"{step.handoff['lifecycle']}/{step.handoff['action']}"
                 inputs = dict(step.handoff.get("inputs", {}))
@@ -778,8 +774,6 @@ def execute_prepared_operation(
                 }
                 if receipts:
                     handoff_result["step_results"] = receipts
-                if outcome["status"] == "handoff_required":
-                    handoff_result.update(handoff_report_completion(prepared))
                 if outcome["status"] == "completed":
                     handoff_result["handoff_completed"] = True
                 if repository_commit(prepared.repo_root) != prepared.commit:
@@ -787,6 +781,28 @@ def execute_prepared_operation(
                         status="state_changed",
                         message="HEAD changed during the skill action.",
                     )
+                if prepared.category == "deploy-local" and handoff_result["status"] in {"operation_failed", "handoff_required"}:
+                    # Retry just this Install in its original checkout and report directory.
+                    # A package selected by promotion must remain pinned on a standalone retry.
+                    retry = [sys.executable, str(pathlib.Path(__file__).resolve()),
+                             "--repo-root", str(prepared.repo_root), "--operation", prepared.operation,
+                             "--qualification-level", prepared.qualification_level]
+                    if prepared.commit:
+                        retry.extend(("--commit", prepared.commit))
+                    if prepared.contract_path:
+                        retry.extend(("--sdlc-contract", str(prepared.contract_path)))
+                    for name, value in prepared.parameters:
+                        retry.extend(("--parameter", f"{name}={value}"))
+                    if prepared.installation and not {"version", "tag"}.intersection(dict(prepared.parameters)):
+                        retry.extend(("--parameter-if-declared", f"tag={prepared.installation['tag']}",
+                                      "--parameter-if-declared", f"version={prepared.installation['version']}"))
+                    if prepared.selected_artifacts:
+                        retry.extend(("--artifacts", json.dumps(dict(prepared.selected_artifacts))))
+                    if report_directory is not None:
+                        retry.extend(("--report-directory", str(report_directory)))
+                    if diagnostic_owner is not None:
+                        retry.extend(("--diagnostic-repo-root", str(owner_root), "--diagnostic-action", action))
+                    handoff_result["next_command"] = retry
                 if handoff_result["status"] in FAILED_STATUSES - {"handoff_required"}:
                     return report_failure(handoff_result, **report_options)
                 remove_operation_failures(
@@ -959,11 +975,22 @@ def execute_prepared_operation(
             # checks their own stage; the action name must not invent a result stage.
             expected_stage = None
             try:
+                result_text = stdout
+                receipt_file = prepared.build_receipt_file if step is prepared.steps[-1] else None
+                if receipt_file is not None:
+                    with receipt_file.open("rb") as report:
+                        raw_receipt = report.read(sdlc_results.STEP_RESULT_BYTES + 1)
+                    if len(raw_receipt) > sdlc_results.STEP_RESULT_BYTES:
+                        raise StepResultError("Build receipt exceeds the supported result size.")
+                    result_text = raw_receipt.decode("utf-8-sig")
                 captured = capture_step_result(
-                    stdout,
+                    result_text,
+                    require_identity=receipt_file is None or expected_schema is not None,
                     expected_schema=expected_schema,
                     expected_stage=expected_stage if expected_schema else None,
                 )
+                if receipt_file is not None and "result" not in captured:
+                    raise StepResultError(f"The builder must write its JSON result to {prepared.build_receipt_file}.")
                 if prepared.installation is not None and step is prepared.steps[-1]:
                     installed = captured.get("result", {})
                     if any(installed.get(name) != prepared.installation[name] for name in ("version", "destination")):
@@ -972,7 +999,7 @@ def execute_prepared_operation(
                     base["result_commit"] = require_build_result_commit(prepared, captured)
                 if prepared.build_check_groups and step is prepared.steps[-1]:
                     base["check_summary"] = reuse_operation_checks.completed_build_checks(captured, prepared.build_check_groups)
-            except StepResultError as exc:
+            except (StepResultError, OSError, UnicodeError) as exc:
                 failure = {
                     **base,
                     "status": "result_invalid",
@@ -1021,6 +1048,8 @@ def execute_prepared_operation(
         )
         return result_value
     finally:
+        if prepared.build_receipt_file is not None:
+            prepared.build_receipt_file.unlink(missing_ok=True)
         if prepared.install_input_file is not None:
             prepared.install_input_file.unlink(missing_ok=True)
         active_error = sys.exception()
@@ -1044,6 +1073,8 @@ def remove_operation_failures(
     Ship's existing store. No-op, advisory, pending and failed results do not
     resolve work. A handoff must actually finish, not just be declared.
     """
+    if diagnostic_owner[1] in {"promote", "deploy"}:
+        return
     for item in result.get("results", []):
         remove_operation_failures(
             item, report_directory=report_directory,
@@ -1192,16 +1223,10 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["promotion"],
         help="Bind promotion test context to the required clean commit and current branch.",
     )
-    parser.add_argument(
-        "--return-handoffs",
-        action="store_true",
-        help="Return pending skill routes without dispatch.",
-    )
     parser.add_argument("--qualification-level", choices=["alpha", "beta", "rc", "final"],
                         help="Required qualification of newly executed or reused checks; default alpha, beta for promotion tests.")
     parser.add_argument("--confirm-previous-commands-stopped", action="store_true")
     parser.add_argument("--evidence-file", type=pathlib.Path)
-    parser.add_argument("--retire-handoff-reports", type=pathlib.Path, help="Consume completed installer JSON and retire obsolete reports without executing the operation.")
     parser.add_argument("--report-directory", type=pathlib.Path)
     parser.add_argument("--diagnostic-repo-root", type=pathlib.Path)
     parser.add_argument("--diagnostic-action", default="operation")
@@ -1233,13 +1258,15 @@ def require_release_source_for_ci() -> None:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     args.command_arguments = list(argv if argv is not None else sys.argv[1:])
-    if args.retire_handoff_reports is not None:
-        return retire_handoff_reports_cli(args)
+    if args.diagnostic_action == "operation" and any(
+        operation_category(name) == "deploy-local" for name in args.operation
+    ):
+        args.diagnostic_action = "deploy"
     try:
         root = args.repo_root.expanduser().resolve(strict=True)
         if args.ci:
             require_release_source_for_ci()
-        context = "ci" if args.ci else "return" if args.return_handoffs else "skill"
+        context = "ci" if args.ci else "skill"
         parameters = parse_parameters(args.parameter)
         artifacts = json.loads(args.artifacts) if args.artifacts else {}
         conditional = parse_parameters(args.parameter_if_declared)
@@ -1327,13 +1354,14 @@ def finish_operation_request(args, result) -> int:
         result["next_command"] = [sys.executable, str(pathlib.Path(__file__).resolve()),
             *args.command_arguments,
             "--check-answers", json.dumps({result["decision_id"]: "<answer matching answer_schema>"})]
-    if args.report_directory is not None and failed:
+    if (args.report_directory is not None or args.diagnostic_action == "deploy") and failed:
         try:
             report = write_operation_report(
                 args.report_directory, result, repo_root=args.diagnostic_repo_root or args.repo_root,
                 action=args.diagnostic_action, pending_operations=tuple(args.operation),
             )
-            result["operation_report"] = str(report)
+            if report is not None:
+                result["operation_report"] = str(report)
         except (OSError, ValueError, CommandError) as exc:
             result["report_write_error"] = str(exc)
     if args.evidence_file:

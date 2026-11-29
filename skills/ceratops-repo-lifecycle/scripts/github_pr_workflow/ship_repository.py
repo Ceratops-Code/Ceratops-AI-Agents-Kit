@@ -1,10 +1,4 @@
-"""Callable repository Ship: checks, GitHub delivery, selected operations and cleanup.
-
-The GitHub helper retains ownership of publication, gates, exact-head merge,
-and synchronization. This wrapper adds checkpointed remote release-publication
-and local-deployment sections from the repository SDLC contract, plus the late
-selected-work recheck and cleanup.
-"""
+"""Ship the exact accepted promotion through GitHub and finish selected cleanup."""
 
 from __future__ import annotations
 
@@ -14,28 +8,24 @@ import os
 import pathlib
 import subprocess
 import sys
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Any
 
-from ceratops_repo_compatibility_engine.sdlc_contract_validation import (
-    operation_entries,
-)
+from git_branch_operations import PromotionError
 from repository_operation import (
     FAILED_STATUSES,
     OperationError,
     OperationRequest,
-    execute_build,
     execute_prepared_operations,
     operation_category,
     prepare_operations,
-    read_repository_contract,
     remove_operation_failures,
     repository_commit,
     require_clean_commit,
 )
-from repository_operation import (
-    validation_operations as resolve_validations,
-)
+from sdlc_results import _result_git
 
 from github_pr_workflow import preserve_check_references
 from github_pr_workflow import ship as github_ship
@@ -47,10 +37,10 @@ from github_pr_workflow.command import (
     remove_resolved_failures,
     report_phase,
     run_command_for_json,
+    write_operation_report,
 )
 
 SCRIPT_ROOT = pathlib.Path(__file__).resolve().parents[1]
-OPERATION_RUNNER = SCRIPT_ROOT / "repository_operation.py"
 PENDING_MANAGER = SCRIPT_ROOT / "manage-pending-work.py"
 SHIPPED_CLEANUP = SCRIPT_ROOT / "retire_shipped_work.py"
 DEFAULT_SDLC_CONTRACT = pathlib.Path(".ceratops/sdlc/sdlc.yml")
@@ -77,12 +67,7 @@ class ShipOptions:
     delete_branch: bool = False
     reusable_head: bool = False
     sdlc_contract: pathlib.Path = DEFAULT_SDLC_CONTRACT
-    validation_operation: list[str] | None = None
-    publish_operation: list[str] | None = None
     deploy_operation: list[str] | None = None
-    version_choices: dict[str, dict[str, str]] | None = None
-    version_source_commit: str | None = None
-    check_answers: dict[str, Any] | None = None
     ci_wait_seconds: int = 1800
     review_wait_seconds: int = 260
     review_replies_request: pathlib.Path | None = None
@@ -90,6 +75,8 @@ class ShipOptions:
     confirm_previous_commands_stopped: bool = False
     report_directory: pathlib.Path | None = None
     diagnostic_owner: tuple[pathlib.Path, str] | None = None
+    # A composed Promote times installation separately from remote CI and merge.
+    deployment_timer: Callable[[], AbstractContextManager[None]] | None = None
 
 
 class RepositoryShipError(RuntimeError):
@@ -154,58 +141,21 @@ def _no_op_operations(
     }
 
 
-def _operation_command(
-    *,
-    repo_root: pathlib.Path,
-    contract: pathlib.Path,
-    operations: list[str],
-    prepare_only: bool = False,
-) -> list[str]:
-    """Build one exact ordered operation-runner invocation."""
-
-    command = [
-        sys.executable,
-        str(OPERATION_RUNNER),
-        "--repo-root",
-        str(repo_root),
-        "--sdlc-contract",
-        str(contract),
-    ]
-    for operation in operations:
-        command.extend(("--operation", operation))
-    if prepare_only:
-        command.append("--prepare-only")
-    return command
-
-
-
-
 def _prepare_operation_batch(
     *,
     repo_root: pathlib.Path,
     contract: pathlib.Path,
     operations: list[str],
-    validation_operations: list[str] | None = None,
 ) -> None:
-    """Prepare requested work inside Ship's already-held source lock."""
+    """Prepare the explicitly requested local installers before contacting GitHub."""
 
-    names = list(dict.fromkeys(operations))
-    result = execute_build(
-        repo_root, [OperationRequest(name) for name in names], contract,
-        qualification_level="beta", validation_operations=validation_operations,
-        prepare_only=True,
-    )
-    if result["status"] in FAILED_STATUSES:
-        raise RepositoryShipError(
-            str(result.get("message", "Operation preparation failed.")),
-            {
-                **result,
-                "phase": "operation_preparation",
-                "remote_mutation": False,
-            },
+    try:
+        prepare_operations(
+            repo_root, [OperationRequest(name) for name in dict.fromkeys(operations)], contract,
+            defer_install_inputs=True,
         )
-    if result.get("status") != "prepared" or result.get("operations") != names:
-        raise RepositoryShipError("Operation preparation returned an invalid result.")
+    except OperationError as exc:
+        raise RepositoryShipError(str(exc), {"phase": "operation_preparation", "remote_mutation": False}) from exc
 
 
 def _run_finalization(
@@ -242,7 +192,7 @@ def _operation_checkpoint_directory(repo_root: pathlib.Path) -> pathlib.Path:
     common_dir = pathlib.Path(lines[0])
     if not common_dir.is_absolute():
         common_dir = repo_root / common_dir
-    return common_dir.resolve() / "codex" / "repository-lifecycle" / "operations"
+    return common_dir.resolve() / "ceratops" / "repository-lifecycle" / "operations"
 
 
 def _operation_checkpoint_path(
@@ -255,7 +205,6 @@ def _operation_checkpoint_path(
     """Return one exact-target, phase, and operation checkpoint path."""
 
     phase_names = {
-        "release_publication": "release-publication",
         "deployment": "deployment",
     }
     try:
@@ -330,7 +279,7 @@ def _require_cleanup_safe_caller(
     scope: pathlib.Path | None,
     preserved_worktrees: list[dict[str, str]],
 ) -> None:
-    """Block publication when the parent shell pins a selected worktree.
+    """Keep a parent shell from pinning the worktree being removed after merge.
 
     A child process cannot change its parent shell's working directory. On
     Windows that shell would prevent finalization from deleting the worktree.
@@ -345,13 +294,10 @@ def _require_cleanup_safe_caller(
         raise RepositoryShipError(f"Could not read pending-work scope: {exc}") from exc
     if not isinstance(value, dict):
         raise RepositoryShipError("Pending-work scope has invalid sources.")
-    _, selected = preserve_check_references.load_pending_work_scope(
-        argparse.Namespace(pending_work_check=True, pending_work_scope=scope,
-                           head_branch=value.get("target_branch")),
-        repo_root, value.get("target_commit", ""), RepositoryShipError,
+    selected = preserve_check_references.parse_promotion_scope(
+        value, repo_root, value.get("target_branch", ""), value.get("target_commit", ""), RepositoryShipError,
     )
-    assert selected is not None
-    branches = [source["branch"] for source in selected["sources"]]
+    branches = [source["branch"] for source in selected["sources"] if source["state"] != "preserved"]
 
     preserved = {
         (item["branch"], pathlib.Path(item["path"]).resolve())
@@ -483,10 +429,6 @@ def _checkpointed_operation_batch(
     target_branch: str,
     target_commit: str,
     synchronized_commit: str,
-    version_choices: dict[str, dict[str, str]] | None = None,
-    version_source_commit: str | None = None,
-    check_answers: dict[str, Any] | None = None,
-    validation_operations: list[str] | None = None,
     report_directory: pathlib.Path | None = None,
     diagnostic_owner: tuple[pathlib.Path, str] | None = None,
 ) -> tuple[int, dict[str, Any], list[pathlib.Path]]:
@@ -538,25 +480,15 @@ def _checkpointed_operation_batch(
         pending = operations[first_pending:]
         require_clean_commit(repo_root, synchronized_commit)
         for offset, operation in enumerate(pending):
-            batch = execute_build(
-                repo_root, [OperationRequest(operation)], contract,
-                expected_commit=synchronized_commit, qualification_level="beta",
-                validation_operations=validation_operations,
+            batch = execute_prepared_operations(
+                prepare_operations(repo_root, [OperationRequest(operation)], contract),
                 report_directory=report_directory, diagnostic_owner=diagnostic_owner,
                 successful_results=completed_results,
-                version_choices=version_choices, version_source_commit=version_source_commit,
-                check_answers=check_answers,
             )
-            if batch["status"] in {"version_decision_required", "decision_required"}:
-                return 2, {**batch, "completed_operations": operations[:first_pending + offset],
-                           "pending_operations": operations[first_pending + offset:]}, checkpoints
             if batch["status"] in FAILED_STATUSES:
                 return 1, {**batch, "completed_operations": operations[:first_pending + offset],
                            "pending_operations": operations[first_pending + offset:]}, checkpoints
             result = next(item for item in batch["results"] if item["operation"] == operation)
-            result = {**result, "build_results": [item for item in batch["results"]
-                                                if item["operation"] != operation]
-                      + batch.get("build_results", [])}
             index = first_pending + offset
             if result["status"] in FAILED_STATUSES:
                 return 1, {
@@ -567,7 +499,6 @@ def _checkpointed_operation_batch(
             # Persist before the next side effect, not after the entire batch returns.
             _write_operation_checkpoint(checkpoints[index], identities[index], result)
             completed_results.append(result)
-            synchronized_commit = batch.get("final_commit", synchronized_commit)
             require_clean_commit(repo_root, synchronized_commit)
         return 0, _completed_operation_batch(operations, completed_results), checkpoints
     except (OperationError, OSError, ValueError) as exc:
@@ -585,15 +516,13 @@ def _checkpointed_operation_batch(
 def _call_github_ship(
     args: ShipOptions,
     repo_root: pathlib.Path,
-    pending_scope: pathlib.Path | None,
     target_commit: str | None,
 ) -> dict[str, Any]:
     """Call the GitHub workflow directly with the same options as the CLI."""
-    request = argparse.Namespace(**vars(args))
+    request = argparse.Namespace(**{key: value for key, value in vars(args).items() if key != "deployment_timer"})
     request.repo_root = repo_root
     request.commit = target_commit
-    request.pending_work_check = pending_scope is not None
-    request.pending_work_scope = pending_scope
+    request.require_base_in_source = True
     try:
         return github_ship.ship(request)
     except github_ship.wait_pr_checks.ShipBlocked as exc:
@@ -608,13 +537,13 @@ def _call_github_ship(
         raise RepositoryShipError(str(exc), payload) from exc
 
 
-def _prepare_pending_command(
+def _select_cleanup_command(
     *,
     repo_root: pathlib.Path,
     target_branch: str,
     target_commit: str | None,
 ) -> list[str]:
-    """Build canonical optional-scope preparation before remote mutation."""
+    """Select worktrees from a promotion included in the completed GitHub merge."""
 
     command = [
         sys.executable,
@@ -646,7 +575,7 @@ def _prepared_scope(result: dict[str, Any]) -> pathlib.Path | None:
 def _prepared_preserved_worktrees(
     result: dict[str, Any],
 ) -> list[dict[str, str]]:
-    """Validate exact non-blocking worktree paths returned by preflight."""
+    """Read the worktree paths excluded from post-merge cleanup."""
 
     raw = result.get("preserved_worktrees", [])
     if not isinstance(raw, list):
@@ -686,68 +615,22 @@ def _with_preserved_worktrees(
     return result
 
 
-def _prepared_target_commit(
-    result: dict[str, Any],
-    pending_scope: pathlib.Path | None,
-    explicit_commit: str | None,
-) -> str | None:
-    """Select the retained scope commit without requiring manual repetition."""
-
-    normalized_explicit = explicit_commit.lower() if explicit_commit else None
-    if pending_scope is None:
-        return normalized_explicit
-    recorded = result.get("target_commit")
-    if recorded is None and normalized_explicit is not None:
-        return normalized_explicit
-    if (
-        not isinstance(recorded, str)
-        or len(recorded) != 40
-        or any(character not in "0123456789abcdef" for character in recorded)
-    ):
-        raise RepositoryShipError(
-            "Pending-work preparation lacks its recorded target commit."
-        )
-    if normalized_explicit is not None and normalized_explicit != recorded:
-        raise RepositoryShipError(
-            "Explicit commit does not match the retained pending-work scope."
-        )
-    return recorded
-
-
-def _pending_command(
-    action: str,
+def _finalize_cleanup_command(
     *,
     repo_root: pathlib.Path,
     scope: pathlib.Path | None,
     target_branch: str,
     target_commit: str,
-    current_branch: str | None = None,
-    current_commit: str | None = None,
+    current_branch: str,
+    current_commit: str,
 ) -> list[str]:
     command = [
-        sys.executable,
-        str(SHIPPED_CLEANUP if action == "finalize" else PENDING_MANAGER),
-        "--repo-root",
-        str(repo_root),
-        action,
-        "--target-branch",
-        target_branch,
-        "--target-commit",
-        target_commit,
+        sys.executable, str(SHIPPED_CLEANUP), "--repo-root", str(repo_root), "finalize",
+        "--target-branch", target_branch, "--target-commit", target_commit,
+        "--current-branch", current_branch, "--current-commit", current_commit,
     ]
     if scope is not None:
         command.extend(("--scope", str(scope)))
-    if action == "finalize":
-        if current_branch is None or current_commit is None:
-            raise RepositoryShipError("Finalization requires synchronized identity.")
-        command.extend(
-            (
-                "--current-branch",
-                current_branch,
-                "--current-commit",
-                current_commit,
-            )
-        )
     return command
 
 
@@ -793,22 +676,8 @@ def _resume_ship_command(
             str(args.interval_seconds),
         )
     )
-    for flag, operations in (
-        (
-            "--validation-operation",
-            _operation_ids(args.validation_operation, "pre-build-checks"),
-        ),
-        (
-            "--publish-operation",
-            _operation_ids(args.publish_operation, "publish"),
-        ),
-        (
-            "--deploy-operation",
-            _operation_ids(args.deploy_operation, "deploy-local"),
-        ),
-    ):
-        for operation in operations:
-            command.extend((flag, operation))
+    for operation in _operation_ids(args.deploy_operation, "deploy-local"):
+        command.extend(("--deploy-operation", operation))
     if args.delete_branch:
         command.append("--delete-branch")
     if args.reusable_head:
@@ -828,7 +697,6 @@ def _phase_recovery(
     target_commit: str,
     synchronized_head: str,
     remaining: str,
-    release_publication: dict[str, Any] | None = None,
     deployment: dict[str, Any] | None = None,
 ) -> dict[str, object]:
     """Describe proven phases, operation IDs, and one exact resume action."""
@@ -844,39 +712,14 @@ def _phase_recovery(
             "commit": synchronized_head,
         },
     }
-    if release_publication is not None and release_publication.get("status") == "completed":
-        completed["release_publication"] = release_publication
     if deployment is not None and deployment.get("status") == "completed":
         completed["deployment"] = deployment
     completed_operations: list[dict[str, object]] = []
     pending_operations: list[dict[str, object]] = []
-    for operations, result in (
-        (
-            _operation_ids(args.publish_operation, "publish"),
-            release_publication,
-        ),
-        (
-            _operation_ids(args.deploy_operation, "deploy-local"),
-            deployment,
-        ),
-    ):
-        completed_count = (
-            len(result.get("completed_operations", []))
-            if isinstance(result, dict)
-            and isinstance(result.get("completed_operations"), list)
-            else 0
-        )
-        for position, operation in enumerate(operations, start=1):
-            reference = {
-                "operation": operation,
-                "position": position,
-            }
-            target = (
-                completed_operations
-                if position <= completed_count
-                else pending_operations
-            )
-            target.append(reference)
+    completed_count = len(deployment.get("completed_operations", [])) if deployment else 0
+    for position, operation in enumerate(_operation_ids(args.deploy_operation, "deploy-local"), start=1):
+        target = completed_operations if position <= completed_count else pending_operations
+        target.append({"operation": operation, "position": position})
     return {
         "completed": completed,
         "remaining": remaining,
@@ -891,188 +734,13 @@ def _phase_recovery(
     }
 
 
-def _validate_phase(
-    args: ShipOptions,
-    repo_root: pathlib.Path,
-    operations: list[str],
-    *,
-    phase: str,
-    remote_mutation: bool,
-) -> dict[str, Any]:
-    """Recheck the current committed checkout at each safe lifecycle boundary.
-
-    Each pre-build group runs its declared command; matching outcomes can be reused. The
-    calling agent repairs ordinary failures and restarts the lifecycle.
-    """
-
-    command = _operation_command(
-        repo_root=repo_root, contract=args.sdlc_contract,
-        operations=[name for name in resolve_validations(
-            repo_root, operations, args.validation_operation, args.sdlc_contract
-        ) if operation_category(name) == "pre-build-checks"],
-    )
-    if report_directory := getattr(args, "report_directory", None):
-        owner_root, action = getattr(args, "diagnostic_owner", None) or (args.repo_root, "ship")
-        command.extend((
-            "--report-directory", str(report_directory),
-            "--diagnostic-repo-root", str(owner_root), "--diagnostic-action", action,
-        ))
-    commit = repository_commit(repo_root)
-    if commit:
-        command.extend(("--commit", commit))
-    if args.check_answers:
-        command.extend(("--check-answers", json.dumps(args.check_answers)))
-    code, result = run_command_for_json(command, cwd=repo_root)
-    if code == 2 and result.get("status") == "decision_required":
-        return {**result, "phase": phase, "remote_mutation": remote_mutation}
-    if code:
-        raise RepositoryShipError(
-            str(result.get("message", "Repository validation failed.")),
-            {**result, "phase": phase, "remote_mutation": remote_mutation},
-        )
-    if result.get("status") != "completed":
-        raise RepositoryShipError("Validation runner returned an incomplete result.")
-    remove_operation_failures(
-        result, report_directory=getattr(args, "report_directory", None),
-        diagnostic_owner=getattr(args, "diagnostic_owner", None) or (args.repo_root, "ship"),
-    )
-    return result
-
-
-def _test_selection_phase(
-    args: ShipOptions, repo_root: pathlib.Path, expected_head: str | None,
-) -> dict[str, Any] | None:
-    """Check the repository's CI diff selection immediately before GitHub work.
-
-    The optional capability uses the existing operation executor, never a
-    hard-coded test runner. Fetch changes only local Git metadata; no remote
-    write occurs here. No configured capability means no fetch or extra command.
-    """
-    entries = operation_entries(read_repository_contract(repo_root, args.sdlc_contract))
-    selected = [name for name in entries if operation_category(name) == "test-selection"]
-    if not selected:
-        return None
-    try:
-        head = repository_commit(repo_root)
-        if head is None:
-            raise OperationError("Test selection requires a committed repository.")
-        require_clean_commit(repo_root, expected_head or head)
-
-        def git_value(*arguments: str) -> str:
-            result = subprocess.run(
-                ["git", *arguments], cwd=repo_root, capture_output=True,
-                text=True, encoding="utf-8", errors="replace", check=False,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-            )
-            if result.returncode:
-                raise OperationError(result.stderr.strip() or "Git comparison resolution failed.")
-            return result.stdout.strip()
-
-        git_value("check-ref-format", f"refs/heads/{args.base_branch}")
-        if not args.remote_name or args.remote_name.startswith("-"):
-            raise OperationError("Test selection requires a valid remote name.")
-        branch_head = git_value("rev-parse", "--verify", f"refs/heads/{args.head_branch}^{{commit}}")
-        if branch_head != head:
-            raise OperationError("Test selection must run from the exact staged release checkout.")
-        for name in selected:
-            placeholders = {argument for step in entries[name]["steps"] for argument in step["run"]}
-            if not {"{base}", "{head}"}.issubset(placeholders):
-                raise OperationError(f"Test selection must consume both base and head: {name}")
-        git_value("fetch", "--no-tags", "--", args.remote_name, f"refs/heads/{args.base_branch}")
-        base = git_value("rev-parse", "--verify", "FETCH_HEAD^{commit}")
-        prepared = prepare_operations(repo_root, [
-            OperationRequest(name, parameters={"base": base, "head": head}) for name in selected
-        ], args.sdlc_contract)
-        require_clean_commit(repo_root, head)
-        result = execute_prepared_operations(
-            prepared, report_directory=getattr(args, "report_directory", None),
-            diagnostic_owner=getattr(args, "diagnostic_owner", None) or (args.repo_root, "ship"),
-        )
-        if result["status"] in FAILED_STATUSES:
-            raise RepositoryShipError(
-                str(result.get("message", "CI test selection failed.")),
-                {**result, "base": base, "head": head,
-                 "phase": "before_remote", "remote_mutation": False},
-            )
-        require_clean_commit(repo_root, head)
-        return {**result, "base": base, "head": head}
-    except (OperationError, OSError) as exc:
-        raise RepositoryShipError(str(exc), {
-            "phase": "before_remote", "remote_mutation": False,
-        }) from exc
-
-
-def _synchronized_post_merge_resume(
-    args: ShipOptions, repo_root: pathlib.Path, target_commit: str | None,
-) -> bool:
-    """Recognize a recorded merge already synchronized to both local branches.
-
-    A synchronized checkpoint or the exact merged PR can waive staged-head
-    test selection. The child independently reconciles the merged PR.
-    """
-    head = repository_commit(repo_root)
-    if not args.commit or not target_commit or not head or head == target_commit:
-        return False
-    repository = github_ship.wait_pr_checks.resolve_repository_name(repo_root, args.repo)
-    checkpoint_path = github_ship._checkpoint_path(repo_root, repository, target_commit)
-    checkpoint: dict[str, Any] | None
-    if checkpoint_path.is_file():
-        checkpoint = github_ship._read_checkpoint(checkpoint_path)
-        synchronized = (
-            checkpoint.get("phase") == "synchronized"
-            and checkpoint.get("synchronized_head") == head
-        )
-    else:
-        # The child removes its terminal checkpoint before wrapper publication,
-        # deployment, and finalization; recover from its exact-PR evidence.
-        try:
-            checkpoint = github_ship._merged_pr_checkpoint(
-                argparse.Namespace(**vars(args)), repo_root, repository, target_commit, {},
-            )
-        except github_ship.ShipError as exc:
-            raise RepositoryShipError(str(exc)) from exc
-        synchronized = (
-            checkpoint is not None and checkpoint.get("merge_commit") == head
-        )
-    if checkpoint is None:
-        return False
-    if (
-        checkpoint.get("repository") != repository
-        or checkpoint.get("commit") != target_commit
-        or checkpoint.get("head_branch") != args.head_branch
-        or checkpoint.get("base_branch") != args.base_branch
-        or not synchronized
-        or not isinstance(checkpoint.get("merge_commit"), str)
-    ):
-        return False
-    require_clean_commit(repo_root, head)
-    active = subprocess.run(
-        ["git", "branch", "--show-current"], cwd=repo_root,
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        check=False,
-    )
-    if active.returncode or active.stdout.strip() != args.base_branch:
-        return False
-    expected_branches = (
-        (args.base_branch, head),
-        (args.head_branch, head if args.reusable_head else target_commit),
-    )
-    for branch, expected in expected_branches:
-        result = subprocess.run(
-            ["git", "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}"],
-            cwd=repo_root, capture_output=True, text=True, encoding="utf-8",
-            errors="replace", check=False,
-        )
-        if result.returncode or result.stdout.strip() != expected:
-            return False
-    return True
-
-
 def ship_repository(args: ShipOptions) -> dict[str, object]:
     """Hold the release lock through this complete synchronous Ship invocation."""
     repo_root = args.repo_root.expanduser().resolve(strict=True)
     if args.head_branch != RELEASE_BRANCH:
         raise RepositoryShipError(f"Head branch must be {RELEASE_BRANCH}.")
+    if args.merge_method != "merge":
+        raise RepositoryShipError("Ship must preserve the release commit in main's history.")
     # Moving this process cannot release its parent shell's directory handle.
     # Reject the unsafe caller before any shipping or deployment phase starts.
     if pathlib.Path.cwd().resolve().is_relative_to(SCRIPT_ROOT.parent):
@@ -1096,63 +764,23 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                 raise RepositoryShipError(
                     "refs/heads/release blocks the required release/local branch namespace."
                 )
-            _operation_ids(args.validation_operation, "pre-build-checks")
-            release_operations = _operation_ids(args.publish_operation, "publish")
+            requested_commit = args.commit
+            release_commit = None
+            current_branch = _result_git(repo_root, "branch", "--show-current").decode().strip()
+            if current_branch == args.head_branch:
+                release_commit = repository_commit(repo_root)
+                requested_commit = requested_commit or release_commit
             deploy_operations = _operation_ids(args.deploy_operation, "deploy-local")
-            _prepare_operation_batch(
-                repo_root=repo_root, contract=args.sdlc_contract,
-                operations=[*release_operations, *deploy_operations,
-                            *(args.validation_operation or [])],
-                validation_operations=args.validation_operation,
-            )
-            release_publication: dict[str, Any] | None = (
-                None if release_operations else _no_op_operations([], "not_selected")
-            )
+            if deploy_operations:
+                _prepare_operation_batch(
+                    repo_root=repo_root, contract=args.sdlc_contract, operations=deploy_operations,
+                )
             deployment: dict[str, Any] | None = (
                 None if deploy_operations else _no_op_operations([], "not_selected")
             )
-            prepare_code, prepared = run_command_for_json(
-                _prepare_pending_command(
-                    repo_root=repo_root,
-                    target_branch=args.head_branch,
-                    target_commit=args.commit,
-                ),
-                cwd=repo_root,
-            )
-            if prepare_code == 2:
-                completed_result = prepared
-                return completed_result
-            if prepare_code:
-                raise RepositoryShipError(
-                    str(prepared.get("message", "Pending-work preparation failed.")),
-                    prepared,
-                )
-            pending_scope = _prepared_scope(prepared)
-            preserved_worktrees = _prepared_preserved_worktrees(prepared)
-            prepared_target_commit = _prepared_target_commit(
-                prepared,
-                pending_scope,
-                args.commit,
-            )
-            _require_cleanup_safe_caller(
-                repo_root,
-                pending_scope,
-                preserved_worktrees,
-            )
-            validation = _validate_phase(
-                args, repo_root, [*release_operations, *deploy_operations],
-                phase="before_remote", remote_mutation=False,
-            )
-            if validation.get("status") == "decision_required":
-                return validation
-            test_selection = (
-                None if _synchronized_post_merge_resume(args, repo_root, prepared_target_commit)
-                else _test_selection_phase(args, repo_root, prepared_target_commit)
-            )
-            shipped = _call_github_ship(args, repo_root, pending_scope, prepared_target_commit)
-            if shipped.get("status") == "pending_work":
-                completed_result = _with_preserved_worktrees(shipped, preserved_worktrees)
-                return completed_result
+            if release_commit:
+                require_clean_commit(repo_root, requested_commit or release_commit)
+            shipped = _call_github_ship(args, repo_root, requested_commit)
             if shipped.get("status") not in {"shipped", "already_shipped"}:
                 raise RepositoryShipError("GitHub ship returned a non-terminal result.")
             target_commit = shipped.get("commit")
@@ -1160,100 +788,18 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
             if not isinstance(target_commit, str) or not isinstance(synchronized_head, str):
                 raise RepositoryShipError("Shipping result lacks exact commit identity.")
             if (
-                prepared_target_commit is not None
-                and target_commit.lower() != prepared_target_commit
+                requested_commit is not None
+                and target_commit.lower() != requested_commit.lower()
             ):
                 raise RepositoryShipError(
-                    "Shipping result does not match the prepared target commit."
+                    "Shipping result does not match the selected release commit."
                 )
-
-            if pending_scope is not None:
-                check_code, checked = run_command_for_json(
-                    _pending_command(
-                        "check",
-                        repo_root=repo_root,
-                        scope=pending_scope,
-                        target_branch=args.head_branch,
-                        target_commit=target_commit,
-                    ),
-                    cwd=repo_root,
-                )
-                if check_code == 2:
-                    completed_result = _with_preserved_worktrees({
-                        **checked,
-                        "phase": "post_sync",
-                        "repository": shipped.get("repository"),
-                        "commit": target_commit,
-                        "pr": shipped.get("pr"),
-                        "url": shipped.get("url"),
-                        "remote_mutation": True,
-                        **_phase_recovery(
-                            args,
-                            repo_root=repo_root,
-                            shipped=shipped,
-                            target_commit=target_commit,
-                            synchronized_head=synchronized_head,
-                            remaining="selected_work_recheck",
-                            release_publication=release_publication,
-                            deployment=deployment,
-                        ),
-                    }, preserved_worktrees)
-                    return completed_result
-                if check_code:
-                    raise RepositoryShipError(
-                        str(checked.get("message", "Late pending-work check failed.")),
-                        checked,
-                    )
-                pending_scope = _prepared_scope(checked)
 
             operation_checkpoints: list[pathlib.Path] = []
-            if release_publication is None:
-                release_code, release_publication, release_checkpoints = (
-                    _checkpointed_operation_batch(
-                        repo_root=repo_root,
-                        contract=args.sdlc_contract,
-                        operations=release_operations,
-                        phase="release_publication",
-                        target_branch=args.head_branch,
-                        target_commit=target_commit,
-                        synchronized_commit=synchronized_head,
-                        version_choices=args.version_choices, version_source_commit=args.version_source_commit,
-                        check_answers=args.check_answers,
-                        validation_operations=args.validation_operation,
-                        report_directory=getattr(args, "report_directory", None),
-                        diagnostic_owner=getattr(args, "diagnostic_owner", None) or (args.repo_root, "ship"),
-                    )
-                )
-                operation_checkpoints.extend(release_checkpoints)
-                if release_code == 2:
-                    return {**release_publication, "phase": "release_publication", "remote_mutation": True}
-                if release_code:
-                    raise RepositoryShipError(
-                        str(
-                            release_publication.get(
-                                "message", "Release publication failed."
-                            )
-                        ),
-                        {
-                            **release_publication,
-                            "phase": "release_publication",
-                            "remote_mutation": True,
-                            **_phase_recovery(
-                                args,
-                                repo_root=repo_root,
-                                shipped=shipped,
-                                target_commit=target_commit,
-                                synchronized_head=synchronized_head,
-                                remaining="release_publication",
-                                release_publication=release_publication,
-                                deployment=deployment,
-                            ),
-                        },
-                    )
-
             if deployment is None:
-                deploy_code, deployment, deployment_checkpoints = (
-                    _checkpointed_operation_batch(
+                deployment_timer = getattr(args, "deployment_timer", None) or nullcontext
+                with deployment_timer():
+                    deploy_code, deployment, deployment_checkpoints = _checkpointed_operation_batch(
                         repo_root=repo_root,
                         contract=args.sdlc_contract,
                         operations=deploy_operations,
@@ -1261,14 +807,17 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                         target_branch=args.head_branch,
                         target_commit=target_commit,
                         synchronized_commit=synchronized_head,
-                        version_choices=args.version_choices, version_source_commit=args.version_source_commit,
-                        check_answers=args.check_answers,
-                        validation_operations=args.validation_operation,
                         report_directory=getattr(args, "report_directory", None),
                         diagnostic_owner=getattr(args, "diagnostic_owner", None) or (args.repo_root, "ship"),
                     )
-                )
                 operation_checkpoints.extend(deployment_checkpoints)
+                if deploy_code and (report_directory := getattr(args, "report_directory", None)) is not None:
+                    try:
+                        path = write_operation_report(report_directory, deployment, repo_root=owner_root, action=action)
+                        if path is not None:
+                            deployment["operation_report"] = str(path)
+                    except (OSError, ValueError, CommandError) as exc:
+                        deployment["report_write_error"] = str(exc)
                 if deploy_code == 2:
                     return {**deployment, "phase": "deployment", "remote_mutation": True}
                 if deploy_code:
@@ -1285,25 +834,37 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                                 target_commit=target_commit,
                                 synchronized_head=synchronized_head,
                                 remaining="deployment",
-                                release_publication=release_publication,
                                 deployment=deployment,
                             ),
                         },
                     )
 
-            finalized: dict[str, Any] | None = None
-            finalize_code, finalized = _run_finalization(
-                _pending_command(
-                    "finalize",
-                    repo_root=repo_root,
-                    scope=pending_scope,
-                    target_branch=args.head_branch,
-                    target_commit=target_commit,
-                    current_branch=args.base_branch,
-                    current_commit=synchronized_head,
-                ),
-                repo_root=repo_root,
+            # GitHub has already merged and synchronized this exact commit.
+            # Promotion records only select worktrees for local cleanup.
+            prepare_code, prepared = run_command_for_json(
+                _select_cleanup_command(repo_root=repo_root, target_branch=args.head_branch,
+                                        target_commit=target_commit),
+                cwd=repo_root,
             )
+            preserved_worktrees: list[dict[str, str]] = []
+            if prepare_code:
+                finalize_code, finalized = prepare_code, prepared
+            else:
+                try:
+                    pending_scope = _prepared_scope(prepared)
+                    preserved_worktrees = _prepared_preserved_worktrees(prepared)
+                    _require_cleanup_safe_caller(repo_root, pending_scope, preserved_worktrees)
+                    finalize_code, finalized = _run_finalization(
+                        _finalize_cleanup_command(
+                            repo_root=repo_root, scope=pending_scope,
+                            target_branch=args.head_branch,
+                            target_commit=prepared["target_commit"] if pending_scope else target_commit,
+                            current_branch=args.base_branch, current_commit=synchronized_head,
+                        ),
+                        repo_root=repo_root,
+                    )
+                except RepositoryShipError as exc:
+                    finalize_code, finalized = 1, exc.payload
             if finalize_code == 2:
                 completed_result = _with_preserved_worktrees({
                     **finalized,
@@ -1312,7 +873,6 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                     "commit": target_commit,
                     "pr": shipped.get("pr"),
                     "url": shipped.get("url"),
-                    "release_publication": release_publication,
                     "deployment": deployment,
                     "remote_mutation": True,
                     **_phase_recovery(
@@ -1322,7 +882,6 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                         target_commit=target_commit,
                         synchronized_head=synchronized_head,
                         remaining="finalization",
-                        release_publication=release_publication,
                         deployment=deployment,
                     ),
                 }, preserved_worktrees)
@@ -1337,7 +896,6 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                         "commit": target_commit,
                         "pr": shipped.get("pr"),
                         "url": shipped.get("url"),
-                        "release_publication": release_publication,
                         "deployment": deployment,
                         "remote_mutation": True,
                         **_phase_recovery(
@@ -1347,7 +905,6 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                             target_commit=target_commit,
                             synchronized_head=synchronized_head,
                             remaining="finalization",
-                            release_publication=release_publication,
                             deployment=deployment,
                         ),
                     },
@@ -1363,17 +920,13 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                 "url": shipped.get("url"),
                 "merge_commit": shipped.get("merge_commit"),
                 "synchronized_head": synchronized_head,
-                "release_publication": release_publication,
                 "deployment": deployment,
                 "finalization": finalized,
             }
-            if test_selection is not None:
-                result["test_selection"] = test_selection
-            validation_handoffs = [item for item in validation["results"] if item.get("handoff") and not item.get("handoff_completed")]
-            if validation_handoffs:
-                result["validation_handoffs"] = validation_handoffs
             completed_result = _with_preserved_worktrees(result, preserved_worktrees)
             return completed_result
+        except PromotionError as exc:
+            raise RepositoryShipError(str(exc), exc.payload) from exc
         finally:
             if completed_result is not None and completed_result.get("status") in {"shipped", "already_shipped"}:
                 remove_resolved_failures(

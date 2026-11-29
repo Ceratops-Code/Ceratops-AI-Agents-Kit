@@ -301,200 +301,32 @@ def test_dependency_selected_cleanup_reuses_manager_and_preserves_unapproved_wor
             assert result["record"]["pending_work_scope"] == str(scope)
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-def test_read_admin_enforcement_preserves_boolean_state(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    enabled: bool,
-) -> None:
-    merge = load_pr_workflow_module(monkeypatch, "merge")
-    monkeypatch.setattr(
-        merge,
-        "require_output",
-        lambda command, *, cwd: json.dumps({"enabled": enabled}),
-    )
-
-    assert merge._read_admin_enforcement("endpoint", cwd=tmp_path) is enabled
-
-
-@pytest.mark.parametrize(
-    "api_error",
-    [
-        "Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)",
-        "Branch not protected (HTTP 404)",
-    ],
-)
-def test_no_classic_admin_protection_skips_mutation(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    api_error: str,
-) -> None:
-    merge = load_pr_workflow_module(monkeypatch, "merge")
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    head = "a" * 40
-    commands: list[tuple[str, ...]] = []
-
-    def require_output(command: list[str], *, cwd: pathlib.Path) -> str:
-        commands.append(tuple(command))
-        if command[:2] == ["gh", "api"]:
-            raise merge.CommandError("gh api failed\n" + api_error)
-        if command[:3] == ["gh", "pr", "view"]:
-            return merged_pr_state(head)
-        raise AssertionError(command)
-
-    def require_success(command: list[str], *, cwd: pathlib.Path) -> None:
-        commands.append(tuple(command))
-        if command[:3] != ["gh", "pr", "merge"]:
-            raise AssertionError(command)
-
-    monkeypatch.setattr(merge, "require_output", require_output)
-    monkeypatch.setattr(merge, "require_success", require_success)
-
-    result = merge.merge_verified_pr(
-        merge_args(repo, admin=True),
-        expected_head=head,
-        readiness_summary={
-            "base": "main",
-            "head_oid": head,
-            "review_required": True,
-        },
-        recover_checkpoints=False,
-    )
-
-    assert result["status"] == "merged"
-    assert not any(
-        command[:2] == ("gh", "api") and "--method" in command
-        for command in commands
-    )
-
-
-@pytest.mark.parametrize(
-    "api_error",
-    [
-        "Resource not accessible by integration (HTTP 403)",
-        "Not Found (HTTP 404)",
-    ],
-)
-def test_read_admin_enforcement_rejects_unrelated_api_error(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    api_error: str,
-) -> None:
-    merge = load_pr_workflow_module(monkeypatch, "merge")
-
-    def require_output(command: list[str], *, cwd: pathlib.Path) -> str:
-        raise merge.CommandError(api_error)
-
-    monkeypatch.setattr(merge, "require_output", require_output)
-
-    with pytest.raises(merge.CommandError, match=api_error.split(" (")[0]):
-        merge._read_admin_enforcement("endpoint", cwd=tmp_path)
-
-
 @pytest.mark.parametrize("initial", [True, False])
 @pytest.mark.parametrize("merge_fails", [False, True])
-def test_admin_enforcement_restores_exact_state_on_every_exit(
+def test_admin_merge_requests_exact_head_without_changing_protection(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     initial: bool,
     merge_fails: bool,
 ) -> None:
     merge = load_pr_workflow_module(monkeypatch, "merge")
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    checkpoints = tmp_path / "checkpoints"
     head = "a" * 40
-    state = {"enabled": initial}
-    commands: list[tuple[str, ...]] = []
-    stale_after_restore = False
-    sleeps: list[float] = []
-
-    def require_output(command: list[str], *, cwd: pathlib.Path) -> str:
-        nonlocal stale_after_restore
-        commands.append(tuple(command))
-        if command[:2] == ["gh", "api"]:
-            if stale_after_restore:
-                stale_after_restore = False
-                return json.dumps({"enabled": False})
-            return json.dumps({"url": "https://api.invalid", **state})
-        if command[:3] == ["gh", "pr", "view"]:
-            return merged_pr_state(head)
-        raise AssertionError(command)
-
-    def require_success(command: list[str], *, cwd: pathlib.Path) -> None:
-        nonlocal stale_after_restore
-        commands.append(tuple(command))
-        if command[:4] == ["gh", "api", "--method", "DELETE"]:
-            state["enabled"] = False
-            return
-        if command[:4] == ["gh", "api", "--method", "POST"]:
-            state["enabled"] = True
-            stale_after_restore = True
-            return
-        if command[:3] == ["gh", "pr", "merge"]:
-            if merge_fails:
-                raise merge.CommandError("merge failed")
-            return
-        raise AssertionError(command)
-
-    monkeypatch.setattr(merge, "require_output", require_output)
+    calls = []
+    def require_success(argv, *, cwd):
+        calls.append(argv)
+        if merge_fails:
+            raise merge.CommandError("merge failed")
     monkeypatch.setattr(merge, "require_success", require_success)
-    monkeypatch.setattr(merge, "_checkpoint_directory", lambda _: checkpoints)
-    monkeypatch.setattr(merge.time, "sleep", sleeps.append)
-    summary = {
-        "base": "main",
-        "head_oid": head,
-        "review_required": True,
-    }
-
+    monkeypatch.setattr(merge, "require_output", lambda argv, **kwargs: merged_pr_state(head) if argv[:3] == ["gh", "pr", "view"] else pytest.fail(str(argv)))
+    args = merge_args(tmp_path, admin=True)
+    summary = {"base": "main", "head_oid": head, "review_required": initial}
     if merge_fails:
         with pytest.raises(merge.CommandError, match="merge failed"):
-            merge.merge_verified_pr(
-                merge_args(repo, admin=True),
-                expected_head=head,
-                readiness_summary=summary,
-                recover_checkpoints=False,
-            )
+            merge.merge_verified_pr(args, expected_head=head, readiness_summary=summary)
     else:
-        result = merge.merge_verified_pr(
-            merge_args(repo, admin=True),
-            expected_head=head,
-            readiness_summary=summary,
-            recover_checkpoints=False,
-        )
-        assert result["status"] == "merged"
-
-    labels = []
-    for command in commands:
-        if command[:2] == ("gh", "api") and "--method" not in command:
-            labels.append("read")
-        elif command[:4] == ("gh", "api", "--method", "DELETE"):
-            labels.append("disable")
-        elif command[:4] == ("gh", "api", "--method", "POST"):
-            labels.append("restore")
-        elif command[:3] == ("gh", "pr", "merge"):
-            labels.append("merge")
-        elif command[:3] == ("gh", "pr", "view"):
-            labels.append("view")
-    expected = ["read"]
-    if initial:
-        expected.append("disable")
-    expected.append("merge")
-    if not merge_fails:
-        expected.append("view")
-    if initial:
-        expected.append("restore")
-    expected.append("read")
-    if initial:
-        expected.append("read")
-    assert labels == expected
-    assert sleeps == ([2.0] if initial else [])
-    assert state["enabled"] is initial
-    assert not list(checkpoints.glob("*.json"))
-    protection_calls = [command for command in commands if command[:2] == ("gh", "api")]
-    assert protection_calls
-    assert all(command[-1].endswith("/protection/enforce_admins") for command in protection_calls)
+        assert merge.merge_verified_pr(args, expected_head=head, readiness_summary=summary)["status"] == "merged"
+    assert len(calls) == 1 and calls[0][:3] == ["gh", "pr", "merge"]
+    assert calls[0][calls[0].index("--match-head-commit") + 1] == head and "--admin" in calls[0]
 
 
 @pytest.mark.parametrize(
@@ -531,7 +363,6 @@ def test_non_admin_and_auto_merge_never_toggle_protection(
             "head_oid": head,
             "review_required": review_required,
         },
-        recover_checkpoints=False,
     )
 
     assert not any(command[:2] == ("gh", "api") for command in commands)
@@ -539,194 +370,6 @@ def test_non_admin_and_auto_merge_never_toggle_protection(
         ("gh", "pr", "merge"),
         ("gh", "pr", "view"),
     ]
-
-
-def test_disable_failure_prevents_merge_and_still_verifies_restore(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    merge = load_pr_workflow_module(monkeypatch, "merge")
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    checkpoints = tmp_path / "checkpoints"
-    head = "a" * 40
-    state = {"enabled": True}
-    commands: list[tuple[str, ...]] = []
-
-    def require_output(command: list[str], *, cwd: pathlib.Path) -> str:
-        commands.append(tuple(command))
-        return json.dumps(state)
-
-    def require_success(command: list[str], *, cwd: pathlib.Path) -> None:
-        commands.append(tuple(command))
-        if command[:4] == ["gh", "api", "--method", "DELETE"]:
-            state["enabled"] = False
-            raise merge.CommandError("disable failed")
-        if command[:4] == ["gh", "api", "--method", "POST"]:
-            state["enabled"] = True
-            return
-        raise AssertionError("merge must not be attempted after disable failure")
-
-    monkeypatch.setattr(merge, "require_output", require_output)
-    monkeypatch.setattr(merge, "require_success", require_success)
-    monkeypatch.setattr(merge, "_checkpoint_directory", lambda _: checkpoints)
-
-    with pytest.raises(merge.CommandError, match="disable failed"):
-        merge.merge_verified_pr(
-            merge_args(repo, admin=True),
-            expected_head=head,
-            readiness_summary={
-                "base": "main",
-                "head_oid": head,
-                "review_required": True,
-            },
-            recover_checkpoints=False,
-        )
-
-    assert not any(command[:3] == ("gh", "pr", "merge") for command in commands)
-    assert state["enabled"] is True
-    assert not list(checkpoints.glob("*.json"))
-
-
-def test_restore_failure_is_critical_and_retains_checkpoint(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    merge = load_pr_workflow_module(monkeypatch, "merge")
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    checkpoints = tmp_path / "checkpoints"
-    head = "a" * 40
-    state = {"enabled": True}
-    sleeps: list[float] = []
-
-    def require_output(command: list[str], *, cwd: pathlib.Path) -> str:
-        if command[:2] == ["gh", "api"]:
-            return json.dumps(state)
-        return merged_pr_state(head)
-
-    def require_success(command: list[str], *, cwd: pathlib.Path) -> None:
-        if command[:4] == ["gh", "api", "--method", "DELETE"]:
-            state["enabled"] = False
-            return
-        if command[:4] == ["gh", "api", "--method", "POST"]:
-            raise merge.CommandError("restore failed")
-        if command[:3] == ["gh", "pr", "merge"]:
-            return
-        raise AssertionError(command)
-
-    monkeypatch.setattr(merge, "require_output", require_output)
-    monkeypatch.setattr(merge, "require_success", require_success)
-    monkeypatch.setattr(merge, "_checkpoint_directory", lambda _: checkpoints)
-    monkeypatch.setattr(merge.time, "sleep", sleeps.append)
-
-    with pytest.raises(merge.CriticalRestoreError) as raised:
-        merge.merge_verified_pr(
-            merge_args(repo, admin=True),
-            expected_head=head,
-            readiness_summary={
-                "base": "main",
-                "head_oid": head,
-                "review_required": True,
-            },
-            recover_checkpoints=False,
-        )
-
-    payload = raised.value.payload
-    assert payload["status"] == "critical"
-    assert payload["repository"] == "example/repository"
-    assert payload["base_branch"] == "main"
-    assert payload["pr"] == "24"
-    assert payload["head"] == head
-    assert payload["merge_state"] == "MERGED"
-    assert "--method POST" in payload["recovery"]
-    retained = list(checkpoints.glob("*.json"))
-    assert len(retained) == 1
-    assert sleeps == [2.0, 5.0]
-    assert set(json.loads(retained[0].read_text(encoding="utf-8"))) == {
-        "version",
-        "repository",
-        "base_branch",
-        "pr",
-        "expected_head",
-        "enforce_admins",
-    }
-
-
-def test_interrupted_checkpoint_recovers_before_later_merge(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    merge = load_pr_workflow_module(monkeypatch, "merge")
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    checkpoints = tmp_path / "checkpoints"
-    head = "a" * 40
-    checkpoint = merge._checkpoint_document(
-        "example/repository", "release/main", "24", head
-    )
-    monkeypatch.setattr(merge, "_checkpoint_directory", lambda _: checkpoints)
-    path = merge._checkpoint_path(repo, "example/repository", "release/main")
-    merge._write_restore_checkpoint(path, checkpoint)
-    state = {"enabled": False}
-    commands: list[tuple[str, ...]] = []
-    verification_reads = 0
-    sleeps: list[float] = []
-
-    def require_output(command: list[str], *, cwd: pathlib.Path) -> str:
-        nonlocal verification_reads
-        commands.append(tuple(command))
-        if command[:2] == ["gh", "api"]:
-            if state["enabled"]:
-                verification_reads += 1
-                if verification_reads == 1:
-                    raise merge.CommandError("transient verification failure")
-            return json.dumps(state)
-        return merged_pr_state(head)
-
-    def require_success(command: list[str], *, cwd: pathlib.Path) -> None:
-        commands.append(tuple(command))
-        if command[:4] == ["gh", "api", "--method", "POST"]:
-            state["enabled"] = True
-
-    monkeypatch.setattr(merge, "require_output", require_output)
-    monkeypatch.setattr(merge, "require_success", require_success)
-    monkeypatch.setattr(merge.time, "sleep", sleeps.append)
-
-    merge.merge_verified_pr(
-        merge_args(repo, admin=False),
-        expected_head=head,
-    )
-
-    labels = [
-        "api" if command[:2] == ("gh", "api") else command[2]
-        for command in commands
-    ]
-    assert labels == ["api", "api", "api", "api", "merge", "view"]
-    assert sleeps == [2.0]
-    assert "%2F" in commands[0][-1]
-    assert state["enabled"] is True
-    assert not path.exists()
-
-
-def test_admin_restore_checkpoint_is_shared_across_worktrees(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    merge = load_pr_workflow_module(monkeypatch, "merge")
-    repo = tmp_path / "repo"
-    linked = tmp_path / "linked"
-    repo.mkdir()
-    assert run_git(repo, "init", "-b", "main").returncode == 0
-    assert run_git(repo, "config", "user.email", "test@example.invalid").returncode == 0
-    assert run_git(repo, "config", "user.name", "Test Agent").returncode == 0
-    (repo / "README.md").write_text("base\n", encoding="utf-8", newline="\n")
-    assert run_git(repo, "add", "README.md").returncode == 0
-    assert run_git(repo, "commit", "-m", "base").returncode == 0
-    assert run_git(repo, "branch", "linked").returncode == 0
-    assert run_git(repo, "worktree", "add", str(linked), "linked").returncode == 0
-
-    assert merge._checkpoint_directory(repo) == merge._checkpoint_directory(linked)
 
 
 def test_admin_bypass_accepts_only_review_required_readiness(
@@ -916,11 +559,6 @@ def test_merge_pr_runs_all_gates_before_shared_merge(
     head = "a" * 40
     events: list[str] = []
 
-    monkeypatch.setattr(
-        merge,
-        "restore_unfinished_checkpoints",
-        lambda root: events.append("recover"),
-    )
 
     def validate(*args: Any, **kwargs: Any) -> dict[str, object]:
         events.append("readiness")
@@ -948,7 +586,6 @@ def test_merge_pr_runs_all_gates_before_shared_merge(
     def delegated(*args: Any, **kwargs: Any) -> dict[str, Any]:
         events.append("merge")
         assert kwargs["readiness_summary"]["review_required"] is True
-        assert kwargs["recover_checkpoints"] is False
         return {"status": "merged"}
 
     monkeypatch.setattr(merge, "merge_verified_pr", delegated)
@@ -962,7 +599,7 @@ def test_merge_pr_runs_all_gates_before_shared_merge(
     )
 
     assert result["status"] == "merged"
-    assert events == ["recover", "readiness", "codex", "readiness", "merge"]
+    assert events == ["readiness", "codex", "readiness", "merge"]
 
 
 def test_unresolved_required_conversation_blocks_before_shared_merge(
@@ -973,7 +610,6 @@ def test_unresolved_required_conversation_blocks_before_shared_merge(
     repo = tmp_path / "repo"
     repo.mkdir()
     head = "a" * 40
-    monkeypatch.setattr(merge, "restore_unfinished_checkpoints", lambda root: None)
     monkeypatch.setattr(
         merge,
         "_validate_readiness",
@@ -1014,28 +650,21 @@ def test_unresolved_required_conversation_blocks_before_shared_merge(
         )
 
 
-def test_merge_cli_emits_compact_critical_json(
+def test_merge_cli_returns_github_error(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     merge = load_pr_workflow_module(monkeypatch, "merge")
-    critical = merge.CriticalRestoreError(
-        repository="example/repository",
-        base_branch="main",
-        pr="24",
-        head="a" * 40,
-        merge_state="MERGED",
-        recovery="gh api --method POST endpoint",
-    )
+    failure = merge.WorkflowError("GitHub rejected the exact-head merge")
 
     def fail(args: argparse.Namespace) -> dict[str, Any]:
-        raise critical
+        raise failure
 
     monkeypatch.setattr(merge, "merge_pr", fail)
     assert merge.main(["--pr", "24"]) == 1
     output = capsys.readouterr().err.strip()
-    assert json.loads(output)["status"] == "critical"
+    assert json.loads(output)["status"] == "error"
     assert '": "' not in output
     assert '", "' not in output
 

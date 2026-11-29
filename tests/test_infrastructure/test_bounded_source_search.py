@@ -2,7 +2,6 @@ import contextlib
 import importlib.util
 import io
 import json
-import os
 import pathlib
 import shutil
 import subprocess
@@ -10,6 +9,8 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+
+import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "hooks" / "bounded-source-search.py"
@@ -27,7 +28,8 @@ class BoundedSourceSearchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             (root / "one.txt").write_text("before\nneedle needle\nafter\n", encoding="utf-8")
-            with mock.patch.dict(os.environ, {"PATH": ""}):
+            with pytest.MonkeyPatch.context() as env:
+                env.setenv("PATH", "")
                 session = BOUNDED.SourceSearchSession(root, rg_executable=executable)
                 for mode in ("overview", "files", "inspect"):
                     options = {"paths": ["one.txt"]} if mode == "inspect" else {}
@@ -201,7 +203,8 @@ class BoundedSourceSearchTests(unittest.TestCase):
             (root / "one.txt").write_text("needle\n", encoding="utf-8")
             config = root / "ripgrep-config"
             config.write_text("--glob\n!*.txt\n", encoding="utf-8")
-            with mock.patch.dict(os.environ, {"RIPGREP_CONFIG_PATH": str(config)}):
+            with pytest.MonkeyPatch.context() as env:
+                env.setenv("RIPGREP_CONFIG_PATH", str(config))
                 self.assertEqual(BOUNDED.search(root, "needle")["total_matches"], 0)
 
     def test_search_enforces_total_output_bytes(self):

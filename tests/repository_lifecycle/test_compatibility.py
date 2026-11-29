@@ -471,7 +471,9 @@ def test_compatibility_materializer_supplies_target_identity_and_assignments(
         root_configuration.unlink()
         configuration.unlink()
     probe.unlink()
-    assert (repo / ".gitignore").read_text(encoding="utf-8").endswith("/scripts/node_modules/\n/.build/\n")
+    assert (repo / ".gitignore").read_text(encoding="utf-8").endswith(
+        "/scripts/node_modules/\n/.test-diagnostics/\n"
+    )
     steps = yaml.safe_load(
         (repo / ".github/workflows/validate.yml").read_text(encoding="utf-8")
     )["jobs"]["repository-checks"]["steps"]
@@ -722,6 +724,29 @@ def test_compatibility_routes_existing_dependabot_version_updates(
     # without creating tooling projects, changing SDLC, or replacing its CI.
     native = tmp_path / "native-application"
     native.mkdir()
+    # Exercise the ordinary setup twice. Every distinct package manager gets
+    # its own directory, while toolchain pins alone register no package updater.
+    formats = {
+        "apm": "apm.yml", "bazel": "MODULE.bazel", "bun": "package.json",
+        "bundler": "Gemfile", "cargo": "Cargo.toml", "composer": "composer.json",
+        "conda": "environment.yaml", "deno": "deno.jsonc", "devcontainers": ".devcontainer/devcontainer.json",
+        "docker": "Dockerfile", "docker-compose": "compose.yml", "elm": "elm.json",
+        "gitsubmodule": ".gitmodules", "gomod": "go.mod", "gradle": "build.gradle.kts",
+        "helm": "Chart.yaml", "julia": "JuliaProject.toml", "maven": "pom.xml", "mix": "mix.exs",
+        "nix": "flake.nix", "npm": "package.json", "nuget": "Demo.csproj", "opentofu": "infra.tofu",
+        "pip": "requirements.txt", "pre-commit": ".pre-commit-config.yaml", "pub": "pubspec.yaml",
+        "sbt": "build.sbt", "swift": "Demo.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+        "terraform": "infra.tf", "uv": "uv.lock", "vcpkg": "vcpkg.json",
+    }
+    for ecosystem, manifest in formats.items():
+        target = native / "projects" / ecosystem / manifest
+        target.parent.mkdir(parents=True)
+        target.write_text('{"workspaces":["modules/*"]}' if ecosystem == "bun" else "{}")
+    for name in ["bun/bun.lock", "bun/modules/child/package.json", "nix/flake.lock",
+                 "opentofu/shared.tf", "tool-only/.opentofu-version", "tool-only/flake.nix", "uv/pyproject.toml"]:
+        target = native / "projects" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("{}")
     (native / "package.json").write_text(
         '{"name":"native","private":true,"dependencies":{"example":"^1.0.0"}}\n')
     workflow = native / ".github/workflows/validate.yml"
@@ -758,8 +783,9 @@ def test_compatibility_routes_existing_dependabot_version_updates(
         assert not (native / "skills").exists()
         assert not (native / ".ceratops").exists()
         policies = yaml.safe_load((native / ".github/dependabot.yml").read_bytes())
-        assert {(item["package-ecosystem"], item["directory"])
-                for item in policies["updates"]} == {("npm", "/"), ("github-actions", "/")}
+        expected_jobs = {(name, f"/projects/{name}") for name in formats} | {("npm", "/"), ("github-actions", "/")}
+        assert sorted((item["package-ecosystem"], item["directory"]) for item in policies["updates"]) == sorted(expected_jobs)
+        assert all(item["target-branch"] == "release/local" for item in policies["updates"])
         jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
         assert jobs["application"]["steps"] == [{"run": "echo native-check"}]
         assert list(jobs).count("dependency-configuration") == 1
@@ -910,8 +936,8 @@ def test_explicit_app_test_ownership_does_not_generate_python_test_runner(
     (["--temporary-root"], False),
     (["--temporary-root", ".."], False),
     (["--temporary-root", "C:/external"], False),
-    (["--temporary-root=.build/alternate", "--temporary-root", ".build/other"], False),
-    (["--temporary-root=.build/alternate"], False),
+    (["--temporary-root=.test-tmp/alternate", "--temporary-root", ".test-tmp/other"], False),
+    (["--temporary-root=.test-tmp/alternate"], False),
     (["--temporary-root={temporary_root}"], False),
     (["--temporary-root", "{temporary_root}"], True),
     (["--temporary-root", "{temporary_root}", "--temporary-root", "{temporary_root}"], False),
@@ -1056,7 +1082,9 @@ def test_compatibility_materializer_preserves_existing_identity_and_custom_secti
     )
     assert markdown_config.read_bytes() == configuration_bytes
     assert not (repo / ".markdownlint.json").exists()
-    assert ignore.read_bytes() == b"build/\r\n!node_modules/\r\n/scripts/node_modules/\r\n/.build/\r\n"
+    assert ignore.read_bytes() == (
+        b"build/\r\n!node_modules/\r\n/scripts/node_modules/\r\n/.test-diagnostics/\r\n"
+    )
     package = json.loads((repo / "scripts/package.json").read_text(encoding="utf-8"))
     selected_configuration = pathlib.PurePosixPath(configuration).name
     assert package["scripts"]["lint:markdown"].endswith(f" --config {selected_configuration}")
@@ -1332,8 +1360,12 @@ def test_sdlc_capabilities_reject_inline_requirements(
             "file": "tooling/package.json", "key": "engines.node",
         }
     errors = reader.validation_errors(_capability_contract(schema_version, {tool: capability}))
-    assert any(("repository.tools." if schema_version == 5 else "repository.capabilities.") + tool in error for error in errors)
-    assert any("Additional properties are not allowed" in error for error in errors)
+    collection = "tools" if schema_version == 5 else "capabilities"
+    location = f"repository.{collection}.{tool}"
+    if "version" in inline:
+        assert any(f"{location}.version" in error and "object" in error for error in errors), errors
+    else:
+        assert any(location in error and "channel" in error for error in errors), errors
 
 
 @pytest.mark.parametrize("schema_version", [4, 5])

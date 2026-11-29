@@ -27,6 +27,7 @@ from .contracts import DeploymentError, active, read_json, registry, token
 INSTALL_ROOT = Path.home() / ".codex" / "mcp"
 ABANDONED_SECONDS = 24 * 60 * 60
 RETAINED_VERSIONS = 2
+PUBLISH_STAGING_DIRECTORY = ".publish"
 
 
 @dataclass(frozen=True)
@@ -306,7 +307,8 @@ class Layout:
 
         The selected instance and newest complete different version are retained.
         Duplicate and older live instances are deferred. Incomplete installations and unselected
-        artifacts receive a 24-hour recovery window before removal.
+        artifacts receive a 24-hour recovery window. Publication staging is disposable once
+        the registry lock can be acquired.
         """
         protected_artifacts = set(protected_artifacts or ())
         complete, incomplete = self._installations()
@@ -405,64 +407,77 @@ class Layout:
             protected_artifacts.add((item.receipt["version"], item.receipt["manifest_sha256"]))
         with self.lock("registry"):
             catalog_path = self.path("registry.json")
-            if catalog_path.exists():
+            has_catalog = catalog_path.exists()
+            if has_catalog:
                 try:
                     catalog = registry(read_json(catalog_path), self.root.name)
                 except (DeploymentError, OSError, ValueError, KeyError) as exc:
                     errors.append(f"read registry {catalog_path}: {exc}")
                     return {"removed": removed, "deferred": deferred, "errors": errors}
-                changed = False
-                for version, manifest_hash in list(catalog["versions"].items()):
-                    artifact = self.path("artifacts", version, manifest_hash)
-                    if (version, manifest_hash) in protected_artifacts:
+            else:
+                catalog = {"schema": 1, "mcp_server_id": self.root.name, "versions": {}}
+            changed = False
+            for version, manifest_hash in list(catalog["versions"].items()):
+                artifact = self.path("artifacts", version, manifest_hash)
+                if (version, manifest_hash) in protected_artifacts:
+                    continue
+                try:
+                    old = now - artifact.stat().st_mtime >= ABANDONED_SECONDS
+                except OSError:
+                    old = True
+                if not old and (version, manifest_hash) not in retired_artifacts:
+                    continue
+                try:
+                    if artifact.is_dir():
+                        self._remove_tree(artifact)
+                        removed.append(str(artifact))
+                    version_root = self.path("artifacts", version)
+                    if version_root.is_dir() and not any(version_root.iterdir()):
+                        version_root.rmdir()
+                    del catalog["versions"][version]
+                    changed = True
+                except (DeploymentError, OSError) as exc:
+                    deferred.append(str(artifact))
+                    errors.append(f"remove registered artifact {artifact}: {exc}")
+            registered = set(catalog["versions"].items())
+            artifacts = self.path("artifacts")
+            if artifacts.is_dir():
+                for version_root in artifacts.iterdir():
+                    if (not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version_root.name)
+                            or not version_root.is_dir()):
                         continue
                     try:
-                        old = now - artifact.stat().st_mtime >= ABANDONED_SECONDS
-                    except OSError:
-                        old = True
-                    if not old and (version, manifest_hash) not in retired_artifacts:
+                        self.path("artifacts", version_root.name)
+                    except DeploymentError:
                         continue
-                    try:
-                        if artifact.is_dir():
-                            self._remove_tree(artifact)
-                            removed.append(str(artifact))
-                        version_root = self.path("artifacts", version)
-                        if version_root.is_dir() and not any(version_root.iterdir()):
-                            version_root.rmdir()
-                        del catalog["versions"][version]
-                        changed = True
-                    except (DeploymentError, OSError) as exc:
-                        deferred.append(str(artifact))
-                        errors.append(f"remove registered artifact {artifact}: {exc}")
-                registered = {(version, value) for version, value in catalog["versions"].items()}
-                artifacts = self.path("artifacts")
-                if artifacts.is_dir():
-                    for version_root in artifacts.iterdir():
-                        if (not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version_root.name)
-                                or not version_root.is_dir()):
-                            continue
-                        try:
-                            self.path("artifacts", version_root.name)
-                        except DeploymentError:
-                            continue
-                        for artifact in version_root.iterdir():
-                            release = (version_root.name, artifact.name)
-                            if (not re.fullmatch(r"[0-9a-f]{64}", artifact.name)
-                                    or not artifact.is_dir() or release in registered
-                                    or release in protected_artifacts):
-                                continue
+                    prune_empty_root = has_catalog
+                    for artifact in version_root.iterdir():
+                        if artifact.name == PUBLISH_STAGING_DIRECTORY:
                             try:
-                                old = now - artifact.stat().st_mtime >= ABANDONED_SECONDS
-                                if old:
-                                    self._remove_tree(artifact)
-                                    removed.append(str(artifact))
+                                self._remove_tree(artifact)
+                                removed.append(str(artifact))
+                                prune_empty_root = True
                             except (DeploymentError, OSError) as exc:
                                 deferred.append(str(artifact))
-                                errors.append(f"remove orphaned artifact {artifact}: {exc}")
-                        if version_root.is_dir() and not any(version_root.iterdir()):
-                            version_root.rmdir()
-                if changed:
-                    self.atomic_json(catalog_path, registry(catalog, self.root.name))
+                                errors.append(f"remove publication staging {artifact}: {exc}")
+                            continue
+                        release = (version_root.name, artifact.name)
+                        if (not has_catalog or not re.fullmatch(r"[0-9a-f]{64}", artifact.name)
+                                or not artifact.is_dir() or release in registered
+                                or release in protected_artifacts):
+                            continue
+                        try:
+                            old = now - artifact.stat().st_mtime >= ABANDONED_SECONDS
+                            if old:
+                                self._remove_tree(artifact)
+                                removed.append(str(artifact))
+                        except (DeploymentError, OSError) as exc:
+                            deferred.append(str(artifact))
+                            errors.append(f"remove orphaned artifact {artifact}: {exc}")
+                    if prune_empty_root and version_root.is_dir() and not any(version_root.iterdir()):
+                        version_root.rmdir()
+            if changed:
+                self.atomic_json(catalog_path, registry(catalog, self.root.name))
         return {"removed": removed, "deferred": deferred, "errors": errors}
 
     @contextlib.contextmanager

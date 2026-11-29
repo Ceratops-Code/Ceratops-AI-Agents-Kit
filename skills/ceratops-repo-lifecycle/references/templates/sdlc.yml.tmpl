@@ -17,7 +17,9 @@ repository:
   tools:
     # Point version-from.file at this target's native version metadata; use key
     # for a manifest field, or omit key for a single-value file such as .nvmrc.
-    # Inline version/channel are invalid. Omit version-from for unversioned tools.
+    # A custom version.read command prints the installed version, for example
+    # version: {read: [my-compiler, --product-version]}. Build compares that
+    # result with version-from when present. Omit version-from for unpinned tools.
     uv:
       executable: uv
   actions:

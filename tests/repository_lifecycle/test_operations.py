@@ -613,7 +613,7 @@ def test_prepare_operations_validates_the_whole_sequence_before_execution(
 
 
 def test_operation_cli_prevalidates_and_runs_explicit_ids_in_order(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for script in ("a-different-check.py", "deploy-other.py", "publish-other.py"):
         (tmp_path / script).write_text(
@@ -651,6 +651,43 @@ def test_operation_cli_prevalidates_and_runs_explicit_ids_in_order(
         "deployment",
     ]
     assert json.loads(result.stdout)["completed_operations"] == list(names)
+
+    # The native builder writes its result to the supplied path even if stdout is a log.
+    native = tmp_path / "native"
+    native.mkdir()
+    monkeypatch.setenv("CERATOPS_TASK_TEMP_ROOT", str(tmp_path / "scratch"))
+    native_script = native / "build.py"
+    native_script.write_text(
+        "import pathlib, sys\n"
+        "path = pathlib.Path(sys.argv[1])\n"
+        "assert not path.exists(), 'stale report survived'\n"
+        "mode = sys.argv[2]\n"
+        "if mode != 'missing': path.write_text('{' if mode == 'partial' else '{\"built\": [\"demo.whl\"]}')\n"
+        "print('native build log')\n"
+        "sys.exit(int(mode == 'failed'))\n", encoding="utf-8",
+    )
+    native_action = "deliverables.packages.sample.actions.build"
+    for mode in ("pass", "missing", "partial", "failed", "pass"):
+        write_sdlc_contract(native, deliverables={"packages": {"sample": {
+            "root-dir": ".", "build-after": [],
+            "artifact": {"type": "zip", "output-directory": "dist", "filename-pattern": "*.zip"},
+            "actions": {"build": _step("build.py", "{build_receipt}", mode)},
+        }}})
+        if not (native / ".git").exists():
+            _repository(native)
+        item, = runner.prepare_operations(native, [runner.OperationRequest(native_action)])
+        receipt = item.build_receipt_file
+        assert receipt and receipt.is_relative_to(tmp_path / "scratch")
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        receipt.write_text("abandoned attempt", encoding="utf-8")
+        outcome = runner.execute_prepared_operation(item)
+        if mode == "pass":
+            assert outcome["status"] == "completed", outcome
+            assert outcome["step_results"][-1]["result"] == {"built": ["demo.whl"]}
+        else:
+            assert outcome["status"] != "completed"
+        assert not receipt.exists()
+
 
 
 @pytest.mark.parametrize("structured", [False, True])
@@ -724,19 +761,23 @@ def test_execute_prepared_operations_stops_after_failure_with_a_ledger(
     assert evidence["diagnostic"]["exit_code"] == 7
     assert evidence["steps"] == [1]
     assert evidence["step_results"] == [{"step": 1, "result": RECEIPT}]
+    report_path = pathlib.Path(evidence["diagnostic_output"])
+    assert report_path == tmp_path / ".git/ceratops/_operation-reports/primary/deploy/failures.json"
+    failures = json.loads(report_path.read_text())["failures"]
+    detail = failures[f"{evidence['operation']}:2"]["diagnostic"]
     if structured:
-        assert evidence["diagnostic"]["child_results"] == {
+        assert detail["child_results"] == {
             "stdout": {"result": failure_stdout},
             "stderr": {"result": failure_stderr},
         }
-        assert "Required configuration is missing" in evidence["diagnostic"]["message"]
-        assert "failure.log" in evidence["diagnostic"]["message"]
+        assert "Required configuration is missing" in detail["message"]
+        assert "failure.log" in detail["message"]
     else:
-        assert evidence["diagnostic"]["stderr_tail"] == [
+        assert detail["stderr_tail"] == [
             f"line-{i}" for i in range(4, 12)
         ]
-        assert "child_results" not in evidence["diagnostic"]
-    assert len("".join(evidence["diagnostic"]["stdout_tail"])) <= 4096
+        assert "child_results" not in detail
+    assert len("".join(detail["stdout_tail"])) <= 4096
     assert not (tmp_path / "deployed").exists()
     (tmp_path / "fixed").touch()
     assert run_git(tmp_path, "add", "fixed").returncode == 0
@@ -1732,7 +1773,7 @@ def test_accepted_package_install_inputs(tmp_path, monkeypatch, input_mode, entr
     accepted = []
     for version in ("1.2.3b1", "1.2.4b1"):
         source = tmp_path / version
-        source.mkdir()
+        assert run_git(repo, "worktree", "add", "-b", "producer-" + version, str(source), "HEAD").returncode == 0
         _, build, _, _, artifact, _ = _new_receipt_fixtures(source, version=version, target=target, required_targets=[target])
         for identity in (build["identity"], artifact["identity"]):
             identity.pop("releaseBundle")
@@ -1742,23 +1783,38 @@ def test_accepted_package_install_inputs(tmp_path, monkeypatch, input_mode, entr
         build["committedResultPaths"] = [build["receiptPath"] if name == old_path else name for name in build["committedResultPaths"]]
         build["preTestCommit"] = run_git(repo, "rev-parse", "HEAD").stdout.strip()
         encoded = results.encode_new_receipt(build)
-        _write_fixture_bytes(repo, build["receiptPath"], encoded)
-        _write_fixture_bytes(repo, build["supportingFiles"][0]["path"], b'{"status":"passed"}\n')
-        assert run_git(repo, "add", ".").returncode == 0
-        assert run_git(repo, "commit", "-m", "accepted " + version).returncode == 0
-        artifact["finalCommit"] = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        store = runner.store_artifacts._artifact_store_path(source, worktree=True) / key / version / target
+        if version == "1.2.3b1":
+            # Simulate the original immutable bytes of an accepted historical build.
+            # The released package outlives the raw test observation and checkout.
+            observation = b"installed successfully\n"
+            relative = "evidence/install.log"
+            _write_fixture_bytes(store, relative, observation)
+            descriptor = {"root": "store", "path": relative, "size": len(observation),
+                          "sha256": hashlib.sha256(observation).hexdigest()}
+            build["supportingFiles"] = [{"type": "source-check-evidence", **descriptor}]
+            build["sourceChecks"][0]["evidence"] = [descriptor]
+            build["artifactTests"][0]["evidence"] = []
+            encoded = (json.dumps(build, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        _write_fixture_bytes(source, build["receiptPath"], encoded)
+        assert run_git(source, "add", "--", build["receiptPath"]).returncode == 0
+        assert run_git(source, "commit", "-m", "accepted " + version).returncode == 0
+        artifact["finalCommit"] = run_git(source, "rev-parse", "HEAD").stdout.strip()
+        assert run_git(repo, "merge", "--ff-only", artifact["finalCommit"]).returncode == 0
         artifact["buildReceipt"].update(path=build["receiptPath"], size=len(encoded), sha256=hashlib.sha256(encoded).hexdigest())
-        store = runner.store_artifacts._artifact_store_path(repo, worktree=True) / key / version / target
         for name, content in {
             build["artifacts"][0]["path"]: f"claims-{version}-py3-none-any.whl".encode(),
             build["dependencies"][0]["artifacts"][0]["path"]: b"converter-0.4.0.whl",
-            build["supportingFiles"][1]["path"]: b'{"installed":true,"status":"passed"}\n',
-            build["supportingFiles"][2]["path"]: b"sanitized fixture log\n",
         }.items():
             _write_fixture_bytes(store, name, content)
         _write_fixture_bytes(store, "artifact-receipt.json", results.encode_new_receipt(artifact))
         tag = key + "/" + version
         assert run_git(repo, "tag", tag).returncode == 0
+        assert run_git(repo, "worktree", "remove", "--force", str(source)).returncode == 0
+        if version == "1.2.3b1":
+            (store / relative).unlink()
+            assert not (store / relative).exists()
+        assert not source.exists()
         accepted.append({"operation": reference + ".actions.build", "identity": build["identity"], "tag": tag})
 
     older = accepted[0]
@@ -1780,6 +1836,9 @@ def test_accepted_package_install_inputs(tmp_path, monkeypatch, input_mode, entr
                 runner.execute_prepared_operation(prepared)
         assert not prepared.install_input_file.exists() and not destination.exists()
 
+    from github_pr_workflow.command import write_failure_report
+    old_deploy = write_failure_report(None, repo_root=repo, action="deploy", failures={"other.install": "failed"})
+    promotion = write_failure_report(None, repo_root=repo, action="promote", failures={"unrelated": "failed"})
     for fault in ("before", "after", "report", "none", "none"):
         monkeypatch.setenv("CERATOPS_TEST_INSTALL_FAILURE", fault)
         if entrypoint == "cli":
@@ -1789,6 +1848,7 @@ def test_accepted_package_install_inputs(tmp_path, monkeypatch, input_mode, entr
             outcome = runner.execute_build(repo, [request])
         wanted = "completed" if fault == "none" else "result_invalid" if fault == "report" else "operation_failed"
         assert outcome["status"] == wanted, outcome
+        assert old_deploy.exists() == (fault != "none") and promotion.is_file()
         if fault == "before":
             assert not destination.exists()
         else:

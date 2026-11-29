@@ -76,6 +76,16 @@ def test_custom_runner_keeps_behavior_and_can_select_generated_support(tmp_path,
         records["write_result"](result, {"status": "passed"}, exclusive=True)
         assert records["read_result"](result) == (True, {"status": "passed"})
         environment = runpy.run_path(str(scripts / "testing/read_check_environment.py"))
+        # The generated copy can observe a custom command using only its own interpreter.
+        command = ["{python}", "-c", "import os,sys; assert os.path.samefile('.', sys.argv[1]); print('6.7.3')",
+                   "{repo_root}"]
+        declaration = {"tools": ["compiler"], "tool-declarations": {"compiler": {
+            "executable": sys.executable, "version": {"read": command}}}}
+        isolated = subprocess.run([sys.executable, "-I", "-S", str(scripts / "testing/read_check_environment.py")],
+                                  input=json.dumps({"root": str(tmp_path), "declaration": declaration}),
+                                  cwd=tmp_path, capture_output=True, text=True, check=False)
+        assert isolated.returncode == 0, isolated.stderr
+        assert json.loads(isolated.stdout)["tools"]["compiler"] == {"version": "6.7.3"}
         compare = environment["environment_inputs_for_reuse"]
         before = {"tools": {"git": {"sha256": "a" * 64}, "uv": "uv 1.2.3"}, "runtime": {"python": "3.13.4"}}
         after = {"tools": {"uv": {"version": "1.2.99"}}, "runtime": {"python": "3.13.99"}}
@@ -223,7 +233,7 @@ def _result_arguments(path: pathlib.Path, identity: str = "result-1") -> list[st
 
 def _run_result_runner(root: pathlib.Path, runner: pathlib.Path, args: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, str(runner), "--temporary-root", ".build/test-tmp", *args],
+        [sys.executable, str(runner), "--temporary-root", ".test-tmp", *args],
         cwd=root, capture_output=True, text=True, check=False,
         # A parent test-name filter does not describe this fixture's tests.
         env={name: value for name, value in os.environ.items() if name != "PYTEST_ADDOPTS"},
@@ -300,7 +310,7 @@ def test_generated_runner_requires_explicit_temporary_root(tmp_path, monkeypatch
         process_temp, nested_repo = map(pathlib.Path, json.loads(marker.read_text()))
         assert process_temp.is_relative_to(expected)
         assert not process_temp.is_relative_to(root)
-        assert process_temp != previous
+        assert process_temp == expected / ".pytest-scratch"
         assert not process_temp.exists() and not nested_repo.exists()
         assert unrelated.read_text() == "keep"
         previous = process_temp
@@ -333,7 +343,7 @@ def _mapped_generated_runner(tmp_path):
                                     "packages": [], "tools": [], "environment": []}
         manifest["rules"].append({"id": name, "paths": [name + ".data"], "suites": [name]})
     (root / "tests/test-impact.json").write_text(json.dumps(manifest))
-    (root / ".gitignore").write_text(".build/\n__pycache__/\n")
+    (root / ".gitignore").write_text(".test-tmp/\n__pycache__/\n")
     for args in (("init", "-b", "main"), ("config", "user.name", "Tests"),
                  ("config", "user.email", "tests@example.invalid"), ("add", "."), ("commit", "-m", "fixture")):
         result = run_git(root, *args)
@@ -377,9 +387,9 @@ def test_generated_script_reuses_each_test_and_reruns_only_changed_inputs(tmp_pa
     assert _current_test_records(root, script)["tests/test_a.py::test_value"]["outcome"] == "passed"
 
 
-@pytest.mark.parametrize("first,requested,reused", [("beta", "alpha", True), ("alpha", "beta", False),
+@pytest.mark.parametrize("first,requested,reused", [("beta", "alpha", True), ("alpha", "beta", True),
                                                     ("final", "rc", True), ("rc", "final", False)])
-def test_generated_script_uses_same_or_higher_release_level(tmp_path, monkeypatch, first, requested, reused):
+def test_generated_script_reuses_qualified_check_passes(tmp_path, monkeypatch, first, requested, reused):
     root, script = _mapped_generated_runner(tmp_path)
     for level in (first, requested):
         monkeypatch.setenv("CERATOPS_REPOSITORY_CHECK_CONTEXT", json.dumps({
@@ -412,7 +422,7 @@ def test_generated_script_tests_only_the_selected_built_files(tmp_path):
 
 def test_generated_report_survives_partial_fixes_and_preserves_user_copy(tmp_path):
     root, script = _mapped_generated_runner(tmp_path)
-    report = root / ".build/test-diagnostics/pytest-failure.json"
+    report = root / ".test-diagnostics/pytest-failure.json"
     retained = tmp_path / "retained-report.json"
     for name in ("a", "b"):
         (root / (name + ".data")).write_text("bad")
@@ -445,7 +455,7 @@ def test_generated_report_survives_partial_fixes_and_preserves_user_copy(tmp_pat
 @pytest.mark.parametrize("when", ["before", "after"])
 def test_generated_report_deletion_interruption_needs_no_test_rerun(tmp_path, when):
     root, script = _mapped_generated_runner(tmp_path)
-    report = root / ".build/test-diagnostics/pytest-failure.json"
+    report = root / ".test-diagnostics/pytest-failure.json"
     (root / "a.data").write_text("bad")
     assert _run_result_runner(root, script, ["tests/test_a.py"]).returncode == 1
     (root / "a.data").write_text("good")
@@ -458,7 +468,7 @@ def test_generated_report_deletion_interruption_needs_no_test_rerun(tmp_path, wh
         + "  raise OSError('report deletion interrupted')\n"
         " return original(path,*args,**kwargs)\n"
         "pathlib.Path.unlink=interrupted\n"
-        "raise SystemExit(ns['main'](['tests/test_a.py', '--temporary-root', '.build/test-tmp']))\n"
+        "raise SystemExit(ns['main'](['tests/test_a.py', '--temporary-root', '.test-tmp']))\n"
     )
     stopped = subprocess.run([sys.executable, "-c", launcher, str(script)], cwd=root,
                              capture_output=True, text=True, check=False)
@@ -483,7 +493,7 @@ def test_generated_failure_report_keeps_redacted_streams(tmp_path, monkeypatch):
     )
     failed = _run_result_runner(root, script, ["tests/test_a.py"])
     assert failed.returncode == 1
-    report = json.loads((root / ".build/test-diagnostics/pytest-failure.json").read_text())
+    report = json.loads((root / ".test-diagnostics/pytest-failure.json").read_text())
     assert "hidden-value-123" not in json.dumps(report)
     assert "hidden-value-123" not in failed.stdout + failed.stderr
     assert "stdout [REDACTED]" in report["stdout"]
@@ -497,7 +507,7 @@ def test_generated_runner_retires_removed_parameter_cases_and_only_their_diagnos
     test = root / "tests/test_a.py"
     test.write_text("import pytest\n@pytest.mark.parametrize('value', ['old', 'gone'])\ndef test_value(value):\n    assert False\n")
     (root / "b.data").write_text("bad")
-    report = root / ".build/test-diagnostics" / filename
+    report = root / ".test-diagnostics" / filename
     options = ["--diagnostic-output", str(report)]
     failed = _run_result_runner(root, script, ["tests", *options])
     assert failed.returncode == 1, failed.stdout + failed.stderr
@@ -523,7 +533,7 @@ def test_generated_runner_retires_removed_parameter_cases_and_only_their_diagnos
 @pytest.mark.parametrize("external", [False, True])
 def test_generated_runner_cleans_aborted_first_report_write_before_tests(tmp_path, external):
     root, script = _mapped_generated_runner(tmp_path)
-    report = tmp_path / "retained.json" if external else root / ".build/test-diagnostics/pytest-failure.json"
+    report = tmp_path / "retained.json" if external else root / ".test-diagnostics/pytest-failure.json"
     pending = report.with_name(f".{report.stem}.in_process.json")
     pending.parent.mkdir(parents=True, exist_ok=True)
     if external:
@@ -562,7 +572,7 @@ def test_generated_runner_records_real_pytest_and_reuses_exact_acceptance(tmp_pa
     assert payload["status"] == "passed" and payload["exit_code"] == 0
     assert accepted == (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
     assert count.read_text() == "x"
-    report = root / ".build/test-diagnostics/pytest-failure.json"
+    report = root / ".test-diagnostics/pytest-failure.json"
     report.parent.mkdir(parents=True)
     report.write_text(json.dumps({"schema": "ceratops-ai-agents-kit-pytest-diagnostic.v1", "cwd": str(root),
                                  "request": payload["invocation"], "exit_code": 1}))
@@ -615,7 +625,7 @@ def test_result_io_error_preserves_bytes_and_never_runs_the_check(tmp_path: path
 
     monkeypatch.setattr(pathlib.Path, "read_bytes", denied)
     monkeypatch.setitem(main.__globals__, "execute_check", lambda *args: pytest.fail("ran after I/O failure"))
-    assert main([*_result_arguments(path), "--repair-unaccepted-result", "--temporary-root", ".build/test-tmp"]) == 2
+    assert main([*_result_arguments(path), "--repair-unaccepted-result", "--temporary-root", ".test-tmp"]) == 2
     assert path.read_text() == "{"
 
 
@@ -629,7 +639,7 @@ def test_generated_runner_records_interrupt_and_preserves_saved_attempt(tmp_path
 
     monkeypatch.setitem(main.__globals__, "execute_check", interrupt)
     result = output / "interrupt.json"
-    args = [*_result_arguments(result), "--temporary-root", ".build/test-tmp"]
+    args = [*_result_arguments(result), "--temporary-root", ".test-tmp"]
     assert main(args) == 130
     interrupted = result.read_bytes()
     assert json.loads(interrupted)["status"] == "interrupted"
@@ -670,7 +680,7 @@ def test_test_result_probe_accepts_generated_and_custom_compliant_runners(tmp_pa
     module = importlib.import_module("ceratops_repo_compatibility_engine.validate_ceratops_compatibility")
     caller_file = output / "caller-owned.txt"
     caller_file.write_text("keep", encoding="utf-8")
-    command = [sys.executable, str(runner), "--temporary-root", ".build/test-tmp"]
+    command = [sys.executable, str(runner), "--temporary-root", ".test-tmp"]
     assert module.probe_test_results(root, command, output, qualify_scratch=False) == []
     custom = root / "scripts/custom_tests.py"
     custom.write_text(
@@ -689,38 +699,24 @@ def test_test_result_probe_accepts_generated_and_custom_compliant_runners(tmp_pa
     assert list(output.iterdir()) == [caller_file]
 
 
-def test_managed_runner_qualification_rejects_scratch_cleanup_while_worker_is_live(tmp_path):
+def test_managed_runner_qualification_rejects_failure_to_reclaim_checkout_scratch(tmp_path):
     root, runner, output = _result_runner(tmp_path)
     original = runner.with_name("original_runner.py")
     runner.rename(original)
-    # Windows keeps a launcher's working directory busy until that launcher
-    # exits, even when the worker it started has already exited.
-    windows_launcher = (
-        "import os, pathlib, subprocess, sys, time\n"
-        "os.chdir(pathlib.Path(os.environ['PYTHONPYCACHEPREFIX']).parent)\n"
-        "result = subprocess.run(sys.argv[1:], check=False)\n"
-        "time.sleep(.5)\n"
-        "raise SystemExit(result.returncode)\n"
-    )
+    # A runner that selects a new directory on retry leaves the stopped
+    # worker's files behind. Only the scratch-specific probe should reject it.
     runner.write_text(
-        "from contextlib import nullcontext\n"
-        "import json, runpy, sys\n"
-        "if sys.platform == 'win32' and 'scratch-interrupted' in sys.argv:\n"
-        "    index = sys.argv.index('--probe-command') + 1\n"
-        "    worker = json.loads(sys.argv[index])\n"
-        f"    sys.argv[index] = json.dumps([sys.executable, '-c', {windows_launcher!r}, *worker])\n"
-        f"main = runpy.run_path({str(original)!r})['main']\n"
-        "main.__globals__['_TestScratch'].child_options = lambda self: nullcontext({})\n"
-        "raise SystemExit(main())\n",
-        encoding="utf-8",
+        "import pathlib, runpy, sys\n"
+        "if 'scratch-worker-exited' in sys.argv:\n"
+        "    index = sys.argv.index('--temporary-root') + 1\n"
+        "    sys.argv[index] = str(pathlib.Path(sys.argv[index]) / 'new-base')\n"
+        f"raise SystemExit(runpy.run_path({str(original)!r})['main']())\n", encoding="utf-8",
     )
     module = importlib.import_module("ceratops_repo_compatibility_engine.validate_ceratops_compatibility")
-    command = [sys.executable, str(runner), "--temporary-root", ".build/test-tmp"]
+    command = [sys.executable, str(runner), "--temporary-root", ".test-tmp"]
     assert module.probe_test_results(root, command, output, qualify_scratch=False) == []
     errors = module.probe_test_results(root, command, output)
-    assert len(errors) == 1 and any(message in errors[0] for message in (
-        "removed scratch still in use", "failed while the earlier worker was live",
-    )), errors
+    assert len(errors) == 1 and "after worker exit" in errors[0], errors
     assert not list(output.iterdir())
 
 
@@ -756,7 +752,7 @@ def test_test_result_probe_rejects_observable_custom_runner_violations(tmp_path:
         program += "raise SystemExit(main())\n"
     custom.write_text(program, encoding="utf-8")
     module = importlib.import_module("ceratops_repo_compatibility_engine.validate_ceratops_compatibility")
-    errors = module.probe_test_results(root, [sys.executable, str(custom), "--temporary-root", ".build/test-tmp"], output)
+    errors = module.probe_test_results(root, [sys.executable, str(custom), "--temporary-root", ".test-tmp"], output)
     assert len(errors) == 1 and "probe failed" in errors[0]
     assert not list(output.iterdir())
 
@@ -887,7 +883,7 @@ def test_result_records_template_binds_source_artifact_and_bounds_evidence(
         (evidence / "observation.txt").write_text(str(index), encoding="utf-8")
     assert len(list(store.evidence_root.iterdir())) == 3
 
-    artifact = tmp_path / ".build/artifacts/app.zip"
+    artifact = tmp_path / "dist/app.zip"
     artifact.parent.mkdir(parents=True)
     artifact.write_bytes(b"candidate-package")
     subprocess.run(["git", "-C", str(tmp_path), "tag", "v1.2.3"], check=True)

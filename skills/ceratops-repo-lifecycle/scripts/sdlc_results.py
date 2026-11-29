@@ -30,6 +30,8 @@ STEP_RESULT_DEPTH = 64
 COMMITTED_BUILD_RECEIPT_SCHEMA = "ceratops-build-result.v4"
 ARTIFACT_RECEIPT_SCHEMA = "ceratops-artifact-receipt.v1"
 NEW_RECEIPT_BYTES = 1024 * 1024
+REPOSITORY_CHECK_SUMMARY_PATH = ".ceratops/check_summary.json"
+CHECK_SUMMARY_BYTES = 16 * 1024 * 1024
 NEW_RECEIPT_SCHEMAS = frozenset(
     {COMMITTED_BUILD_RECEIPT_SCHEMA, ARTIFACT_RECEIPT_SCHEMA}
 )
@@ -69,7 +71,6 @@ class CompletedArtifactSelection:
     final_commit: str
     artifacts: tuple[pathlib.Path, ...]
     dependencies: tuple[pathlib.Path, ...]
-    supporting_files: tuple[pathlib.Path, ...]
     git_files: tuple[str, ...]
     recorded_acceptance: dict[str, Any]
     artifact_receipt: LoadedReceipt
@@ -264,17 +265,6 @@ def _receipt_file_key(value: Mapping[str, Any]) -> tuple[str, str]:
     return str(value["root"]), str(value["path"])
 
 
-def _receipt_file_identity(
-    value: Mapping[str, Any],
-) -> tuple[str, str, int, str]:
-    return (
-        str(value["root"]),
-        str(value["path"]),
-        int(value["size"]),
-        str(value["sha256"]),
-    )
-
-
 def _require_unique(values: Sequence[Any], message: str) -> None:
     if len(values) != len(set(values)):
         raise StepResultError(message)
@@ -313,17 +303,19 @@ def artifact_identity(repository, key, version, target, attempt_id=None):
     return value
 
 def _expected_build_receipt_paths(identity: Mapping[str, Any], recorded_path: str = "") -> set[str]:
-    # Saved records bind their exact historical path. New producers use only
-    # build_receipt.json; accepting the recorded old path does not search for,
-    # copy, rename, or create an alias for an existing committed receipt.
-    directory = ".build" if recorded_path.startswith(".build/") else ".ceratops/build"
-    base = f"{directory}/{receipt_storage_key(identity)}/{identity['version']}"
-    return {
+    base = f"{receipt_storage_key(identity)}/{identity['version']}"
+    paths = {
         f"{base}/build_receipt.json",
         f"{base}/{identity['target']}/build_receipt.json",
         f"{base}/receipt.json",
         f"{base}/{identity['target']}/receipt.json",
     }
+    if recorded_path:
+        # The tagged file uses the exact path recorded at completion. Its
+        # directory prefix is data; the identity still owns the path suffix.
+        _bundle_relative_path(recorded_path, label="committed build receipt")
+        return {recorded_path} if any(recorded_path.endswith("/" + path) for path in paths) else set()
+    return {".ceratops/build/" + path for path in paths}
 
 
 def _validate_committed_build_receipt(value: Mapping[str, Any]) -> None:
@@ -379,7 +371,6 @@ def _validate_committed_build_receipt(value: Mapping[str, Any]) -> None:
     inventory = [
         *inputs,
         *value["artifacts"],
-        *value["supportingFiles"],
         *(
             artifact
             for dependency in dependencies
@@ -474,40 +465,15 @@ def _validate_committed_build_receipt(value: Mapping[str, Any]) -> None:
     if artifact_results and tested != set(artifacts):
         raise StepResultError("Artifact tests do not cover every recorded artifact.")
 
-    supporting = {
-        _receipt_file_identity(item)
-        for item in value["supportingFiles"]
-    }
-    if any(
-        item["type"] == "supporting-log" and item["root"] != "store"
-        for item in value["supportingFiles"]
-    ):
-        raise StepResultError("Completed supporting logs must use the store root.")
-    evidence = [
-        item
-        for result in [*source_results, *artifact_results]
-        for item in result["evidence"]
-    ]
-    for item in evidence:
-        _bundle_relative_path(str(item["path"]), label="committed build receipt")
-        if _receipt_file_identity(item) not in supporting:
-            raise StepResultError(
-                "Check evidence must identify one recorded supporting file."
-            )
-
     result_paths = list(value["committedResultPaths"])
     for path in result_paths:
         _bundle_relative_path(str(path), label="committed result")
-    expected_results = {receipt_path} | {
-        str(item["path"])
-        for item in evidence
-        if item["root"] == "git"
-    }
+    expected_results = {receipt_path}
     if summary is not None:
         expected_results.add(summary["path"])
     if set(result_paths) != expected_results:
         raise StepResultError(
-            "Committed result paths must name only the receipt and Git evidence."
+            "Committed result paths must name the build receipt and its check summary."
         )
 
     tools = ([] if "members" in value else
@@ -586,10 +552,25 @@ def _parse_new_receipt(
         raise StepResultError(f"{label} is not one valid UTF-8 JSON object: {exc}") from exc
     if not isinstance(value, dict):
         raise StepResultError(f"{label} must be one JSON object.")
-    _validate_new_receipt(value, expected_schema)
     canonical = _canonical_new_receipt_bytes(value)
     if raw != canonical:
         raise StepResultError(f"{label} does not use canonical UTF-8/LF JSON bytes.")
+    # Older immutable receipts include diagnostic attachments. Keep the exact
+    # original bytes for Git/tag identity while reading only the accepted build.
+    if expected_schema == COMMITTED_BUILD_RECEIPT_SCHEMA and "supportingFiles" in value:
+        del value["supportingFiles"]
+        # The old result manifest could also list Git attachments. Only the
+        # receipt and its optional check summary remain build-result documents.
+        summary = value.get("checkSummary")
+        documents = [value.get("receiptPath"), summary.get("path") if isinstance(summary, dict) else None]
+        if isinstance(value.get("committedResultPaths"), list):
+            value["committedResultPaths"] = [path for path in value["committedResultPaths"] if path in documents]
+        for group in ("sourceChecks", "artifactTests"):
+            if isinstance(value.get(group), list):
+                for check in value[group]:
+                    if isinstance(check, dict):
+                        check.pop("evidence", None)
+    _validate_new_receipt(value, expected_schema)
     return LoadedReceipt(value=value, raw=raw, sha256=hashlib.sha256(raw).hexdigest())
 
 
@@ -986,7 +967,6 @@ def _verify_receipt_inventory(
 ) -> tuple[
     tuple[pathlib.Path, ...],
     tuple[pathlib.Path, ...],
-    tuple[pathlib.Path, ...],
     tuple[str, ...],
 ]:
     artifacts = list(receipt["artifacts"])
@@ -995,15 +975,12 @@ def _verify_receipt_inventory(
         for dependency in receipt["dependencies"]
         for artifact in dependency["artifacts"]
     ]
-    supporting = list(receipt["supportingFiles"])
-    if "checkSummary" in receipt:
-        supporting.append(receipt["checkSummary"])
     records = [
         *receipt["artifactInputs"],
         *receipt["checkInputs"],
         *dependencies,
         *artifacts,
-        *supporting,
+        *([receipt["checkSummary"]] if "checkSummary" in receipt else []),
     ]
     store_paths: dict[tuple[str, str], pathlib.Path] = {}
     git_paths: list[str] = []
@@ -1022,18 +999,13 @@ def _verify_receipt_inventory(
     return (
         tuple(store_paths[_receipt_file_key(item)] for item in artifacts),
         tuple(store_paths[_receipt_file_key(item)] for item in dependencies),
-        tuple(
-            store_paths[_receipt_file_key(item)]
-            for item in supporting
-            if item["root"] == "store"
-        ),
         tuple(git_paths),
     )
 
 
 def parse_check_summary(raw: bytes, *, requested_check: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Read self-contained check facts; missing historical facts grant no reuse."""
-    if len(raw) > 16 * 1024 * 1024:
+    if len(raw) > CHECK_SUMMARY_BYTES:
         raise ValueError("Check summary exceeds the size limit.")
     value = json.loads(raw)
     if (not isinstance(value, dict)
@@ -1115,10 +1087,12 @@ def build_qualification(version: str) -> str:
     return {"a": "alpha", "b": "beta", "rc": "rc"}[parsed.pre[0]] if parsed.pre else "final"
 
 
-def _build_git(root: pathlib.Path, *arguments: str, missing: bool = False) -> bytes:
+def _result_git(
+    root: pathlib.Path, *arguments: str, missing: bool = False, stdin: bytes | None = None,
+) -> bytes:
     command = ["git", "-C", str(root), *arguments]
     try:
-        result = subprocess.run(command, cwd=root, capture_output=True, check=False)
+        result = subprocess.run(command, cwd=root, input=stdin, capture_output=True, check=False)
     except OSError as exc:
         result = None
         cause = str(exc)
@@ -1128,9 +1102,9 @@ def _build_git(root: pathlib.Path, *arguments: str, missing: bool = False) -> by
             return result.stdout
         if missing and result.returncode == 1:
             return b""
-        cause = "Git could not read the selected build."
+        cause = "Git could not complete the result-record command."
     details = json.dumps({
-        "operation": "read-build-history", "target": str(root), "command": command,
+        "operation": "git-result-record", "target": str(root), "command": command,
         "python_runtime": sys.executable, "cwd": str(root),
         "exit_status": result.returncode if result is not None else None,
         "cause": cause,
@@ -1143,42 +1117,96 @@ def _build_git(root: pathlib.Path, *arguments: str, missing: bool = False) -> by
     raise ValueError(details)
 
 
-def _build_blob(root: pathlib.Path, commit: str, path: str, limit: int) -> bytes:
+def commit_check_summary(
+    root: pathlib.Path, source_commit: str, summary: Mapping[str, Any], *, message: str,
+) -> str:
+    """Create a results-only child of the accepted source, leaving refs to the caller.
+
+    Git writes the new trees from the returned blob ID and the unchanged entries
+    in the source tree. An interrupted write leaves the checkout untouched.
+    """
+    from retain_check_results import canonical
+
+    raw = canonical(summary)
+    if len(raw) > CHECK_SUMMARY_BYTES:
+        raise ValueError("Repository check summary exceeds its 16 MiB size limit.")
+    blob = _result_git(root, "hash-object", "-w", "--stdin", stdin=raw).strip()
+    entry = b"100644 blob " + blob
+    tree = source_commit
+    parents: list[tuple[bytes, list[bytes]]] = []
+    parts = REPOSITORY_CHECK_SUMMARY_PATH.encode().split(b"/")
+    for depth, name in enumerate(parts):
+        listing = _result_git(root, "ls-tree", "-z", tree) if tree else b""
+        siblings = []
+        tree = ""
+        for row in listing.split(b"\0")[:-1]:
+            metadata, _, filename = row.partition(b"\t")
+            if filename != name:
+                siblings.append(row)
+                continue
+            mode, _, oid = metadata.split()
+            if depth == len(parts) - 1:
+                if mode not in {b"100644", b"100755"}:
+                    raise ValueError("The committed check summary path must be a regular file.")
+                if metadata == entry:
+                    return source_commit
+            elif mode == b"040000":
+                tree = oid.decode("ascii")
+            else:
+                raise ValueError("The committed check summary parent must be a directory.")
+        parents.append((name, siblings))
+    for name, siblings in reversed(parents):
+        contents = b"\0".join([*siblings, entry + b"\t" + name, b""])
+        oid = _result_git(root, "mktree", "-z", stdin=contents).strip()
+        entry = b"040000 tree " + oid
+    return _result_git(
+        root, "commit-tree", "--no-gpg-sign", oid.decode("ascii"), "-p", source_commit, "-m", message,
+    ).decode("ascii").strip()
+
+
+def _build_blob(root: pathlib.Path, commit: str, path: str, limit: int, *, missing: bool = False) -> bytes:
     """Only literal regular Git files can supply committed reuse facts."""
     if ("\\" in path or path.startswith("/") or ":" in path
             or any(part in {"", ".", ".."} for part in path.split("/"))):
         raise ValueError("Build record path must be repository-relative.")
-    entry = _build_git(root, "ls-tree", "-z", commit, "--", f":(literal){path}")
+    entry = _result_git(root, "ls-tree", "-z", commit, "--", f":(literal){path}")
+    if not entry and missing:
+        return b""
     metadata, separator, actual = entry.rstrip(b"\0").partition(b"\t")
     fields = metadata.split()
     if (not separator or actual != path.encode() or len(fields) != 3
             or fields[0] not in {b"100644", b"100755"} or fields[1] != b"blob"):
         raise ValueError("Build history requires a regular committed file: " + path)
     oid = fields[2].decode("ascii")
-    if int(_build_git(root, "cat-file", "-s", oid)) > limit:
+    if int(_result_git(root, "cat-file", "-s", oid)) > limit:
         raise ValueError("Committed build record exceeds its size limit.")
-    return _build_git(root, "cat-file", "blob", oid)
+    return _result_git(root, "cat-file", "blob", oid)
 
 
 def read_build_check_summary(root: pathlib.Path, tag: str, receipt_path: str,
-                           *, requested_check: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Read only the tagged receipt and summary; never open packages or full logs."""
-    _build_git(root, "check-ref-format", "refs/tags/" + tag)
-    commit = _build_git(root, "rev-parse", "--verify", "--end-of-options",
+                           *, revision: str = "HEAD",
+                           requested_check: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Bind the committed receipt to the exact receipt and summary at its tag."""
+    _result_git(root, "check-ref-format", "refs/tags/" + tag)
+    commit = _result_git(root, "rev-parse", "--verify", "--end-of-options",
                         f"refs/tags/{tag}^{{commit}}").decode().strip()
-    raw = _build_blob(root, commit, receipt_path, 1024 * 1024)
+    raw = _build_blob(root, revision, receipt_path, 1024 * 1024)
     receipt = parse_committed_build_receipt(raw).value
     identity = receipt["identity"]
     expected_tag = receipt_storage_key(identity) + "/" + identity["version"]
-    expected_paths = _expected_build_receipt_paths(identity, receipt_path)
+    expected_paths = _expected_build_receipt_paths(identity)
     if (receipt.get("schema") != COMMITTED_BUILD_RECEIPT_SCHEMA or receipt.get("status") != "passed"
-            or receipt.get("receiptPath") != receipt_path or receipt_path not in expected_paths
+            or receipt_path not in expected_paths
             or tag != expected_tag or receipt.get("tag", tag) != tag):
         raise ValueError("Build tag, identity and committed receipt path disagree.")
+    recorded_path = receipt["receiptPath"]
+    if ((revision, receipt_path) != (commit, recorded_path)
+            and _build_blob(root, commit, recorded_path, 1024 * 1024) != raw):
+        raise ValueError("Checkout receipt differs from the exact tagged receipt.")
     summary = {"schema": "ceratops-check-summary.v1", "inputGroups": {}, "checkGroups": {}, "checks": []}
     reference = receipt.get("checkSummary")
     if reference is not None:
-        expected = str(pathlib.PurePosixPath(receipt_path).with_name("check_summary.json"))
+        expected = str(pathlib.PurePosixPath(recorded_path).with_name("check_summary.json"))
         if (receipt.get("tag") != tag or reference.get("root") != "git"
                 or reference.get("path") != expected
                 or expected not in receipt["committedResultPaths"]):
@@ -1187,7 +1215,7 @@ def read_build_check_summary(root: pathlib.Path, tag: str, receipt_path: str,
         if len(content) != reference["size"] or hashlib.sha256(content).hexdigest() != reference["sha256"]:
             raise ValueError("Committed check summary differs from its receipt.")
         summary = parse_check_summary(content, requested_check=requested_check)
-    return {"tag": tag, "commit": commit, "receiptPath": receipt_path,
+    return {"tag": tag, "commit": commit, "receiptPath": recorded_path,
             "receipt": receipt, "summary": summary}
 
 
@@ -1195,61 +1223,45 @@ def select_build_check_summaries(
     root: pathlib.Path, *, qualification_level: str = "alpha",
     unit: str | None = None, target: str | None = None,
     requested_check: Mapping[str, Any] | None = None,
+    require_package_level: bool = False,
 ) -> list[dict[str, Any]]:
-    """Choose the newest eligible version in this checkout's .ceratops/build records.
-
-    Git tags prove completion; the checkout supplies only selection identities.
-    No ancestry walk, other checkout, deployment history or artifact-store scan.
-    A newer completed historical build with no summary supplies no coverage,
-    instead of silently borrowing an older build.
-    """
+    """Read tagged summaries in HEAD's history. Only check passes cross from alpha to beta."""
     from packaging.version import InvalidVersion, Version
 
     levels = ("alpha", "beta", "rc", "final")
-    if qualification_level not in levels:
-        raise ValueError("Unsupported build qualification level.")
-    history = root / ".ceratops/build"
-    if not history.is_dir():
+    minimum = levels.index("alpha" if qualification_level == "beta" and not require_package_level else qualification_level)
+    head = _result_git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", missing=True).decode().strip()
+    if not head:
         return []
-    candidates: list[tuple[Any, str, str, pathlib.Path, str, str]] = []
-    for pattern in ("*/*/build_receipt.json", "*/*/*/build_receipt.json",
-                    "members/*/*/*/build_receipt.json", "members/*/*/*/*/build_receipt.json",
-                    "bundles/*/*/build_receipt.json", "bundles/*/*/*/build_receipt.json"):
-        for path in history.glob(pattern):
-            if any(parent.is_symlink() or parent.is_junction() for parent in (path, *path.parents)):
-                raise ValueError("Build history cannot traverse directory links.")
-            if path.stat().st_size > 1024 * 1024:
-                raise ValueError("Local build receipt exceeds its size limit.")
-            try:
-                receipt = json.loads(path.read_bytes())
-                if receipt.get("schema") != "ceratops-build-result.v4":
-                    continue
-                identity = receipt["identity"]
-                name, destination, version = receipt_storage_key(identity), identity["target"], identity["version"]
-                level = build_qualification(version)
-                if (unit is not None and name != unit) or (target is not None and destination != target):
-                    continue
-                if levels.index(level) < levels.index(qualification_level):
-                    continue
-                tag = name + "/" + version
-                if receipt.get("status") != "passed" or receipt.get("tag", tag) != tag:
-                    continue
-                candidates.append((Version(version), name, destination, path, tag, receipt["receiptPath"]))
-            except (ValueError, KeyError, TypeError, InvalidVersion):
-                continue  # Interrupted local preparation is not a completed build.
+    candidates: list[tuple[Version, str, str]] = []
+    for tag in _result_git(root, "tag", "--merged", head).decode().splitlines():
+        name, separator, version = tag.rpartition("/")
+        if not separator or unit is not None and name != unit:
+            continue
+        try:
+            parsed_version = Version(version)
+        except InvalidVersion:
+            continue
+        if levels.index(build_qualification(version)) >= minimum:
+            candidates.append((parsed_version, name, tag))
+
     chosen: dict[tuple[str, str], dict[str, Any]] = {}
-    for _version, name, destination, _path, tag, recorded_path in sorted(candidates, key=lambda row: (row[0], str(row[3])), reverse=True):
-        if (name, destination) in chosen:
-            continue
-        # An absent tag is an unfinished preparation, not an accepted baseline.
-        if not _build_git(root, "rev-parse", "--verify", "--quiet", "--end-of-options",
-                          "refs/tags/" + tag, missing=True):
-            continue
-        selected = read_build_check_summary(root, tag, recorded_path, requested_check=requested_check)
-        identity = selected["receipt"]["identity"]
-        if (receipt_storage_key(identity), identity["target"]) != (name, destination):
-            raise ValueError("Local build selector differs from the tagged identity.")
-        chosen[(name, destination)] = selected
+    for _version, name, tag in sorted(candidates, reverse=True):
+        prefix = ".ceratops/build/" + tag + "/"
+        paths = _result_git(
+            root, "ls-tree", "-r", "-z", "--name-only", head,
+            "--", f":(literal){prefix.rstrip('/')}",
+        ).decode().split("\0")
+        for path in paths:
+            parts = path.removeprefix(prefix).split("/")
+            if not path.startswith(prefix) or parts[-1] != "build_receipt.json" or len(parts) > 2:
+                continue
+            if len(parts) == 2 and ((name, parts[0]) in chosen or target is not None and parts[0] != target):
+                continue
+            selected = read_build_check_summary(root, tag, path, revision=head, requested_check=requested_check)
+            destination = selected["receipt"]["identity"]["target"]
+            if target is None or destination == target:
+                chosen.setdefault((name, destination), selected)
     return [chosen[key] for key in sorted(chosen)]
 
 
@@ -1371,7 +1383,7 @@ def read_artifact_receipt_chain(
                     or child.build_receipt.value["dependencies"] != member["dependencies"]):
                 raise StepResultError("Bundle member differs from its recorded receipt.")
             members.append(child)
-        artifacts, dependencies, supporting, git_files = _verify_receipt_inventory(
+        artifacts, dependencies, git_files = _verify_receipt_inventory(
             repo,
             checked_path.parent,
             artifact["finalCommit"],
@@ -1389,7 +1401,6 @@ def read_artifact_receipt_chain(
             final_commit=str(artifact["finalCommit"]),
             artifacts=artifacts,
             dependencies=dependencies,
-            supporting_files=supporting,
             git_files=git_files,
             recorded_acceptance=recorded_acceptance,
             artifact_receipt=loaded_artifact,
