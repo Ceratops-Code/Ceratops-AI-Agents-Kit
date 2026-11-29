@@ -13,7 +13,7 @@ permissions:
 jobs:
   repository-checks:
     if: ${{ !(github.event_name == 'pull_request') || !contains(fromJSON('["dependabot","dependabot[bot]","renovate","renovate[bot]"]'), github.event.pull_request.user.login) }}
-    name: repository-checks
+    name: validate-repository
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
