@@ -510,7 +510,9 @@ def align_branch(
     worktree: pathlib.Path | None,
 ) -> None:
     """Align an explicitly selected ref, updating its checkout when it has one."""
+    if _local_branch_head(repo_root, branch) == revision:
+        return
     if worktree is None:
         require_success(_git(repo_root, "branch", "-f", branch, revision), cwd=repo_root)
     else:
-        require_success(_git(worktree, "switch", "-C", branch, revision), cwd=worktree)
+        require_success(_git(worktree, "switch", "--no-overwrite-ignore", "-C", branch, revision), cwd=worktree)

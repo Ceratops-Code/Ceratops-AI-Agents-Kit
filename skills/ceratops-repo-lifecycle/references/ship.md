@@ -168,8 +168,12 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
    outside the selected release commit, return the branches that need integration.
    Incorporate those changes in `release/local` and retry. Merge the exact PR head.
    The shared merge command supplies the approved head to `gh pr merge --admin`.
-6. After merge, the helper synchronizes local main and restores a reusable
-   integration branch when selected.
+6. After merge, Ship fast-forwards local main to GitHub's main. If a checkout
+   already uses main, Ship updates it there. Otherwise it advances the branch
+   before switching to it. Staged or unstaged edits to tracked files block the
+   update. Untracked files, including ignored files, stay in place. If a checkout
+   would overwrite one, Git reports its path and stops. Ship then restores a
+   reusable integration branch when selected.
 7. After synchronization, run explicitly requested Install operations. Then look
    for Promote's record. Use its task branches only when its recorded commit
    belongs to the shipped history, even if later direct commits also shipped.

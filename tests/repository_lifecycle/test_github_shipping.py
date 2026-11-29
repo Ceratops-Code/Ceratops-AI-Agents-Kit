@@ -1010,9 +1010,15 @@ def test_ship_reconciles_merged_pr_before_actions_outage(
     for git_args in (("init", "-b", "main"), ("config", "user.name", "Test"),
                      ("config", "user.email", "test@example.invalid"),
                      ("commit", "--allow-empty", "-m", "base"), ("remote", "add", "origin", str(remote)),
-                     ("switch", "-c", "release/local"), ("commit", "--allow-empty", "-m", "approved change")):
+                     ("switch", "-c", "release/local")):
         completed = run_git(repo, *git_args)
         assert completed.returncode == 0, completed.stderr
+    (repo / ".gitignore").write_bytes(b"/.test-diagnostics/\n")
+    assert run_git(repo, "add", ".gitignore").returncode == 0
+    assert run_git(repo, "commit", "-m", "ignore local test reports").returncode == 0
+    diagnostic = repo / ".test-diagnostics" / "pytest-failure.json"
+    diagnostic.parent.mkdir()
+    diagnostic.write_bytes(b'{"test": "previous failure"}\n')
     head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
     worktree = tmp_path / "worktrees" / repo.name / "accepted"
     branch = "codex/accepted"
@@ -1050,6 +1056,7 @@ def test_ship_reconciles_merged_pr_before_actions_outage(
         assert run_git(repo, "rev-parse", "main").stdout.strip() == merge_commit
         assert run_git(repo, "rev-parse", "release/local").stdout.strip() == merge_commit
         assert run_git(remote, "rev-parse", "release/local").stdout.strip() == merge_commit
+        assert diagnostic.read_bytes() == b'{"test": "previous failure"}\n'
         assert not worktree.exists()
         assert run_git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 1
         assert lookup.call_args.args[1] == {"owner": "example", "name": "repository", "commit": selected, "cursor": None}

@@ -23,10 +23,12 @@ def _git(repo_root: pathlib.Path, *args: str) -> list[str]:
     return ["git", "-C", str(repo_root), *args]
 
 
-def _assert_clean(repo_root: pathlib.Path, phase: str) -> None:
-    status = require_output(_git(repo_root, "status", "--porcelain"), cwd=repo_root)
+def _require_clean_tracked_files(repo_root: pathlib.Path) -> None:
+    status = require_output(
+        _git(repo_root, "status", "--porcelain", "--untracked-files=no"), cwd=repo_root,
+    )
     if status:
-        raise SyncError(f"Refusing to sync because the worktree is dirty {phase}.")
+        raise SyncError(f"Cannot synchronize {repo_root} with staged or unstaged changes to tracked files.")
 
 
 def sync_main(args: argparse.Namespace) -> dict[str, Any]:
@@ -63,39 +65,55 @@ def sync_main(args: argparse.Namespace) -> dict[str, Any]:
         if main_worktree is not None and main_worktree not in checked_worktrees:
             checked_worktrees.append(main_worktree)
         for worktree in checked_worktrees:
-            _assert_clean(worktree, f"before synchronization in {worktree}")
+            _require_clean_tracked_files(worktree)
 
         require_success(_git(repo_root, "fetch", "--prune", args.remote_name), cwd=repo_root)
+        main_ref = f"refs/heads/{args.main_branch}"
+        remote_ref = f"refs/remotes/{args.remote_name}/{args.main_branch}"
+        target = git_branches._branch_head(repo_root, remote_ref)
+        local_head = git_branches._local_branch_head(repo_root, args.main_branch)
         if main_worktree is None:
-            require_success(_git(repo_root, "switch", args.main_branch), cwd=repo_root)
-            main_worktree = repo_root
+            if local_head is None:
+                require_success(
+                    _git(repo_root, "branch", "--track", args.main_branch, remote_ref), cwd=repo_root,
+                )
+            elif local_head != target:
+                # Fetch from this repository, without forcing: Git advances only
+                # an unused branch and refuses to discard any local commits.
+                require_success(
+                    _git(repo_root, "fetch", "--no-tags", "--no-write-fetch-head",
+                         "--no-recurse-submodules", ".", f"{target}:{main_ref}"),
+                    cwd=repo_root,
+                )
+            require_success(_git(repo_root, "switch", "--no-overwrite-ignore", args.main_branch), cwd=repo_root)
             worktrees = {
                 branch: worktree
                 for branch, worktree in worktrees.items()
                 if worktree != repo_root
             }
-            worktrees[args.main_branch] = repo_root
-        git_branches.fast_forward_branch(
-            main_worktree, f"{args.remote_name}/{args.main_branch}",
-            expected_old_commit=git_branches._branch_head(main_worktree, "HEAD"),
-        )
-        _assert_clean(main_worktree, f"after fast-forwarding {args.main_branch}")
+        elif local_head != target:
+            # Git merge would report success for a local branch ahead of the
+            # remote. Ship needs the fetched commit, and must keep local work.
+            if local_head is None or not git_branches._is_ancestor(main_worktree, local_head, target):
+                raise SyncError(f"Cannot fast-forward {args.main_branch!r} to {args.remote_name}/{args.main_branch}.")
+            require_success(
+                _git(main_worktree, "merge", "--ff-only", "--no-overwrite-ignore", target), cwd=main_worktree,
+            )
 
+        # Other Git clients can move main independently of the Ceratops lock.
+        # Do not align the release branch or report success for a different tip.
+        if git_branches._branch_head(repo_root, main_ref) != target:
+            raise SyncError(f"Local {args.main_branch!r} moved during synchronization.")
         aligned: list[str] = []
         for branch in args.align_branch:
             branch_worktree = worktrees.get(branch)
-            git_branches.align_branch(repo_root, branch, args.main_branch, branch_worktree)
-            if branch_worktree is not None:
-                _assert_clean(branch_worktree, f"after aligning {branch}")
+            git_branches.align_branch(repo_root, branch, target, branch_worktree)
             aligned.append(branch)
-        head = require_output(
-            _git(repo_root, "rev-parse", args.main_branch), cwd=repo_root
-        ).splitlines()[0]
         result = {
             "status": "synced",
             "main": args.main_branch,
             "remote": args.remote_name,
-            "head": head.strip(),
+            "head": target,
             "aligned_branches": aligned,
         }
         if owned is not None and owned.outermost:
