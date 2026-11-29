@@ -984,7 +984,7 @@ def execute_sdlc_operations(
         producer = by_reference.get(owner)
         previous = prepare_build_or_reuse(producer)["result"] if producer is not None else None
         pending = previous is not None and previous.get("pending_acceptance")
-        if (item.automatic_check and previous is not None and not pending
+        if (item.automatic_check and producer is not None and previous is not None and not pending
                 and not (set(item.artifact_references) - {owner})
                 and not (set(producer.artifact_references) - available.keys())):
             # The original artifact acceptance remains attached to its original
