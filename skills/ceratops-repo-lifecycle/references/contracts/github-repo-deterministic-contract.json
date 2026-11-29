@@ -989,11 +989,10 @@
         {
           "path": "/repository/security/code_scanning/enabled",
           "operator": "equal",
-          "expected": true,
+          "expected": false,
           "level": "WARN"
         }
-      ],
-      "remediation_action": "repository.enable_code_scanning"
+      ]
     },
     {
       "id": "security.open_code_scanning_alert_queue",
