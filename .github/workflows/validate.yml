@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   repository-checks:
-    name: repository-checks
+    name: validate-repository
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
