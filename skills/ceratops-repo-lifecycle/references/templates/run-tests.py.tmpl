@@ -1223,14 +1223,15 @@ def main(argv: list[str] | None = None) -> int:
         def execute_request() -> int:
             return execute_check(args, targets, inherited)
 
+        test_run_support = support if args.probe_command is None else None
         try:
             with _owned_test_scratch(ROOT, args.temporary_root, os.environ) as args.scratch_directory:
                 code = run_recorded_check(execute_request, args, invocation, repo_root=ROOT,
-                                         checks=(lambda: args.observed_checks) if args.probe_command is None else None,
-                                         summary=(lambda: args.check_summary) if args.probe_command is None else None)
+                                         checks=(lambda: args.observed_checks) if test_run_support is not None else None,
+                                         summary=(lambda: args.check_summary) if test_run_support is not None else None)
             collect_only = {"--collect-only", "--collectonly", "--co"}.intersection([*inherited, *args.pytest_arg])
-            if code == 0 and args.probe_command is None and not collect_only:
-                support.remove_test_diagnostic(args.diagnostic_path, root=ROOT, test_run_passed=True)
+            if code == 0 and test_run_support is not None and not collect_only:
+                test_run_support.remove_test_diagnostic(args.diagnostic_path, root=ROOT, test_run_passed=True)
             return code
         finally:
             if support is not None:
