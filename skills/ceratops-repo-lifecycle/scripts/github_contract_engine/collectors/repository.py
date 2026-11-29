@@ -18,6 +18,7 @@ from ceratops_repo_compatibility_engine.compatibility_contract import (
 )
 
 from ..github_api import ApiResult, run_gh_api, run_json_command, substitute
+from .collect_actions_policies import collect_actions_event_policies
 from .local_repository import classify_repository, collect_dependency_coverage
 
 COLLECTION_KEYS = {
@@ -1300,6 +1301,7 @@ def collect_repository(
             "merge_policy": merge_policy,
         },
         "actions": {
+            "event_policies": collect_actions_event_policies(fetched, parameters, rules, scope="repo"),
             "pr_workflows": workflow_policy,
             "permissions": (
                 _result(

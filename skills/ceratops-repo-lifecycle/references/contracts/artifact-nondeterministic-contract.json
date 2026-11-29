@@ -23,7 +23,8 @@
     {
       "id": "ND.artifact.scope-fit",
       "applies_when": "The repository has artifact signals, the current change affects a releasable artifact, or an artifact or no-artifact claim is planned.",
-      "review_required": "Confirm the artifact contract should run and identify which claim or change triggered it.",
+      "review_required": "Resolve ambiguous artifact intent or claims after consuming deterministic classification and scope results.",
+      "deterministic_check_ids": ["common.artifact_scope_trigger", "common.real_deliverable_classification"],
       "evidence_keys": ["artifact.types", "parameters.current_change_affects_artifact", "parameters.final_answer_makes_artifact_claim"]
     },
     {
@@ -35,14 +36,9 @@
     {
       "id": "ND.artifact.identity-contract-fit",
       "applies_when": "Any external artifact exists or is planned.",
-      "review_required": "Confirm artifact name, registry coordinates, version source, release policy, tag style, changelog source, and post-publish consumer check describe the actual external contract.",
+      "review_required": "Assess whether declared artifact coordinates, version source, release policy, tag style, changelog source, and consumer checks describe the intended external deliverable; consume deterministic identity-field results.",
+      "deterministic_check_ids": ["common.identity_contract"],
       "evidence_keys": ["artifact.contracts", "local.manifests", "registries"]
-    },
-    {
-      "id": "ND.artifact.audit-boundary",
-      "applies_when": "Audit-only mode is active.",
-      "review_required": "Confirm the workflow stays in classify and report mode and does not mutate tags, releases, packages, registry state, credentials, or package ownership.",
-      "evidence_keys": ["artifact.audit_only", "artifact.publish_requested"]
     },
     {
       "id": "ND.artifact.local-smoke-sufficiency",
@@ -60,12 +56,14 @@
       "id": "ND.artifact.version-policy-fit",
       "applies_when": "Any artifact version or release tag is derived.",
       "review_required": "Confirm the version source and tag style fit the ecosystem, repository policy, and existing release history.",
+      "deterministic_check_ids": ["common.version_source"],
       "evidence_keys": ["artifact.contracts", "repository.stale.tags", "repository.stale.releases", "registries"]
     },
     {
       "id": "ND.artifact.live-endpoint-sufficiency",
       "applies_when": "A live registry, release, digest, package, or documentation endpoint is checked.",
       "review_required": "Confirm the endpoint is authoritative for the selected artifact, visibility, and registry target.",
+      "deterministic_check_ids": ["common.live_registry_verification"],
       "evidence_keys": ["registries", "repository.stale.releases"]
     },
     {
@@ -77,7 +75,8 @@
     {
       "id": "ND.artifact.provenance-fit",
       "applies_when": "Attestations, provenance, SBOM, or linked artifact metadata are emitted or claimed.",
-      "review_required": "Confirm provenance verification uses GitHub or registry-specific tooling and emitted metadata does not expose secrets or misleading build data.",
+      "review_required": "Assess whether provenance describes the actual build, uses authoritative tooling to check its signature, and discloses sensitive or misleading information; consume deterministic permission, tooling-presence, and linked-metadata results.",
+      "deterministic_check_ids": ["common.attestation_permissions", "common.linked_artifact_metadata", "docker_oci.provenance_and_sbom", "github_release_assets.attestation_verification"],
       "evidence_keys": ["local.workflows", "registries"]
     },
     {

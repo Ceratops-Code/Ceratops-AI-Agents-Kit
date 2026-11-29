@@ -14,6 +14,14 @@
     }
   ],
   "parameters": {
+    "expected_actions_event_policies": {
+      "type": "object", "required": false, "default": {},
+      "description": "Declared policy subsets keyed by GitHub policy ID; unspecified intent remains agent review."
+    },
+    "required_actions_workflow_events": {
+      "type": "object", "required": false, "default": {},
+      "description": "Declared workflow paths mapped to required event names; only explicit requirements are compared with policy restrictions."
+    },
     "owner": {
       "type": "string",
       "required": true
@@ -83,6 +91,16 @@
     "destructive_or_irreversible": "always_report_only"
   },
   "fetch_bundles": [
+    {
+      "id": "actions_event_policies_bundle",
+      "requests": [{
+        "method": "GET",
+        "endpoint": "/repos/${owner}/${repo}/actions/policies?per_page=100&has_parents=true",
+        "paginate": true,
+        "applies_when": "repo.archived == false",
+        "covers_checks": ["actions.event_policies"]
+      }]
+    },
     {
       "id": "repo_identity_bundle",
       "requests": [
@@ -702,6 +720,19 @@
           "path": "/repository/actions/pr_workflows/missing_combined",
           "operator": "empty"
         }
+      ]
+    },
+    {
+      "id": "actions.event_policies",
+      "kind": "api_composite",
+      "endpoint": "/repos/${owner}/${repo}/actions/policies?per_page=100&has_parents=true",
+      "applies_when": "repo.archived == false && type.workflow_surface has has_workflows",
+      "assertions": [
+        {"path": "/repository/actions/event_policies/available", "operator": "equal", "expected": true},
+        {"path": "/repository/actions/event_policies/errors", "operator": "empty"},
+        {"path": "/repository/actions/event_policies/configuration", "operator": "subset_equal", "expected": "${expected_actions_event_policies}"},
+        {"path": "/repository/actions/event_policies/blocked_workflow_events", "operator": "empty"},
+        {"path": "/repository/actions/event_policies/evaluation_denials", "operator": "empty", "level": "INFO"}
       ]
     },
     {

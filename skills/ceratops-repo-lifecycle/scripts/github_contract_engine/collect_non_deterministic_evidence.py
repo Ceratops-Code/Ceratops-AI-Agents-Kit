@@ -10,15 +10,11 @@ import subprocess
 import sys
 from typing import Any
 
-from . import (
-    collect_observed_states,
-    compose_desired_state,
-)
+from . import collect_observed_states, compare_states, compose_desired_state
 from .compose_desired_state import check_ids
 from .format_report import write_json
 from .github_api import default_contract_path, load_json
 from .repository_artifact_contracts import resolve_repository_artifact_contracts
-
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent.parent
 
@@ -68,22 +64,30 @@ def _load_nd_contract(
     review_path = pathlib.Path(deterministic_path).resolve().parent / filename
     review_contract = load_json(review_path)
     mappings: dict[str, dict[str, list[str]]] = {}
+    deterministic_ids = check_ids(deterministic_contract)
     for check in review_contract.get("checks", []):
         if not isinstance(check, dict):
             raise ValueError(f"{review_path} contains a non-object check")
         check_id = check.get("id")
         evidence_keys = check.get("evidence_keys")
+        machine_checks = check.get("deterministic_check_ids", [])
         if (
             not isinstance(check_id, str)
             or not check_id.startswith("ND.")
             or not isinstance(evidence_keys, list)
             or not evidence_keys
             or not all(isinstance(key, str) and key for key in evidence_keys)
+            or not isinstance(machine_checks, list)
+            or not all(isinstance(key, str) and key in deterministic_ids for key in machine_checks)
+            or len(set(machine_checks)) != len(machine_checks)
         ):
             raise ValueError(
                 f"{review_path} contains an invalid AI-review check mapping"
             )
-        mappings[check_id] = {"evidence_keys": evidence_keys}
+        mappings[check_id] = {
+            "evidence_keys": evidence_keys,
+            "deterministic_check_ids": machine_checks,
+        }
     if not mappings:
         raise ValueError(f"{review_path} does not declare AI-review checks")
     return str(review_path), mappings
@@ -106,6 +110,7 @@ def org_evidence(args: argparse.Namespace) -> dict[str, Any]:
         "review_contract": review_contract,
         "evidence_command": f"python -m github_contract_engine collect --surface org --org {args.org} --json",
         "observed_states": observed_states,
+        "deterministic_results": compare_states(observed_states, desired_state),
         "nd_checks": nd_checks,
     }
 
@@ -160,6 +165,7 @@ def repo_or_artifact_evidence(args: argparse.Namespace, surface: str) -> dict[st
         "review_contract": review_contract,
         "evidence_command": f"python -m github_contract_engine collect --surface {surface} --repo {args.repo} --local-repo-path <PATH> --json",
         "observed_states": observed_states,
+        "deterministic_results": compare_states(observed_states, desired_state),
         "nd_checks": nd_checks,
     }
 

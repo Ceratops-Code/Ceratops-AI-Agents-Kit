@@ -6,7 +6,8 @@ import datetime as dt
 import fnmatch
 import json
 import re
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from .github_api import substitute
 
@@ -443,6 +444,13 @@ def _source_collection_error(
     """Return unavailable source evidence that invalidates a normalized fact."""
 
     path = str(assertion["path"])
+    if path.startswith(("/organization/event_policies/", "/repository/actions/event_policies/")):
+        policy_state = pointer_get(observed_states, path.rsplit("/", 1)[0])
+        if isinstance(policy_state, dict) and policy_state.get("available") is False:
+            return {
+                "endpoint": policy_state.get("endpoint"),
+                "errors": policy_state.get("errors", ["Actions policy evidence was not collected"]),
+            }
     api_state = observed_states.get("api", {}).get(str(rule["id"]))
     if (
         rule.get("endpoint")
