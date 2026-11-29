@@ -486,6 +486,7 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
     workflow = repo / ".github/workflows/validate.yml"
     current = workflow.read_text()
     generated_workflow = yaml.safe_load(current)
+    assert generated_workflow["jobs"]["repository-checks"]["name"] == "validate-repository"
     assert set(generated_workflow.get("on", generated_workflow.get(True))) == {"pull_request"}
     collector = importlib.import_module("github_contract_engine.collectors.repository")
     path_in_repo = ".github/workflows/validate.yml"
