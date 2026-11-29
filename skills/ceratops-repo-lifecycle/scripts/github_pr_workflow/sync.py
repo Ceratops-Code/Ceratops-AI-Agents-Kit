@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
+import subprocess
 import sys
 from typing import Any
 
@@ -13,6 +15,7 @@ from git_branch_operations import SyncError
 
 from .command import (
     CommandError,
+    release_lock_module,
     release_write_context,
     require_output,
     require_success,
@@ -85,6 +88,52 @@ def sync_main(args: argparse.Namespace) -> dict[str, Any]:
                          "--no-recurse-submodules", ".", f"{target}:{main_ref}"),
                     cwd=repo_root,
                 )
+        elif local_head != target and (
+            local_head is None or not git_branches._is_ancestor(main_worktree, local_head, target)
+        ):
+            raise SyncError(f"Cannot fast-forward {args.main_branch!r} to {args.remote_name}/{args.main_branch}.")
+
+        if main_worktree is None or local_head != target:
+            checkout = main_worktree or repo_root
+            # Only newly tracked paths can collide with local-only files. Let Git
+            # keep its tracked-edit, nested-repository and fast-forward protections.
+            diff = _git(
+                checkout, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=A",
+                "--ignore-submodules=all", "HEAD", target, "--",
+            )
+            with release_lock_module().track_command_completion():
+                changes = subprocess.run(diff, cwd=checkout, capture_output=True, check=False)
+            if changes.returncode:
+                raise CommandError(
+                    f"{subprocess.list2cmdline(diff)} failed (exit {changes.returncode})\n"
+                    f"stdout: {changes.stdout.decode(errors='replace') or '(empty)'}\n"
+                    f"stderr: {changes.stderr.decode(errors='replace') or '(empty)'}"
+                )
+            obstructions: set[pathlib.Path] = set()
+            for raw_path in changes.stdout.split(b"\0")[:-1]:
+                name = os.fsdecode(raw_path)
+                incoming = pathlib.Path(name)
+                if incoming.anchor or ".." in incoming.parts or incoming.as_posix() != name:
+                    continue
+                path = checkout
+                for part in incoming.parts:
+                    path /= part
+                    if path.is_junction():
+                        break
+                    if path.is_dir(follow_symlinks=False):
+                        if os.path.lexists(path / ".git"):
+                            break
+                        continue
+                    if os.path.lexists(path):
+                        obstructions.add(path.relative_to(checkout))
+                    break
+            for obstruction in sorted(obstructions):
+                require_success(
+                    _git(checkout, "--literal-pathspecs", "clean", "-fx", "--", obstruction.as_posix()),
+                    cwd=checkout,
+                )
+
+        if main_worktree is None:
             require_success(_git(repo_root, "switch", "--no-overwrite-ignore", args.main_branch), cwd=repo_root)
             worktrees = {
                 branch: worktree
@@ -92,10 +141,6 @@ def sync_main(args: argparse.Namespace) -> dict[str, Any]:
                 if worktree != repo_root
             }
         elif local_head != target:
-            # Git merge would report success for a local branch ahead of the
-            # remote. Ship needs the fetched commit, and must keep local work.
-            if local_head is None or not git_branches._is_ancestor(main_worktree, local_head, target):
-                raise SyncError(f"Cannot fast-forward {args.main_branch!r} to {args.remote_name}/{args.main_branch}.")
             require_success(
                 _git(main_worktree, "merge", "--ff-only", "--no-overwrite-ignore", target), cwd=main_worktree,
             )

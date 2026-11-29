@@ -16,7 +16,6 @@ GH_SCRIPTS = ROOT / "skills" / "ceratops-repo-lifecycle" / "scripts"
 sys.path.insert(0, str(GH_SCRIPTS))
 
 from github_pr_workflow import (
-    dependency_finalization,
     ensure_pr,
     merge,
     preserve_check_references,
@@ -257,6 +256,7 @@ class SyncTests(unittest.TestCase):
             self.git(publisher, "config", "user.email", "test@example.invalid")
             self.git(publisher, "config", "user.name", "Sync Test")
             (publisher / "incoming.txt").write_bytes(b"published\n")
+            (publisher / "visible.txt").write_bytes(b"published too\n")
             (publisher / ".gitignore").write_bytes(b"/.test-diagnostics/\n")
             self.git(publisher, "add", ".")
             self.git(publisher, "commit", "-m", "merged")
@@ -270,32 +270,36 @@ class SyncTests(unittest.TestCase):
             diagnostic = main_worktree / ".test-diagnostics" / "pytest-failure.json"
             diagnostic.parent.mkdir()
             diagnostic.write_bytes(b"last test failure\n")
-            # An ignored file in either checkout must survive a conflicting update.
             (main_worktree / ".git" / "info" / "exclude").write_bytes(b"/incoming.txt\n")
             for checkout in (main_worktree, ship_worktree):
                 (checkout / "incoming.txt").write_bytes(b"local copy\n")
-            old_heads = [self.git(path, "rev-parse", "HEAD") for path in (main_worktree, ship_worktree)]
-            for checkout, old_head in zip((main_worktree, ship_worktree), old_heads, strict=True):
-                with self.assertRaisesRegex(sync.CommandError, "incoming.txt"):
-                    sync.sync_main(args)
-                self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), old_head)
-                self.assertEqual((checkout / "incoming.txt").read_bytes(), b"local copy\n")
-                self.assertEqual(diagnostic.read_bytes(), b"last test failure\n")
-                (checkout / "incoming.txt").rename(checkout / "saved-local-copy.txt")
+            (main_worktree / "visible.txt").write_bytes(b"untracked copy\n")
+            old_main = self.git(main_worktree, "rev-parse", "HEAD")
+            old_ship = self.git(ship_worktree, "rev-parse", "HEAD")
+            # Main takes both published files. The separate integration checkout
+            # still refuses an overwrite, after main has finished updating.
+            with self.assertRaisesRegex(sync.CommandError, "incoming.txt"):
+                sync.sync_main(args)
+            self.assertEqual(self.git(main_worktree, "rev-parse", "HEAD"), expected_head)
+            self.assertEqual((main_worktree / "incoming.txt").read_bytes(), b"published\n")
+            self.assertEqual((main_worktree / "visible.txt").read_bytes(), b"published too\n")
+            self.assertEqual(self.git(ship_worktree, "rev-parse", "HEAD"), old_ship)
+            self.assertEqual((ship_worktree / "incoming.txt").read_bytes(), b"local copy\n")
+            (ship_worktree / "incoming.txt").rename(ship_worktree / "saved-local-copy.txt")
 
             for _ in range(2):
                 result = sync.sync_main(args)
                 self.assertEqual(result["head"], expected_head)
                 self.assertEqual(result["aligned_branches"], ["ship"])
                 self.assertEqual(diagnostic.read_bytes(), b"last test failure\n")
+                self.assertEqual((ship_worktree / "saved-local-copy.txt").read_bytes(), b"local copy\n")
                 for checkout, branch in ((main_worktree, "main"), (ship_worktree, "ship")):
                     self.assertEqual(self.git(checkout, "branch", "--show-current"), branch)
                     self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), expected_head)
                     self.assertEqual((checkout / "incoming.txt").read_bytes(), b"published\n")
-                    self.assertEqual((checkout / "saved-local-copy.txt").read_bytes(), b"local copy\n")
 
             with (
-                mock.patch.object(sync.git_branches, "_branch_head", side_effect=[expected_head, old_heads[0]]),
+                mock.patch.object(sync.git_branches, "_branch_head", side_effect=[expected_head, old_main]),
                 mock.patch.object(sync.git_branches, "align_branch") as align,
                 self.assertRaisesRegex(sync.SyncError, "moved during synchronization"),
             ):
@@ -328,28 +332,38 @@ class SyncTests(unittest.TestCase):
             self.git(repo, "switch", "-c", "publisher")
             incoming = repo / "incoming.txt"
             incoming.write_bytes(b"published\n")
-            self.git(repo, "add", "incoming.txt")
+            ignored = repo / "incoming[1].txt"
+            ignored.write_bytes(b"published settings\n")
+            nested = repo / "folder" / "nested.txt"
+            nested.parent.mkdir()
+            nested.write_bytes(b"published nested file\n")
+            self.git(repo, "add", ".")
             self.git(repo, "commit", "-m", "published change")
             self.git(repo, "push", "origin", "HEAD:main")
             target = self.git(repo, "rev-parse", "HEAD")
             self.git(repo, "switch", "ship")
             incoming.write_bytes(b"untracked local copy\n")
+            nested.parent.write_bytes(b"local file in the way\n")
+            (repo / ".git" / "info" / "exclude").write_bytes(b"/incoming*.txt\n!/incoming.txt\n")
+            ignored.write_bytes(b"ignored local copy\n")
+            unrelated = repo / "incoming1.txt"
+            unrelated.write_bytes(b"keep me\n")
 
             args = argparse.Namespace(
                 repo_root=repo, main_branch="main", remote_name="origin",
                 align_branch=["ship"], confirm_previous_commands_stopped=True,
             )
-            with self.assertRaisesRegex(sync.CommandError, "incoming.txt"):
-                sync.sync_main(args)
-            self.assertEqual(self.git(repo, "rev-parse", "main"), target)
-            self.assertEqual(self.git(repo, "branch", "--show-current"), "ship")
-            self.assertEqual(incoming.read_bytes(), b"untracked local copy\n")
-            (repo / ".git" / "info" / "exclude").write_bytes(b"/incoming.txt\n")
-            with self.assertRaisesRegex(sync.CommandError, "incoming.txt"):
-                sync.sync_main(args)
-            self.assertEqual(incoming.read_bytes(), b"untracked local copy\n")
-            incoming.rename(repo / "saved-local-copy.txt")
             old_ship = self.git(repo, "rev-parse", "ship")
+            # Git cannot switch while the index is locked. Retry after the
+            # interruption must use the already advanced main and finish normally.
+            index_lock = repo / ".git" / "index.lock"
+            index_lock.touch()
+            with self.assertRaisesRegex(sync.CommandError, "index.lock"):
+                sync.sync_main(args)
+            self.assertEqual(self.git(repo, "branch", "--show-current"), "ship")
+            self.assertEqual(self.git(repo, "rev-parse", "main"), target)
+            self.assertEqual(unrelated.read_bytes(), b"keep me\n")
+            index_lock.unlink()
             with (
                 mock.patch.object(sync.git_branches, "align_branch", side_effect=InterruptedError("after switch")),
                 self.assertRaises(InterruptedError),
@@ -357,12 +371,15 @@ class SyncTests(unittest.TestCase):
                 sync.sync_main(args)
             self.assertEqual(self.git(repo, "branch", "--show-current"), "main")
             self.assertEqual(self.git(repo, "rev-parse", "ship"), old_ship)
+            self.assertEqual(incoming.read_bytes(), b"published\n")
+            self.assertEqual(ignored.read_bytes(), b"published settings\n")
+            self.assertEqual(nested.read_bytes(), b"published nested file\n")
             for _ in range(2):
                 self.assertEqual(sync.sync_main(args)["head"], target)
                 self.assertEqual(self.git(repo, "branch", "--show-current"), "main")
                 self.assertEqual(self.git(repo, "rev-parse", "ship"), target)
                 self.assertEqual(incoming.read_bytes(), b"published\n")
-                self.assertEqual((repo / "saved-local-copy.txt").read_bytes(), b"untracked local copy\n")
+                self.assertEqual(unrelated.read_bytes(), b"keep me\n")
 
             self.git(repo, "commit", "--allow-empty", "-m", "local only")
             local_head = self.git(repo, "rev-parse", "HEAD")

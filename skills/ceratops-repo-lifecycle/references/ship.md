@@ -171,9 +171,10 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
 6. After merge, Ship fast-forwards local main to GitHub's main. If a checkout
    already uses main, Ship updates it there. Otherwise it advances the branch
    before switching to it. Staged or unstaged edits to tracked files block the
-   update. Untracked files, including ignored files, stay in place. If a checkout
-   would overwrite one, Git reports its path and stops. Ship then restores a
-   reusable integration branch when selected.
+   update. Where the merged main introduces a tracked file, its contents replace
+   any untracked or ignored file in its way. Other local files stay in place.
+   When Ship also aligns a separate integration checkout, a local file that
+   would be overwritten there still blocks that update.
 7. After synchronization, run explicitly requested Install operations. Then look
    for Promote's record. Use its task branches only when its recorded commit
    belongs to the shipped history, even if later direct commits also shipped.
