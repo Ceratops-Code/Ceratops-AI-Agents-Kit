@@ -576,14 +576,11 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
     current_results = reuse_operation_checks.CheckResultStore(item.repo_root).current
     waiting = next((record for record in current_results.records("pending-build", target={"target": target})
                     if record["operation"] == item.operation), None)
-    requests = current_results.records("check-decision") if waiting else []
-    if (waiting and "source_definition" in waiting and ("completed_checks" in waiting or any(
-            reference in record["inputs"]["scope"].get("artifacts", {}) for record in requests))
+    if (waiting and "source_definition" in waiting
             and not store_artifacts._artifact_tag_exists(item.repo_root,
                 sdlc_results.artifact_storage_key(deliverable=reference), waiting["version"])):
-        # Reopen output awaiting a check answer or final receipt/tag completion.
-        # Compare its recorded bytes before using it in this fresh call. Once
-        # tagged, the immutable receipt below supplies its original acceptance.
+        # The builder has finished even if a check failed or was interrupted.
+        # Check the saved output before reusing it. A tag carries its original acceptance.
         owner = reference.split(".")
         product = contract["deliverables"][owner[1]][owner[2]]
         paths = tuple(deliverable_source_files(item.repo_root, product, include_deleted=True))
@@ -609,11 +606,9 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
             decision["result"] = {**waiting["result"], "pending_acceptance": True,
                                   "source_commit": waiting["source_commit"],
                                   "source_definition": waiting["source_definition"],
-                                  **({"completed_checks": waiting["completed_checks"]}
-                                     if "completed_checks" in waiting else {}),
                                   "build_decision": "awaiting_check", "commit": item.commit}
             return decision
-        decision["abandoned_decisions"] = [record["decision_id"] for record in requests
+        decision["abandoned_decisions"] = [record["decision_id"] for record in current_results.records("check-decision")
                                           if reference in record["inputs"]["scope"].get("artifacts", {})]
     candidates = [
         build for build in sdlc_results.select_build_check_summaries(
@@ -987,17 +982,11 @@ def execute_sdlc_operations(
     def run_check(item):
         owner = item.operation.split(".actions.", 1)[0]
         producer = by_reference.get(owner)
-        if (item.automatic_check and producer is not None
+        previous = prepare_build_or_reuse(producer)["result"] if producer is not None else None
+        pending = previous is not None and previous.get("pending_acceptance")
+        if (item.automatic_check and previous is not None and not pending
                 and not (set(item.artifact_references) - {owner})
-                and not (set(producer.artifact_references) - available.keys())
-                and (previous := prepare_build_or_reuse(producer)["result"]) is not None
-                and (not previous.get("pending_acceptance") or "completed_checks" in previous)):
-            if "completed_checks" in previous:
-                original = next((check for check in previous["completed_checks"]
-                                 if check.get("operation") == item.operation), None)
-                if original is not None:
-                    results.append(original)
-                    return original
+                and not (set(producer.artifact_references) - available.keys())):
             # The original artifact acceptance remains attached to its original
             # check versions. This records a skipped automatic gate, not a new pass.
             automatic_result: dict[str, Any] = {"operation": item.operation, "status": "no_op",
@@ -1005,13 +994,13 @@ def execute_sdlc_operations(
             results.append(automatic_result)
             return automatic_result
         original = source_results.get((item.operation, item.check_group))
-        if (item.check_results is None and not item.artifact_references and original
+        # Pending package bytes may be reusable even when its test inputs changed.
+        # Let the check runner select a pass against this checkout's declared inputs.
+        if (not pending and item.check_results is None and not item.artifact_references and original
                 and original.get("commit") == item.commit and sufficient_level(original, item)
                 and original.get("parameters", {}) == dict(item.parameters)):
             results.append(original)
             return original
-        if producer is not None:
-            prepare_build_or_reuse(producer)
         current_commit = operations.repository_commit(item.repo_root)
         if item.commit != current_commit:
             item = replace(item, commit=current_commit)
@@ -1123,7 +1112,8 @@ def execute_sdlc_operations(
                     available.update(produced)
                     completed_work.add(operation)
                     if (build_context and key in build_context["transactions"]
-                            and not result.get("build_tag") and not result.get("prepared_receipt")):
+                            and not result.get("build_tag") and not result.get("prepared_receipt")
+                            and not result.get("pending_acceptance")):
                         transaction = build_context["transactions"][key]
                         reuse_operation_checks.CheckResultStore(item.repo_root).current.put(
                             "pending-build", item.operation, {"target": key[1]}, {
@@ -1134,8 +1124,6 @@ def execute_sdlc_operations(
                                                  ).relative_to(item.repo_root).as_posix(),
                                     "deliverable": reference,
                                 },
-                                **({"completed_checks": result["completed_checks"]}
-                                   if "completed_checks" in result else {}),
                                 "inputs": item.build_details, "dependencies": inputs,
                                 "files": reuse_operation_checks.artifact_inputs(item.repo_root, produced),
                                 "result": result,

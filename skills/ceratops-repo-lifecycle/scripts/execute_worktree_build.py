@@ -937,10 +937,9 @@ def execute_build(
                     current = reuse_operation_checks.CheckResultStore(root).current
                     waiting = next((record for record in current.records("pending-build", target={"target": item.build_target})
                                     if record["operation"] == item.operation), None)
-                    if waiting is not None and "completed_checks" not in waiting:
-                        # These are completed check outcomes, not an execution
-                        # cursor. Keep their original identities until the final
-                        # receipt/tag is stored, including a failed receipt write.
+                    if waiting is not None and waiting.get("completed_checks") != checks:
+                        # Save this selection before writing the receipt. A retry can
+                        # keep the package and select new results for changed checks.
                         current.put("pending-build", item.operation, {"target": item.build_target},
                                     {**waiting, "completed_checks": checks})
                     suppliers = [value for value in result["results"]

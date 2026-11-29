@@ -436,19 +436,71 @@ def test_worktree_build_commits_selected_source_and_finishes_once(tmp_path, caps
     assert (repository / ".build-count").read_text() == "x"
 
 
-def test_release_build_consumes_existing_tagged_receipt_without_starting_builder(tmp_path):
+def test_release_build_consumes_existing_tagged_receipt_without_starting_builder(tmp_path, monkeypatch):
     repository, options = _worktree_build_case(tmp_path)
     contract_path = repository / runner.DEFAULT_CONTRACT
     contract = json.loads(contract_path.read_text())
     reference = "deliverables.packages.claims"
     contract["repository"]["release-bundles"] = {"claims": {"version": {"mode": "receipt-only"}, "members": [reference]}}
-    action = contract["deliverables"]["packages"]["claims"]["actions"]["build"]
-    action["steps"][0]["run"].append("{target}")
+    package = contract["deliverables"]["packages"]["claims"]
+    package["artifact"] = {"type": "zip", "output-directory": "dist", "filename-pattern": "*.zip"}
+    package["actions"]["build"]["steps"][0]["run"].append("{target}")
+    (repository / "scripts/build.py").write_text(
+        "import json, pathlib, sys, zipfile\n"
+        "archive = pathlib.Path(sys.argv[1]) / ('claims-' + sys.argv[2] + '.zip')\n"
+        "with zipfile.ZipFile(archive, 'x') as output: output.write('src/claims.py', 'claims.py')\n"
+        "with open('.build-count', 'a') as count: count.write('x')\n"
+        "print(json.dumps({'schema':'ceratops-builder-output','status':'passed',"
+        "'artifacts':[{'type':'zip','path':archive.name}],'installationArtifactPath':archive.name}))\n")
+    harness = "tests/infrastructure/AppTestDesktopHarness.mjs"
+    _write_fixture_bytes(repository, harness, b"")
+    groups = package["actions"]["post-build-checks"]["check-groups"]
+    for group, check_input in (("contents", "scripts/build.py"), ("harness", harness)):
+        groups[group] = {
+            "requires": {"tools": []},
+            "check-results": {"result-owner": "operation", "product-inputs": ["src/claims.py"],
+                              "check-inputs": [check_input]},
+            "steps": [{"run": [sys.executable, "-c", "import pathlib, sys\n"
+                "with open('.git/review-count', 'a') as count: print(sys.argv[1], file=count)\n"
+                "assert pathlib.Path(sys.argv[2]).read_bytes()",
+                group, check_input]}],
+        }
     contract_path.write_text(json.dumps(contract))
     assert run_git(repository, "add", ".").returncode == 0
     assert run_git(repository, "commit", "-m", "single-member unit").returncode == 0
+    failed = runner.execute_build(repository, **options)
+    assert failed["status"] in runner.FAILED_STATUSES, failed
+    pending, = runner.reuse_operation_checks.CheckResultStore(repository).current.records("pending-build")
+    assert "completed_checks" not in pending
+    original_zip = pathlib.Path(pending["result"]["artifacts"][reference][0]).read_bytes()
+    original_identity = pending["result"]["artifact_identity"]
+    (repository / harness).write_bytes(b"export const value = 1;\n")
+    saved = []
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(completion, "prepare_versioned_build_receipt", Mock(side_effect=KeyboardInterrupt))
+        for attempt in range(2):
+            with pytest.raises(KeyboardInterrupt):
+                runner.execute_build(repository, **options)
+            pending, = runner.reuse_operation_checks.CheckResultStore(repository).current.records("pending-build")
+            saved.append({row["operation"].rsplit(".", 1)[-1]: row["check_result"]["result_id"]
+                          for row in pending["completed_checks"] if row["operation"].startswith(reference + ".")})
+            archive = pathlib.Path(pending["result"]["artifacts"][reference][0])
+            assert archive.read_bytes() == original_zip
+            assert pending["result"]["artifact_identity"] == original_identity
+            if attempt == 0:
+                (repository / harness).write_bytes(b"export const value = 2;\n")
+    assert saved[0]["contents"] == saved[1]["contents"]
+    assert saved[0]["harness"] != saved[1]["harness"]
     first = runner.execute_build(repository, **options)
     assert first["status"] == "completed", first
+    receipt = json.loads(pathlib.Path(first["build_receipts"][0]).read_bytes())
+    assert receipt["identity"] == original_identity
+    assert receipt["artifacts"][0]["sha256"] == hashlib.sha256(original_zip).hexdigest()
+    summary = json.loads((repository / receipt["checkSummary"]["path"]).read_bytes())
+    assert {row["id"].rsplit(".", 1)[-1]: row["result_id"] for row in summary["checks"]
+            if row["id"].startswith(reference + ".")} == saved[1]
+    # Once tagged, a test-only edit keeps the original package acceptance.
+    (repository / harness).write_bytes(b"export const value = 3;\n")
     request = runner.OperationRequest(reference + ".actions.build", {
         "target": "python-3.14-windows", "version": first["version"],
         "artifact_directory": str(repository / ".unused-output"),
@@ -460,6 +512,8 @@ def test_release_build_consumes_existing_tagged_receipt_without_starting_builder
         assert built["build_decision"] == "reused" and built["build_tag"] == first["tag"]
         assert (repository / ".build-count").read_text() == "x"
         assert not (repository / ".unused-output").exists()
+        counts = (repository / ".git/review-count").read_text().splitlines()
+        assert counts.count("contents") == 1 and counts.count("harness") == 3
     # The saved receipt contains no custom builder options; their absence
     # cannot stand for proof that this package was built with today's options.
     prepared = runner.prepare_operations(repository, [request])[0]
