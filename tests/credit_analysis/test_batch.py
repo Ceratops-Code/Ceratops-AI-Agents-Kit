@@ -1222,7 +1222,7 @@ def test_quick_assembly_and_totals_keep_model_judgments_and_unique_call_owners(t
     if follow_up_case != "empty":
         refs = [{"thread_id": item["thread_id"], "turn_id": run["turn_id"], "index": call["index"]}
                 for item in batch["threads"] for run in item["ledger"]["runs"] for call in run["calls"]]
-        leads = [{"id": "lead-" + letter, "control": "reuse the read" if letter == "a" else "candidate-" + letter,
+        leads: list[dict[str, Any]] = [{"id": "lead-" + letter, "control": "reuse the read" if letter == "a" else "candidate-" + letter,
                   "question": "What caused this episode?", "calls": calls,
                   "missing_evidence": ["exact producer source and prevention point"]}
                  for letter, calls in (("a", refs[:3]), ("b", [refs[0], refs[3], refs[5]]),

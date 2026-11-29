@@ -6,6 +6,7 @@ import copy
 import importlib
 import json
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -106,6 +107,7 @@ def test_policy_rules_match_declared_workflows(monkeypatch, mode, selector, sele
     assert bool(result["errors"]) == (mode == "unknown")
     assert bool(result["blocked_workflow_events"]) == (selected and mode == "active")
     assert bool(result["evaluation_denials"]) == (selected and mode == "evaluate")
+    invalid: dict[str, Any]
     for invalid in ({"include": ["~ALL", "*.yml"]}, {"include": "*.yml"}, {"unknown": []}):
         with pytest.raises(ValueError):
             policies.matches_workflow_selector(".github/workflows/validate.yml", invalid)
@@ -130,7 +132,7 @@ def test_review_collection_reuses_deterministic_results(monkeypatch, tmp_path):
                            code_contract=str(contracts / "code-repo-deterministic-contract.json"),
                            artifact_contract=str(contracts / "artifact-deterministic-contract.json"))
     repo = {"name": "project", "archived": False, "visibility": "public", "owner": {"type": "User"}}
-    observed = {"repo": repo, "repository": {"repo": repo, "types": {
+    observed: dict[str, Any] = {"repo": repo, "repository": {"repo": repo, "types": {
         "workflow_surface": ["has_workflows"],
     }, "actions": {"event_policies": {"available": False, "errors": ["access denied"],
         "configuration": {}, "blocked_workflow_events": [], "evaluation_denials": []}}},
