@@ -2033,9 +2033,12 @@ Promote runs the required SDLC checks and accounts for the required test groups
 through the repository test runner. It supplies the assembled branch and commit
 and commits reusable passes to .ceratops/check_summary.json. The runner removes
 the promotion context from the child environment for nested test calls.
-GitHub PR and main-push CI run repository health checks. The separately
-requested Release workflow accounts for the Ubuntu full suite and attaches
-the summary to the published GitHub release.
+GitHub runs repository health checks for a same-repository `release/local` PR
+into `main`. The PR workflow uses the repository pre-build groups that declare
+their health tools. Product tests run through Promote and the separately
+requested Release workflow. Release runs the Ubuntu suite and attaches its
+summary to the published GitHub release. RepoHealth reports a missing summary
+only for a published final release whose tagged workflow required it.
 Run an individual case with
 `uv run --project scripts --locked python scripts/testing/run-tests.py tests/path.py::test_name`.
 Local uncommitted selection is explicit

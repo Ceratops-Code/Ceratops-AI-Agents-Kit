@@ -1021,6 +1021,30 @@ def test_compatibility_materializer_preserves_existing_check_and_ci(
     assert any("CI workflow must run the declared command" in error
                and "fail on errors" in error for error in checked["errors"])
 
+    declaration = repo / ".ceratops/sdlc/sdlc.yml"
+    document = yaml.safe_load(declaration.read_text(encoding="utf-8"))
+    groups = document["repository"]["actions"]["pre-build-checks"]["check-groups"]
+    groups["scratch-check"] = {**groups["source-ruff"], "steps": [
+        {"run": ["python", "scripts/check-custom.py", "--temporary-root", "{temporary_root}"]},
+    ]}
+    groups["product-tests"] = {**groups["scratch-check"], "steps": [{"run": ["python", "product-tests.py"]}]}
+    del groups["product-tests"]["validation-tools"]
+    declaration.write_text(yaml.safe_dump(document), encoding="utf-8")
+    scratch = {"shell": "bash", "run": ""}
+    payload["jobs"]["checks"]["steps"].append(scratch)
+    for argument, matches in [
+        ('"$RUNNER_TEMP"', True), ('"${RUNNER_TEMP}"', True), ("${RUNNER_TEMP}", True),
+        ("'${RUNNER_TEMP}'", False), (r"\$RUNNER_TEMP", False), ('"${RUNNER_TEMP}/ceratops-tests"', False),
+    ]:
+        scratch["run"] = ("python scripts/check-custom.py --temporary-root " + argument
+                          + ' 2>&1 | tee -a "${RUNNER_TEMP}/repository-validation.log"')
+        workflow.write_text(yaml.safe_dump(payload), encoding="utf-8")
+        errors = checker.validate_ceratops_compatibility(repo)["errors"]
+        assert any("command for repository.actions.pre-build-checks.check-groups.scratch-check" in error
+                   for error in errors) is not matches, (argument, errors)
+        assert not any("command for repository.actions.pre-build-checks.check-groups.product-tests" in error
+                       for error in errors)
+
 
 @pytest.mark.parametrize("configuration", [
     "scripts/.markdownlint.jsonc", "scripts/.markdownlint.yaml", "scripts/.markdownlintrc",

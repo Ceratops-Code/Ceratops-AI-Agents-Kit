@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from typing import Any
 from urllib.error import HTTPError
 from unittest import mock
 
@@ -619,6 +620,69 @@ class RepositoryHealthTests(unittest.TestCase):
                 findings = {finding["check_id"]: finding for finding in report.call_args.args[0]["findings"]}
                 self.assertEqual(findings[registry_check]["level"], "SKIP")
                 get_package.assert_not_called()
+
+        # The health entry point reads the release at GitHub and its workflow
+        # at the tag. Today's workflow already requires a summary in every case.
+        from github_contract_engine.github_api import ApiResult
+        release_script = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        path = ".github/workflows/release.yml"
+        local_files = {"files": [path], "texts": {path: release_script}}
+        url = "/repos/Ceratops-Code/example/releases?per_page=100"
+        old = {"tag_name": "v1.0.0", "assets": []}
+        current = {"tag_name": "v1.0.1", "assets": []}
+        passed = {"tag_name": "v1.0.2", "assets": [{"name": "check_summary.json", "state": "uploaded"}]}
+        started = {**current, "assets": [{"name": "check_summary.json", "state": "starter"}]}
+        ignored: list[dict[str, Any]] = [{**current, "draft": True}, {**current, "prerelease": True},
+                                         {"tag_name": "installer-v3"}]
+        tagged = {"t0": {"oid": "old"}, "yml0": None, "yaml0": None,
+                  "t1": {"oid": "published"}, "yml1": {"text": release_script}, "yaml1": None}
+        no_summary_workflow = {"t0": {"oid": "old"}, "yml0": {"text": release_script.replace(
+            ".ceratops/check_summary.json", ".ceratops/build-log.txt")}, "yaml0": None}
+        direct_workflow = {
+            "on": {"workflow_dispatch": {"inputs": {"version": {}, "source_commit": {}}}},
+            "jobs": {"publish": {"steps": [{"uses": "softprops/action-gh-release@v2",
+                                            "with": {"files": ".ceratops/check_summary.json"}}]}},
+        }
+        direct = {"t0": {"oid": "published"}, "yml0": None,
+                  "yaml0": {"text": json.dumps(direct_workflow)}}
+        actions_only = {"t0": {"oid": "old"}, "yaml0": None, "yml0": {"text": release_script.split("\n  publish:")[0]}}
+        summary_check = "github_release_assets.check_summaries"
+        cases: list[tuple[list[dict[str, Any]], dict[str, Any] | None, list[str], bool]] = [
+            ([], None, [], False), ([passed, *ignored], None, [], False),
+            ([old], no_summary_workflow, [], False),
+            ([old], actions_only, [], False), ([current], direct, ["v1.0.1: check_summary.json"], False),
+            ([old, current, passed], tagged, ["v1.0.1: check_summary.json"], False),
+            ([old, started], tagged, ["v1.0.1: check_summary.json"], False),
+            ([current], {}, [], True), ([old, current, passed], tagged, ["v1.0.1: check_summary.json"], False),
+        ]
+        for inventory, history, missing, unknown in cases:
+            fetched = {("GET", url): ApiResult(True, "GET", url, data=inventory)}
+            with (
+                self.subTest(inventory=inventory, unknown=unknown),
+                mock.patch.object(observations, "_fetch_all", return_value=fetched),
+                mock.patch.object(observations, "collect_local_repository", return_value=local_files),
+                mock.patch("github_contract_engine.collectors.repository.run_gh_api",
+                           return_value=ApiResult(True, "POST", "graphql", data={"data": {"repository": history}})) as query,
+                mock.patch.object(repository_validator, "write_json") as report,
+            ):
+                case_args = command[command.index("repo") + 1:]
+                case_args[case_args.index("--levels") + 1] = "ERROR,WARN,NEEDS_AI_AGENT_REVIEW"
+                case_args.extend(("--param", "artifact_contracts=[]", "--check-id", summary_check,
+                                  "--check-id", "common.identity_contract", "--check-id", "github_release_assets.assets_and_tags"))
+                repository_validator.main(case_args)
+                findings = report.call_args.args[0]["findings"]
+                self.assertFalse(any(item["check_id"] != summary_check for item in findings), findings)
+                self.assertEqual([item["actual"]["sample"] for item in findings if item["path"].endswith("/missing_summaries")],
+                                 [missing] if missing else [])
+                self.assertEqual(any(item["path"].endswith("/unknown_summary_policy") for item in findings), unknown)
+                if history is None:
+                    query.assert_not_called()
+                else:
+                    self.assertEqual(query.call_count, 1)
+                    request = query.call_args.args[2]
+                    self.assertEqual(request["variables"], {"owner": "Ceratops-Code", "name": "example"})
+                    self.assertIn("refs/tags/" + inventory[0]["tag_name"] + ":" + path, request["query"])
+                    self.assertNotIn("refs/tags/v1.0.2", request["query"])
 
     def test_health_command_resolves_local_path_before_runner_changes_cwd(self) -> None:
         relative_repo = pathlib.Path(os.path.relpath(REPO_ROOT, pathlib.Path.cwd()))

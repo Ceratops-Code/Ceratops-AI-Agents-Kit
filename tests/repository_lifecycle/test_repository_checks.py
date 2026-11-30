@@ -492,6 +492,9 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
     path_in_repo = ".github/workflows/validate.yml"
     result_policy = collector.assess_workflow_triggers({path_in_repo: current}, "example/project", "main")
     assert result_policy["combined_jobs"] and not any(result_policy[key] for key in ("push", "bot_jobs", "unknown"))
+    kit_workflow = (REPOSITORY_LIFECYCLE_SOURCE.parents[1] / path_in_repo).read_text(encoding="utf-8")
+    kit_policy = collector.assess_workflow_triggers({path_in_repo: kit_workflow}, "example/project", "main")
+    assert kit_policy["full_check_jobs"] and not any(kit_policy[key] for key in ("push", "bot_jobs", "ineligible_ci", "unknown"))
     version = generator.load_compatibility_contract()["dependency_maintenance"]["renovate_version"]
     # Setup refreshes native CI checks even when the repository changes other
     # steps outside the generated command block.
@@ -535,7 +538,8 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
             command["cwd"] = directory
         command_steps.append(command)
     sdlc["repository"]["actions"]["pre-build-checks"]["check-groups"] = {
-        "working-directories": {"steps": command_steps},
+        "working-directories": {"validation-tools": ["shellcheck"], "steps": command_steps},
+        "product-suite": {"steps": [{"run": ["python", "-c", "raise RuntimeError('product tests ran in PR CI')"]}]},
     }
     rendered = generator.repository_workflow(repo, [], markdown_files={}, sdlc=sdlc)
     assert rendered is not None
@@ -548,6 +552,7 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
     assert generator.repository_workflow(repo, [], markdown_files={}, sdlc=sdlc, dependency_policy_only=True, central_renovate=True) is None
     workflow.write_text(rendered, encoding="utf-8", newline="")
     steps = yaml.safe_load(rendered)["jobs"]["repository-checks"]["steps"]
+    assert all(step.get("name") != "product-suite" for step in steps)
     generated = [step for step in steps if step.get("name") == "working-directories"]
     assert [step["working-directory"] for step in generated] == list(directories)
     for _ in range(2):

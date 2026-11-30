@@ -604,16 +604,6 @@
         "when_release_assets_count_gt": 0
       },
       {
-        "artifact_type": "github_release_binary",
-        "confidence": "high",
-        "when_workflow_contains_any": [
-          "gh release create",
-          "gh release upload",
-          "actions/upload-release-asset@",
-          "softprops/action-gh-release@"
-        ]
-      },
-      {
         "artifact_type": "generic_binary_archive",
         "confidence": "medium",
         "when_any_path_matches": [
@@ -716,7 +706,8 @@
       "feeds_checks": [
         "common.version_source",
         "common.live_registry_verification",
-        "github_release_assets.assets_and_tags"
+        "github_release_assets.assets_and_tags",
+        "github_release_assets.check_summaries"
       ]
     },
     "github_pages_bundle": {
@@ -1535,11 +1526,29 @@
       "id": "github_release_assets.assets_and_tags",
       "category": "github_release_binary",
       "kind": "github_api_and_tree",
-      "applies_when": "artifact_type intersects github_release_binary,generic_binary_archive,installer_or_cli_binary",
+      "applies_when": "published_release_present == true && artifact_type intersects github_release_binary,generic_binary_archive,installer_or_cli_binary",
       "assertions": [
         {
           "path": "/artifact/release_assets",
           "operator": "not_empty"
+        }
+      ]
+    },
+    {
+      "id": "github_release_assets.check_summaries",
+      "category": "github_release_binary",
+      "kind": "github_api_and_tree",
+      "applies_when": "always",
+      "assertions": [
+        {
+          "path": "/repository/release_assets/missing_summaries",
+          "operator": "empty",
+          "when": "published_release_present == true"
+        },
+        {
+          "path": "/repository/release_assets/unknown_summary_policy",
+          "operator": "empty",
+          "level": "NEEDS_AI_AGENT_REVIEW"
         }
       ]
     },

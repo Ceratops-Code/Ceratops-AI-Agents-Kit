@@ -711,10 +711,7 @@ def repository_workflow(
                 )
             commands.append(value)
     steps: list[str] = []
-    for location, group in operation_entries(sdlc).items():
-        prefix = "repository.actions.pre-build-checks.check-groups."
-        if not location.startswith(prefix):
-            continue
+    for location, group in operation_entries(sdlc, repository_health_only=True).items():
         for step in group.get("steps", []):
             argv = step.get("run")
             if not argv:
@@ -728,7 +725,7 @@ def repository_workflow(
                 for argument in argv
             )
             steps.extend([
-                f"      - name: {location.removeprefix(prefix)}",
+                f"      - name: {location.removeprefix('repository.actions.pre-build-checks.check-groups.')}",
                 "        shell: bash",
                 f"        working-directory: {json.dumps(step.get('cwd', '.'))}",
                 "        run: |",

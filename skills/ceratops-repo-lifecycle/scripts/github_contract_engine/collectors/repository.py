@@ -75,18 +75,18 @@ def _parse_datetime(value: Any) -> dt.datetime | None:
         return None
 
 
-def _latest_stable_release_assets_count(releases: list[Any]) -> int:
-    """Count assets only on the newest published non-prerelease release."""
-
-    stable = [
-        release
-        for release in releases
-        if isinstance(release, dict)
-        and not release.get("draft")
-        and not release.get("prerelease")
-    ]
+def collect_release_assets(
+    releases: list[Any], *, summary_repository: str | None = None,
+) -> dict[str, Any]:
+    """Separate published products from test evidence and check the tagged release policy."""
+    published = [item for item in releases if isinstance(item, dict) and not item.get("draft")]
+    stable = [item for item in published if not item.get("prerelease")]
+    facts: dict[str, Any] = {
+        "published": bool(published),
+        "latest_product_count": 0, "missing_summaries": [], "unknown_summary_policy": [],
+    }
     if not stable:
-        return 0
+        return facts
 
     def published_timestamp(release: dict[str, Any]) -> float:
         published = _parse_datetime(
@@ -99,8 +99,108 @@ def _latest_stable_release_assets_count(releases: list[Any]) -> int:
         return published.timestamp()
 
     latest = max(stable, key=published_timestamp)
-    assets = latest.get("assets", [])
-    return len(assets) if isinstance(assets, list) else 0
+    facts["latest_product_count"] = sum(
+        isinstance(asset, dict) and asset.get("name") != "check_summary.json"
+        for asset in _items(latest.get("assets"))
+    )
+    if not summary_repository:
+        return facts
+
+    # The repository Release workflow publishes final vMAJOR.MINOR.PATCH tags.
+    # A completed attachment already answers the question without any history read.
+    tags = sorted({
+        tag for release in stable if isinstance(tag := release.get("tag_name"), str)
+        and re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", tag)
+        and not any(isinstance(a, dict) and a.get("name") == "check_summary.json"
+                    and a.get("state") == "uploaded" for a in _items(release.get("assets")))
+    })
+    owner, name = summary_repository.split("/", 1)
+    # Query exact refs together. An existing tag without a Release workflow is
+    # different from a missing tag or an inaccessible repository.
+    for start in range(0, len(tags), 50):
+        batch = tags[start:start + 50]
+        fields = []
+        for index, tag in enumerate(batch):
+            ref = f"refs/tags/{tag}"
+            fields.append(f't{index}:object(expression:{json.dumps(ref)}) {{oid}}')
+            for ext in ("yml", "yaml"):
+                path = f"{ref}:.github/workflows/release.{ext}"
+                fields.append(f'{ext}{index}:object(expression:{json.dumps(path)}) {{... on Blob {{text}}}}')
+        query = ("query($owner:String!,$name:String!) {repository(owner:$owner,name:$name) {"
+                 + " ".join(fields) + "}}")
+        result = run_gh_api("POST", "graphql", {"query": query, "variables": {"owner": owner, "name": name}})
+        body = result.data if isinstance(result.data, dict) else {}
+        repo = (body.get("data") or {}).get("repository")
+        if not result.ok or body.get("errors") or not isinstance(repo, dict):
+            cause = result.message or str(body.get("errors") or "GitHub did not return the repository")
+            facts["unknown_summary_policy"].append(f"{', '.join(batch)}: {cause}")
+            continue
+        for index, tag in enumerate(batch):
+            if not repo.get(f"t{index}"):
+                facts["unknown_summary_policy"].append(f"{tag}: release tag unavailable")
+                continue
+            for ext in ("yml", "yaml"):
+                key = f"{ext}{index}"
+                if key in repo and repo[key] is None:
+                    continue
+                blob = repo.get(key)
+                try:
+                    if not isinstance(blob, dict) or not isinstance(blob.get("text"), str):
+                        raise ValueError("workflow contents unavailable")
+                    workflow = yaml.safe_load(blob["text"])
+                    if not isinstance(workflow, dict):
+                        raise ValueError("workflow is not a mapping")
+                except (ValueError, yaml.YAMLError) as exc:
+                    facts["unknown_summary_policy"].append(f"{tag} release.{ext}: {exc}")
+                    continue
+                events = workflow.get("on", workflow.get(True))
+                dispatch = events.get("workflow_dispatch") if isinstance(events, dict) else None
+                inputs = dispatch.get("inputs") if isinstance(dispatch, dict) else None
+                if not isinstance(inputs, dict) or not {"version", "source_commit"} <= inputs.keys():
+                    continue
+                jobs = workflow.get("jobs")
+                if not isinstance(jobs, dict):
+                    continue
+                # Follow the summary from the producing job to the publication
+                # job. Job IDs and the temporary Actions artifact name may differ.
+                summaries: set[tuple[str, str]] = set()
+                downloads: set[tuple[str, str]] = set()
+                attaches_summary = False
+                for job_id, job in jobs.items():
+                    if not isinstance(job, dict) or not isinstance(job.get("steps"), list):
+                        continue
+                    needs = job.get("needs", [])
+                    needs = [needs] if isinstance(needs, str) else needs
+                    permissions = job.get("permissions", workflow.get("permissions"))
+                    can_publish = permissions == "write-all" or (
+                        isinstance(permissions, dict) and permissions.get("contents") == "write")
+                    for step in job["steps"]:
+                        if not isinstance(step, dict) or not isinstance(step.get("with"), dict):
+                            continue
+                        settings = step["with"]
+                        action = str(step.get("uses", "")).partition("@")[0].lower()
+                        if action in {"softprops/action-gh-release", "actions/upload-release-asset"}:
+                            # These actions declare release attachments directly.
+                            # An artifact retained only by Actions is not a release asset.
+                            paths = settings.get("files" if action == "softprops/action-gh-release" else "asset_path")
+                            if isinstance(paths, str) and any(
+                                path.strip().rsplit("/", 1)[-1] == "check_summary.json" for path in paths.splitlines()
+                            ) and settings.get("asset_name", "check_summary.json") == "check_summary.json":
+                                attaches_summary = True
+                        artifact = settings.get("name")
+                        if not isinstance(artifact, str):
+                            continue
+                        if action == "actions/upload-artifact" and settings.get("if-no-files-found") == "error" and any(
+                            path.strip().removeprefix("./") == ".ceratops/check_summary.json"
+                            for path in str(settings.get("path", "")).splitlines()
+                        ):
+                            summaries.add((job_id, artifact))
+                        if action == "actions/download-artifact" and can_publish and isinstance(needs, list):
+                            downloads.update((producer, artifact) for producer in needs if isinstance(producer, str))
+                if attaches_summary or summaries & downloads:
+                    facts["missing_summaries"].append(f"{tag}: check_summary.json")
+                    break
+    return facts
 
 
 def _workflow_run_timestamp(run: dict[str, Any]) -> float:
@@ -1027,12 +1127,14 @@ def collect_repository(
             workflow_policy.setdefault(key, [])
 
     local_for_types = {**local, "files": paths}
-    releases = _items(
-        _result(
-            fetched, "/repos/${owner}/${repo}/releases?per_page=100", parameters
-        ).data
-    )
-    release_assets_count = _latest_stable_release_assets_count(releases)
+    release_response = _result(fetched, "/repos/${owner}/${repo}/releases?per_page=100", parameters)
+    releases = _items(release_response.data)
+    check_summaries = _uses_state_path(rules, "/repository/release_assets/")
+    release_assets = collect_release_assets(releases, summary_repository=(
+        f"{parameters['owner']}/{parameters['repo']}" if check_summaries and release_response.ok else None
+    ))
+    if check_summaries and not release_response.ok:
+        release_assets["unknown_summary_policy"].append(release_response.message or "GitHub release inventory unavailable")
     declared_artifact_types = [
         str(contract["artifact_type"])
         for contract in parameters.get("artifact_contracts", [])
@@ -1045,7 +1147,7 @@ def collect_repository(
         local_for_types,
         topics,
         artifact_type_system,
-        release_assets_count,
+        release_assets["latest_product_count"],
         declared_artifact_types,
     )
 
@@ -1424,6 +1526,7 @@ def collect_repository(
             ),
             "workflow_text": workflow_text,
         },
+        "release_assets": release_assets,
         "stale": {
             "pull_requests": {
                 "inventory": pulls,
