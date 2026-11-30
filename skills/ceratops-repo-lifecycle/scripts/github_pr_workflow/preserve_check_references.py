@@ -40,7 +40,7 @@ def parse_promotion_scope(
 ) -> dict[str, Any]:
     """Read the task branch tips belonging to one recorded promotion."""
     expected_fields = {"version", "target_branch", "target_commit", "sources"}
-    if not isinstance(raw_scope, dict) or set(raw_scope) - {"timings_seconds"} != expected_fields:
+    if not isinstance(raw_scope, dict) or set(raw_scope) - {"timings_seconds", "reviewed_release_inputs"} != expected_fields:
         raise error_type(
             "Pending-work scope requires version, target_branch, "
             "target_commit and sources."
@@ -62,6 +62,11 @@ def parse_promotion_scope(
             "Pending-work scope does not match the recorded promotion branch and "
             "commit."
         )
+    reviewed = raw_scope.get("reviewed_release_inputs", [])
+    if not isinstance(reviewed, list) or any(
+        not isinstance(commit, str) or not FULL_SHA_RE.fullmatch(commit) for commit in reviewed
+    ):
+        raise error_type("The promotion has invalid reviewed release commits.")
     normalized_sources: list[dict[str, str]] = []
     source_branches: set[str] = set()
     for index, raw_source in enumerate(raw_sources, start=1):
@@ -113,6 +118,7 @@ def parse_promotion_scope(
         "target_branch": target_branch,
         "target_commit": target_commit,
         "sources": sorted(normalized_sources, key=lambda source: source["branch"]),
+        **({"reviewed_release_inputs": reviewed} if reviewed else {}),
         **({"timings_seconds": raw_scope["timings_seconds"]} if "timings_seconds" in raw_scope else {}),
     }
 
@@ -169,7 +175,7 @@ def discard_check_references(repo_root: pathlib.Path, branch: str) -> dict[str, 
             return {"status": "completed", "removed_references": 0}
         scope = json.loads(path.read_text(encoding="utf-8"))
         fields = {"version", "target_branch", "target_commit", "sources"}
-        if (not isinstance(scope, dict) or set(scope) - {"timings_seconds"} not in (fields, fields | {"check_results"})
+        if (not isinstance(scope, dict) or set(scope) - {"timings_seconds", "reviewed_release_inputs"} not in (fields, fields | {"check_results"})
                 or scope.get("version") != PENDING_WORK_SCOPE_VERSION
                 or scope.get("target_branch") != branch
                 or not isinstance(scope.get("sources"), list)

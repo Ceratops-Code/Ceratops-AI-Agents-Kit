@@ -16,9 +16,10 @@ its GitHub gates, synchronization and shipped-task cleanup.
 - (D) Invocation contract: bind `<skill-root>` to the directory containing this
   action's parent `SKILL.md`; require
   `<skill-root>/scripts/promote-repository.py` once before the first call.
-  Invoke that exact path with the working directory equal to its `--repo-root`
-  value; stop if it is absent and never resolve it relative to that repository.
   Pass the promoting chat's selected task worktree as `--repo-root`.
+  For `--ship-after-promotion`, launch the command from the primary checkout
+  so the calling shell releases the task directory for Ship's cleanup.
+  Local promotion can be launched from the task worktree.
   The helper merges and checks there; only its guarded release update and
   installation use the primary checkout. Repo-owned contract paths follow
   the checkout where that phase runs.
@@ -42,7 +43,10 @@ its GitHub gates, synchronization and shipped-task cleanup.
   `--ship-after-promotion` as its complete operation choice. Do not add
   `--run-operation` or `--no-run-operation`; Ship merges the accepted
   candidate and can perform the requested local deployment after merge.
-  The repository's GitHub Actions Release workflow publishes a version.
+  Supply `--include-unpublished-release COMMIT` for any separately authorized
+  incoming staging history. The value is its full Git commit, and the option
+  can be repeated. The repository's GitHub Actions Release workflow publishes
+  a version.
 - (D) Fast-change callers may prepare a clean release checkout without
   promotion or deployment:
   `python
@@ -228,11 +232,22 @@ output and supplies the task folder for other requested operations.
    it leaves a worktree and branch untouched when the worktree's parent chain
    has no `worktrees` directory component and reports the exact preserved path.
 
-The helper uses an existing release batch without fetching or updating main.
+Local-only Promote uses an existing release batch without fetching main.
 If release is absent, it fetches current remote main, advances main through the
 same expected-old-commit guard and creates release. Setup repair undoes only
 changes made by that setup while their refs still have the values it wrote.
 `--prepare-release-only` requires clean main and stops after this baseline setup.
+
+For shipping, Promote fetches the remote release and main branches and merges
+the authorized commits in the task worktree. Its declared bootstrap runs before
+the candidate checks. A conflict reports its paths and preserves both staging
+branches. Ship runs from the primary checkout under the same lock. Its push
+is bound to the accepted commit and the remote staging tip used in preparation.
+A changed candidate returns to Promote before publication continues.
+Dependency finalization supplies each selected GitHub head as
+`--reviewed-pr-commit COMMIT`. Promote checks the selection under the release
+lock and records its input commits with the accepted release. A retry can
+therefore include the versions and check summary that Promote itself committed.
 
 Every submitted branch is merged into the task worktree before checks start.
 The returned result distinguishes submitted commits, the tested commit and the

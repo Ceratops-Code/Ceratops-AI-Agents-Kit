@@ -786,10 +786,13 @@ def test_task_merge_preserves_published_and_unpublished_commits(
         assert run_git(repo, "for-each-ref", "refs/remotes/other").stdout == ""
 
 
-@pytest.mark.parametrize("conflict", [False, True])
+@pytest.mark.parametrize(("route", "conflict"), [
+    ("local", False), ("local", True), ("remote-staging", False),
+    ("remote-staging", True), ("unapproved-staging", False),
+])
 def test_task_merge_preserves_main_merges_and_reports_conflicts(
     tmp_path: pathlib.Path,
-    conflict: bool,
+    conflict: bool, route: str, monkeypatch,
 ) -> None:
     repo, source, _, release, environment = prepare_divergent_promotion_repo(
         tmp_path / "case"
@@ -808,14 +811,41 @@ def test_task_merge_preserves_main_merges_and_reports_conflicts(
         == 0
     )
     shared = run_git(repo, "rev-parse", "HEAD").stdout.strip()
-    assert run_git(repo, "push", "origin", "main").returncode == 0
-    # Give the task the shared dependency history, then a second ordinary commit.
-    assert run_git(source, "rebase", "main").returncode == 0
+    destination = "main" if route == "local" else "refs/heads/release/local"
+    assert run_git(repo, "push", "origin", "HEAD:" + destination).returncode == 0
+    if route == "local":
+        assert run_git(source, "rebase", "main").returncode == 0
     (source / "second.txt").write_text("second task commit\n")
     assert run_git(source, "add", ".").returncode == 0
     assert run_git(source, "commit", "-m", "second task commit").returncode == 0
     old_head = run_git(source, "rev-parse", "HEAD").stdout.strip()
     assert run_git(repo, "switch", "release/local").returncode == 0
+    if route != "local":
+        from unittest.mock import Mock
+        loaded = runpy.run_path(str(PROMOTE_REPOSITORY))
+        handoff = Mock(return_value={"status": "shipped"})
+        monkeypatch.setitem(loaded["promote"].__globals__, "_ship_after_promotion", handoff)
+        args = loaded["build_parser"]().parse_args([
+            "--repo-root", str(source), "--source-branch", "approved", "--ship-after-promotion",
+            *(["--include-unpublished-release", shared] if route == "remote-staging" else []),
+        ])
+        if conflict or route == "unapproved-staging":
+            with pytest.raises(loaded["PromotionError"]) as stopped:
+                loaded["promote"](args)
+            assert stopped.value.payload["status"] == ("merge_conflict" if conflict else "release_authority_required")
+            assert run_git(repo, "rev-parse", "release/local").stdout.strip() == release
+            assert run_git(source, "status", "--porcelain").stdout == ""
+            handoff.assert_not_called()
+        else:
+            result = loaded["promote"](args)
+            assert shared in result["incoming_release_commits"]
+            tip = run_git(repo, "rev-parse", "release/local").stdout.strip()
+            assert handoff.call_args.kwargs["target_commit"] == tip
+            for parent in (old_head, shared, release):
+                assert run_git(repo, "merge-base", "--is-ancestor", parent, tip).returncode == 0
+            assert (source / "dependency.txt").read_text() == "new dependency\n"
+        assert run_git(repo, "ls-remote", "origin", destination).stdout.split()[0] == shared
+        return
     result = subprocess.run(
         [
             sys.executable,

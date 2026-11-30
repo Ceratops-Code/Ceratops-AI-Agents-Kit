@@ -30,6 +30,10 @@ Synchronize local main and perform requested installation and task cleanup.
 - Start a fresh Ship from the clean `release/local` checkout. The helper
   takes the commit from Git, including a commit made directly on that branch.
   An explicit `--commit` identifies the exact shipment on retry.
+- In composed shipping, Promote supplies the tested commit and the remote
+  staging tip used to prepare it. A concurrent staging update or new main
+  content returns to preparation in the task worktree. A standalone Ship
+  reports when its candidate needs that preparation.
 - After a successful merge, local synchronization and any requested install,
   Ship looks for Promote's list of task branches. If the shipped commit contains
   the recorded promotion, Ship can retire the listed branches at their recorded

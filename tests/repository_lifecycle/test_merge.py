@@ -769,12 +769,12 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
         monkeypatch.setattr(queue, "branch_freshness", Mock(return_value={"status": "current"}))
         monkeypatch.setattr(queue, "resolve_checkout", Mock(return_value={"status": "found", "path": str(checkout)}))
         monkeypatch.setattr(queue, "fetch_default_branch_head", Mock(return_value={"status": "ok", "commit": base_commit}))
-        for name in ("exact_ci_evidence", "registry_evidence"):
-            monkeypatch.setattr(queue, name, Mock(return_value={"status": "ok"}))
+        monkeypatch.setattr(queue, "exact_ci_evidence", Mock(return_value={"status": "ok"}))
+        monkeypatch.setattr(queue, "alert_registry_evidence", Mock(side_effect=AssertionError("Security PR lookup")))
         monkeypatch.setattr(queue, "fetch_ci_annotations", Mock(return_value={"status": "ok",
                             "counts": {"warning": 0, "failure": 0}}))
         opts = [arg for url in urls + [urls[0].lower() + "/"] for arg in ("--pr", url)]
-        assert call("review", *opts) == 0
+        assert call("review", "--retarget-dependency-prs", *opts) == 0
         reviewed = json.loads(review_path.read_text())
         assert reviewed["selected_prs"] == urls and not reviewed["outcome"]["blocked"], reviewed["blockers"]
         assert [(row["repo"], pr["number"]) for row in reviewed["repositories"] for pr in row["pull_requests"]] == targets
@@ -845,7 +845,7 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
             assert args.sync_helper == root / "sync-local-repo-checkouts.py"
         else:
             assert not final.exists()
-            assert args.retarget_dependency_prs
+            assert args.retarget_dependency_prs is custom
         selected.write_text(json.dumps(report(phase)))
         return 0
     monkeypatch.setattr(queue, "prepare_dependency_review" if phase == "review" else phase, handler)

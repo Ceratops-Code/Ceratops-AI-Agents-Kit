@@ -966,25 +966,51 @@ def test_ship_handoff_keeps_same_process_lock(tmp_path, monkeypatch, caller):
 
 
 @pytest.mark.parametrize(
-    "metadata",
+    ("metadata", "remote_change"),
     [
-        [],
-        ["--title", "Complete Dev Tools catalog"],
-        ["--body", "Use explicit exclusions.\n\nPreserve deployment.\n"],
-        ["--title", "Complete Dev Tools catalog", "--body", "Exact description"],
-        ["--body", ""],
+        ([], None),
+        (["--title", "Complete Dev Tools catalog"], None),
+        (["--body", "Use explicit exclusions.\n\nPreserve deployment.\n"], None),
+        (["--title", "Complete Dev Tools catalog", "--body", "Exact description"], None),
+        (["--body", ""], None),
+        ([], "release/local"), ([], "main"),
     ],
-    ids=["defaults", "title", "body", "both", "empty-body"],
+    ids=["defaults", "title", "body", "both", "empty-body", "staging-moved", "main-moved"],
 )
 def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
     tmp_path: pathlib.Path,
-    metadata: list[str],
+    metadata: list[str], remote_change: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo, approved_head, log, _ = prepare_repository_lifecycle_repo(tmp_path)
     assert run_git(repo, "switch", "main").returncode == 0
-    task = tmp_path / "task"
+    task = tmp_path / "worktrees" / repo.name / "approved"
     assert run_git(repo, "worktree", "add", str(task), "approved").returncode == 0
+    late_commit = None
+    if remote_change:
+        assert run_git(repo, "switch", "-c", "other-release").returncode == 0
+        (repo / "remote-input.txt").write_text("updated")
+        assert run_git(repo, "add", ".").returncode == 0
+        assert run_git(repo, "commit", "-m", "Concurrent release input").returncode == 0
+        late_commit = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        assert run_git(repo, "switch", "main").returncode == 0
+        (task / "dependency.lock").write_text("selected")
+        contract = task / ".ceratops/sdlc/sdlc.yml"
+        doc = json.loads(contract.read_text().replace('"capabilities"', '"tools"'))
+        doc["version"] = 5
+        doc["repository"]["actions"]["bootstrap"] = {"requires": {"tools": []}, "steps": [{"run": [
+            sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(pathlib.Path('dependency.lock').read_text())",
+            str(tmp_path / "installed")]}]}
+        doc["repository"]["actions"]["pre-build-checks"] = {"check-groups": {"installed": {"requires": {"tools": []},
+            "check-results": {"result-owner": "operation", "product-inputs": ["*.txt", "*.lock"],
+                              "check-inputs": [".ceratops/sdlc/sdlc.yml"]},
+            "steps": [{"run": [sys.executable, "-c",
+                "import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_text()=='selected'; "
+                "open(sys.argv[2],'a').write(str(pathlib.Path('remote-input.txt').exists())+'\\n')",
+                str(tmp_path / "installed"), str(tmp_path / "checks")]}]}}}
+        contract.write_text(json.dumps(doc))
+        assert run_git(task, "add", ".").returncode == 0
+        assert run_git(task, "commit", "-m", "Run locked setup before candidate checks").returncode == 0
     loaded = runpy.run_path(str(PROMOTE_REPOSITORY))
     parser = loaded["build_parser"]()
     arguments = [
@@ -1000,6 +1026,8 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
         "origin",
         "--ship-after-promotion",
         *metadata,
+        *(["--reviewed-pr-commit", run_git(task, "rev-parse", "HEAD").stdout.strip()] if remote_change == "release/local" else []),
+        *(["--include-unpublished-release", late_commit] if remote_change == "release/local" else []),
     ]
     parsed = parser.parse_args(arguments)
     assert parsed.ship_after_promotion is True
@@ -1038,6 +1066,14 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
     recorded: dict[str, object] = {}
     captured_handoff: dict[str, object] = {}
     ship_requests = []
+    original_ship = loaded["repository_ship"].ship_repository
+    github = loaded["repository_ship"].github_ship
+    if remote_change:
+        monkeypatch.setattr(github.wait_pr_checks, "resolve_repository_name", Mock(return_value="example/repo"))
+        monkeypatch.setattr(github, "_enforce_actions_availability", Mock())
+        monkeypatch.setattr(github.ensure_pr, "_publication_target", Mock())
+        monkeypatch.setattr(github, "_find_merged_pull_request", Mock(return_value=None))
+        monkeypatch.chdir(task)
 
     def run_json(command: list[str], cwd: pathlib.Path) -> tuple[int, dict[str, Any]]:
         if pathlib.Path(command[1]) == OPERATION_RUNNER:
@@ -1053,6 +1089,20 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
 
     def call_ship(request):
         ship_requests.append(request)
+        assert pathlib.Path.cwd() == repo and request.repo_root == repo
+        if remote_change:
+            assert recorded["target_commit"] == request.commit
+            if len(ship_requests) == 1:
+                assert run_git(repo, "push", "origin", f"{late_commit}:refs/heads/{remote_change}").returncode == 0
+                outcome = original_ship(request)
+                assert outcome["status"] == "release_preparation_required"
+                assert run_git(repo, "ls-remote", "origin", "refs/heads/" + remote_change).stdout.split()[0] == late_commit
+                return outcome
+            assert len(ship_requests) == 2
+            assert run_git(repo, "merge-base", "--is-ancestor", late_commit, request.commit).returncode == 0
+            # The accepted PR has merged in the fixture. Ship still performs real sync and cleanup.
+            assert run_git(repo, "push", "origin", "HEAD:refs/heads/main", "HEAD:refs/heads/release/local").returncode == 0
+            return original_ship(request)
         assert recorded["target_commit"] == approved_head
         assert pathlib.Path(str(recorded["pending_work_scope"])).is_file()
         assert run_git(repo, "rev-parse", "release/local").stdout.strip() == (
@@ -1084,6 +1134,12 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
     monkeypatch.setattr(loaded["repository_ship"], "ship_repository", call_ship)
     result = promote(parsed)
 
+    if remote_change:
+        assert result["status"] == "already_shipped" and len(ship_requests) == 2
+        assert (tmp_path / "checks").read_text().splitlines() == ["False", "True"]
+        assert run_git(repo, "rev-parse", "main").stdout.strip() == result["commit"]
+        assert not task.exists() and run_git(repo, "show-ref", "--verify", "--quiet", "refs/heads/approved").returncode == 1
+        return
     assert result == shipped
     assert len(commands) == 1
     assert pathlib.Path(commands[0][1]) == MANAGE_PENDING_WORK

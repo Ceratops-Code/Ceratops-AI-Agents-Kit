@@ -49,7 +49,7 @@ from .dependency_evidence import (
     minimum_patched_version,
     queued_repositories,
     read_pr_dependency_changes,
-    registry_evidence,
+    alert_registry_evidence,
 )
 from .dependency_finalization import finalize
 
@@ -663,7 +663,6 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 })
 
             update_evidence = []
-            registry_results: dict[tuple[Any, ...], dict[str, Any]] = {}
             for update in updates:
                 # A grouped PR can change different packages in different manifests.
                 if update["dependency_kind"] != "runtime":
@@ -672,20 +671,6 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                         package = package.lower()
                     for source in update["sources"]:
                         prs_by_declaration[(source["file"], update["ecosystem"], package)].add(pr["number"])
-                registry_key = (update["ecosystem"], update["dependency_kind"], update["package"],
-                                update["target_version"], update["change"])
-                if registry_key not in registry_results:
-                    registry_results[registry_key] = registry_evidence(update)
-                registry_item = registry_results[registry_key]
-                if registry_item.get("status") != "ok":
-                    repo_blockers.append(
-                        {
-                            "repo": full_name,
-                            "pr": number,
-                            "check": "registry_review",
-                            "message": package_failure_message(update, registry_item),
-                        }
-                    )
                 dependency_tree_item = update.pop("dependency_tree")
                 if dependency_tree_item.get("status") != "ok":
                     repo_blockers.append(
@@ -701,14 +686,12 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 update_evidence.append(
                     {
                         "update": update,
-                        "registry": registry_item,
                         "dependency_tree": dependency_tree_item,
                     }
                 )
 
             if len(update_evidence) == 1:
                 update_summary = update_evidence[0]["update"]
-                registry = update_evidence[0]["registry"]
                 dependency_tree = update_evidence[0]["dependency_tree"]
             else:
                 update_summary = {
@@ -717,7 +700,6 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                     "updates": updates,
                     "update_type": aggregate_update_type(updates),
                 }
-                registry = aggregate_package_evidence(update_evidence, "registry")
                 dependency_tree = aggregate_package_evidence(
                     update_evidence, "dependency_tree"
                 )
@@ -730,7 +712,6 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                     "live": live,
                     "dependency_comparison": comparison,
                     "update": update_summary,
-                    "registry": registry,
                     "dependency_tree": dependency_tree,
                     "ci_annotations": ci_annotations,
                     "decision_gates": {
@@ -812,8 +793,11 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 alert_registry = {"status": "unavailable", "reason": "no_patched_version_listed"}
             elif alert_update.get("package") and not alert_update.get("target_version"):
                 alert_registry = {"status": "unavailable", "reason": "unparsed_patched_version_range"}
+            elif candidates:
+                alert_registry = {"status": "ok", "source": "github_advisory",
+                                  "first_patched_version": alert_update["target_version"]}
             else:
-                alert_registry = registry_evidence(alert_update)
+                alert_registry = alert_registry_evidence(alert_update)
             tree_key = (
                 str(alert_update.get("ecosystem")).lower(),
                 str(alert_update.get("package")).lower().replace("_", "-"),
@@ -979,7 +963,7 @@ def build_parser() -> argparse.ArgumentParser:
     review_parser.add_argument("--automation-dir", type=pathlib.Path, help="Supply scope and required adapter/output paths from this directory; explicit options override defaults.")
     review_parser.add_argument(
         "--retarget-dependency-prs", action="store_true",
-        help="Move eligible open Dependabot PRs to published release/local before collecting PR evidence. Enabled by --automation-dir.",
+        help="Move eligible open Dependabot PRs to published release/local before collecting PR evidence. The scheduled job supplies this flag explicitly.",
     )
     review_parser.add_argument("--org", required=True)
     review_parser.add_argument("--exclude-repo", action="append", default=[])
@@ -1042,7 +1026,6 @@ def automation_arguments(arguments: list[str], root: pathlib.Path) -> list[str]:
     ]
     if arguments[0] == "review":
         defaults += [
-            "--retarget-dependency-prs",
             "--output", str(root / "dependabot-repository-review.json"),
         ]
     else:

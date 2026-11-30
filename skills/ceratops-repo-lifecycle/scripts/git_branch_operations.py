@@ -7,6 +7,7 @@ The caller-specific error classes preserve each workflow's failure contract.
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import subprocess
@@ -480,6 +481,57 @@ def fast_forward_branch(worktree: pathlib.Path, revision: str, *, expected_old_c
             "status": "state_changed", "ref_updated_to": target, "actual_head": current,
             "checkout_error": _command_detail(copied) if copied.returncode else None})
     _clean(worktree, "after fast-forward")
+
+
+def remote_branch_head(
+    repo_root: pathlib.Path, remote_name: str, branch: str
+) -> str | None:
+    output = require_output(
+        _git(
+            repo_root,
+            "ls-remote",
+            "--heads",
+            remote_name,
+            f"refs/heads/{branch}",
+        ),
+        cwd=repo_root,
+    )
+    if not output:
+        return None
+    return output.split()[0]
+
+
+def require_authorized_release_history(
+    root: pathlib.Path, tip: str, allowed: list[str], *, reviewed_branch: str | None = None,
+) -> None:
+    """Admit reviewed ancestry, an acceptance for those inputs, and content-neutral merges."""
+    if reviewed_branch:
+        from github_pr_workflow.preserve_check_references import parse_promotion_scope, scope_path
+
+        path = scope_path(root, reviewed_branch)
+        if path.is_file():
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(record, dict) and record.get("reviewed_release_inputs"):
+                acceptance = parse_promotion_scope(record, root, reviewed_branch, record.get("target_commit"))
+                # Build may have committed versions and a check summary. Only
+                # acceptance for currently authorized inputs admits that work.
+                if set(acceptance["reviewed_release_inputs"]).issubset(allowed):
+                    allowed = [*allowed, acceptance["target_commit"]]
+    extra = require_output(_git(root, "rev-list", tip, "--not", *allowed), cwd=root).splitlines()
+    unapproved = []
+    for commit in extra:
+        parents = require_output(_git(root, "show", "-s", "--format=%P", commit), cwd=root).split()
+        if len(parents) == 2:
+            merged = run_command(_git(root, "merge-tree", "--write-tree", *parents), cwd=root)
+            if not merged.returncode and merged.stdout.splitlines()[0] == require_output(
+                _git(root, "show", "-s", "--format=%T", commit), cwd=root
+            ).strip():
+                continue
+        unapproved.append(commit)
+    if unapproved:
+        message = f"Unapproved unpublished commits in {tip}: {', '.join(unapproved)}"
+        raise PromotionError(message, {"status": "release_authority_required", "message": message,
+                             "release_tip": tip, "unapproved_commits": unapproved})
 
 
 def merge_release_into_task(worktree: pathlib.Path, release_commit: str) -> str:

@@ -517,24 +517,6 @@ def _live_pr(
     return data
 
 
-def _remote_head(
-    repo_root: pathlib.Path, remote_name: str, branch: str
-) -> str | None:
-    output = require_output(
-        _git(
-            repo_root,
-            "ls-remote",
-            "--heads",
-            remote_name,
-            f"refs/heads/{branch}",
-        ),
-        cwd=repo_root,
-    )
-    if not output:
-        return None
-    return output.split()[0]
-
-
 def restore_reusable_branch(
     repo_root: pathlib.Path,
     *,
@@ -553,7 +535,7 @@ def restore_reusable_branch(
         raise ShipError(
             f"Reusable local branch {branch!r} is not at synchronized main."
         )
-    remote_head = _remote_head(repo_root, remote_name, branch)
+    remote_head = git_branches.remote_branch_head(repo_root, remote_name, branch)
     if remote_head == synchronized_head:
         return {"branch": branch, "status": "already_aligned", "head": remote_head}
     if remote_head is None:
@@ -690,6 +672,7 @@ def ship(args: argparse.Namespace) -> dict[str, Any]:
     ):
         report_phase("github_ship", enabled=getattr(args, "report_directory", None) is not None)
         completed_result = None
+        publish = None
         try:
             repo_root = args.repo_root.expanduser().resolve(strict=True)
             if not repo_root.is_dir():
@@ -725,14 +708,23 @@ def ship(args: argparse.Namespace) -> dict[str, Any]:
                         or require_output(_git(repo_root, "rev-parse", "HEAD"), cwd=repo_root).strip() != commit):
                     raise ShipError("Publishing requires the selected branch checked out at its current tip.")
                 _enforce_actions_availability(repository, commit)
-                published = ensure_pr.ensure_pr(argparse.Namespace(
+                publish = argparse.Namespace(
                     repo_root=repo_root, repo=repository, head_branch=args.head_branch, base_branch=args.base_branch,
                     remote_name=args.remote_name, title=args.title, body=args.body,
-                ))
+                    accepted_commit=commit, prepared_remote_heads=getattr(args, "prepared_remote_heads", None),
+                    require_base_in_source=getattr(args, "require_base_in_source", False),
+                )
+                published = ensure_pr.ensure_pr(publish)
+                if published.get("status") == "release_preparation_required":
+                    return published
+                publish.publication_phase = "pr_ready"
                 pr_number, url = published["pr"], published["url"]
                 pr = str(pr_number)
                 live = _live_pr(repo_root, repository, pr)
                 if live.get("headRefOid") != commit:
+                    if publish.prepared_remote_heads is not None:
+                        return {"status": "release_preparation_required", "branch": args.head_branch,
+                                "expected": commit, "observed": live.get("headRefOid"), "commit": commit}
                     raise ShipError("The pull request head changed before Ship ran its checks.")
                 review_replies = _address_review_replies(
                     args, repo_root=repo_root, repository=repository, pr=pr, commit=commit,
@@ -749,7 +741,8 @@ def ship(args: argparse.Namespace) -> dict[str, Any]:
                     if getattr(args, "require_base_in_source", False):
                         latest_base = _fresh_remote_base_head(repo_root, args.remote_name, args.base_branch)
                         if not git_branches._is_ancestor(repo_root, latest_base, commit):
-                            raise ShipError("GitHub main has changes outside the selected release commit. Integrate main into release/local before retrying Ship.")
+                            return {"status": "release_preparation_required", "branch": args.base_branch,
+                                    "observed": latest_base, "commit": commit}
                     outcome = merge.merge_verified_pr(argparse.Namespace(
                         pr=pr, repo_root=repo_root, repo=repository, merge_method=args.merge_method,
                         admin=True, auto=False, delete_branch=args.delete_branch, wait_seconds=0,
@@ -763,6 +756,7 @@ def ship(args: argparse.Namespace) -> dict[str, Any]:
                     merge_commit = (live.get("mergeCommit") or {}).get("oid")
                 else:
                     raise ShipError(f"Pull request {pr} is {live.get('state')!r}.")
+            publish = None  # GitHub has merged; remaining failures belong to local synchronization.
             synchronized = sync.sync_main(argparse.Namespace(
                 repo_root=repo_root, main_branch=args.base_branch, remote_name=args.remote_name,
                 align_branch=[args.head_branch] if args.reusable_head else [],
@@ -780,6 +774,23 @@ def ship(args: argparse.Namespace) -> dict[str, Any]:
                 "review_replies": review_replies, "changes": [*changes, "synchronized"],
             }
             return completed_result
+        except (CommandError, ShipError, ensure_pr.EnsurePrError, merge.WorkflowError):
+            # A rejected lease or a changed PR while CI was running requires
+            # preparation. Keep the original failure when its inputs still match.
+            expected = getattr(publish, "prepared_remote_heads", None)
+            phase = getattr(publish, "publication_phase", None)
+            if expected is None or phase not in {"pushing", "pushed", "pr_ready"}:
+                raise
+            expected_tip = expected[args.head_branch] if phase == "pushing" else commit
+            remote_head = git_branches.remote_branch_head(repo_root, args.remote_name, args.head_branch)
+            if remote_head != expected_tip:
+                return {"status": "release_preparation_required", "branch": args.head_branch,
+                        "expected": expected_tip, "observed": remote_head, "commit": commit}
+            latest_base = _fresh_remote_base_head(repo_root, args.remote_name, args.base_branch)
+            if latest_base != expected[args.base_branch] and not git_branches._is_ancestor(repo_root, latest_base, commit):
+                return {"status": "release_preparation_required", "branch": args.base_branch,
+                        "observed": latest_base, "commit": commit}
+            raise
         finally:
             if completed_result is not None and completed_result.get("status") in {"shipped", "already_shipped"}:
                 remove_resolved_failures(
