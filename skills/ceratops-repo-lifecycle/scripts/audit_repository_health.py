@@ -30,7 +30,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-
 from collect_repository_targets import (
     RepositoryScopeConfig,
     RepositoryScopeError,
@@ -202,8 +201,8 @@ def cleanup_task_artifacts(
 def load_config(path: Path, scope_path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        raise SystemExit(f"config not found: {path}")
+    except FileNotFoundError as exc:
+        raise SystemExit(f"config not found: {path}") from exc
     except json.JSONDecodeError as exc:
         raise SystemExit(f"invalid JSON in {path}: {exc}") from exc
     if not isinstance(data, dict):
@@ -862,7 +861,7 @@ def compact_contract_result(
     findings: list[dict[str, Any]] = []
     approved_drift_count = 0
     result_counts: dict[str, Any] = {}
-    community_profile: dict[str, int | None] = {
+    community_profile: dict[str, Any] = {
         "health_percentage": None,
         "target_percentage": None,
     }
@@ -882,9 +881,15 @@ def compact_contract_result(
             approved_drift_count = len(approved_drift)
         profile_value = summary.get("community_profile")
         if isinstance(profile_value, dict):
-            for key in community_profile:
+            for key in ("health_percentage", "target_percentage"):
                 value = profile_value.get(key)
                 community_profile[key] = value if type(value) is int else None
+            applicable = profile_value.get("applicable")
+            if type(applicable) is bool:
+                community_profile["applicable"] = applicable
+            reason = profile_value.get("unavailable_reason")
+            if "unavailable_reason" in profile_value and reason in {"fork", "archived", "api_unavailable", None}:
+                community_profile["unavailable_reason"] = reason
 
     displayed = findings[:COMPACT_FINDING_LIMIT]
     return {

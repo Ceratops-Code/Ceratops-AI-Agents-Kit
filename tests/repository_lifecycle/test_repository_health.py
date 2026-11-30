@@ -17,9 +17,8 @@ import tempfile
 import threading
 import time
 import unittest
-from urllib.error import HTTPError
 from unittest import mock
-
+from urllib.error import HTTPError
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 HEALTH_TARGETS_PATH = REPO_ROOT / 'skills/ceratops-repo-lifecycle/scripts/audit_repository_health.py'
@@ -79,9 +78,15 @@ class RepositoryHealthTests(unittest.TestCase):
     def test_health_reports_active_repository_branch_and_workflow_policies(self) -> None:
         scripts = HEALTH_TARGETS_PATH.parent
         with mock.patch.object(sys, "path", [str(scripts), *sys.path]):
-            from github_contract_engine.collectors.repository import assess_workflow_triggers, collect_repository
+            from github_contract_engine.collectors.repository import (
+                assess_workflow_triggers,
+                collect_repository,
+            )
             from github_contract_engine.compare_states import compare_states
-            from github_contract_engine.compose_desired_state import compose_desired_state, repo_subset_ids
+            from github_contract_engine.compose_desired_state import (
+                compose_desired_state,
+                repo_subset_ids,
+            )
             from github_contract_engine.github_api import ApiResult
 
         contract_path = scripts.parent / "references" / "contracts" / "github-repo-deterministic-contract.json"
@@ -113,6 +118,46 @@ class RepositoryHealthTests(unittest.TestCase):
                     if finding["path"] == "/repository/repo/delete_branch_on_merge"
                 ]
                 self.assertEqual(levels, ["WARN"] if warns else [])
+
+        from github_contract_engine.collectors.local_repository import (
+            collect_local_repository,
+        )
+        code_path = scripts.parent / "references/contracts/code-repo-deterministic-contract.json"
+        code_contract = json.loads(code_path.read_text(encoding="utf-8"))
+        rule = next(item for item in code_contract["checks"] if item["id"] == "content.repository_validation")
+        for repository, marker, declared, workflow, configuration_only in (
+            ("Ceratops-Code/renovate-config", True, False, True, True),
+            ("RomanOstr/renovate-config", True, False, True, True),
+            ("example/renovate-config", True, False, True, False),
+            ("RomanOstr/application", True, False, True, False),
+            ("RomanOstr/renovate-config", False, False, True, False),
+            ("RomanOstr/renovate-config", True, True, True, False),
+            ("RomanOstr/renovate-config", True, False, False, True),
+        ):
+            with self.subTest(repository=repository, marker=marker, declared=declared, workflow=workflow), tempfile.TemporaryDirectory() as temporary:
+                root = pathlib.Path(temporary)
+                if marker:
+                    (root / "org-inherited-config.json").write_text("{}", encoding="utf-8")
+                if workflow:
+                    path = root / ".github/workflows/validate.yml"
+                    path.parent.mkdir(parents=True)
+                    path.write_text("jobs: {checks: {steps: [{run: 'npm --prefix scripts run check'}]}}", encoding="utf-8")
+                if declared:
+                    path = root / ".ceratops/sdlc/sdlc.yml"
+                    path.parent.mkdir(parents=True)
+                    path.write_text("invalid: declaration", encoding="utf-8")
+                for _ in range(2):
+                    local = collect_local_repository(str(root), [rule], repository=repository)
+                    self.assertEqual(local["compatibility"]["applicable"], not configuration_only)
+                    facts = local["repository_validation"]
+                    self.assertEqual(facts.get("sdlc_required", True), not configuration_only)
+                    self.assertEqual(facts["valid"], configuration_only and workflow)
+                    compared = compare_states(
+                        {"local": local, "local_repo_path": str(root)},
+                        {"rules": [rule], "contracts": [code_contract], "parameters": {"local_repo_path": str(root)}},
+                    )
+                    errors = [item for item in compared["findings"] if item["level"] == "ERROR"]
+                    self.assertEqual(bool(errors), not (configuration_only and workflow))
 
         filename = ".github/workflows/test.yml"
         authors = ("dependabot", "dependabot[bot]", "renovate", "renovate[bot]")
@@ -368,11 +413,15 @@ class RepositoryHealthTests(unittest.TestCase):
             return {
                 "repo": repo["repo"], "local_path": repo["local_path"],
                 "status": "completed", "exit_code": 0, "failure": None,
-                "summary": {"community_profile": {"health_percentage": 87, "target_percentage": 100}},
+                "summary": {"community_profile": profile},
             }
 
-        for selection in (["--all-configured"], ["--repo", "Ceratops-Code/example"]):
-            with self.subTest(selection=selection), tempfile.TemporaryDirectory() as raw:
+        profiles = (
+            {"health_percentage": 87, "target_percentage": 100},
+            {"health_percentage": None, "target_percentage": 100, "applicable": False, "unavailable_reason": "fork"},
+        )
+        for selection, profile in ((selection, profile) for selection in (["--all-configured"], ["--repo", "Ceratops-Code/example"]) for profile in profiles):
+            with self.subTest(selection=selection, profile=profile), tempfile.TemporaryDirectory() as raw:
                 arguments = ["audit_repository_health.py", "--run-health-contracts", "--config", str(target_config), "--scope-config", str(scopes), "--projects-root", raw, "--task-id", "cli-audit", *selection]
                 with mock.patch.object(repository_scopes, "gh_api_paginate", return_value=[entry]), \
                      mock.patch.object(repository_scopes, "require_json", return_value=entry), \
@@ -381,7 +430,7 @@ class RepositoryHealthTests(unittest.TestCase):
                     self.assertEqual(health_targets.main(), 0)
                 payload = json.loads(output.call_args.args[0])
                 self.assertEqual(run.call_count, 1)
-                self.assertEqual(payload["results"][0]["community_profile"], {"health_percentage": 87, "target_percentage": 100})
+                self.assertEqual(payload["results"][0]["community_profile"], profile)
                 self.assertTrue(payload["results"][0]["code_consistency_blocked"])
                 cleanup = ["audit_repository_health.py", "--cleanup-task", "--projects-root", raw, "--task-id", "cli-audit"]
                 with mock.patch.object(sys, "argv", cleanup), mock.patch("builtins.print") as output:
@@ -427,7 +476,7 @@ class RepositoryHealthTests(unittest.TestCase):
                 target = pathlib.Path(raw) / "evidence.json"
                 state = {"interrupted": False, "effects": 0}
 
-                def replace(path, destination):
+                def replace(path, destination, state=state, after_effect=after_effect):
                     if not state["interrupted"] and not after_effect:
                         state["interrupted"] = True
                         raise OSError("before replace")
@@ -467,7 +516,7 @@ class RepositoryHealthTests(unittest.TestCase):
                     original = getattr(pathlib.Path, method)
                     interrupted = False
 
-                    def effect(path, *args, **kwargs):
+                    def effect(path, *args, target=target, after_effect=after_effect, original=original, **kwargs):
                         nonlocal interrupted
                         chosen = path == target and not interrupted
                         if chosen and not after_effect:

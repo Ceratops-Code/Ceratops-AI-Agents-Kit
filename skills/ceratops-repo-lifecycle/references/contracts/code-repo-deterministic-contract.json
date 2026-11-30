@@ -329,7 +329,8 @@
         {
           "path": "/local/repository_validation/sdlc_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "local.repository_validation.sdlc_required is not provided || local.repository_validation.sdlc_required == true"
         },
         {
           "path": "/local/repository_validation/workflow_present",

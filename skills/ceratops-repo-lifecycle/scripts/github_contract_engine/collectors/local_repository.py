@@ -1422,10 +1422,10 @@ def _sdlc_contract_facts(local: dict[str, Any]) -> dict[str, Any]:
     return facts
 
 
-def _compatibility_facts(local: dict[str, Any]) -> CompatibilityResult:
+def _compatibility_facts(local: dict[str, Any], *, configuration_only: bool = False) -> CompatibilityResult:
     """Return the shared read-only compatibility result unchanged."""
 
-    if not local["available"] or not local["root"]:
+    if configuration_only or not local["available"] or not local["root"]:
         return {"applicable": False, "valid": None, "errors": []}
     return validate_ceratops_compatibility(pathlib.Path(local["root"]))
 
@@ -1434,6 +1434,7 @@ def _repository_validation_facts(
     local: dict[str, Any],
     rules: list[dict[str, Any]],
     _evidence_file: str | None,
+    *, configuration_only: bool = False,
 ) -> dict[str, Any]:
     """Report repository-validation readiness without running repository checks."""
 
@@ -1449,14 +1450,15 @@ def _repository_validation_facts(
     errors: list[str] = []
     if not workflow_present:
         errors.append(".github/workflows/validate.yml must be a regular file")
-    if not sdlc_present:
+    if not sdlc_present and not configuration_only:
         errors.append("SDLC must be a regular repository file")
-    else:
+    elif sdlc_present:
         _, contract_errors = read_contract(contract_path, repo_root=root)
         errors.extend(contract_errors)
     return {
         "applicable": True,
         "sdlc_present": sdlc_present,
+        **({"sdlc_required": False} if configuration_only else {}),
         "workflow_present": workflow_present,
         "valid": not errors,
         "errors": errors,
@@ -1875,6 +1877,17 @@ def collect_local_repository(
     renovate: dict[str, Any] = (read_renovate_configuration(pathlib.Path(path), repository=repository) if path else {
         "config_paths": [], "status": "unavailable", "errors": ["Local checkout is unavailable"],
     }) if read_dependencies else {"status": "not_requested", "config_paths": [], "errors": []}
+    # Shared inherited presets publish configuration, not an application.
+    # Existing owner policy identifies them; an explicit Ceratops declaration
+    # restores ordinary checks instead of silently ignoring a broken contract.
+    policy = load_compatibility_contract()["dependency_maintenance"]
+    owner, _, name = (repository or "").partition("/")
+    configuration_only = (
+        owner.casefold() in {item.casefold() for item in policy["renovate_inherited_owners"]}
+        and name.casefold() == policy["renovate_preset_repository"].casefold()
+        and "org-inherited-config.json" in local["files"]
+        and not path_matches(local["files"], [".ceratops/**", "skills/**"])
+    )
     permission_names = ("id-token", "attestations", "artifact-metadata", "packages")
     return {
         **local,
@@ -1932,9 +1945,10 @@ def collect_local_repository(
         },
         "manifests": _manifest_facts(local),
         "sdlc_contract": _sdlc_contract_facts(local),
-        "compatibility": _compatibility_facts(local),
+        "compatibility": _compatibility_facts(local, configuration_only=configuration_only),
         "repository_validation": _repository_validation_facts(
-            local, rules, repository_validation_evidence_file
+            local, rules, repository_validation_evidence_file,
+            configuration_only=configuration_only,
         ),
         "git": _git_state(local, default_branch),
         "scans": scans,

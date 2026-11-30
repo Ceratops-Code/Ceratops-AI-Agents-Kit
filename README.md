@@ -29,6 +29,11 @@ scope collection and bounded batch execution through
 under `<projects-root>/tmp/Ceratops-AI-Agents-Kit/<task-id>` until the model
 finishes result handling and any requested code-consistency handoff; the health
 cleanup entrypoint then removes only its declared files and empty task root.
+The inherited Renovate preset repositories identified by the shared owner policy
+use their configuration CI without requiring an SDLC declaration. Explicit
+Ceratops declarations retain their ordinary checks. Community scores stay
+visible for every repository; unsupported fork profiles carry an accepted
+unavailability reason and do not fail the community requirement.
 
 The code-consistency skill owns `scripts/prepare_repository_audit.{cmd,py}` in
 its own bundle. Preflight discovers the selected Git root, runtime commands and
