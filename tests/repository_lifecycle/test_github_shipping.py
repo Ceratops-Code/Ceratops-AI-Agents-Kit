@@ -1063,84 +1063,15 @@ def test_ship_reconciles_merged_pr_before_actions_outage(
     assert lookup.call_count == 2
 
 
-@pytest.mark.parametrize(
-    "prefix",
-    ["build(deps): ", "build(deps-dev): ", "chore(deps): ", "chore(deps-dev): "],
-)
-def test_dependabot_bump_title_accepts_configured_prefixes(
-    monkeypatch: pytest.MonkeyPatch,
-    prefix: str,
+@pytest.mark.parametrize(("constraint", "expected"), [
+    ("<7,>=6.14.2", "6.14.2"), (">=6.16.1,<7", "6.16.1"), (">=6.16.1,>=6.17.0,<7", None),
+    ("^8.4.0", "8.4.0"), ("==2.0.4", "2.0.4"), ("3.15", "3.15"), ("*", None),
+])
+def test_dependency_declaration_selects_unambiguous_version(
+    monkeypatch: pytest.MonkeyPatch, constraint: str, expected: str | None,
 ) -> None:
     dependency = load_pr_workflow_module(monkeypatch, "dependency_evidence")
-
-    update = dependency.parse_update(
-        f"{prefix}bump ruff from 0.16.8 to 0.16.9 in /scripts",
-        [{"path": "scripts/uv.lock"}],
-        [],
-    )
-
-    assert update == {
-        "package": "ruff",
-        "current_version": "0.16.8",
-        "target_version": "0.16.9",
-        "path_hint": "/scripts",
-        "ecosystem": "pip",
-        "update_type": "patch",
-    }
-
-
-def test_dependabot_bump_title_rejects_unconfigured_prefix(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dependency = load_pr_workflow_module(monkeypatch, "dependency_evidence")
-
-    update = dependency.parse_update(
-        "ci(deps): bump ruff from 0.16.8 to 0.16.9 in /scripts",
-        [{"path": "scripts/uv.lock"}],
-        [],
-    )
-
-    assert update["package"] is None
-    assert update["current_version"] is None
-    assert update["target_version"] is None
-
-
-def test_dependabot_requirement_range_title_projects_concrete_minimum(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dependency = load_pr_workflow_module(monkeypatch, "dependency_evidence")
-
-    update = dependency.parse_update(
-        "Update pypdf requirement from <7,>=6.14.2 to >=6.16.1,<7",
-        [{"path": "requirements-dev.txt"}],
-        [],
-    )
-
-    assert update == {
-        "package": "pypdf",
-        "current_version": "6.14.2",
-        "target_version": "6.16.1",
-        "path_hint": None,
-        "ecosystem": "pip",
-        "update_type": "minor",
-    }
-
-
-def test_dependabot_requirement_range_title_rejects_ambiguous_minimum(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dependency = load_pr_workflow_module(monkeypatch, "dependency_evidence")
-
-    update = dependency.parse_update(
-        "Update pypdf requirement from >=6.14.2,<7 to >=6.16.1,>=6.17.0,<7",
-        [{"path": "requirements-dev.txt"}],
-        [],
-    )
-
-    assert update["package"] == "pypdf"
-    assert update["current_version"] == "6.14.2"
-    assert update["target_version"] is None
-    assert update["update_type"] == "unknown"
+    assert dependency.declared_version(constraint, "package") == expected
 
 
 @pytest.mark.parametrize(

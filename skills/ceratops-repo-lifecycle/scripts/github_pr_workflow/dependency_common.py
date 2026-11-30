@@ -45,11 +45,6 @@ REPO_FIELDS = ",".join(
         "viewerPermission",
     ]
 )
-BUMP_RE = re.compile(
-    r"^Bump (?P<package>.+?) from (?P<current>\S+) to (?P<target>\S+)"
-    r"(?: in (?P<path>.+))?$",
-    re.IGNORECASE,
-)
 PR_URL_RE = re.compile(
     r"^https://github\.com/(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+)/pull/(?P<number>[1-9][0-9]*)/?$",
     re.IGNORECASE,

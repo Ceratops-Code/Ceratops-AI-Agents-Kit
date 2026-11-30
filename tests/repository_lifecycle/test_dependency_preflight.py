@@ -150,7 +150,7 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
         "head_oid": "a" * 40, "files": [{"path": "old.txt"}],
     }
     new = {
-        **old, "head_oid": "b" * 40,
+        **old, "head_oid": "b" * 40, "base_oid": "c" * 40,
         "head_ref": "dependabot/npm_and_yarn/demo-1.0.1",
         "files": [{"path": ".github/workflows/ci.yml"}, {"path": "package.json"}],
         "rebase_wait": {"status": wait_status},
@@ -212,8 +212,6 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
         )
 
     monkeypatch.setattr(queue, "wait_for_dependency_rebases", wait)
-    monkeypatch.setattr(queue, "fetch_pr_body", Mock(return_value={"status": "ok", "body":
-        "| Package | Update | Change |\n|---|---|---|\n| [demo](https://example.test/demo) | patch | `1.0.0` → `1.0.1` |"}))
     monkeypatch.setattr(queue, "queued_repositories", lambda _: [{"repo": "owner/repo", "name": "repo"}])
     monkeypatch.setattr(
         common, "run_command",
@@ -241,15 +239,17 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
 
     monkeypatch.setattr(queue, "fetch_ci_annotations", messages)
 
-    def tree(checkout: pathlib.Path, update: dict[str, Any], files: list[Any], alerts: list[Any], commit: str):
-        assert files == new["files"]
-        assert update["ecosystem"] == "npm"
-        assert commit == new["head_oid"]
+    def comparison(checkout: pathlib.Path, base: str, head: str, alerts: list[Any]):
+        assert base == new["base_oid"] and head == new["head_oid"]
         assert order in (["wait", "ci"], ["wait", "ci", "tree"])
         order.append("tree")
-        return {"status": "ok"}
+        return {"base": base, "head": head, "errors": [], "files": ["package.json"], "updates": [{
+            "package": "demo", "ecosystem": "npm", "dependency_kind": "package", "change": "updated",
+            "current_version": "1.0.0", "target_version": "1.0.1", "update_type": "patch", "sources": [],
+            "dependency_tree": {"status": "ok", "commit": head, "sources": []},
+        }]}
 
-    monkeypatch.setattr(queue, "dependency_tree_evidence", tree)
+    monkeypatch.setattr(queue, "read_pr_dependency_changes", comparison)
     monkeypatch.setattr(queue, "emit_result", lambda *_: None)
     monkeypatch.setattr(queue, "apply_dependency_pr_policy", lambda *_, **__: pytest.fail(
         "Standalone review must not retarget without explicit authorization.",
@@ -429,21 +429,95 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
         assert not unavailable["outcome"]["blocked"]
 
 
-@pytest.mark.parametrize("head_ref,expected", [
-    ("dependabot/npm_and_yarn/vendor/demo-2", "npm"),
-    ("dependabot/uv/scripts/ruff-0.17.1", "pip"),
-    ("dependabot/pip/pypdf-6.21.2", "pip"),
-    ("dependabot/github_actions/owner/action-v2", "github-actions"),
-    ("dependabot/gradle/wrapper-9.8", "gradle"),
-    ("dependabot/composer/vendor/package-2", "composer"),
-    ("codex/dependency-repairs", None),
-    ("dependabot//unknown", None),
-    ("", None),
-])
-def test_dependabot_branch_keeps_its_package_manager(monkeypatch, head_ref, expected):
+@pytest.mark.parametrize("case", ["runtime", "npm", "lock_only", "action", "gradle", "unsupported", "malformed"])
+def test_dependency_changes_follow_pr_commits(tmp_path, monkeypatch, case):
     evidence = load_pr_workflow_module(monkeypatch, "dependency_evidence")
+    checkout = tmp_path / "checkout"
+    old: dict[str, str] = {}
+    new: dict[str, str] = {}
+    for files, after in ((old, False), (new, True)):
+        if case == "runtime":
+            minor = 15 if after else 14
+            files["scripts/pyproject.toml"] = f'[project]\nrequires-python = ">=3.{minor},<3.{minor + 1}"\n'
+            files[".github/workflows/release.yml"] = (
+                "jobs:\n  build:\n    steps:\n      - uses: actions/setup-python@v7\n"
+                f"        with:\n          python-version: '3.{minor}'\n"
+            )
+        elif case in {"npm", "lock_only"}:
+            versions = dict(zip(("@types/node", "@types/react", "vite", "vitest"),
+                                ("26.6.11", "19.3.3", "8.4.0", "5.1.2") if after else
+                                ("26.6.6", "19.3.0", "8.3.8", "5.1.1"), strict=True))
+            root = "vendor/automate-flow-builder/"
+            files[root + "package.json"] = json.dumps({"devDependencies":
+                {name: "^" + version for name, version in versions.items()} if case == "npm" else {"vite": "^8"}})
+            files[root + "package-lock.json"] = json.dumps({"lockfileVersion": 3, "packages":
+                {f"node_modules/{name}": {"version": version} for name, version in versions.items()}})
+            files[root + "pnpm-lock.yaml"] = json.dumps({"lockfileVersion": "9.0", "importers": {".": {
+                "devDependencies": {name: {"version": version, "specifier": "^" + version} for name, version in versions.items()}
+            }}, "packages": {f"{name}@{version}": {} for name, version in versions.items()}})
+        elif case == "action":
+            files[".github/workflows/ci.yml"] = "jobs:\n  test:\n    steps:\n      - uses: actions/checkout@" + ("v5" if after else "v4") + "\n"
+        elif case == "gradle":
+            version = "9.8.1" if after else "9.8.0"
+            files["gradle/wrapper/gradle-wrapper.properties"] = (
+                f"distributionUrl=https\\://services.gradle.org/distributions/gradle-{version}-bin.zip\n"
+                + "distributionSha256Sum=" + "a" * 64 + "\n")
+            files["gradle/wrapper/gradle-wrapper.jar"] = "fixture" + version
+        else:
+            files["package.json"] = '{"devDependencies":{"demo":"1.0.' + ("1" if after else "0") + '"}}'
+            if case == "unsupported":
+                files["future.lock"] = "changed" if after else "original"
+            elif after:
+                files["package.json"] = "{broken"
+
+    base = _commit_dependency_files(checkout, {name: data.encode() for name, data in old.items()})
+    _git_output(checkout, "switch", "-c", "dependency-pr")
+    for name, data in new.items():
+        (checkout / name).write_text(data, encoding="utf-8")
+    _git_output(checkout, "commit", "-am", "A title with no dependency metadata")
+    head = _git_output(checkout, "rev-parse", "HEAD")
+    _git_output(checkout, "switch", "-c", "advanced-base", base)
+    (checkout / "base-only.lock").write_text("not part of the PR")
+    _git_output(checkout, "add", "base-only.lock")
+    _git_output(checkout, "commit", "-m", "Independent base change")
+    tip = _git_output(checkout, "rev-parse", "HEAD")
+    (checkout / next(iter(old))).write_text("unrelated local edits")
     for _ in range(2):
-        assert evidence.dependabot_branch_ecosystem(head_ref) == expected
+        result = evidence.read_pr_dependency_changes(checkout, tip, head)
+        assert (result["base"], result["merge_base"], result["head"]) == (tip, base, head)
+        assert "base-only.lock" not in result["files"]
+        updates = result["updates"]
+        if case in {"malformed", "unsupported"}:
+            assert len(result["errors"]) == 1
+            assert result["errors"][0]["file"] == ("future.lock" if case == "unsupported" else "package.json")
+            assert [row["package"] for row in updates] == (["demo"] if case == "unsupported" else [])
+            continue
+        assert result["errors"] == []
+        if case == "runtime":
+            assert len(updates) == 2
+            assert {(row["package"], row["dependency_kind"], row["update_type"], row["current_version"],
+                     row["target_version"]) for row in updates} == {("python", "runtime", "minor", "3.14", "3.15")}
+            assert {(source["file"], source["declaration"], source["before"], source["after"])
+                    for row in updates for source in row["sources"]} == {
+                ("scripts/pyproject.toml", "project.requires-python", ">=3.14,<3.15", ">=3.15,<3.16"),
+                (".github/workflows/release.yml", "jobs.build.steps[actions/setup-python#1].with.python-version", "3.14", "3.15")}
+        elif case in {"npm", "lock_only"}:
+            assert {row["package"]: row["update_type"] for row in updates} == {
+                "@types/node": "patch", "@types/react": "patch", "vite": "minor", "vitest": "patch"}
+            assert len(updates) == 4
+            for update in updates:
+                assert update["dependency_kind"] == "package"
+                assert {source["file"] for source in update["sources"]} == set(result["files"])
+        else:
+            assert [(row["package"], row["update_type"]) for row in updates] == (
+                [("actions/checkout", "major")] if case == "action" else [("gradle-wrapper", "patch")])
+    if case == "runtime":
+        metadata = Mock(return_value={"ref": "refs/tags/v3.15.0", "object": {"sha": "c" * 40}})
+        monkeypatch.setattr(evidence, "fetch_url_json", metadata)
+        assert evidence.registry_evidence(updates[0])["release_tag"] == "v3.15.0"
+        metadata.assert_called_once_with("https://api.github.com/repos/python/cpython/git/ref/tags/v3.15.0")
+    missing = evidence.read_pr_dependency_changes(checkout, "", head)
+    assert missing["errors"] and missing["updates"] == []
 
 
 @pytest.mark.parametrize(
@@ -657,10 +731,8 @@ def test_gradle_registry_checks_exact_release_and_repeats_after_interruption(
         return Response(attempts)
 
     monkeypatch.setattr(evidence.urllib.request, "urlopen", open_metadata)
-    update = evidence.parse_update(
-        "Bump gradle-wrapper from 9.8.0 to 9.8.1",
-        [{"path": "gradle/wrapper/gradle-wrapper.properties"}], [],
-    )
+    update = {"package": "gradle-wrapper", "ecosystem": "gradle", "target_version": "9.8.1",
+              "update_type": evidence.update_type("9.8.0", "9.8.1")}
     assert update["ecosystem"] == "gradle" and update["update_type"] == "patch"
     interruptions = {"before_response", "during_read", "after_read"}
     for attempt in range(2):
@@ -802,8 +874,8 @@ def test_gradle_wrapper_context_requires_unambiguous_checkout_bound_files(
         if fault == "none":
             assert result["sources"][0]["version"] == "9.8.0"
             assert result["sources"][0]["wrapper_sha256"] == hashlib.sha256(jar_bytes).hexdigest()
-    unsupported = evidence.parse_update("Bump another-tool from 9.8.0 to 9.8.1", [{"path": relative}], [])
-    assert unsupported["ecosystem"] == "unknown"
+    unsupported = evidence.registry_evidence({"package": "another-tool", "ecosystem": "gradle", "target_version": "9.8.1"})
+    assert unsupported["reason"] == "unsupported_ecosystem:gradle"
 
 
 def _git_output(repo: pathlib.Path, *arguments: str) -> str:
@@ -861,7 +933,7 @@ def test_dependency_commit_reader_ignores_local_file_layout(
             "poetry.lock": b'[[package]]\nname = "demo"\nversion = "2.0.0"\n',
             "requirements.txt": b'demo==2.0.0\r\n',
         },
-        "github-actions": {".github/workflows/ci.yml": b"steps:\r\n  - uses: actions/checkout@v4\r\n"},
+        "github-actions": {".github/workflows/ci.yml": b"jobs:\r\n  ci:\r\n    steps:\r\n      - uses: actions/checkout@v4\r\n"},
         "gradle": {
             "gradle/wrapper/gradle-wrapper.properties": (
                 b"distributionUrl=https\\://services.gradle.org/distributions/gradle-9.8.1-bin.zip\r\n"
@@ -909,7 +981,7 @@ def test_dependency_commit_reader_ignores_local_file_layout(
         assert all(source["matches"] for source in sources)
         assert any(source.get("project_requires_python") == ">=3.14" for source in sources)
     elif ecosystem == "github-actions":
-        assert sources == [{"file": ".github/workflows/ci.yml", "line": 2, "source": package, "ref": "v4"}]
+        assert sources == [{"file": ".github/workflows/ci.yml", "line": 4, "source": package, "ref": "v4"}]
     elif ecosystem == "gradle":
         assert sources[0]["version"] == "9.8.1"
         assert sources[0]["wrapper_sha256"] == hashlib.sha256(files["gradle/wrapper/gradle-wrapper.jar"]).hexdigest()

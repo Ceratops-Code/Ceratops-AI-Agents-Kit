@@ -115,6 +115,11 @@ first.
   update PRs.
 - Treat Dependabot or Renovate PRs as first-class queue items even when no
   security alert is open.
+- The review compares the PR's changed files at its common ancestor with the base
+  branch and at its exact head. Each update names its file, declaration, old and
+  new values, and whether it changes a runtime, package, action or tool. The
+  version change (major, minor or patch) is reported separately. Read failures
+  and unsupported files appear as blockers for that PR.
 - For each queued PR or alert, capture whether it is security-linked or routine,
   severity, affected package or action, ecosystem, path, patched or target
   versions, update size, exploitability, reachability when relevant, branch

@@ -732,9 +732,22 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
                    "user": {"login": "dependabot[bot]" if n == 60 else "renovate[bot]"}} for _, n in targets]
         lookup = Mock(side_effect=[Mock(ok=True, data=item) for item in issues])
         monkeypatch.setattr(common, "run_gh_api", lookup)
+        checkout = root / "selected-repository"
+        checkout.mkdir()
+        assert run_git(checkout, "init", "-b", "release/local").returncode == 0
+        assert run_git(checkout, "config", "user.name", "Test").returncode == 0
+        assert run_git(checkout, "config", "user.email", "review@example.invalid").returncode == 0
+        tips = []
+        for version in ("8.3.8", "8.4.0"):
+            (checkout / "package.json").write_text(json.dumps({"devDependencies": {"vite": "^" + version}}))
+            (checkout / "package-lock.json").write_text(json.dumps({"packages": {"node_modules/vite": {"version": version}}}))
+            assert run_git(checkout, "add", ".").returncode == 0
+            assert run_git(checkout, "commit", "-m", "Package change").returncode == 0
+            tips.append(run_git(checkout, "rev-parse", "HEAD").stdout.strip())
+        base_commit, head = tips
         detailed = Mock(side_effect=[subprocess.CompletedProcess([], 0, json.dumps({
-            "number": item["number"], "state": "OPEN", "author": item["user"], "title": item["title"],
-            "url": url, "baseRefName": base, "headRefOid": "a" * 40, "baseRefOid": "b" * 40,
+            "number": item["number"], "state": "OPEN", "author": item["user"], "title": "" if custom else "Update unrelated demo",
+            "url": url, "baseRefName": base, "headRefOid": head, "baseRefOid": base_commit,
             "headRefName": "update/demo", "files": [{"path": "package.json"}], "isCrossRepository": False,
         }), "") for base in ("main", "release/local") for item, url in zip(issues, urls, strict=True)])
         monkeypatch.setattr(evidence, "_pr_query", detailed)
@@ -743,15 +756,15 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
         for (name, _), item in zip(targets, issues, strict=True):
             responses.extend([Mock(ok=True, data={"ref": "refs/heads/release/local"}),
                               Mock(ok=True, data={"state": "open", "user": item["user"],
-                                   "head": {"repo": {"full_name": name}, "sha": "a" * 40},
+                                   "head": {"repo": {"full_name": name}, "sha": head},
                                    "base": {"repo": {"full_name": name}, "ref": "main"}}),
                               Mock(ok=True)])
         api = Mock(side_effect=responses)
         monkeypatch.setattr(queue, "run_gh_api", api)
         monkeypatch.setattr(queue, "read_renovate_configuration", Mock(return_value={"status": "ok"}))
         monkeypatch.setattr(queue, "branch_freshness", Mock(return_value={"status": "current"}))
-        monkeypatch.setattr(queue, "resolve_checkout", Mock(return_value={"status": "found", "path": str(root)}))
-        for name in ("exact_ci_evidence", "registry_evidence", "dependency_tree_evidence"):
+        monkeypatch.setattr(queue, "resolve_checkout", Mock(return_value={"status": "found", "path": str(checkout)}))
+        for name in ("exact_ci_evidence", "registry_evidence"):
             monkeypatch.setattr(queue, name, Mock(return_value={"status": "ok"}))
         monkeypatch.setattr(queue, "fetch_ci_annotations", Mock(return_value={"status": "ok",
                             "counts": {"warning": 0, "failure": 0}}))
@@ -760,6 +773,10 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
         reviewed = json.loads(review_path.read_text())
         assert reviewed["selected_prs"] == urls and not reviewed["outcome"]["blocked"], reviewed["blockers"]
         assert [(row["repo"], pr["number"]) for row in reviewed["repositories"] for pr in row["pull_requests"]] == targets
+        for record in reviewed["repositories"]:
+            pull = record["pull_requests"][0]
+            assert (pull["update"]["package"], pull["update"]["update_type"]) == ("vite", "minor")
+            assert {item["file"] for item in pull["update"]["sources"]} == {"package.json", "package-lock.json"}
         assert [(entry.args[0][1:4], entry.args[0][5].lower()) for entry in detailed.call_args_list] == [
             (["pr", "view", str(n)], name.lower()) for name, n in targets] * 2
         assert [entry.args for entry in lookup.call_args_list] == [("GET", f"repos/{name.lower()}/issues/{n}") for name, n in targets]

@@ -40,17 +40,14 @@ from .dependency_common import (
 )
 from .dependency_evidence import (
     branch_freshness,
-    dependabot_branch_ecosystem,
     dependency_tree_evidence,
     exact_ci_evidence,
     fetch_ci_annotations,
     fetch_default_branch_head,
     fetch_pr_batch,
-    fetch_pr_body,
     minimum_patched_version,
-    parse_body_updates,
-    parse_update,
     queued_repositories,
+    read_pr_dependency_changes,
     registry_evidence,
 )
 from .dependency_finalization import finalize
@@ -82,6 +79,7 @@ def aggregate_package_evidence(
     projected = [
         {
             "package": item["update"].get("package"),
+            "declarations": [{"file": src["file"], "declaration": src["declaration"]} for src in item["update"].get("sources", [])],
             **item[field],
         }
         for item in items
@@ -657,7 +655,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                     repo_blockers.append({"repo": full_name, "alert": alert_number, "check": "dependency_ownership",
                                           "message": "Fork ownership scope is missing; no local dependency repair is authorized by this report"})
                 continue
-            update = {
+            update: dict[str, Any] = {
                 "package": alert.get("package"),
                 "current_version": None,
                 "target_version": minimum_patched_version(alert.get("patched_versions")),
@@ -747,48 +745,34 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                     }
                 )
                 live = {}
-            changed_files = live.get("files", [])
+            base = str(live.get("base_oid") or "")
+            head = str(live.get("head_oid") or "")
             ci_annotations = fetch_ci_annotations(full_name, str(live.get("head_oid") or ""))
             if ci_annotations["status"] != "ok":
                 repo_blockers.append({
                     "repo": full_name, "pr": number, "check": "ci_annotations_review",
                     "message": ci_annotations.get("error") or "CI annotations unavailable",
                 })
-            title = str(live.get("title") or pr.get("title") or "")
-            updates = [parse_update(title, changed_files, repo_alerts)]
-            if not updates[0].get("package") and live and isinstance(number, int):
-                body_probe = fetch_pr_body(
-                    full_name,
-                    number,
-                    str(live.get("head_oid") or ""),
-                )
-                if body_probe.get("status") == "ok":
-                    body_updates = parse_body_updates(
-                        str(body_probe.get("body") or ""),
-                        changed_files,
-                        repo_alerts,
-                    )
-                    if body_updates:
-                        updates = body_updates
-                else:
-                    repo_blockers.append(
-                        {
-                            "repo": full_name,
-                            "pr": number,
-                            "check": "pr_body_review",
-                            "message": str(body_probe.get("error") or "PR body unavailable")[
-                                :360
-                            ],
-                        }
-                    )
-
-            branch_ecosystem = dependabot_branch_ecosystem(str(live.get("head_ref") or ""))
-            if branch_ecosystem:
-                updates = [{**update, "ecosystem": branch_ecosystem} for update in updates]
+            comparison: dict[str, Any] = (
+                read_pr_dependency_changes(pathlib.Path(str(checkout["path"])), base, head, repo_alerts)
+                if checkout.get("status") == "found" and live else
+                {"base": base, "head": head, "files": [], "updates": [], "errors": [{"error": "PR commits or checkout unavailable"}]}
+            )
+            updates: list[dict[str, Any]] = comparison.pop("updates")
+            for read_error in comparison["errors"]:
+                repo_blockers.append({
+                    "repo": full_name, "pr": number, "check": "pr_dependency_changes",
+                    "message": f"{read_error.get('file', 'PR commits')}: {read_error['error']}", "evidence": read_error,
+                })
 
             update_evidence = []
+            registry_results: dict[tuple[Any, ...], dict[str, Any]] = {}
             for update in updates:
-                registry_item = registry_evidence(update)
+                registry_key = (update["ecosystem"], update["dependency_kind"], update["package"],
+                                update["target_version"], update["change"])
+                if registry_key not in registry_results:
+                    registry_results[registry_key] = registry_evidence(update)
+                registry_item = registry_results[registry_key]
                 if registry_item.get("status") != "ok":
                     repo_blockers.append(
                         {
@@ -798,21 +782,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                             "message": package_failure_message(update, registry_item),
                         }
                     )
-                dependency_tree_item = (
-                    dependency_tree_evidence(
-                        pathlib.Path(str(checkout["path"])),
-                        update,
-                        changed_files,
-                        repo_alerts,
-                        str(live.get("head_oid") or ""),
-                    )
-                    if checkout.get("status") == "found"
-                    else {
-                        "status": "unavailable",
-                        "reason": "local_checkout_not_found",
-                        "sources": [],
-                    }
-                )
+                dependency_tree_item = update.pop("dependency_tree")
                 if dependency_tree_item.get("status") != "ok":
                     repo_blockers.append(
                         {
@@ -838,7 +808,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 dependency_tree = update_evidence[0]["dependency_tree"]
             else:
                 update_summary = {
-                    "grouped": True,
+                    "grouped": bool(updates),
                     "package_count": len(updates),
                     "updates": updates,
                     "update_type": aggregate_update_type(updates),
@@ -854,6 +824,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 {
                     **pr,
                     "live": live,
+                    "dependency_comparison": comparison,
                     "update": update_summary,
                     "registry": registry,
                     "dependency_tree": dependency_tree,
@@ -866,7 +837,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                             as_object(live.get("rebase_wait")).get("status") == "timed_out"
                         ),
                         "compatibility_review_required": bool(
-                            update_types & {"major", "unknown"}
+                            not updates or update_types & {"major", "unknown"}
                         ),
                         "api_review_required": "major" in update_types,
                         "exact_ci_available": ci.get("status") == "ok",

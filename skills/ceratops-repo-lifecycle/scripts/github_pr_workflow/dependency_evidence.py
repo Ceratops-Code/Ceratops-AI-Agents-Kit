@@ -14,12 +14,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections import defaultdict
 from typing import Any
 
+import yaml
 from github_contract_engine.format_report import sanitize_for_output
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 from .dependency_common import (
-    BUMP_RE,
     FAILED_CHECK_RESULTS,
     PR_FIELDS,
     SUCCESS_CHECK_RESULTS,
@@ -29,20 +32,10 @@ from .dependency_common import (
     run_command,
 )
 
-DEPENDABOT_TITLE_PREFIX_RE = re.compile(
-    r"^(?:build|chore)\(deps(?:-dev)?\):\s*",
-    re.IGNORECASE,
-)
-GROUPED_BODY_UPDATE_RE = re.compile(
-    r"^Updates `(?P<package>[^`\r\n]+)` from (?P<current>\S+) to "
-    r"(?P<target>\S+)\s*$",
-    re.MULTILINE,
-)
-REQUIREMENT_TITLE_UPDATE_RE = re.compile(
-    r"^Update (?P<package>.+?) requirement from (?P<current>\S+) to "
-    r"(?P<target>\S+)(?: in (?P<path>.+))?$",
-    re.IGNORECASE,
-)
+# One repository-relative file supplies each declaration. Its field distinguishes
+# two uses of the same tool, including different workflow inputs.
+type DependencyPin = tuple[str, str, str, str, str]  # ecosystem, kind, name, field, value
+NPM_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
 INCLUSIVE_LOWER_BOUND_RE = re.compile(
     r"^>=\s*(?P<version>v?[0-9][0-9A-Za-z.!+_-]*)$",
     re.IGNORECASE,
@@ -367,211 +360,127 @@ def fetch_pr_batch(
     return details, blockers
 
 
-def fetch_pr_body(repo: str, number: int, expected_head: str) -> dict[str, Any]:
-    """Fetch exceptional parser input and bind it to the projected PR head."""
-
-    completed = run_command(
-        [
-            "gh",
-            "pr",
-            "view",
-            str(number),
-            "--repo",
-            repo,
-            "--json",
-            "body,headRefOid",
-        ]
-    )
-    if completed.returncode != 0:
-        return {"status": "blocked", "error": compact_error(completed)}
-    try:
-        payload = json.loads(completed.stdout or "{}")
-    except json.JSONDecodeError as exc:
-        return {"status": "blocked", "error": f"invalid JSON: {exc}"}
-    if not isinstance(payload, dict):
-        return {"status": "blocked", "error": "PR body response must be an object"}
-    actual_head = str(payload.get("headRefOid") or "")
-    if not expected_head or actual_head != expected_head:
-        return {
-            "status": "blocked",
-            "error": f"PR body head mismatch: expected {expected_head}, got {actual_head}",
-        }
-    body = payload.get("body")
-    if not isinstance(body, str):
-        return {"status": "blocked", "error": "PR body is unavailable"}
-    return {"status": "ok", "body": body}
-
-
-def dependabot_branch_ecosystem(head_ref: str) -> str | None:
-    """Keep the bot's ecosystem when a repaired PR also changes CI or other locks.
-
-    Dependabot's branch prefix identifies its package manager. Unsupported
-    managers retain their own name so registry checks fail with the real cause.
-    Ordinary branch names leave the existing manifest inference in control.
-    """
-
-    parts = head_ref.split("/", 2)
-    if len(parts) != 3 or parts[0] != "dependabot" or not parts[1]:
-        return None
+def read_file_declarations(reader: _DependencyFileReader, relative: str) -> set[DependencyPin]:
+    """Read the dependency declarations in one Git blob without executing project code."""
+    path = reader.path(relative)
+    if not reader.is_file(path):
+        return set()
+    name = path.name.lower()
+    if name == "package.json":
+        return package_json_evidence(path, None, reader)["declarations"]
+    if name in {"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml"}:
+        return package_lock_evidence(path, None, reader)["declarations"]
+    if name == "pyproject.toml":
+        return pyproject_evidence(path, None, reader)["declarations"]
+    if name in {"uv.lock", "poetry.lock"}:
+        return python_lock_evidence(path, None, reader)["declarations"]
+    if "requirements" in name and path.suffix.lower() in {"", ".in", ".txt"}:
+        return requirements_evidence(path, None, reader)["declarations"]
+    if relative.startswith(".github/workflows/") and path.suffix.lower() in {".yml", ".yaml"}:
+        result = github_actions_tree_evidence(reader.checkout, None, {relative}, reader)
+    elif name == "gradle-wrapper.properties":
+        result = gradle_wrapper_tree_evidence(reader.checkout, {relative}, reader)
+    elif name == "build.gradle.kts":
+        result = android_gradle_plugin_tree_evidence(reader.checkout, {relative}, reader)
+    elif name in {".python-version", ".node-version", ".nvmrc"}:
+        runtime = "python" if name == ".python-version" else "node"
+        return {("runtime", "runtime", runtime, name, reader.read_text(path).strip())}
+    else:
+        raise WorkflowError("unsupported changed file format")
+    if result.get("errors"):
+        raise WorkflowError(str(result["errors"]))
+    if "declarations" in result:
+        return result["declarations"]
     return {
-        "github_actions": "github-actions", "npm_and_yarn": "npm", "uv": "pip",
-    }.get(parts[1], parts[1])
-
-
-def build_update(
-    package: str | None,
-    current: str | None,
-    target: str | None,
-    path_hint: str | None,
-    changed_paths: list[str],
-    alerts: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Build one normalized dependency update from trusted parser fields."""
-
-    alert = next(
-        (
-            item
-            for item in alerts
-            if package and str(item.get("package") or "").lower() == package.lower()
-        ),
-        None,
-    )
-    ecosystem = str(alert.get("ecosystem") or "") if alert else ""
-    joined = " ".join(changed_paths).lower()
-    if not ecosystem:
-        if any(path.startswith(".github/workflows/") for path in changed_paths):
-            ecosystem = "github-actions"
-        elif any(
-            name in joined
-            for name in ("package.json", "package-lock.json", "yarn.lock", "pnpm-lock")
-        ):
-            ecosystem = "npm"
-        elif any(
-            name in joined
-            for name in ("requirements", "pyproject.toml", "poetry.lock", "uv.lock")
-        ):
-            ecosystem = "pip"
-        elif package == "gradle-wrapper" and any(
-            pathlib.PurePosixPath(path).name == "gradle-wrapper.properties"
-            for path in changed_paths
-        ):
-            ecosystem = "gradle"
-    return {
-        "package": package,
-        "current_version": current,
-        "target_version": target,
-        "path_hint": path_hint,
-        "ecosystem": ecosystem or "unknown",
-        "update_type": update_type(current, target),
+        ("gradle", "tool" if name == "gradle-wrapper.properties" else "package",
+         item.get("plugin", "gradle-wrapper"), "distributionUrl" if "distribution_url" in item else "plugins", item["version"])
+        for item in result["sources"]
     }
 
 
-def inclusive_lower_bound(specifier: str | None) -> str | None:
-    """Project one unambiguous inclusive lower bound from a constraint string."""
-
-    if not specifier:
+def declared_version(value: str | None, kind: str) -> str | None:
+    """Select an exact release or unambiguous lower bound; preserve the full declaration in the report."""
+    if value is None:
         return None
-    versions = [
-        match.group("version")
-        for clause in specifier.split(",")
-        if (match := INCLUSIVE_LOWER_BOUND_RE.fullmatch(clause.strip()))
-    ]
-    return versions[0] if len(versions) == 1 else None
+    if kind == "action":
+        return value  # A commit pin is a ref, even when its first characters are digits.
+    literal = re.fullmatch(r"(?:==|[~^]=?)?v?(\d+(?:\.\d+)*(?:[-+a-zA-Z][\w.+-]*)?)", value)
+    if literal:
+        return literal[1]
+    lower = [match["version"] for clause in value.split(",")
+             if (match := INCLUSIVE_LOWER_BOUND_RE.fullmatch(clause.strip()))]
+    return lower[0] if len(lower) == 1 else None
 
 
-def parse_update(title: str, files: list[dict[str, Any]], alerts: list[dict[str, Any]]) -> dict[str, Any]:
-    """Parse one exact or safely projectable Dependabot title update."""
-
-    normalized_title = DEPENDABOT_TITLE_PREFIX_RE.sub("", title.strip(), count=1)
-    match = BUMP_RE.match(normalized_title)
-    if match:
-        package = match.group("package")
-        current = match.group("current")
-        target = match.group("target")
-        path_hint = match.group("path")
-    else:
-        requirement_match = REQUIREMENT_TITLE_UPDATE_RE.match(normalized_title)
-        package = requirement_match.group("package") if requirement_match else None
-        current = (
-            inclusive_lower_bound(requirement_match.group("current"))
-            if requirement_match
-            else None
-        )
-        target = (
-            inclusive_lower_bound(requirement_match.group("target"))
-            if requirement_match
-            else None
-        )
-        path_hint = requirement_match.group("path") if requirement_match else None
-    changed_paths = [str(item.get("path") or "") for item in files]
-    return build_update(package, current, target, path_hint, changed_paths, alerts)
-
-
-def parse_body_updates(
-    body: str,
-    files: list[dict[str, Any]],
-    alerts: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Read Dependabot update text and Renovate's Package/Change table.
-
-    Changed or ambiguous table layouts leave the update unknown. No package
-    manager is run and a PR title alone never supplies a missing old version.
-    """
-
-    records: list[tuple[str, str, str]] = []
-    seen: dict[str, tuple[str, str]] = {}
-    for match in GROUPED_BODY_UPDATE_RE.finditer(body):
-        package = match.group("package").strip()
-        current = match.group("current")
-        target = match.group("target")
-        key = package.lower()
-        versions = (current, target)
-        if key in seen:
-            if seen[key] != versions:
-                return []
-            continue
-        seen[key] = versions
-        records.append((package, current, target))
-    columns: list[str] = []
-    for line in body.splitlines():
-        if not line.strip().startswith("|"):
-            columns = []
-            continue
-        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        if "Package" in cells and "Change" in cells:
-            columns = cells
-            continue
-        if not columns or len(cells) != len(columns) or all(re.fullmatch(r"[-: ]+", cell) for cell in cells):
-            continue
-        package_cell = cells[columns.index("Package")]
-        change = cells[columns.index("Change")]
-        package_match = re.fullmatch(r"\[([^\]]+)\]\([^\s)]+\)(?:\s*\([^)]*\))?", package_cell)
-        package = (package_match[1] if package_match else package_cell).strip("` ")
-        version_match = re.fullmatch(r"`([^`]+)`\s*(?:→|->|&rarr;)\s*`([^`]+)`", change)
-        if not package or not version_match or any(character.isspace() for character in package):
-            return []
-        current, target = version_match.groups()
-        key = package.lower()
-        versions = (current, target)
-        if key in seen:
-            if seen[key] != versions:
-                return []
-            continue
-        seen[key] = versions
-        records.append((package, current, target))
-    if not records:
-        return []
-    changed_paths = [str(item.get("path") or "") for item in files]
-    return [
-        build_update(package, current, target, None, changed_paths, alerts)
-        for package, current, target in records
-    ]
+def read_pr_dependency_changes(checkout: pathlib.Path, base: str, head: str,
+                               alerts: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Compare only the PR's own changes, even if the base branch has since advanced."""
+    changes: dict[tuple[Any, ...], dict[str, Any]] = {}
+    errors: list[dict[str, Any]] = []
+    origin = ""
+    paths: set[str] = set()
+    try:
+        base_reader = _DependencyFileReader(checkout, set(), base)
+        candidate = _DependencyFileReader(checkout, set(), head)
+        origin = candidate._git(["merge-base", base, head]).stdout.decode("ascii").strip()
+        before = base_reader if origin == base else _DependencyFileReader(checkout, set(), origin)
+        raw_paths = candidate._git(["diff", "--name-only", "--no-renames", "-z", origin, head, "--"]).stdout
+        paths = {part.decode("utf-8") for part in raw_paths.split(b"\0") if part}
+        # One inventory for both sides. Added and removed paths have an empty side.
+        for reader in (before, candidate):
+            reader.load_paths(paths)
+        for path in sorted(paths):
+            parent = pathlib.PurePosixPath(path).parent
+            if path == str(parent / "gradle-wrapper.jar") and str(parent / "gradle-wrapper.properties") in paths:
+                continue  # The wrapper reader includes this JAR and its checksum.
+            try:
+                old_pins = read_file_declarations(before, path)
+                new_pins = read_file_declarations(candidate, path)
+            except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError, WorkflowError) as exc:
+                errors.append(_dependency_read_error(path, exc))
+                continue
+            versions: dict[tuple[str, str, str, str], tuple[list[str], list[str]]] = {}
+            for side, pins in enumerate((old_pins - new_pins, new_pins - old_pins)):
+                for ecosystem, kind, name, field, raw in sorted(pins):
+                    versions.setdefault((ecosystem, kind, name, field), ([], []))[side].append(raw)
+            for (ecosystem, kind, name, field), (removed, added) in versions.items():
+                # A lock can contain several releases of one package. Never guess pairs.
+                pairs: list[tuple[str | None, str | None]]
+                if len(removed) == len(added) == 1:
+                    pairs = [(removed[0], added[0])]
+                else:
+                    pairs = [(raw, None) for raw in removed] + [(None, raw) for raw in added]
+                for old, new in pairs:
+                    current, target = declared_version(old, kind), declared_version(new, kind)
+                    scope = (path, field) if kind in {"runtime", "action"} else (str(parent),)
+                    change = "removed" if new is None else "added" if old is None else "updated"
+                    key = (scope, ecosystem, kind, name, current or old, target or new, change)
+                    update = changes.setdefault(key, {
+                        "package": name, "ecosystem": ecosystem, "dependency_kind": kind,
+                        "current_version": current, "target_version": target, "change": change,
+                        "update_type": update_type(current, target), "path_hint": path, "sources": [],
+                    })
+                    update["sources"].append({"file": path, "declaration": field, "before": old, "after": new})
+        changed_files = [{"path": path} for path in sorted(paths)]
+        for update in changes.values():
+            if update["dependency_kind"] == "runtime" or update["change"] == "removed":
+                update["dependency_tree"] = {"status": "ok", "commit": head, "sources": update["sources"]}
+            else:
+                update["dependency_tree"] = dependency_tree_evidence(
+                    checkout, update, changed_files, alerts or [], head, reader=candidate,
+                )
+    except (OSError, ValueError, WorkflowError) as exc:
+        errors.append(_dependency_read_error(str(checkout), exc))
+    if not changes and not errors:
+        errors.append({"error": "No readable dependency declaration changed in these commits"})
+    return {"base": base, "head": head, "merge_base": origin, "files": sorted(paths),
+            "updates": list(changes.values()), "errors": errors}
 
 
 def numeric_version(value: str | None) -> tuple[int, ...] | None:
     if not value:
         return None
-    match = re.search(r"(?<!\d)(\d+)(?:\.(\d+))?(?:\.(\d+))?", value)
+    match = re.fullmatch(r"v?(\d{1,9})(?:\.(\d+))?(?:\.(\d+))?(?:[-+][\w.-]+)?", value)
     if not match:
         return None
     return tuple(int(part or 0) for part in match.groups())
@@ -689,9 +598,22 @@ def registry_evidence(update: dict[str, Any]) -> dict[str, Any]:
     package = update.get("package")
     target = update.get("target_version")
     ecosystem = str(update.get("ecosystem") or "").lower()
+    if update.get("change") == "removed":
+        return {"status": "ok", "reason": "no_new_release_for_removal"}
     if not package or not target:
-        return {"status": "unavailable", "reason": "unparsed_dependency_update"}
+        return {"status": "unavailable", "reason": "no_concrete_target_version"}
     try:
+        if update.get("dependency_kind") == "runtime" and package in {"python", "node"}:
+            # The Git tag belongs to the interpreter's publisher. A minor series
+            # is established by its first stable release, e.g. Python 3.14.0.
+            if not re.fullmatch(r"\d+(?:\.\d+){0,2}", str(target)):
+                raise WorkflowError("runtime release selector is not a literal version")
+            repository = "python/cpython" if package == "python" else "nodejs/node"
+            tag = "v" + ".".join((str(target).split(".") + ["0", "0"])[:3])
+            raw = fetch_url_json(f"https://api.github.com/repos/{repository}/git/ref/tags/{tag}")
+            if raw.get("ref") != f"refs/tags/{tag}" or not as_object(raw.get("object")).get("sha"):
+                raise WorkflowError("runtime publisher did not return the requested release tag")
+            return {"status": "ok", "source": repository, "release_tag": tag, "version": target}
         if ecosystem.lower() in {"npm", "npm_and_yarn"}:
             encoded_package = urllib.parse.quote(str(package), safe="")
             encoded_target = urllib.parse.quote(str(target).removeprefix("v"), safe="")
@@ -794,6 +716,7 @@ class _DependencyFileReader:
         self.commit = commit
         self.git = shutil.which("git") or "git"
         self.entries: dict[str, tuple[str, str, int]] = {}
+        self.loaded_paths: set[str] = set()
         self.blobs: dict[str, bytes] = {}
         if commit is None:
             return
@@ -805,21 +728,7 @@ class _DependencyFileReader:
             present = self._git(["rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"])
         if present.stdout.decode("ascii").strip().lower() != commit.lower():
             raise _DependencySourceError("Git returned a different dependency commit", {"commit": commit})
-        selected = {self._relative(self.path(relative)) for relative in paths}
-        selected.update(
-            str(pathlib.PurePosixPath(relative).with_name("gradle-wrapper.jar"))
-            for relative in tuple(selected)
-            if pathlib.PurePosixPath(relative).name == "gradle-wrapper.properties"
-        )
-        # Bound each command's arguments below Windows' process command limit.
-        batch: list[str] = []
-        for relative in sorted(selected):
-            if batch and sum(map(len, batch)) + len(relative) > 8000:
-                self._load_entries(batch)
-                batch = []
-            batch.append(relative)
-        if batch:
-            self._load_entries(batch)
+        self.load_paths(paths)
 
     def _git(self, arguments: list[str], *, allowed: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess[bytes]:
         command = [self.git, *arguments]
@@ -845,17 +754,30 @@ class _DependencyFileReader:
         }, retain_diagnostics=True)
         return _DependencySourceError(str(details["cause"]), details)
 
-    def _load_entries(self, paths: list[str]) -> None:
-        result = self._git(["--literal-pathspecs", "ls-tree", "-r", "-z", "-l", str(self.commit), "--", *paths])
-        selected = set(paths)
-        for record in result.stdout.split(b"\0"):
-            if not record:
-                continue
-            metadata, raw_path = record.split(b"\t", 1)
-            mode, kind, oid, size = metadata.decode("ascii").split()
-            relative = raw_path.decode("utf-8")
-            if relative in selected:
-                self.entries[relative] = (mode if kind == "blob" else kind, oid, int(size) if size != "-" else 0)
+    def load_paths(self, paths: set[str]) -> None:
+        """Load the requested tree entries in batches that fit Windows' command line."""
+        selected = {self._relative(self.path(path)) for path in paths}
+        selected.update(str(pathlib.PurePosixPath(path).with_name("gradle-wrapper.jar"))
+                        for path in paths if pathlib.PurePosixPath(path).name == "gradle-wrapper.properties")
+        selected.difference_update(self.loaded_paths)
+        remaining = sorted(selected, reverse=True)
+        while remaining:
+            batch: list[str] = []
+            length = 0
+            while remaining and (not batch or length + len(remaining[-1]) < 8000):
+                path = remaining.pop()
+                batch.append(path)
+                length += len(path) + 1
+            result = self._git(["--literal-pathspecs", "ls-tree", "-r", "-z", "-l", str(self.commit), "--", *batch])
+            for record in result.stdout.split(b"\0"):
+                if not record:
+                    continue
+                metadata, raw_path = record.split(b"\t", 1)
+                mode, kind, oid, size = metadata.decode("ascii").split()
+                relative = raw_path.decode("utf-8")
+                if relative in selected:
+                    self.entries[relative] = (mode if kind == "blob" else kind, oid, int(size) if size != "-" else 0)
+        self.loaded_paths.update(selected)
 
     def path(self, relative: str) -> pathlib.Path:
         portable = relative.replace("\\", "/")
@@ -904,156 +826,238 @@ def _dependency_read_error(path: str, exc: Exception) -> dict[str, Any]:
     return {"file": path, "error": str(exc)[:300], **(exc.details if isinstance(exc, _DependencySourceError) else {})}
 
 
-def package_json_evidence(path: pathlib.Path, package: str, reader: _DependencyFileReader | None = None) -> dict[str, Any]:
+def package_json_evidence(path: pathlib.Path, package: str | None, reader: _DependencyFileReader | None = None) -> dict[str, Any]:
     raw = json.loads(reader.read_text(path) if reader else path.read_text(encoding="utf-8"))
-    result: dict[str, Any] = {
-        "file": str(path),
-        "project_engines": raw.get("engines"),
-        "package_manager": raw.get("packageManager"),
+    if not isinstance(raw, dict):
+        raise WorkflowError("package.json must be an object")
+    pins: set[DependencyPin] = {
+        ("npm", "package", name, section, version)
+        for section in NPM_SECTIONS for name, version in as_object(raw.get(section)).items()
+        if isinstance(version, str)
     }
-    for section in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
-        values = raw.get(section)
-        if isinstance(values, dict) and package in values:
-            result["declared"] = {"section": section, "constraint": values[package]}
+    node = as_object(raw.get("engines")).get("node")
+    if isinstance(node, str):
+        pins.add(("runtime", "runtime", "node", "engines.node", node))
+    if package is None:
+        return {"declarations": pins}
+    result = {"file": str(path), "project_engines": raw.get("engines"), "package_manager": raw.get("packageManager")}
+    for section in NPM_SECTIONS:
+        if package in as_object(raw.get(section)):
+            result["declared"] = {"section": section, "constraint": raw[section][package]}
             break
     return result
 
 
-def package_lock_evidence(path: pathlib.Path, package: str, reader: _DependencyFileReader | None = None) -> dict[str, Any]:
-    raw = json.loads(reader.read_text(path) if reader else path.read_text(encoding="utf-8"))
+def package_lock_evidence(path: pathlib.Path, package: str | None, reader: _DependencyFileReader | None = None) -> dict[str, Any]:
+    text = reader.read_text(path) if reader else path.read_text(encoding="utf-8")
     matches: list[dict[str, Any]] = []
+    pins: set[DependencyPin] = set()
+    if path.name.lower() == "pnpm-lock.yaml":
+        doc = yaml.load(text, Loader=yaml.BaseLoader)
+        if not isinstance(doc, dict) or str(doc.get("lockfileVersion")).split(".")[0] != "9":
+            raise WorkflowError("unsupported pnpm lockfile version")
+        for importer, settings in as_object(doc.get("importers")).items():
+            for section in NPM_SECTIONS:
+                for name, item in as_object(as_object(settings).get(section)).items():
+                    version = as_object(item).get("version")
+                    if not isinstance(version, str):
+                        raise WorkflowError(f"unsupported pnpm resolution for {name}")
+                    field = f"importers.{importer}.{section}"
+                    pins.add(("npm", "package", name, field + ".version", version.split("(", 1)[0]))
+                    specifier = as_object(item).get("specifier")
+                    if isinstance(specifier, str):
+                        pins.add(("npm", "package", name, field + ".specifier", specifier))
+        for locator in as_object(doc.get("packages")):
+            name, sep, version = locator.partition("(")[0].rpartition("@")
+            if not sep or not name or not version:
+                raise WorkflowError(f"unsupported pnpm package locator {locator}")
+            pins.add(("npm", "package", name, "packages", version))
+        return {"declarations": pins}
+    raw = json.loads(text)
+    if not isinstance(raw, dict):
+        raise WorkflowError("npm lockfile must be an object")
     packages = raw.get("packages")
     if isinstance(packages, dict):
-        suffix = f"node_modules/{package}".lower()
         for location, item in packages.items():
             if not isinstance(item, dict):
                 continue
-            if str(location).replace("\\", "/").lower().endswith(suffix) or str(item.get("name") or "").lower() == package.lower():
-                matches.append(
-                    {
-                        "location": location,
-                        "version": item.get("version"),
-                        "resolved": item.get("resolved"),
-                        "engines": item.get("engines"),
-                    }
-                )
-    dependencies = raw.get("dependencies")
-    if isinstance(dependencies, dict) and isinstance(dependencies.get(package), dict):
-        item = dependencies[package]
-        matches.append({"location": "dependencies", "version": item.get("version"), "resolved": item.get("resolved")})
+            name = item.get("name") or location.rpartition("node_modules/")[2]
+            version = item.get("version")
+            if "node_modules/" in location and isinstance(version, str):
+                pins.add(("npm", "package", name, f"packages.{location}", version))
+            elif "node_modules/" not in location and package is None:
+                for section in NPM_SECTIONS:
+                    for dep, constraint in as_object(item.get(section)).items():
+                        if isinstance(constraint, str):
+                            pins.add(("npm", "package", dep, f"packages[{location!r}].{section}", constraint))
+            if package and (str(name).lower() == package.lower() or location.endswith(f"node_modules/{package}")):
+                matches.append({"location": location, "version": version, "resolved": item.get("resolved"), "engines": item.get("engines")})
+    elif "dependencies" not in raw and package is None:
+        raise WorkflowError("unsupported npm lockfile structure")
+    # npm v1 nests resolutions. v2 also writes a compatibility copy beside packages.
+    pending = [(name, item, "dependencies") for name, item in as_object(raw.get("dependencies")).items()]
+    while pending:
+        name, item, field = pending.pop()
+        if not isinstance(item, dict):
+            continue
+        version = item.get("version")
+        if not isinstance(packages, dict) and isinstance(version, str):
+            pins.add(("npm", "package", name, field, version))
+            pending.extend((child, info, f"{field}.{name}.dependencies")
+                           for child, info in as_object(item.get("dependencies")).items())
+        if package == name:
+            matches.append({"location": field, "version": version, "resolved": item.get("resolved")})
+    if package is None:
+        return {"declarations": pins}
     return {"file": str(path), "matches": matches[:25], "matches_truncated": max(0, len(matches) - 25)}
 
 
-def python_lock_evidence(path: pathlib.Path, package: str, reader: _DependencyFileReader | None = None) -> dict[str, Any]:
+def python_lock_evidence(path: pathlib.Path, package: str | None, reader: _DependencyFileReader | None = None) -> dict[str, Any]:
     raw = tomllib.loads(reader.read_text(path) if reader else path.read_text(encoding="utf-8"))
-    packages = raw.get("package")
-    matches = []
-    if isinstance(packages, list):
-        normalized = package.lower().replace("_", "-")
-        for item in packages:
-            if not isinstance(item, dict):
-                continue
-            name = str(item.get("name") or "").lower().replace("_", "-")
-            if name == normalized:
-                matches.append(
-                    {
-                        "name": item.get("name"),
-                        "version": item.get("version"),
-                        "source": bounded_json(item.get("source")),
-                        "dependencies": bounded_json(item.get("dependencies")),
-                    }
-                )
+    packages = raw.get("package", [])
+    if not isinstance(packages, list):
+        raise WorkflowError("unsupported package list in Python lockfile")
+    if package is None:
+        return {"declarations": {("pip", "package", canonicalize_name(item["name"]), "package", item["version"])
+                for item in packages if isinstance(item, dict) and item.get("name") and isinstance(item.get("version"), str)}}
+    matches = [
+        {"name": item["name"], "version": item.get("version"), "source": bounded_json(item.get("source")),
+         "dependencies": bounded_json(item.get("dependencies"))}
+        for item in packages if isinstance(item, dict) and canonicalize_name(str(item.get("name") or "")) == canonicalize_name(package)
+    ]
     return {"file": str(path), "matches": matches[:25], "matches_truncated": max(0, len(matches) - 25)}
 
 
-def requirements_evidence(path: pathlib.Path, package: str, reader: _DependencyFileReader | None = None) -> dict[str, Any]:
-    normalized = package.lower().replace("_", "-")
+def requirements_evidence(path: pathlib.Path, package: str | None, reader: _DependencyFileReader | None = None) -> dict[str, Any]:
     matches = []
+    pins: set[DependencyPin] = set()
     text = reader.read_text(path) if reader else path.read_text(encoding="utf-8")
     for number, line in enumerate(text.splitlines(), start=1):
-        candidate = line.strip()
-        name = re.split(r"[\s\[<>=!~;@]", candidate, maxsplit=1)[0].lower().replace("_", "-")
-        if name == normalized:
+        candidate = line.split(" #", 1)[0].strip()
+        if not candidate or candidate.startswith("#"):
+            continue
+        if package is None:
+            # Includes, hashes and installer switches are not PEP 508 requirements.
+            # An unsupported change must remain visible to the reviewer.
+            requirement = Requirement(candidate)
+            name = canonicalize_name(requirement.name)
+            field = "requirement" + (f"; {requirement.marker}" if requirement.marker else "")
+            pins.add(("pip", "package", name, field, requirement.url or str(requirement.specifier) or "*"))
+        elif canonicalize_name(re.split(r"[\s\[<>=!~;@]", candidate, maxsplit=1)[0]) == canonicalize_name(package):
             matches.append({"line": number, "declaration": candidate[:500]})
-    return {"file": str(path), "matches": matches}
+    return {"declarations": pins} if package is None else {"file": str(path), "matches": matches}
 
 
-def pyproject_evidence(path: pathlib.Path, package: str, reader: _DependencyFileReader | None = None) -> dict[str, Any]:
+def pyproject_evidence(path: pathlib.Path, package: str | None, reader: _DependencyFileReader | None = None) -> dict[str, Any]:
     raw = tomllib.loads(reader.read_text(path) if reader else path.read_text(encoding="utf-8"))
-    normalized = package.lower().replace("_", "-")
+    wanted = canonicalize_name(package) if package else None
     matches: list[dict[str, Any]] = []
+    pins: set[DependencyPin] = set()
 
     def record(section: str, value: Any) -> None:
         if isinstance(value, dict):
-            for name, constraint in value.items():
-                if str(name).lower().replace("_", "-") == normalized:
+            for key, constraint in value.items():
+                name = canonicalize_name(str(key))
+                if wanted == name:
                     matches.append({"section": section, "constraint": bounded_json(constraint)})
+                if wanted is None:
+                    version = constraint if isinstance(constraint, str) else as_object(constraint).get("version")
+                    if not isinstance(version, str):
+                        raise WorkflowError(f"unsupported version declaration in {section}.{key}")
+                    if name == "python" and section == "tool.poetry.dependencies":
+                        pins.add(("runtime", "runtime", name, section + ".python", version))
+                    else:
+                        pins.add(("pip", "package", name, section, version))
         elif isinstance(value, list):
             for declaration in value:
-                name = re.split(r"[\s\[<>=!~;@]", str(declaration), maxsplit=1)[0]
-                if name.lower().replace("_", "-") == normalized:
+                if isinstance(declaration, dict) and "include-group" in declaration:
+                    continue
+                requirement = Requirement(str(declaration))
+                name = canonicalize_name(requirement.name)
+                if wanted == name:
                     matches.append({"section": section, "declaration": str(declaration)[:500]})
+                if wanted is None:
+                    field = section + (f"; {requirement.marker}" if requirement.marker else "")
+                    pins.add(("pip", "package", name, field, requirement.url or str(requirement.specifier) or "*"))
 
     project = as_object(raw.get("project"))
+    runtime = project.get("requires-python")
+    if isinstance(runtime, str):
+        pins.add(("runtime", "runtime", "python", "project.requires-python", runtime))
     record("project.dependencies", project.get("dependencies"))
-    optional = project.get("optional-dependencies")
-    if isinstance(optional, dict):
-        for group, declarations in optional.items():
-            record(f"project.optional-dependencies.{group}", declarations)
-    dependency_groups = raw.get("dependency-groups")
-    if isinstance(dependency_groups, dict):
-        for group, declarations in dependency_groups.items():
-            record(f"dependency-groups.{group}", declarations)
-    tool = as_object(raw.get("tool"))
-    poetry = as_object(tool.get("poetry"))
+    for group, declarations in as_object(project.get("optional-dependencies")).items():
+        record(f"project.optional-dependencies.{group}", declarations)
+    for group, declarations in as_object(raw.get("dependency-groups")).items():
+        record(f"dependency-groups.{group}", declarations)
+    poetry = as_object(as_object(raw.get("tool")).get("poetry"))
     record("tool.poetry.dependencies", poetry.get("dependencies"))
-    groups = as_object(poetry.get("group"))
-    for group, settings in groups.items():
-        if isinstance(settings, dict):
-            record(f"tool.poetry.group.{group}.dependencies", settings.get("dependencies"))
-    return {
-        "file": str(path),
-        "project_requires_python": project.get("requires-python"),
-        "matches": matches,
-    }
+    for group, settings in as_object(poetry.get("group")).items():
+        record(f"tool.poetry.group.{group}.dependencies", as_object(settings).get("dependencies"))
+    if package is None:
+        return {"declarations": pins}
+    return {"file": str(path), "project_requires_python": runtime, "matches": matches}
 
 
 def github_actions_tree_evidence(
     checkout: pathlib.Path,
-    package: str,
+    package: str | None,
     relative_paths: set[str],
     reader: _DependencyFileReader | None = None,
 ) -> dict[str, Any]:
     reader = reader or _DependencyFileReader(checkout, relative_paths, None)
+    pins: set[DependencyPin] = set()
     references: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
-    normalized = package.lower().rstrip("/")
     for relative in sorted(relative_paths):
-        portable = relative.replace("\\", "/")
-        if not portable.startswith(".github/workflows/"):
+        if not relative.startswith(".github/workflows/"):
             continue
         try:
-            path = reader.path(portable)
+            path = reader.path(relative)
             if not reader.is_file(path):
                 continue
-            for number, line in enumerate(reader.read_text(path).splitlines(), start=1):
-                match = re.match(r"^\s*(?:-\s*)?uses:\s*(?P<source>[^@\s]+)@(?P<ref>[^\s#]+)", line)
-                if match and match.group("source").lower().rstrip("/").startswith(normalized):
-                    references.append(
-                        {
-                            "file": portable,
-                            "line": number,
-                            "source": match.group("source"),
-                            "ref": match.group("ref"),
-                        }
-                    )
-        except (OSError, ValueError, WorkflowError) as exc:
+            # BaseLoader keeps an unquoted Python 3.10 as "3.10", not 3.1.
+            loader = yaml.BaseLoader(reader.read_text(path))
+            try:
+                root = loader.get_single_node()
+                doc = loader.construct_object(root, deep=True) if root else None
+                # Each constructed step retains the location of its actual uses key.
+                lines = {id(value): key.start_mark.line + 1
+                         for node, value in loader.constructed_objects.items()
+                         if isinstance(node, yaml.MappingNode)
+                         for key, _ in node.value if key.value == "uses"} if package else {}
+            finally:
+                loader.dispose()
+            if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), dict):
+                raise WorkflowError("workflow has no jobs mapping")
+            for job_name, job in doc["jobs"].items():
+                if not isinstance(job, dict):
+                    raise WorkflowError(f"unsupported workflow job {job_name}")
+                entries = [job] if "uses" in job else job.get("steps", [])
+                occurrences: dict[str, int] = defaultdict(int)
+                for step in entries:
+                    if not isinstance(step, dict) or not isinstance(step.get("uses"), str):
+                        continue
+                    action, separator, ref = step["uses"].rpartition("@")
+                    if not separator:
+                        continue  # A local composite action has no remote version.
+                    occurrences[action] += 1
+                    selector = step.get("id") or f"{action}#{occurrences[action]}"
+                    field = f"jobs.{job_name}" if step is job else f"jobs.{job_name}.steps[{selector}]"
+                    pins.add(("github-actions", "action", action, field + ".uses", ref))
+                    if package and (action.lower() == package.lower() or action.lower().startswith(package.lower() + "/")):
+                        references.append({"file": relative, "line": lines[id(step)], "source": action, "ref": ref})
+                    runtime = {"actions/setup-python": "python", "actions/setup-node": "node"}.get(action.lower())
+                    if runtime:
+                        input_name = runtime + "-version"
+                        setting = as_object(step.get("with")).get(input_name)
+                        if isinstance(setting, str):
+                            pins.add(("runtime", "runtime", runtime, field + ".with." + input_name, setting))
+        except (OSError, ValueError, yaml.YAMLError, WorkflowError) as exc:
             errors.append(_dependency_read_error(relative, exc))
-    return {
-        "status": "ok" if references and not errors else ("blocked" if errors else "unavailable"),
-        "sources": references,
-        "errors": errors,
-    }
+    if package is None:
+        return {"declarations": pins, "errors": errors}
+    return {"status": "ok" if references and not errors else ("blocked" if errors else "unavailable"),
+            "sources": references, "errors": errors}
 
 
 def gradle_wrapper_tree_evidence(
@@ -1162,6 +1166,7 @@ def dependency_tree_evidence(
     changed_files: list[dict[str, Any]],
     alerts: list[dict[str, Any]],
     commit: str | None = None,
+    *, reader: _DependencyFileReader | None = None,
 ) -> dict[str, Any]:
     """Collect facts from the selected commit or explicit local context.
 
@@ -1190,7 +1195,10 @@ def dependency_tree_evidence(
         "requirements.txt",
     ))
     try:
-        reader = _DependencyFileReader(checkout, relative_paths, commit)
+        if reader is None:
+            reader = _DependencyFileReader(checkout, relative_paths, commit)
+        else:
+            reader.load_paths(relative_paths)
     except (OSError, ValueError, WorkflowError) as exc:
         return {
             "status": "unavailable", "reason": "dependency_source_unavailable", "commit": commit,
@@ -1215,8 +1223,10 @@ def dependency_tree_evidence(
             lower = path.name.lower()
             if lower == "package.json":
                 sources.append(package_json_evidence(path, str(package), reader))
-            elif lower == "package-lock.json":
+            elif lower in {"package-lock.json", "npm-shrinkwrap.json"}:
                 sources.append(package_lock_evidence(path, str(package), reader))
+            elif lower == "pnpm-lock.yaml":
+                sources.extend(source for source in update.get("sources", []) if source["file"] == relative)
             elif lower == "pyproject.toml":
                 sources.append(pyproject_evidence(path, str(package), reader))
             elif lower in {"uv.lock", "poetry.lock"}:
