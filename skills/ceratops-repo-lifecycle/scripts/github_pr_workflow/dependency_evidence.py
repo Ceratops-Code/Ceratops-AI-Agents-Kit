@@ -289,44 +289,30 @@ def branch_freshness(
 
 def fetch_pr_batch(
     requested: dict[str, set[int]],
+    whole_queue: bool = False,
     *,
     timeout: float = 30,
 ) -> tuple[dict[tuple[str, int], dict[str, Any]], list[dict[str, Any]]]:
-    """Fetch all queued PR details with one projected query per repository.
-
-    A targeted `gh pr view` is used only when a requested PR is absent from the
-    repository batch, for example when a repository has more than 100 open PRs.
-    """
+    """Use exact PR reads for selected work and refreshes. The full queue can use a list per repo."""
 
     details: dict[tuple[str, int], dict[str, Any]] = {}
     blockers: list[dict[str, Any]] = []
     for repo, numbers in sorted(requested.items()):
         batch_error: str | None = None
-        completed = _pr_query(
-            [
-                "gh",
-                "pr",
-                "list",
-                "--repo",
-                repo,
-                "--state",
-                "open",
-                "--limit",
-                "100",
-                "--json",
-                PR_FIELDS,
-            ],
-            timeout,
-        )
         values: list[Any] = []
-        if completed.returncode == 0:
-            try:
-                loaded = json.loads(completed.stdout or "[]")
-                values = loaded if isinstance(loaded, list) else []
-            except json.JSONDecodeError:
-                values = []
-        else:
-            batch_error = compact_error(completed)
+        if whole_queue:
+            completed = _pr_query(
+                ["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", "100", "--json", PR_FIELDS],
+                timeout,
+            )
+            if completed.returncode == 0:
+                try:
+                    loaded = json.loads(completed.stdout or "[]")
+                    values = loaded if isinstance(loaded, list) else []
+                except json.JSONDecodeError:
+                    pass
+            else:
+                batch_error = compact_error(completed)
         for value in values:
             if not isinstance(value, dict) or not isinstance(value.get("number"), int):
                 continue
@@ -373,8 +359,11 @@ def fetch_pr_batch(
                     }
                 )
                 continue
-            if isinstance(value, dict):
+            if isinstance(value, dict) and value.get("number") == number:
                 details[key] = project_pr(value)
+            else:
+                blockers.append({"repo": repo, "pr": number, "check": "pr_query",
+                                 "message": f"GitHub returned no matching details for {repo}#{number}."})
     return details, blockers
 
 

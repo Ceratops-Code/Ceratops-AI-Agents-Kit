@@ -31,6 +31,7 @@ from .dependency_common import (
     default_workspace_root,
     emit_result,
     parse_checkout_overrides,
+    parse_pr_identifiers,
     refresh_snapshot,
     resolve_checkout,
     scoped_blocker,
@@ -105,6 +106,7 @@ def package_failure_message(update: dict[str, Any], evidence: dict[str, Any]) ->
 
 def wait_for_dependency_rebases(
     details: dict[tuple[str, int], dict[str, Any]],
+    whole_queue: bool = False,
     *,
     wait_seconds: float = 180,
     interval_seconds: float = 15,
@@ -167,7 +169,7 @@ def wait_for_dependency_rebases(
         for repo, number in pending:
             requested[repo].add(number)
         refreshed, errors = fetch_pr_batch(
-            requested, timeout=min(30, max(1, deadline - time.monotonic()))
+            requested, whole_queue=whole_queue, timeout=min(30, max(1, deadline - time.monotonic()))
         )
         blockers.extend(errors)
         for key in list(pending):
@@ -315,7 +317,7 @@ def apply_dependency_pr_policy(
     for identity in closed:
         live_details[identity] = {**live_details[identity], "state": "CLOSED", "closed_as_upstream": True}
     if changed:
-        refreshed, errors = fetch_pr_batch(changed)
+        refreshed, errors = fetch_pr_batch(changed, not snapshot.get("selected_prs"))
         blockers.extend(errors)
         for repo, numbers in changed.items():
             for number in numbers:
@@ -337,22 +339,25 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
 
     workspace_root = args.workspace_root.resolve()
     checkout_overrides = parse_checkout_overrides(args.checkout)
+    selection = parse_pr_identifiers(getattr(args, "pr", ()), urls_only=True)
     snapshot, snapshot_process = refresh_snapshot(
         args.snapshot_helper,
         args.org,
         args.exclude_repo,
         args.snapshot,
+        selection,
     )
     snapshot_blocked = bool(snapshot.get("outcome", {}).get("blocked")) or snapshot_process.returncode != 0
     # The existing caller adapter owns repository enumeration and GitHub alerts.
     # Extend that exact scope with Renovate's current GitHub evidence. No second
     # scope scan, background monitor or fabricated hosted-job success is added.
     processing: dict[str, dict[str, Any]] = {}
-    dependency_prs = [{**item, "provider": "dependabot"} for item in snapshot.get("open_dependabot_prs", [])]
+    dependency_prs = (snapshot["open_dependency_prs"] if selection else
+                      [{**item, "provider": "dependabot"} for item in snapshot.get("open_dependabot_prs", [])])
     processing_blockers = []
     dependency_findings: list[dict[str, str]] = []
     dependency_configurations: dict[str, dict[str, Any]] = {}
-    weekly = bool(getattr(args, "automation_dir", None))
+    weekly = bool(getattr(args, "automation_dir", None)) and not selection
     manager_defaults: dict[str, dict[str, Any]] = {}
     reported_policies: set[tuple[str, tuple[str, ...]]] = set()
     if weekly:
@@ -396,6 +401,13 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             continue
         configuration = read_renovate_configuration(None, repository=full_name, is_fork=repository.get("fork") is True,
             **({"manager_defaults": manager_defaults} if weekly else {}))
+        dependency_configurations[full_name.lower()] = configuration
+        if selection:
+            if configuration.get("status") == "blocked":
+                processing_blockers.append({"repo": full_name, "check": "dependency_configuration",
+                                            "message": "Could not read the selected repository's dependency settings.",
+                                            "evidence": configuration})
+            continue
         inactive = tuple(configuration.get("inactive_managers", []))
         policy_name = configuration.get("inherited_policy") if configuration.get("require_config") == "ignored" else None
         policy_key = (policy_name or full_name, inactive)
@@ -410,7 +422,6 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",
                                         "message": configuration["manager_coverage_error"]})
         configured = bool(configuration.get("inherited_policy") or configuration.get("config_paths")) or configuration.get("status") == "blocked"
-        dependency_configurations[full_name.lower()] = configuration
         ignored = configuration.get("ignored_local_configs", [])
         if ignored:
             dependency_findings.append({"repo": full_name, "kind": "information", "message":
@@ -499,7 +510,13 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
     for item in snapshot.get("open_dependency_prs", []):
         if isinstance(item, dict) and isinstance(item.get("repo"), str) and isinstance(item.get("number"), int):
             requested[item["repo"]].add(item["number"])
-    live_details, blockers = fetch_pr_batch(requested)
+    live_details, blockers = fetch_pr_batch(requested, not selection)
+    if selection:
+        for pr_key, url in selection.items():
+            if live_details.get(pr_key, {}).get("state") != "OPEN":
+                reason = next((item["message"] for item in blockers if str(item.get("repo", "")).lower() == pr_key[0]
+                               and item.get("pr") == pr_key[1]), "GitHub did not return an open pull request")
+                raise WorkflowError(f"Cannot review selected PR {url}: {reason}")
     blockers.extend(processing_blockers)
     closed: set[tuple[str, int]] = set()
     if getattr(args, "retarget_dependency_prs", False) and not snapshot_blocked:
@@ -537,7 +554,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 dependency_prs[:] = [pr for pr in dependency_prs if (pr["repo"].lower(), pr["number"]) not in closed]
             live_details.update({key: item for key, item in refreshed.items() if key not in closed})
             blockers.extend(target_blockers)
-    live_details, rebase_blockers = wait_for_dependency_rebases(live_details)
+    live_details, rebase_blockers = wait_for_dependency_rebases(live_details, not selection)
     blockers.extend(rebase_blockers)
     if snapshot_blocked:
         snapshot_blockers = []
@@ -939,6 +956,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
     finding_needs_action = any(item["kind"] != "information" for item in dependency_findings)
     payload: dict[str, Any] = {
         "schema": "ceratops-repo-lifecycle/dependency-review.v1",
+        **({"selected_prs": list(selection.values())} if selection else {}),
         "generated_at": utc_now(),
         "outcome": {
             "routine": not queue_present and not blocked and not finding_needs_action,
@@ -1006,6 +1024,9 @@ def build_parser() -> argparse.ArgumentParser:
     finalize_parser.add_argument("--sync-output", type=pathlib.Path, required=True)
     finalize_parser.add_argument("--output", type=pathlib.Path, required=True)
     finalize_parser.set_defaults(handler=finalize)
+    for action in (review_parser, finalize_parser):
+        action.add_argument("--pr", action="append", default=[], metavar="PR_URL",
+                            help="Process only this dependency pull request. Repeat for additional PR URLs.")
     return parser
 
 
@@ -1148,12 +1169,21 @@ def main(argv: list[str] | None = None) -> int:
             output = preset.output or root / f"dependabot-repository-{preset.action}.json"
             return run_automation(arguments, root, output)
     args = build_parser().parse_args(arguments)
+    started_at = utc_now()
     try:
+        if args.action == "review" and args.pr:
+            clear_automation_report(args.output)
         return int(args.handler(args))
     except (OSError, ValueError, json.JSONDecodeError, WorkflowError, subprocess.SubprocessError) as exc:
+        message = re.sub(r"\s+", " ", str(exc))
+        if args.pr:
+            try:
+                write_automation_failure(args.output, args.action, started_at, 1, message)
+            except OSError as report_error:
+                message += f" Failure report unavailable: {report_error}"
         print(
             json.dumps(
-                {"status": "error", "message": re.sub(r"\s+", " ", str(exc))[:500]},
+                {"status": "error", "message": message[:500]},
                 separators=(",", ":"),
                 ensure_ascii=True,
             ),

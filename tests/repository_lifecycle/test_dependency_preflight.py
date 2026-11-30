@@ -82,7 +82,7 @@ def test_dependency_pr_policy_after_interruption(monkeypatch, case, fault, bot):
         return SimpleNamespace(ok=True)
 
     monkeypatch.setattr(queue, "run_gh_api", api)
-    monkeypatch.setattr(queue, "fetch_pr_batch", lambda requested: ({key: dict(live)}, []))
+    monkeypatch.setattr(queue, "fetch_pr_batch", lambda *_: ({key: dict(live)}, []))
     for _ in range(3):
         expected_block = bool(fault) or case in {"mixed", "renamed", "partial", "new head", "new head during review"}
         details, blockers = queue.apply_dependency_pr_policy(snapshot, {key: dict(live)}, upstream_manifests=upstream)
@@ -199,7 +199,8 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
     monkeypatch.setattr(queue, "fetch_pr_batch", lambda *_: ({("owner/repo", number): old
         for number in (([1, 2] if bot_state in {"renovate", "renovate_clean"} else [1]) if has_prs else [])}, []))
 
-    def wait(details: dict[Any, Any]):
+    def wait(details: dict[Any, Any], whole_queue: bool):
+        assert whole_queue
         if has_prs:
             assert details[("owner/repo", 1)]["head_oid"] == "a" * 40
         order.append("wait")
@@ -384,7 +385,7 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
         retarget.reset_mock()
         assert queue.prepare_dependency_review(args) == 0
         assert retarget.call_args.kwargs["upstream_manifests"] == {key: {"app/code/asar/package.json"}}
-        wait_empty.assert_called_once_with({})
+        wait_empty.assert_called_once_with({}, True)
         report = json.loads(output.read_text())
         assert report["outcome"]["routine"]
         assert not report["outcome"]["queue_present"]

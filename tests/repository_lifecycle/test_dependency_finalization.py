@@ -55,6 +55,7 @@ class DependencyFinalizationTests(unittest.TestCase):
         moved: set[int] | None = None, review_blockers: list[dict[str, Any]] | None = None,
         publication_failure: str | None = None, rebase_timeout: bool = False,
         review_failed: set[int] | None = None, findings: list[dict[str, str]] | None = None,
+        selected_urls: list[str] | None = None, missing_after_publication: bool = False,
     ) -> tuple[dict[str, Any], list[tuple[str, list[int]]]]:
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
@@ -84,6 +85,7 @@ class DependencyFinalizationTests(unittest.TestCase):
             review_path.write_text(json.dumps({
                 "outcome": {"blocked": bool(review_blockers)},
                 "summary": {"org": "owner", "dependency_findings": findings or []}, "repositories": repositories,
+                **({"selected_prs": selected_urls} if selected_urls else {}),
                 "blockers": review_blockers or [],
             }), encoding="utf-8")
             final_snapshot = {
@@ -123,16 +125,23 @@ class DependencyFinalizationTests(unittest.TestCase):
             }
             with (
                 mock.patch.object(flow, "fetch_repo_policy", return_value=(policy, None)),
-                mock.patch.object(flow, "fresh_live", side_effect=lambda repo, n: (states[(repo, n)], None)),
+                mock.patch.object(flow, "fresh_live", side_effect=lambda repo, n: (states[(repo, n)], None)) as live,
                 mock.patch.object(flow, "review_dependency_source", side_effect=review),
                 mock.patch.object(flow, "publish_dependency_batch", side_effect=publish),
                 mock.patch.object(flow, "refresh_snapshot", return_value=(
                     final_snapshot, argparse.Namespace(returncode=0, stdout="", stderr=""),
-                )),
-                mock.patch.object(flow, "run_sync", return_value=({"summary": {}, "repositories": []}, None)),
+                )) as refresh,
+                mock.patch.object(flow, "run_sync", return_value=({"summary": {}, "repositories": []}, None)) as sync,
                 mock.patch.object(flow, "emit_result"),
             ):
+                if missing_after_publication and selected_urls:
+                    refresh.side_effect = [refresh.return_value, flow.WorkflowError(f"Cannot find selected PR {selected_urls[0]}")]
                 self.assertEqual(flow.finalize(args), 0)
+                if selected_urls:
+                    self.assertEqual([item.args for item in live.call_args_list], approved)
+                    self.assertEqual([item.args[4] for item in refresh.call_args_list],
+                                     [flow.parse_pr_identifiers(selected_urls, urls_only=True)] * 2)
+                    self.assertEqual(sync.call_count, int(not missing_after_publication))
             return json.loads(output.read_text(encoding="utf-8")), calls
 
     def test_all_ready_updates_publish_in_repository_batches(self):
@@ -171,6 +180,17 @@ class DependencyFinalizationTests(unittest.TestCase):
         )
         self.assertEqual(calls, [("owner/one", [2]), ("owner/two", [3])])
         self.assertEqual(payload["summary"]["merged"], 2)
+
+        repo = "romanostr/android-automations"
+        selected = [f"https://github.com/{repo}/pull/60"]
+        for missing in (False, True):
+            payload, calls = self.finalize_case([(repo, 60)], selected_urls=selected, missing_after_publication=missing)
+            self.assertEqual(payload["selected_prs"], selected)
+            self.assertEqual(calls, [(repo, [60])])
+            self.assertEqual(payload["summary"]["merged"], 1)
+            self.assertEqual(payload["outcome"]["blocked"], missing)
+            if missing:
+                self.assertIn(selected[0], payload["blockers"][0]["message"])
 
     def test_release_failure_is_retained_without_blocking_another_repository(self):
         payload, calls = self.finalize_case(

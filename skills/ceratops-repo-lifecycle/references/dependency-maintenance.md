@@ -22,21 +22,28 @@ first.
 - (D) Dependency-queue review, when the caller owns a complete snapshot
   adapter: `python -m github_pr_workflow dependency-review --org ORG
   --snapshot-helper PATH --snapshot PATH --output PATH
-  --workspace-root PATH [--checkout OWNER/REPO=PATH]`
+  --workspace-root PATH [--checkout OWNER/REPO=PATH] [--pr PR_URL]`
 - (D) Dependency-queue finalization: `python -m github_pr_workflow
   dependency-finalize --snapshot-helper PATH --sync-helper PATH
   --review PATH --snapshot PATH --sync-output PATH --output PATH
-  [--approved-pr PR] [--admin]`
+  [--pr PR_URL] [--approved-pr PR] [--admin]`
 - (D) Automation review, from this skill's root:
   `python scripts/github_pr_workflow/__main__.py dependency-review
-  --automation-dir PATH`.
+  --automation-dir PATH [--pr PR_URL]`.
 - (D) Automation finalization, from this skill's root:
   `python scripts/github_pr_workflow/__main__.py dependency-finalize
-  --automation-dir PATH [--approved-pr PR] [--admin]`.
+  --automation-dir PATH [--pr PR_URL] [--approved-pr PR] [--admin]`.
 - `PATH` is the caller's installed automation directory. The entrypoint
   reads its repository-scope configuration and binds its independent adapters;
   explicit options override defaults. It owns current-report retirement and
   dated unavailable-state reports, preserving genuine blocked queue results.
+- Review the whole queue by omitting `--pr`. To review only Android-Automations
+  PR #60, add `--pr https://github.com/RomanOstr/Android-Automations/pull/60`.
+  Repeat the option to select several PRs. Review stops before changing any PR
+  if a selected dependency PR cannot be found. The saved review carries its
+  selection into finalization and checkout sync. Supply `--approved-pr` for
+  each selected PR authorized for publication. An approval outside the
+  selection stops the command before publication.
 - Review with `--retarget-dependency-prs` moves eligible open Dependabot
   and Renovate PRs
   from the default branch to the repository's published `release/local`.

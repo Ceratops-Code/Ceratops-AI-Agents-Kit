@@ -704,10 +704,96 @@ def dependency_automation(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatc
     return queue, root, report, call
 
 
-@pytest.mark.parametrize("phase", ["review", "finalize"])
+@pytest.mark.parametrize("phase", ["review", "finalize", "selected"])
 @pytest.mark.parametrize("custom", [False, True])
 def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports(dependency_automation: Any, monkeypatch: pytest.MonkeyPatch, phase: str, custom: bool) -> None:
     queue, root, report, call = dependency_automation
+    if phase == "selected":
+        common = load_pr_workflow_module(monkeypatch, "dependency_common")
+        evidence = load_pr_workflow_module(monkeypatch, "dependency_evidence")
+        finalizer = load_pr_workflow_module(monkeypatch, "dependency_finalization")
+        repo = "RomanOstr/Android-Automations"
+        targets = [(repo, 60), ("scope-owner/other", 61)] if custom else [(repo, 60)]
+        urls = [f"https://github.com/{name}/pull/{n}" for name, n in targets]
+        url44 = f"https://github.com/{repo}/pull/44"
+        snap_path = root / "dependabot-repository-queue-snapshot.json"
+        review_path = root / "dependabot-repository-review.json"
+        full_snapshot = {"summary": {"org": "scope-owner"}, "outcome": {"blocked": False, "queue_present": True},
+            "repositories": [{"full_name": name, "default_branch": "main"}
+                             for name in (repo, "scope-owner/other", "scope-owner/unrelated")],
+            "open_dependabot_prs": [{"repo": repo, "number": 44, "title": "Upgrade Python"},
+                                    {"repo": repo, "number": 60, "title": "Update Gradle"}],
+            "open_dependabot_alerts": [{"repo": repo, "number": 7, "related_dependabot_prs": [44]}],
+            "queue": [{"repo": repo, "open_dependabot_prs": [44, 60], "open_alerts": [7]}]}
+        snap_path.write_text(json.dumps(full_snapshot))
+        adapter = Mock(return_value=subprocess.CompletedProcess([], 0, "OK", ""))
+        monkeypatch.setattr(common, "run_command", adapter)
+        issues = [{"number": n, "state": "open", "pull_request": {}, "title": "Bump demo from 1.0 to 1.1",
+                   "user": {"login": "dependabot[bot]" if n == 60 else "renovate[bot]"}} for _, n in targets]
+        lookup = Mock(side_effect=[Mock(ok=True, data=item) for item in issues])
+        monkeypatch.setattr(common, "run_gh_api", lookup)
+        detailed = Mock(side_effect=[subprocess.CompletedProcess([], 0, json.dumps({
+            "number": item["number"], "state": "OPEN", "author": item["user"], "title": item["title"],
+            "url": url, "baseRefName": base, "headRefOid": "a" * 40, "baseRefOid": "b" * 40,
+            "headRefName": "update/demo", "files": [{"path": "package.json"}], "isCrossRepository": False,
+        }), "") for base in ("main", "release/local") for item, url in zip(issues, urls, strict=True)])
+        monkeypatch.setattr(evidence, "_pr_query", detailed)
+        monkeypatch.setattr(evidence, "run_command", Mock(side_effect=AssertionError("unexpected GitHub read")))
+        responses = []
+        for (name, _), item in zip(targets, issues, strict=True):
+            responses.extend([Mock(ok=True, data={"ref": "refs/heads/release/local"}),
+                              Mock(ok=True, data={"state": "open", "user": item["user"],
+                                   "head": {"repo": {"full_name": name}, "sha": "a" * 40},
+                                   "base": {"repo": {"full_name": name}, "ref": "main"}}),
+                              Mock(ok=True)])
+        api = Mock(side_effect=responses)
+        monkeypatch.setattr(queue, "run_gh_api", api)
+        monkeypatch.setattr(queue, "read_renovate_configuration", Mock(return_value={"status": "ok"}))
+        monkeypatch.setattr(queue, "branch_freshness", Mock(return_value={"status": "current"}))
+        monkeypatch.setattr(queue, "resolve_checkout", Mock(return_value={"status": "found", "path": str(root)}))
+        for name in ("exact_ci_evidence", "registry_evidence", "dependency_tree_evidence"):
+            monkeypatch.setattr(queue, name, Mock(return_value={"status": "ok"}))
+        monkeypatch.setattr(queue, "fetch_ci_annotations", Mock(return_value={"status": "ok",
+                            "counts": {"warning": 0, "failure": 0}}))
+        opts = [arg for url in urls + [urls[0].lower() + "/"] for arg in ("--pr", url)]
+        assert call("review", *opts) == 0
+        reviewed = json.loads(review_path.read_text())
+        assert reviewed["selected_prs"] == urls and not reviewed["outcome"]["blocked"], reviewed["blockers"]
+        assert [(row["repo"], pr["number"]) for row in reviewed["repositories"] for pr in row["pull_requests"]] == targets
+        assert [(entry.args[0][1:4], entry.args[0][5].lower()) for entry in detailed.call_args_list] == [
+            (["pr", "view", str(n)], name.lower()) for name, n in targets] * 2
+        assert [entry.args for entry in lookup.call_args_list] == [("GET", f"repos/{name.lower()}/issues/{n}") for name, n in targets]
+        assert [entry.args for entry in api.call_args_list if entry.args[0] == "PATCH"] == [
+            ("PATCH", f"repos/{name.lower()}/pulls/{n}", {"base": "release/local"}) for name, n in targets]
+        assert json.loads(snap_path.read_text())["open_dependabot_alerts"] == []
+
+        sync = Mock(return_value=({"summary": {}, "repositories": []}, None))
+        monkeypatch.setattr(finalizer, "run_sync", sync)
+        assert call("finalize", "--pr", url44) == 1
+        assert call("finalize", "--approved-pr", urls[0], "--approved-pr", url44) == 1
+        assert url44 in json.loads((root / "dependabot-repository-finalize.json").read_text())["failure"]["message"]
+        sync.assert_not_called()
+        assert adapter.call_count == 1
+        # GitHub has closed the selected PRs. The checkout adapter sees only their repo,
+        # even though the snapshot adapter still lists open #44 and its alert.
+        snap_path.write_text(json.dumps(full_snapshot))
+        lookup.side_effect = [Mock(ok=True, data={**item, "state": "closed"}) for item in issues]
+        assert call("finalize") == 0
+        sync.assert_called_once()
+        final_snapshot = json.loads(sync.call_args.args[1].read_text())
+        assert final_snapshot["selected_prs"] == urls and not final_snapshot["outcome"]["queue_present"]
+        assert [row["full_name"] for row in final_snapshot["repositories"]] == [name for name, _ in targets]
+
+        snap_path.write_text(json.dumps(full_snapshot))
+        lookup.side_effect = [Mock(ok=True, data=issues[0]), Mock(ok=False, data=None, message="HTTP 404")]
+        missing = f"https://github.com/{repo}/pull/999"
+        assert call("review", "--pr", urls[0], "--pr", missing) == 1
+        assert missing in json.loads(review_path.read_text())["failure"]["message"]
+        assert api.call_count == len(responses) and detailed.call_count == 2 * len(targets)
+        assert json.loads(snap_path.read_text())["queue"] == []
+        assert call("finalize", "--approved-pr", url44) == 1
+        assert sync.call_count == 1
+        return
     selected = root / ("chosen.json" if custom else f"dependabot-repository-{phase}.json")
     final = root / "dependabot-repository-finalize.json"
     options = ["--output", str(selected)] if custom else []
