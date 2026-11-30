@@ -239,7 +239,7 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
 
     monkeypatch.setattr(queue, "fetch_ci_annotations", messages)
 
-    def comparison(checkout: pathlib.Path, base: str, head: str, alerts: list[Any]):
+    def comparison(checkout: pathlib.Path, base: str, head: str):
         assert base == new["base_oid"] and head == new["head_oid"]
         assert order in (["wait", "ci"], ["wait", "ci", "tree"])
         order.append("tree")

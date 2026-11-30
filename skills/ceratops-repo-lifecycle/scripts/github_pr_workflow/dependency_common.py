@@ -293,8 +293,10 @@ def refresh_snapshot(
     exclusions: Iterable[str],
     output: pathlib.Path,
     selection: dict[tuple[str, int], str] | None = None,
+    candidate_alerts: dict[str, list[dict[str, Any]]] | None = None,
     *,
     include_closed: bool = False,
+    reviewed_alert_prs: dict[tuple[str, int], set[int]] | None = None,
 ) -> tuple[dict[str, Any], subprocess.CompletedProcess[str]]:
     """Use the adapter's repository scope and give checkout sync the same PR selection as review."""
     completed = run_command(snapshot_command(helper, org, exclusions, output))
@@ -348,12 +350,18 @@ def refresh_snapshot(
         prs.clear()
         repos.clear()
     alerts = []
-    open_keys = {(pr["repo"].lower(), pr["number"]) for pr in prs}
+    open_prs_by_repo: dict[str, set[int]] = {}
+    for pr in prs:
+        open_prs_by_repo.setdefault(pr["repo"].lower(), set()).add(pr["number"])
     for alert in snapshot.get("open_dependabot_alerts", []):
         repo = str(alert.get("repo", "")).lower()
-        related = [n for n in alert.get("related_dependabot_prs", []) if (repo, n) in open_keys]
-        if related:
-            alerts.append({**alert, "related_dependabot_prs": related})
+        if repo not in open_prs_by_repo:
+            continue
+        if candidate_alerts is not None:
+            # The exact commits are available after retargeting and any bot rebase.
+            candidate_alerts.setdefault(repo, []).append(alert)
+        elif reviewed_alert_prs and open_prs_by_repo[repo] & reviewed_alert_prs.get((repo, alert["number"]), set()):
+            alerts.append(alert)
     dependabot_prs = [pr for pr in prs if pr["provider"] == "dependabot"]
     queue = []
     for repo, row in repos.items():

@@ -658,6 +658,10 @@ def finalize(args: argparse.Namespace) -> int:
         differing = [url for key, url in {**saved, **selection}.items() if key not in saved or key not in selection]
         raise WorkflowError(f"Finalize must use the same PR selection as the review. Different PRs: {', '.join(differing)}")
     review_index = review_pr_index(review_result)
+    reviewed_alert_prs = {
+        (repository["repo"].lower(), alert["number"]): set(as_object(alert.get("review")).get("candidate_pull_requests", []))
+        for repository in review_result.get("repositories", []) for alert in repository.get("alerts", [])
+    } if selection else {}
     if selection and not saved:
         for key, url in selection.items():
             if key not in review_index:
@@ -713,7 +717,7 @@ def finalize(args: argparse.Namespace) -> int:
     initial_snapshot = None
     if selection:
         initial_snapshot = refresh_snapshot(args.snapshot_helper, org, exclusion_list, args.snapshot,
-                                            selection, include_closed=True)
+                                            selection, include_closed=True, reviewed_alert_prs=reviewed_alert_prs)
 
     for repo, number in approved:
         key = (repo.lower(), number)
@@ -942,6 +946,7 @@ def finalize(args: argparse.Namespace) -> int:
         else:
             final_snapshot, snapshot_process = refresh_snapshot(
                 args.snapshot_helper, org, exclusion_list, args.snapshot, selection, include_closed=True,
+                reviewed_alert_prs=reviewed_alert_prs,
             )
         snapshot_fresh = snapshot_process.returncode == 0 and not bool(final_snapshot.get("outcome", {}).get("blocked"))
         if not snapshot_fresh:

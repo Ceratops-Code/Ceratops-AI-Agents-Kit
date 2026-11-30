@@ -21,6 +21,7 @@ from github_contract_engine.collectors.local_repository import (
     read_renovate_configuration,
 )
 from github_contract_engine.github_api import http_json, run_gh_api
+from packaging.utils import canonicalize_name
 
 from .dependency_common import (
     RELEASE_BRANCH,
@@ -97,7 +98,7 @@ def aggregate_package_evidence(
 def package_failure_message(update: dict[str, Any], evidence: dict[str, Any]) -> str:
     """Return one bounded package-qualified review failure."""
 
-    package = str(update.get("package") or "unparsed dependency")
+    package = str(update["package"])
     reason = evidence.get("error") or evidence.get("errors") or evidence.get("reason")
     return f"{package}: {reason or 'evidence unavailable'}"[:360]
 
@@ -338,12 +339,14 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
     workspace_root = args.workspace_root.resolve()
     checkout_overrides = parse_checkout_overrides(args.checkout)
     selection = parse_pr_identifiers(getattr(args, "pr", ()), urls_only=True)
+    alerts_by_repo: dict[str, list[dict[str, Any]]] = defaultdict(list)
     snapshot, snapshot_process = refresh_snapshot(
         args.snapshot_helper,
         args.org,
         args.exclude_repo,
         args.snapshot,
         selection,
+        alerts_by_repo if selection else None,
     )
     snapshot_blocked = bool(snapshot.get("outcome", {}).get("blocked")) or snapshot_process.returncode != 0
     # The existing caller adapter owns repository enumeration and GitHub alerts.
@@ -586,7 +589,6 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             )
         blockers.extend(snapshot_blockers)
 
-    alerts_by_repo: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for alert in snapshot.get("open_dependabot_alerts", []):
         if isinstance(alert, dict):
             alerts_by_repo[str(alert.get("repo") or "").lower()].append(alert)
@@ -625,113 +627,8 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                     "message": str(ci.get("error") or ci.get("errors"))[:360],
                 }
             )
-        enriched_alerts = []
-        configuration = dependency_configurations.get(key, {"status": "not_configured"})
-        coverage = collect_dependency_coverage({
-            "files": [str(alert.get("manifest_path") or "") for alert in repo_alerts],
-            "renovate": configuration,
-        }, repository=full_name, is_fork=repo.get("fork") is True)
-        scope_known = coverage["ownership_known"]
-        # GitHub alerts describe published default-branch content. A local
-        # release checkout may intentionally contain a different dependency tree.
-        default_source = (
-            fetch_default_branch_head(full_name, repo.get("default_branch"))
-            if scope_known and coverage["owned_files"] and checkout.get("status") == "found" else None
-        )
-        # Multiple advisories often name the same package and manifest. Their
-        # immutable default-commit tree is read once per fresh review call.
-        alert_trees: dict[tuple[str, str, str], dict[str, Any]] = {}
-        for alert in repo_alerts:
-            alert_number = alert.get("number")
-            owned = str(alert.get("manifest_path") or "") in coverage["owned_files"]
-            if not scope_known or not owned:
-                disposition = "ownership_unknown" if not scope_known else "upstream_maintenance"
-                enriched_alerts.append({**alert, "review": {
-                    "disposition": disposition, "owned": False,
-                    "next_action": "Declare the fork's owned dependency files" if not scope_known else
-                                   "Keep the alert open and route its fix to upstream maintenance",
-                }})
-                if not scope_known:
-                    repo_blockers.append({"repo": full_name, "alert": alert_number, "check": "dependency_ownership",
-                                          "message": "Fork ownership scope is missing; no local dependency repair is authorized by this report"})
-                continue
-            update: dict[str, Any] = {
-                "package": alert.get("package"),
-                "current_version": None,
-                "target_version": minimum_patched_version(alert.get("patched_versions")),
-                "path_hint": alert.get("manifest_path"),
-                "ecosystem": str(alert.get("ecosystem") or "unknown"),
-                "update_type": "unknown",
-            }
-            # An advisory with no published fix has parsed successfully. Keep
-            # its remediation blocker distinct from malformed update metadata.
-            registry: dict[str, Any]
-            if update.get("package") and not alert.get("patched_versions"):
-                registry = {"status": "unavailable", "reason": "no_patched_version_listed"}
-            elif update.get("package") and not update.get("target_version"):
-                registry = {"status": "unavailable", "reason": "unparsed_patched_version_range"}
-            else:
-                registry = registry_evidence(update)
-            tree_key = (
-                str(update.get("ecosystem")).lower(),
-                str(update.get("package")).lower().replace("_", "-"),
-                str(alert.get("manifest_path") or ""),
-            )
-            if tree_key not in alert_trees:
-                alert_trees[tree_key] = (
-                    dependency_tree_evidence(
-                        pathlib.Path(str(checkout["path"])), update, [], [alert],
-                        str(default_source["commit"]),
-                    )
-                    if default_source is not None and default_source.get("status") == "ok"
-                    else {"status": "unavailable", "sources": [],
-                          "reason": "local_checkout_not_found" if default_source is None
-                          else "default_branch_commit_unavailable", "source": default_source}
-                )
-            dependency_tree = alert_trees[tree_key]
-            if registry.get("status") != "ok":
-                repo_blockers.append(
-                    {
-                        "repo": full_name,
-                        "alert": alert_number,
-                        "check": (
-                            "alert_patch_availability"
-                            if registry.get("reason") == "no_patched_version_listed"
-                            else "alert_registry_review"
-                        ),
-                        "message": str(registry.get("error") or registry.get("reason") or "registry metadata unavailable")[:360],
-                    }
-                )
-            if dependency_tree.get("status") != "ok":
-                repo_blockers.append(
-                    {
-                        "repo": full_name,
-                        "alert": alert_number,
-                        "check": "alert_dependency_tree_review",
-                        "message": str(
-                            dependency_tree.get("errors")
-                            or dependency_tree.get("reason")
-                            or "dependency tree unavailable"
-                        )[:360],
-                    }
-                )
-            enriched_alerts.append(
-                {
-                    **alert,
-                    "review": {
-                        "disposition": "fix_pr_review" if update.get("target_version") else "blocked_no_published_fix",
-                        "owned": True,
-                        "candidate_pull_requests": [],
-                        "next_action": "Review a compatible parent/package upgrade and keep the alert open until the default branch is fixed"
-                            if update.get("target_version") else "Keep the alert open and recheck parent-package releases on the next review",
-                        "update": update,
-                        "registry": registry,
-                        "dependency_tree": dependency_tree,
-                        "exact_ci_available": ci.get("status") == "ok",
-                    },
-                }
-            )
         enriched_prs = []
+        prs_by_declaration: dict[tuple[str, str, str], set[int]] = defaultdict(set)
         for pr in repo_prs:
             number = pr.get("number")
             live = live_details.get((key, int(number))) if isinstance(number, int) else None
@@ -754,7 +651,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                     "message": ci_annotations.get("error") or "CI annotations unavailable",
                 })
             comparison: dict[str, Any] = (
-                read_pr_dependency_changes(pathlib.Path(str(checkout["path"])), base, head, repo_alerts)
+                read_pr_dependency_changes(pathlib.Path(str(checkout["path"])), base, head)
                 if checkout.get("status") == "found" and live else
                 {"base": base, "head": head, "files": [], "updates": [], "errors": [{"error": "PR commits or checkout unavailable"}]}
             )
@@ -768,6 +665,13 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             update_evidence = []
             registry_results: dict[tuple[Any, ...], dict[str, Any]] = {}
             for update in updates:
+                # A grouped PR can change different packages in different manifests.
+                if update["dependency_kind"] != "runtime":
+                    package = update["package"]
+                    if update["ecosystem"] in {"npm", "github-actions"}:
+                        package = package.lower()
+                    for source in update["sources"]:
+                        prs_by_declaration[(source["file"], update["ecosystem"], package)].add(pr["number"])
                 registry_key = (update["ecosystem"], update["dependency_kind"], update["package"],
                                 update["target_version"], update["change"])
                 if registry_key not in registry_results:
@@ -845,23 +749,131 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                     },
                 }
             )
-        for alert in enriched_alerts:
-            review = alert.get("review", {})
-            if not review.get("owned"):
+        candidates_by_alert: dict[int, list[int]] = {}
+        aliases = {"npm_and_yarn": "npm", "pypi": "pip", "pipenv": "pip", "python": "pip",
+                   "actions": "github-actions", "github_actions": "github-actions"}
+        for alert in repo_alerts:
+            ecosystem = str(alert.get("ecosystem") or "").lower()
+            ecosystem = aliases.get(ecosystem, ecosystem)
+            name = str(alert.get("package") or "")
+            if ecosystem == "pip":
+                name = canonicalize_name(name)
+            elif ecosystem in {"npm", "github-actions"}:
+                name = name.lower()
+            matches = prs_by_declaration.get((str(alert.get("manifest_path") or ""), ecosystem, name))
+            if matches:
+                candidates_by_alert[alert["number"]] = sorted(matches)
+        if selection:
+            repo_alerts = [alert for alert in repo_alerts if alert["number"] in candidates_by_alert]
+            alerts_by_repo[key] = repo_alerts
+        enriched_alerts = []
+        configuration = dependency_configurations.get(key, {"status": "not_configured"})
+        coverage = collect_dependency_coverage({
+            "files": [str(alert.get("manifest_path") or "") for alert in repo_alerts],
+            "renovate": configuration,
+        }, repository=full_name, is_fork=repo.get("fork") is True)
+        scope_known = coverage["ownership_known"]
+        # GitHub alerts describe published default-branch content. A local
+        # release checkout may intentionally contain a different dependency tree.
+        default_source = (
+            fetch_default_branch_head(full_name, repo.get("default_branch"))
+            if scope_known and coverage["owned_files"] and checkout.get("status") == "found" else None
+        )
+        # Multiple advisories often name the same package and manifest. Their
+        # immutable default-commit tree is read once per fresh review call.
+        alert_trees: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for alert in repo_alerts:
+            alert_number = alert.get("number")
+            candidates = candidates_by_alert.get(alert_number, []) if isinstance(alert_number, int) else []
+            owned = str(alert.get("manifest_path") or "") in coverage["owned_files"]
+            if not scope_known or not owned:
+                disposition = "ownership_unknown" if not scope_known else "upstream_maintenance"
+                enriched_alerts.append({**alert, "review": {
+                    "disposition": disposition, "owned": False, "candidate_pull_requests": candidates,
+                    "next_action": "Declare the fork's owned dependency files" if not scope_known else
+                                   "Keep the alert open and route its fix to upstream maintenance",
+                }})
+                if not scope_known:
+                    repo_blockers.append({"repo": full_name, "alert": alert_number, "check": "dependency_ownership",
+                                          "message": "Fork ownership scope is missing; no local dependency repair is authorized by this report"})
                 continue
-            candidates = []
-            for pull in enriched_prs:
-                updates = pull["update"].get("updates", [pull["update"]])
-                pull_request_paths = {
-                    item.get("path") for item in pull["live"].get("files", []) if isinstance(item, dict)
+            alert_update: dict[str, Any] = {
+                "package": alert.get("package"),
+                "current_version": None,
+                "target_version": minimum_patched_version(alert.get("patched_versions")),
+                "path_hint": alert.get("manifest_path"),
+                "ecosystem": str(alert.get("ecosystem") or "unknown"),
+                "update_type": "unknown",
+            }
+            # An advisory with no published fix has parsed successfully. Keep
+            # its remediation blocker distinct from malformed update metadata.
+            alert_registry: dict[str, Any]
+            if alert_update.get("package") and not alert.get("patched_versions"):
+                alert_registry = {"status": "unavailable", "reason": "no_patched_version_listed"}
+            elif alert_update.get("package") and not alert_update.get("target_version"):
+                alert_registry = {"status": "unavailable", "reason": "unparsed_patched_version_range"}
+            else:
+                alert_registry = registry_evidence(alert_update)
+            tree_key = (
+                str(alert_update.get("ecosystem")).lower(),
+                str(alert_update.get("package")).lower().replace("_", "-"),
+                str(alert.get("manifest_path") or ""),
+            )
+            if tree_key not in alert_trees:
+                alert_trees[tree_key] = (
+                    dependency_tree_evidence(
+                        pathlib.Path(str(checkout["path"])), alert_update, [], [alert],
+                        str(default_source["commit"]),
+                    )
+                    if default_source is not None and default_source.get("status") == "ok"
+                    else {"status": "unavailable", "sources": [],
+                          "reason": "local_checkout_not_found" if default_source is None
+                          else "default_branch_commit_unavailable", "source": default_source}
+                )
+            dependency_tree = alert_trees[tree_key]
+            if alert_registry.get("status") != "ok":
+                repo_blockers.append(
+                    {
+                        "repo": full_name,
+                        "alert": alert_number,
+                        "check": (
+                            "alert_patch_availability"
+                            if alert_registry.get("reason") == "no_patched_version_listed"
+                            else "alert_registry_review"
+                        ),
+                        "message": str(alert_registry.get("error") or alert_registry.get("reason") or "registry metadata unavailable")[:360],
+                    }
+                )
+            if dependency_tree.get("status") != "ok":
+                repo_blockers.append(
+                    {
+                        "repo": full_name,
+                        "alert": alert_number,
+                        "check": "alert_dependency_tree_review",
+                        "message": str(
+                            dependency_tree.get("errors")
+                            or dependency_tree.get("reason")
+                            or "dependency tree unavailable"
+                        )[:360],
+                    }
+                )
+            enriched_alerts.append(
+                {
+                    **alert,
+                    "review": {
+                        "disposition": "fix_pr_review" if alert_update.get("target_version") else "blocked_no_published_fix",
+                        "owned": True,
+                        "candidate_pull_requests": candidates,
+                        "next_action": "Check the candidate PR before treating the advisory as fixed"
+                            if candidates else "Review a compatible parent/package upgrade and keep the alert open until the default branch is fixed"
+                            if alert_update.get("target_version") else "Keep the alert open and recheck parent-package releases on the next review",
+                        "update": alert_update,
+                        "registry": alert_registry,
+                        "dependency_tree": dependency_tree,
+                        "exact_ci_available": ci.get("status") == "ok",
+                    },
                 }
-                if alert.get("manifest_path") in pull_request_paths and any(
-                    update.get("package") == alert.get("package") for update in updates
-                ):
-                    candidates.append(pull["number"])
-            review["candidate_pull_requests"] = candidates
-            if candidates:
-                review["next_action"] = "Check the candidate PR's resulting dependency tree against this advisory; a package-name match alone does not prove a fix"
+            )
         scoped_repo_blockers = [scoped_blocker(item) for item in repo_blockers]
         blockers.extend(scoped_repo_blockers)
         repositories.append(
@@ -878,6 +890,15 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             }
         )
 
+    if selection:
+        selected_alerts = [alert for group in alerts_by_repo.values() for alert in group]
+        snapshot["open_dependabot_alerts"] = selected_alerts
+        snapshot["summary"]["open_dependabot_alerts"] = len(selected_alerts)
+        for repository in snapshot["repositories"]:
+            repository["open_dependabot_alerts"] = len(alerts_by_repo.get(repository["full_name"].lower(), ()))
+        for row in snapshot["queue"]:
+            row["open_alerts"] = [alert["number"] for alert in alerts_by_repo.get(row["repo"].lower(), ())]
+        write_json(args.snapshot, snapshot)
     blockers = [scoped_blocker(item) for item in blockers]
     summary: dict[str, Any] = {
         **{

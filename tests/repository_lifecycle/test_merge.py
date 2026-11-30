@@ -723,8 +723,12 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
                              for name in (repo, "scope-owner/other", "scope-owner/unrelated")],
             "open_dependabot_prs": [{"repo": repo, "number": 44, "title": "Upgrade Python"},
                                     {"repo": repo, "number": 60, "title": "Update Gradle"}],
-            "open_dependabot_alerts": [{"repo": repo, "number": 7, "related_dependabot_prs": [44]}],
-            "queue": [{"repo": repo, "open_dependabot_prs": [44, 60], "open_alerts": [7]}]}
+            "open_dependabot_alerts": [
+                {"repo": repo, "number": 7, "package": "demo", "ecosystem": "npm", "manifest_path": "package.json"},
+                {"repo": repo, "number": 8, "package": "vite", "ecosystem": "npm", "manifest_path": "package-lock.json",
+                 "patched_versions": "8.4.0"},
+                {"repo": repo, "number": 9, "package": "vite", "ecosystem": "npm", "manifest_path": "other/package.json"}],
+            "queue": [{"repo": repo, "open_dependabot_prs": [44, 60], "open_alerts": [7, 8, 9]}]}
         snap_path.write_text(json.dumps(full_snapshot))
         adapter = Mock(return_value=subprocess.CompletedProcess([], 0, "OK", ""))
         monkeypatch.setattr(common, "run_command", adapter)
@@ -764,6 +768,7 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
         monkeypatch.setattr(queue, "read_renovate_configuration", Mock(return_value={"status": "ok"}))
         monkeypatch.setattr(queue, "branch_freshness", Mock(return_value={"status": "current"}))
         monkeypatch.setattr(queue, "resolve_checkout", Mock(return_value={"status": "found", "path": str(checkout)}))
+        monkeypatch.setattr(queue, "fetch_default_branch_head", Mock(return_value={"status": "ok", "commit": base_commit}))
         for name in ("exact_ci_evidence", "registry_evidence"):
             monkeypatch.setattr(queue, name, Mock(return_value={"status": "ok"}))
         monkeypatch.setattr(queue, "fetch_ci_annotations", Mock(return_value={"status": "ok",
@@ -782,7 +787,12 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
         assert [entry.args for entry in lookup.call_args_list] == [("GET", f"repos/{name.lower()}/issues/{n}") for name, n in targets]
         assert [entry.args for entry in api.call_args_list if entry.args[0] == "PATCH"] == [
             ("PATCH", f"repos/{name.lower()}/pulls/{n}", {"base": "release/local"}) for name, n in targets]
-        assert json.loads(snap_path.read_text())["open_dependabot_alerts"] == []
+        scoped = json.loads(snap_path.read_text())
+        assert [alert["number"] for alert in scoped["open_dependabot_alerts"]] == [8]
+        assert scoped["summary"]["open_dependabot_alerts"] == 1
+        assert next(row for row in scoped["queue"] if row["repo"] == repo)["open_alerts"] == [8]
+        owner = next(row for row in reviewed["repositories"] if row["repo"] == repo)
+        assert [(alert["number"], alert["review"]["candidate_pull_requests"]) for alert in owner["alerts"]] == [(8, [60])]
 
         sync = Mock(return_value=({"summary": {}, "repositories": []}, None))
         monkeypatch.setattr(finalizer, "run_sync", sync)
@@ -791,14 +801,21 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
         assert url44 in json.loads((root / "dependabot-repository-finalize.json").read_text())["failure"]["message"]
         sync.assert_not_called()
         assert adapter.call_count == 1
+        snap_path.write_text(json.dumps(full_snapshot))
+        lookup.side_effect = [Mock(ok=True, data=item) for item in issues]
+        assert call("finalize") == 0
+        assert [alert["number"] for alert in json.loads(snap_path.read_text())["open_dependabot_alerts"]] == [8]
+        sync.assert_called_once()
+        sync.reset_mock()
         # GitHub has closed the selected PRs. The checkout adapter sees only their repo,
-        # even though the snapshot adapter still lists open #44 and its alert.
+        # even though the repository still has open alerts and a different open PR.
         snap_path.write_text(json.dumps(full_snapshot))
         lookup.side_effect = [Mock(ok=True, data={**item, "state": "closed"}) for item in issues]
         assert call("finalize") == 0
         sync.assert_called_once()
         final_snapshot = json.loads(sync.call_args.args[1].read_text())
         assert final_snapshot["selected_prs"] == urls and not final_snapshot["outcome"]["queue_present"]
+        assert final_snapshot["open_dependabot_alerts"] == []
         assert [row["full_name"] for row in final_snapshot["repositories"]] == [name for name, _ in targets]
 
         snap_path.write_text(json.dumps(full_snapshot))

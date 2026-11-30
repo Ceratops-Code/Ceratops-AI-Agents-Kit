@@ -412,8 +412,7 @@ def declared_version(value: str | None, kind: str) -> str | None:
     return lower[0] if len(lower) == 1 else None
 
 
-def read_pr_dependency_changes(checkout: pathlib.Path, base: str, head: str,
-                               alerts: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+def read_pr_dependency_changes(checkout: pathlib.Path, base: str, head: str) -> dict[str, Any]:
     """Compare only the PR's own changes, even if the base branch has since advanced."""
     changes: dict[tuple[Any, ...], dict[str, Any]] = {}
     errors: list[dict[str, Any]] = []
@@ -467,7 +466,7 @@ def read_pr_dependency_changes(checkout: pathlib.Path, base: str, head: str,
                 update["dependency_tree"] = {"status": "ok", "commit": head, "sources": update["sources"]}
             else:
                 update["dependency_tree"] = dependency_tree_evidence(
-                    checkout, update, changed_files, alerts or [], head, reader=candidate,
+                    checkout, update, changed_files, [], head, reader=candidate,
                 )
     except (OSError, ValueError, WorkflowError) as exc:
         errors.append(_dependency_read_error(str(checkout), exc))
@@ -1175,7 +1174,7 @@ def dependency_tree_evidence(
     """
     package = update.get("package")
     if not package:
-        return {"status": "unavailable", "reason": "unparsed_dependency_update", "sources": []}
+        return {"status": "unavailable", "reason": "missing_dependency_name", "sources": []}
     relative_paths = {
         str(item.get("path") or "")
         for item in changed_files
