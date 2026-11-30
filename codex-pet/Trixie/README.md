@@ -2,10 +2,12 @@
 
 Trixie is an emerald triceratops companion packaged in the Codex v2 pet format.
 
-## The two transparent PNGs
+## The two pet atlases
 
 - [spritesheet.png](spritesheet.png) is the **1536 × 2288** atlas that Codex loads. Each cell is 192 × 208 pixels. [pet.json](pet.json) points to this file.
 - [spritesheet-6144x9152.png](spritesheet-6144x9152.png) is the **6144 × 9152** master. Each cell is 768 × 832 pixels. Keep it for editing; do not install it in place of the runtime atlas.
+
+[All Rows.png](<All Rows.png>) is a separate **12672 × 9344** comparison sheet, not an installable atlas. It keeps all 11 rows of each master at their original resolution. The earlier V2 with the bounding run is on the left; the V2 with the original run, wrist wave, and tongue gesture is on the right. Row labels sit between the two sheets, outside the artwork.
 
 Both files have 8 columns and 11 rows. The first nine rows hold 57 animation frames. The third row uses the previous Trixie's eight-frame leftward run, with only the purple edge tint removed. The second row mirrors each frame separately for rightward movement, in the same order. The last two rows hold 16 look directions, clockwise from up in 22.5° steps. Unused cells are transparent.
 
