@@ -154,7 +154,11 @@ class RepositoryHealthTests(unittest.TestCase):
                     self.assertEqual(facts["valid"], configuration_only and workflow)
                     compared = compare_states(
                         {"local": local, "local_repo_path": str(root)},
-                        {"rules": [rule], "contracts": [code_contract], "parameters": {"local_repo_path": str(root)}},
+                        compose_desired_state(
+                            {"code": str(code_path)},
+                            {"owner": repository.split("/")[0], "repo": repository.split("/")[1], "local_repo_path": str(root)},
+                            {"code": [rule["id"]]},
+                        ),
                     )
                     errors = [item for item in compared["findings"] if item["level"] == "ERROR"]
                     self.assertEqual(bool(errors), not (configuration_only and workflow))
