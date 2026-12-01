@@ -1220,21 +1220,18 @@ class RepositoryHealthTests(unittest.TestCase):
 
     def test_health_tree_stop_reports_windows_failure_and_bounds_root_reap(self) -> None:
         for failure in (
-            subprocess.CompletedProcess(["taskkill.exe"], 1, "", "access denied"),
-            subprocess.TimeoutExpired(["taskkill.exe"], 10),
-            OSError("taskkill unavailable"),
+            health_targets.psutil.AccessDenied(123),
+            health_targets.psutil.NoSuchProcess(123),
+            OSError("process state unavailable"),
         ):
             with self.subTest(failure=failure):
                 process = mock.Mock(pid=123)
-                kwargs = {"side_effect": failure} if isinstance(failure, Exception) else {"return_value": failure}
                 with mock.patch.object(health_targets.sys, "platform", "win32"), \
-                     mock.patch.object(health_targets.subprocess, "CREATE_NO_WINDOW", 0, create=True), \
-                     mock.patch.object(health_targets.subprocess, "run", **kwargs) as stop:
+                     mock.patch.object(health_targets.psutil, "Process", side_effect=failure):
                     error = health_targets.stop_health_process_tree(process)
                 self.assertIn("process-tree cleanup failed for PID 123", error)
                 process.kill.assert_called_once_with()
                 process.wait.assert_called_once_with(timeout=health_targets.HEALTH_CLEANUP_SECONDS)
-                self.assertEqual(stop.call_args.kwargs["timeout"], health_targets.HEALTH_CLEANUP_SECONDS)
 
 
     def test_health_tree_stop_bounds_failed_reap_after_successful_stop(self) -> None:
