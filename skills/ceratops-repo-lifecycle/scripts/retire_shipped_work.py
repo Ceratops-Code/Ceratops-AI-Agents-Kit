@@ -557,6 +557,10 @@ def _finish_record(
             raise CleanupError("Residual path was replaced after cleanup started.")
         _paths["_remove_tree"](path)
     if path is not None:
+        # Only the retired checkout's immediate project folder belongs to this
+        # removal. Its existing recovery record covers an interrupted rmdir.
+        if any(parent.name.casefold() == "worktrees" for parent in root.parents):
+            _paths["_remove_empty_project_directory"](path.parent, repo)
         _paths["_retire_worktree_check_results"](repo, path)
         # Keep the existing removal record through temp failures. Its captured
         # exact owners still identify UUID-named scratch after Git removal.

@@ -186,6 +186,8 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
    protected branches are kept. Cleanup preserves dirty, locked, unavailable
    and in-use worktrees and reports branches that advance. An interrupted local
    removal can resume after a completed merge using the ordinary Ship command.
+   After removing a worktree, cleanup removes its immediate parent if the folder
+   is empty and its name matches the project. The shared worktrees folder stays.
    Cleanup removes a worktree’s local check results only when their stored owner
    matches the missing checkout and Git no longer registers it. An unreadable or
    mismatched owner is reported for review. Accepted results stay with their build.

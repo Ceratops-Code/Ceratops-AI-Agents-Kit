@@ -7,6 +7,7 @@ while preparing a tree for removal.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -165,31 +166,22 @@ def _cleanup_boundary(
     return boundary
 
 
-def _remove_empty_parents(
-    path: pathlib.Path,
-    *,
-    boundary_names: set[str],
-) -> None:
-    """Remove empty real directories below, but never including, a named boundary."""
-
-    boundary = _cleanup_boundary(path, boundary_names)
-    current = path
-    while current != boundary:
-        attributes = _lstat(current)
-        if attributes is None:
-            current = current.parent
-            continue
-        if not stat.S_ISDIR(attributes.st_mode) or _is_reparse(current, attributes):
-            raise PendingWorkError(f"Empty-folder cleanup target is unsafe: {current}")
-        try:
-            if any(current.iterdir()):
-                return
-            current.rmdir()
-        except OSError as exc:
-            raise PendingWorkError(
-                f"Could not remove empty cleanup directory {current}: {exc}"
-            ) from exc
-        current = current.parent
+def _remove_empty_project_directory(path: pathlib.Path, repo: pathlib.Path) -> None:
+    """Remove only this project's real directory; rmdir preserves even a newly added sibling."""
+    if os.path.normcase(path.name) != os.path.normcase(repo.name):
+        return
+    attributes = _lstat(path)
+    if attributes is None:
+        return
+    if path != path.resolve() or not stat.S_ISDIR(attributes.st_mode) or _is_reparse(path, attributes):
+        raise PendingWorkError(f"Empty-folder cleanup target is unsafe: {path}")
+    try:
+        path.rmdir()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
+            raise PendingWorkError(f"Could not remove empty project directory {path}: {exc}") from exc
 
 
 def _remove_tree(root: pathlib.Path) -> None:
@@ -307,7 +299,7 @@ def _remove_matching_task_temp_directories(
             raise PendingWorkError(
                 f"Matching task-temp directory still exists after cleanup: {candidate}"
             )
-    _remove_empty_parents(task_temp_root, boundary_names={canonical_root.parent.name.casefold()})
+    _remove_empty_project_directory(task_temp_root, repo_root)
 
 
 def _git(repo_root: pathlib.Path, *args: str) -> list[str]:

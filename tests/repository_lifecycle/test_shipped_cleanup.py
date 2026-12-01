@@ -189,6 +189,8 @@ def test_repository_wide_cleanup_conditions(
     result = cleanup.retire_shipped_work(repository, "main", apply=True, **options)
     assert result["status"] == "completed"
     assert worktree.exists() is not removed
+    assert worktree.parent.is_dir() is not removed
+    assert worktree.parent.parent.is_dir()
     assert owned_temp[0].exists() is not removed
     for directory in owned_temp[1:]:
         assert directory.exists() is not (
@@ -210,23 +212,33 @@ def test_repository_wide_cleanup_conditions(
     assert repeated["status"] == "completed" and not repeated["removed"]
 
 
+@pytest.mark.parametrize("parent_case", ["empty-project", "hidden-file", "different-name"])
 def test_detached_worktree_and_unchecked_task_branch(
     cleanup: ModuleType,
     repository: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    parent_case: str,
 ) -> None:
-    detached = task(repository, "detached", detached=True)
+    project_dir = repository.parent / "worktrees" / ("shared" if parent_case == "different-name" else repository.name)
+    detached = project_dir / "detached"
+    git(repository, "worktree", "add", "--detach", str(detached), "main")
     git(repository, "branch", "codex/no-checkout")
     git(repository, "config", "branch.codex/no-checkout.description", "completed task")
     git(repository, "branch", "permanent-bookmark")
     threads(cleanup, monkeypatch, [])
-    preview = cleanup.retire_shipped_work(repository, "main")
+    preview = cleanup.retire_shipped_work(repository, "main", worktree_root=project_dir)
     assert preview["status"] == "planned"
     assert detached.exists()
     assert not (repository / ".git" / "codex").exists()
-    result = cleanup.retire_shipped_work(repository, "main", apply=True)
+    if parent_case == "hidden-file":
+        (project_dir / ".keep").write_bytes(b"owned by another task")
+    result = cleanup.retire_shipped_work(repository, "main", apply=True, worktree_root=project_dir)
     assert len(result["removed"]) == 3
     assert not detached.exists()
+    assert project_dir.exists() == (parent_case != "empty-project")
+    assert project_dir.parent.is_dir()
+    if parent_case == "hidden-file":
+        assert (project_dir / ".keep").read_bytes() == b"owned by another task"
     assert (
         run_git(
             repository,
@@ -354,6 +366,7 @@ def test_selected_worktree_preserves_unrelated_unfinished_removal(
     [
         "record",
         "worktree",
+        "worktree-parent",
         "check-results",
         "check-results-pending",
         "check-results-directory",
@@ -379,6 +392,12 @@ def test_selected_cleanup_converges_after_each_effect_interruption(
 ) -> None:
     selected = task(repository, "selected")
     other = task(repository, "other")
+    if effect == "worktree-parent":
+        # Exercise removal of the last checkout while a separate worktree survives.
+        elsewhere = repository.parent / "other-checkouts" / other.name
+        elsewhere.parent.mkdir()
+        git(repository, "worktree", "move", str(other), str(elsewhere))
+        other = elsewhere
     results = current_results(selected)
     pending = results.with_name(".check_results.in_process.json")
     pending.write_bytes(b'{"incomplete":')
@@ -430,10 +449,10 @@ def test_selected_cleanup_converges_after_each_effect_interruption(
         return at_boundary(perform) if kind == effect else perform()
 
     monkeypatch.setattr(cleanup, "_git", native_git)
-    if effect in {"check-results", "check-results-pending", "check-results-directory"}:
+    if effect in {"worktree-parent", "check-results", "check-results-pending", "check-results-directory"}:
         target = {"check-results": results, "check-results-pending": pending,
-                  "check-results-directory": results.parent}[effect]
-        method = "rmdir" if effect == "check-results-directory" else "unlink"
+                  "check-results-directory": results.parent, "worktree-parent": selected.parent}[effect]
+        method = "rmdir" if effect in {"check-results-directory", "worktree-parent"} else "unlink"
         original_path_effect = getattr(pathlib.Path, method)
 
         def result_effect(path: pathlib.Path, *args: Any, **kwargs: Any) -> Any:
@@ -490,6 +509,8 @@ def test_selected_cleanup_converges_after_each_effect_interruption(
         third = cleanup.retire_shipped_work(repository, "main", **options)
     assert third["status"] == "completed" and third["removed"] == []
     assert not selected.exists()
+    if effect == "worktree-parent":
+        assert not selected.parent.exists() and selected.parent.parent.is_dir()
     assert temp.exists() == orphan  # A result store alone cannot authorize task-directory deletion.
     assert not results.parent.exists()
     assert all(path.read_bytes() == original for path, original in preserved_results.items())
