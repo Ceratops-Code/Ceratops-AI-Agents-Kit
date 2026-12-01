@@ -1563,11 +1563,13 @@ def test_generated_scripts_and_skill_owned_ci_keep_environments_and_tests_separa
     assert json.loads(failed_source.stderr)["operation"] == location + "source-mypy"
     check_probe.write_text("def value() -> int:\n    return 1\n")
     evidence = tmp_path / "repository-validation.log"
-    failed = run_repository_ci_checks(repo, evidence)
-    assert failed.returncode != 0, failed.stdout + failed.stderr
-    assert "test-gate-evidence" in evidence.read_text()
+    pr_checks = run_repository_ci_checks(repo, evidence)
+    assert pr_checks.returncode == 0, pr_checks.stdout + pr_checks.stderr
+    failed = source_check("tests")
+    assert failed.returncode == 1, failed.stdout + failed.stderr
+    assert "test-gate-evidence" in failed.stderr
     probe.write_text("def test_probe():\n    assert True\n")
-    passed = run_repository_ci_checks(repo, evidence)
+    passed = source_check("tests")
     assert passed.returncode == 0, passed.stdout + passed.stderr
     lock = (repo / "scripts/uv.lock").read_bytes()
     reapplied = run_compatibility_engine(REPOSITORY_LIFECYCLE_SCRIPTS, "apply", "--target-repo-root", str(repo))

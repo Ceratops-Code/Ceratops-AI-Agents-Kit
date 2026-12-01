@@ -933,7 +933,7 @@ def test_publish_pr_rejects_unsafe_preparation_before_local_writes(
     [
         ("commit", "preparation_pending"),
         ("validation", "prepared"),
-        ("push", "validated"),
+        ("push", "pushing"),
         ("create", "pushed"),
         ("create-after-write", "pushed"),
     ],

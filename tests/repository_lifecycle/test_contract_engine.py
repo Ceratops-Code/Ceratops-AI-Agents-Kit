@@ -950,7 +950,10 @@ class GHContractStateEngineTests(unittest.TestCase):
             {"owner": "owner", "repo": "repo", "default_branch": "main"},
             repo_subset_ids(self.contracts, "all"),
         )
-        self.assertEqual(len(desired_state["rules"]), 87)
+        self.assertCountEqual(
+            ((rule["surface"], rule["id"]) for rule in desired_state["rules"]),
+            ((surface, rule["id"]) for surface, contract in self.contracts.items() for rule in contract["checks"]),
+        )
         self.assertTrue(all(rule["assertions"] for rule in desired_state["rules"]))
         self.assertTrue(
             any(
