@@ -21,7 +21,7 @@ dev = ["mcp==2.3.0", "mypy==2.4.1", "pytest==9.2.0", "ruff==0.17.3", "yamllint==
 package = false
 
 [tool.uv.workspace]
-members = ["../tools", "../mcp-servers/ceratops_mcp_server_manager"]
+members = ["../mcp-servers/source_search_mcp", "../mcp-servers/ceratops_mcp_server_manager"]
 
 [tool.ceratops.test-support]
 managed = true

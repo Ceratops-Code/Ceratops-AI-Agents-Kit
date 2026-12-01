@@ -367,7 +367,7 @@ class DependencyPublicationTests(unittest.TestCase):
             if staged_pr:
                 states[1] = "MERGED"
                 self.git(primary, "push", "origin", f"{heads[1]}:refs/heads/release/local", ":refs/pull/1/head")
-            publications = []
+            publications: list[str] = []
             closures = []
             effects: list[str] = []
             armed = True

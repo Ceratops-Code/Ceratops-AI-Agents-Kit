@@ -401,9 +401,9 @@ The implemented search boundary has two callers and one search owner:
 | Surface | Responsibility |
 | --- | --- |
 | `hooks/bounded-source-search.py` | Own ripgrep discovery, counts, context extraction, path validation, byte budgeting, in-memory inventories, and direct/pre/post hook interfaces. |
-| `tools/source_search_mcp.py` | Adapt that helper to one read-only STDIO MCP tool, validate the closed input schema, serialize SDK results, and report canonical deployment readiness. |
+| `mcp-servers/source_search_mcp/source_search_mcp.py` | Adapt that helper to one read-only STDIO MCP tool, validate the closed input schema, serialize SDK results, and report canonical deployment readiness. |
 | `scripts/deploy-hooks.py` | Install hook files and merge registrations atomically, placing the search guard before Windows command wrapping. |
-| `tools/pyproject.toml`, `mcp-server.json`, and `pylock.toml` | Declare the managed MCP release, readiness module, package contents, and locked dependencies. |
+| `mcp-servers/source_search_mcp/pyproject.toml`, its `mcp-server.json`, and `scripts/uv.lock` | Declare the managed MCP release, readiness module, package contents, and locked dependencies. |
 
 The MCP adapter uses the repository's pinned MCP SDK. Its wheel carries the
 owning search helper as package data rather than maintaining another search

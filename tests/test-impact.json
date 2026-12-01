@@ -1194,9 +1194,9 @@
       "id": "source-search-source",
       "paths": [
         "hooks/bounded-source-search.py",
-        "tools/source_search_mcp.py",
-        "tools/pyproject.toml",
-        "tools/mcp-server.json"
+        "mcp-servers/source_search_mcp/source_search_mcp.py",
+        "mcp-servers/source_search_mcp/pyproject.toml",
+        "mcp-servers/source_search_mcp/mcp-server.json"
       ],
       "suites": [
         "source-search"

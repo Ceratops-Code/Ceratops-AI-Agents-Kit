@@ -1091,6 +1091,7 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
         ship_requests.append(request)
         assert pathlib.Path.cwd() == repo and request.repo_root == repo
         if remote_change:
+            assert late_commit is not None
             assert recorded["target_commit"] == request.commit
             if len(ship_requests) == 1:
                 assert run_git(repo, "push", "origin", f"{late_commit}:refs/heads/{remote_change}").returncode == 0

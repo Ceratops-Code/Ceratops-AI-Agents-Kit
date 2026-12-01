@@ -290,7 +290,6 @@ repository:
           check-results:
             product-inputs:
               - skills/**
-              - tools/**
               - mcp-servers/**
               - .ceratops/sdlc/**
               - docs/result_records.py.tmpl
@@ -352,10 +351,10 @@ deliverables:
 
     source_search_mcp:
       version:
-        file: "tools/pyproject.toml"
+        file: "mcp-servers/source_search_mcp/pyproject.toml"
         field: "project.version"
-      root-dir: tools
-      manifest: tools/mcp-server.json
+      root-dir: mcp-servers/source_search_mcp
+      manifest: mcp-servers/source_search_mcp/mcp-server.json
       build-after: []
       actions:
         pre-build-checks:

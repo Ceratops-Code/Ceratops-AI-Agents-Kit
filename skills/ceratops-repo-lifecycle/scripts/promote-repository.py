@@ -289,13 +289,11 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
         new_release = checkout_state.release_head is None and ship_after_promotion
         if not ship_after_promotion:
             git_branches._prepare_release_checkout(repo_root, args.main_branch, args.release_branch, remote_main, checkout_state)
-        release_start = None if new_release else git_branches._branch_head(repo_root, args.release_branch)
-
         if args.prepare_release_only:
             return {
                 "status": "prepared",
                 "release_branch": args.release_branch,
-                "head": release_start,
+                "head": git_branches._branch_head(repo_root, args.release_branch),
             }
 
         task_root = requested_root
@@ -305,7 +303,7 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
             if git_branches._branch_head(repo_root, branch) != state.head:
                 raise PromotionError(f"Source branch changed before integration: {branch}")
         previous_results = ()
-        observed_release = release_start
+        release_start: str | None = None
         install_requests = [OperationRequest(name, parameters_if_declared=parameters) for name in (args.run_operation or [])]
         authorities = list(getattr(args, "include_unpublished_release", ()) or ())
         reviewed = list(getattr(args, "reviewed_pr_commit", ()) or ())
@@ -318,8 +316,12 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
                 require_success(git_branches._git(repo_root, "fetch", "--atomic", "--prune", args.remote_name,
                                 f"+refs/heads/*:refs/remotes/{args.remote_name}/*"), cwd=repo_root)
                 base = git_branches._branch_head(repo_root, remote_main)
-                if observed_release is None:
-                    observed_release = release_start = base
+            if release_start is None:
+                # A new release starts at the main commit fetched for this candidate.
+                # Subsequent attempts retain the head observed by the attempted update.
+                observed_release = base if new_release else git_branches._branch_head(repo_root, args.release_branch)
+                release_start = observed_release
+            if ship_after_promotion:
                 remote_release = f"refs/remotes/{args.remote_name}/{args.release_branch}"
                 staging = git_branches._branch_head(repo_root, remote_release) if git_branches._ref_exists(repo_root, remote_release) else None
                 args.prepared_remote_heads = {args.main_branch: base, args.release_branch: staging}
@@ -405,9 +407,7 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
                     previous_results = validation.get("results", ())
                     continue
                 git_branches._prepare_release_checkout(repo_root, args.main_branch, args.release_branch, base, checkout_state)
-                if new_release:
-                    observed_release = git_branches._branch_head(repo_root, args.release_branch)
-                    new_release = False
+                new_release = False
             try:
                 git_branches.fast_forward_branch(repo_root, target_commit, expected_old_commit=observed_release)
             except (PromotionError, CommandError):

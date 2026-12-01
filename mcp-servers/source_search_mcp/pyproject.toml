@@ -13,7 +13,7 @@ dependencies = ["mcp==2.3.0", "anyio==4.16.0", "jsonschema==4.26.0", "ripgrep-bi
 include = ["/source_search_mcp.py"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"../hooks/bounded-source-search.py" = "source_search_mcp_support/bounded-source-search.py"
+"../../hooks/bounded-source-search.py" = "source_search_mcp_support/bounded-source-search.py"
 
 [tool.ceratops]
-dependency-project = "../scripts"
+dependency-project = "../../scripts"

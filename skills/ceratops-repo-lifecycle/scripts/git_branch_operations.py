@@ -512,7 +512,7 @@ def require_authorized_release_history(
         if path.is_file():
             record = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(record, dict) and record.get("reviewed_release_inputs"):
-                acceptance = parse_promotion_scope(record, root, reviewed_branch, record.get("target_commit"))
+                acceptance = parse_promotion_scope(record, root, reviewed_branch, record.get("target_commit", ""))
                 # Build may have committed versions and a check summary. Only
                 # acceptance for currently authorized inputs admits that work.
                 if set(acceptance["reviewed_release_inputs"]).issubset(allowed):
