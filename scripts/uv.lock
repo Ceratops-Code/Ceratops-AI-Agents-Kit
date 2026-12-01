@@ -816,7 +816,7 @@ wheels = [
 
 [[package]]
 name = "source-search-mcp"
-version = "1.0.3"
+version = "1.0.4"
 source = { editable = "../mcp-servers/source_search_mcp" }
 dependencies = [
     { name = "anyio" },
