@@ -54,7 +54,9 @@ class DependencyFinalizationTests(unittest.TestCase):
         self, approved: list[tuple[str, int]], *, failed: set[int] | None = None,
         moved: set[int] | None = None, review_blockers: list[dict[str, Any]] | None = None,
         publication_failure: str | None = None, rebase_timeout: bool = False,
-        review_failed: set[int] | None = None,
+        review_failed: set[int] | None = None, findings: list[dict[str, str]] | None = None,
+        selected_urls: list[str] | None = None, missing_after_publication: bool = False,
+        finalize_urls: list[str] | None = None,
     ) -> tuple[dict[str, Any], list[tuple[str, list[int]]]]:
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
@@ -83,7 +85,8 @@ class DependencyFinalizationTests(unittest.TestCase):
             output = root / "finalize.json"
             review_path.write_text(json.dumps({
                 "outcome": {"blocked": bool(review_blockers)},
-                "summary": {"org": "owner"}, "repositories": repositories,
+                "summary": {"org": "owner", "dependency_findings": findings or []}, "repositories": repositories,
+                **({"selected_prs": selected_urls} if selected_urls else {}),
                 "blockers": review_blockers or [],
             }), encoding="utf-8")
             final_snapshot = {
@@ -92,7 +95,8 @@ class DependencyFinalizationTests(unittest.TestCase):
             }
             snapshot.write_text(json.dumps(final_snapshot), encoding="utf-8")
             args = argparse.Namespace(
-                approved_pr=[f"https://github.com/{repo}/pull/{number}" for repo, number in approved],
+                pr=finalize_urls or [],
+                approved_pr=finalize_urls or [f"https://github.com/{repo}/pull/{number}" for repo, number in approved],
                 org=None, admin=False, merge_method="auto", wait_seconds=0, interval_seconds=1,
                 task_name="review", include_unpublished_release=[], workspace_root=root,
                 snapshot_helper=root / "snapshot.py", sync_helper=root / "sync.py",
@@ -123,16 +127,24 @@ class DependencyFinalizationTests(unittest.TestCase):
             }
             with (
                 mock.patch.object(flow, "fetch_repo_policy", return_value=(policy, None)),
-                mock.patch.object(flow, "fresh_live", side_effect=lambda repo, n: (states[(repo, n)], None)),
+                mock.patch.object(flow, "fresh_live", side_effect=lambda repo, n: (states[(repo, n)], None)) as live,
                 mock.patch.object(flow, "review_dependency_source", side_effect=review),
                 mock.patch.object(flow, "publish_dependency_batch", side_effect=publish),
                 mock.patch.object(flow, "refresh_snapshot", return_value=(
                     final_snapshot, argparse.Namespace(returncode=0, stdout="", stderr=""),
-                )),
-                mock.patch.object(flow, "run_sync", return_value=({"summary": {}, "repositories": []}, None)),
+                )) as refresh,
+                mock.patch.object(flow, "run_sync", return_value=({"summary": {}, "repositories": []}, None)) as sync,
                 mock.patch.object(flow, "emit_result"),
             ):
+                if missing_after_publication and selected_urls:
+                    refresh.side_effect = [refresh.return_value, flow.WorkflowError(f"Cannot find selected PR {selected_urls[0]}")]
                 self.assertEqual(flow.finalize(args), 0)
+                if selected_urls:
+                    selected = flow.parse_pr_identifiers(finalize_urls or selected_urls, urls_only=True)
+                    self.assertEqual([item.args for item in live.call_args_list], [item for item in approved if item in selected])
+                    self.assertEqual([item.args[4] for item in refresh.call_args_list],
+                                     [selected] * 2)
+                    self.assertEqual(sync.call_count, int(not missing_after_publication))
             return json.loads(output.read_text(encoding="utf-8")), calls
 
     def test_all_ready_updates_publish_in_repository_batches(self):
@@ -141,6 +153,14 @@ class DependencyFinalizationTests(unittest.TestCase):
         self.assertEqual(payload["summary"]["merged"], 3)
         self.assertEqual(len(payload["release_batches"]), 2)
         self.assertFalse(payload["outcome"]["blocked"])
+
+        for kind in ("information", "download_update"):
+            findings = [{"kind": kind, "repo": "owner/one", "message": "Reported by the dependency review"}]
+            reported, calls = self.finalize_case([], findings=findings)
+            self.assertEqual(reported["summary"]["dependency_findings"], findings)
+            self.assertEqual(reported["outcome"]["attention_required"], kind == "download_update")
+            self.assertFalse(reported["outcome"]["blocked"])
+            self.assertEqual(calls, [])
 
     def test_failed_ci_does_not_consume_a_repository_limit(self):
         payload, calls = self.finalize_case([("owner/one", 1), ("owner/one", 2)], failed={1})
@@ -163,6 +183,26 @@ class DependencyFinalizationTests(unittest.TestCase):
         )
         self.assertEqual(calls, [("owner/one", [2]), ("owner/two", [3])])
         self.assertEqual(payload["summary"]["merged"], 2)
+
+        repo = "romanostr/android-automations"
+        selected = [f"https://github.com/{repo}/pull/60"]
+        other = f"https://github.com/{repo}/pull/61"
+        subset, calls = self.finalize_case(
+            [(repo, 60), (repo, 61)], selected_urls=[*selected, other], finalize_urls=selected,
+            review_blockers=[{"repo": repo, "pr": 60, "check": "registry_review", "message": "upstream unavailable"},
+                             {"repo": repo, "pr": 61, "check": "dependency_tree", "message": "lockfile missing"}],
+        )
+        self.assertEqual(calls, [(repo, [60])])
+        self.assertEqual(subset["selected_prs"], selected)
+        self.assertFalse(subset["outcome"]["blocked"])
+        for missing in (False, True):
+            payload, calls = self.finalize_case([(repo, 60)], selected_urls=selected, missing_after_publication=missing)
+            self.assertEqual(payload["selected_prs"], selected)
+            self.assertEqual(calls, [(repo, [60])])
+            self.assertEqual(payload["summary"]["merged"], 1)
+            self.assertEqual(payload["outcome"]["blocked"], missing)
+            if missing:
+                self.assertIn(selected[0], payload["blockers"][0]["message"])
 
     def test_release_failure_is_retained_without_blocking_another_repository(self):
         payload, calls = self.finalize_case(
@@ -319,12 +359,15 @@ class DependencyPublicationTests(unittest.TestCase):
                 self.git(primary, "checkout", "main")
             yield primary, heads, release_authority
 
-    def exercise(self, *, fault_index=None, after=False, unpublished=False, authorize=False):
-        from github_pr_workflow import command as command_module
+    def exercise(self, *, fault_index=None, after=False, unpublished=False, authorize=False, staged_pr=False, interrupted_cleanup=False):
+        from github_pr_workflow import command as command_module, ship_repository
 
         with self.repository(unpublished=unpublished) as (primary, heads, authority):
             states = {1: "OPEN", 2: "OPEN"}
-            publications = []
+            if staged_pr:
+                states[1] = "MERGED"
+                self.git(primary, "push", "origin", f"{heads[1]}:refs/heads/release/local", ":refs/pull/1/head")
+            publications: list[str] = []
             closures = []
             effects: list[str] = []
             armed = True
@@ -335,7 +378,7 @@ class DependencyPublicationTests(unittest.TestCase):
             items = [{
                 "repo": "owner/repo", "pr": n, "approved_head": head,
                 "default_branch": "main",
-                "live": DependencyFinalizationTests.live(head),
+                "live": {**DependencyFinalizationTests.live(head), "state": states[n]},
             } for n, head in heads.items()]
 
             def effect(name, operation):
@@ -371,17 +414,44 @@ class DependencyPublicationTests(unittest.TestCase):
 
             def publish(arguments, cwd):
                 def ship():
+                    if pathlib.Path(arguments[1]) == GH_SCRIPTS / "ship-repository.py":
+                        self.assertTrue(interrupted_cleanup)
+                        self.assertEqual(cwd, primary)
+                        self.assertEqual(arguments[arguments.index("--commit") + 1], publications[0])
+                        cli = flow.runpy.run_path(arguments[1])
+                        with (
+                            mock.patch.object(ship_repository.github_ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"),
+                            mock.patch.object(ship_repository.github_ship, "_find_merged_pull_request", return_value=None),
+                        ):
+                            return cli["main"](arguments[2:]), {"status": "already_shipped"}
                     self.assertEqual(pathlib.Path(arguments[1]), GH_SCRIPTS / "promote-repository.py")
                     self.assertEqual(cwd, primary)
+                    task = primary.parent / "worktrees" / primary.name / "review"
+                    self.assertEqual(pathlib.Path(arguments[arguments.index("--repo-root") + 1]), task)
                     self.assertIn("--ship-after-promotion", arguments)
                     self.assertEqual(arguments[arguments.index("--release-branch") + 1], "release/local")
                     self.assertEqual(arguments[arguments.index("--main-branch") + 1], "main")
                     source = arguments[arguments.index("--source-branch") + 1]
+                    self.assertEqual({arguments[i + 1] for i, value in enumerate(arguments) if value == "--reviewed-pr-commit"}, set(heads.values()))
+                    if staged_pr:
+                        # Only #2 was staged in the dependency worktree. The release
+                        # preparer receives authority for #1 through remote staging.
+                        self.assertFalse(flow.dependency_ancestor(task, heads[1], "HEAD"))
+                        self.assertNotIn("--include-unpublished-release", arguments)
+                        self.git(task, "merge", "--no-edit", "origin/release/local")
                     self.git(cwd, "push", "origin", f"{source}:main")
                     tip = self.git(cwd, "rev-parse", source)
                     self.git(primary, "update-ref", "refs/heads/release/local", tip)
                     publications.append(tip)
-                    return 0, {"status": "ready", "ship": {"status": "shipped"}}
+                    if interrupted_cleanup:
+                        manager = flow.runpy.run_path(str(GH_SCRIPTS / "manage-pending-work.py"))
+                        record = manager["record_scope"](primary, target_branch="release/local", target_commit=tip,
+                                                         source_branches=[source], reviewed_release_inputs=list(heads.values()))
+                        self.assertEqual(record["status"], "ready")
+                        for n in heads:
+                            self.git(primary, "push", "origin", f":refs/pull/{n}/head")
+                        raise SimulatedInterruption("after remote merge, before local cleanup")
+                    return 0, {"status": "shipped"}
                 return effect("publish-release", ship)
 
             def live(_repo, number):
@@ -392,34 +462,40 @@ class DependencyPublicationTests(unittest.TestCase):
                 mock.patch.object(flow, "fresh_live", side_effect=live),
                 mock.patch.object(command_module, "run_command_for_json", side_effect=publish),
             ):
-                if fault_index is not None:
+                if fault_index is not None or interrupted_cleanup:
                     with self.assertRaises(SimulatedInterruption):
                         flow.publish_dependency_batch("owner/repo", items, primary, options)
                 result, error = flow.publish_dependency_batch("owner/repo", items, primary, options)
                 if unpublished and not authorize:
-                    self.assertIn("unapproved unpublished commit", error or "")
+                    self.assertIn("unapproved unpublished commit", (error or "").lower())
                     self.assertEqual(publications, [])
                     self.assertEqual(states, {1: "OPEN", 2: "OPEN"})
                     return effects
                 self.assertIsNone(error, result)
                 self.assertEqual(result["status"], "published")
-                self.assertEqual(states, {1: "CLOSED", 2: "CLOSED"})
+                self.assertEqual(states, {1: "MERGED" if staged_pr else "CLOSED", 2: "CLOSED"})
                 self.assertEqual(len(publications), 1)
-                self.assertEqual(sorted(closures), [1, 2])
+                self.assertEqual(sorted(closures), [2] if staged_pr else [1, 2])
                 remote_tip = self.git(primary, "rev-parse", "origin/main")
                 worktree = pathlib.Path(result["worktree"])
-                self.assertEqual(self.git(worktree, "status", "--porcelain"), "")
+                if interrupted_cleanup:
+                    self.assertFalse(worktree.exists())
+                    self.assertFalse(flow.scope_path(primary, "release/local").exists())
+                else:
+                    self.assertEqual(self.git(worktree, "status", "--porcelain"), "")
                 self.assertTrue(all(flow.dependency_ancestor(primary, head, "origin/main") for head in heads.values()))
                 again, error = flow.publish_dependency_batch("owner/repo", items, primary, options)
                 self.assertIsNone(error, again)
                 self.assertEqual(again["publication"]["status"], "already_published")
                 self.assertEqual(len(publications), 1)
                 self.assertEqual(self.git(primary, "rev-parse", "origin/main"), remote_tip)
-                self.assertEqual(sorted(closures), [1, 2])
+                self.assertEqual(sorted(closures), [2] if staged_pr else [1, 2])
             return effects
 
     def test_two_updates_publish_once_through_release_local_and_repeat_without_effects(self):
         self.exercise()
+        self.exercise(staged_pr=True)
+        self.exercise(interrupted_cleanup=True)
 
     def test_unrelated_release_work_requires_exact_explicit_authority(self):
         self.exercise(unpublished=True)

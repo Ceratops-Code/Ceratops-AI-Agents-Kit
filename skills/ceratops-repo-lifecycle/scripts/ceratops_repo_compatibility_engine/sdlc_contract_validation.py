@@ -113,13 +113,22 @@ class _ContractLoader(yaml.SafeLoader):
         return result
 
 
-def operation_entries(contract: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+def operation_entries(
+    contract: Mapping[str, Any], *, repository_health_only: bool = False,
+) -> dict[str, Mapping[str, Any]]:
     """Index executable groups and ordinary actions in lifecycle order.
 
     Before/after containers are not commands. Each returned check location names
     exactly one group's command and result contract. Builders remain one command
     even when they report several internal checks.
     """
+    if repository_health_only:
+        # Only repository groups declaring what they check belong on pull requests.
+        # Product test commands remain available to Build and Promote.
+        groups = contract.get("repository", {}).get("actions", {}).get("pre-build-checks", {}).get("check-groups", {})
+        declared_tools = "validation-" + tools_key(contract.get("version", 5))
+        return {f"repository.actions.pre-build-checks.check-groups.{name}": group
+                for name, group in groups.items() if group.get(declared_tools)}
     entries: dict[str, Mapping[str, Any]] = {}
     owners = {"repository": contract.get("repository", {})}
     for kind, deliverables in contract.get("deliverables", {}).items():
@@ -275,18 +284,30 @@ def operation_package_names(requirements: Mapping[str, Any]) -> list[str]:
                               if ref.startswith("deliverables.packages.")))
 
 
-def deliverable_source_files(repo_root: pathlib.Path, record: Mapping[str, Any], *, include_deleted=False) -> list[str]:
-    """List current sources, optionally retaining deleted paths for source commits.
+def deliverable_source_files(repo_root: pathlib.Path, record: Mapping[str, Any], *, include_deleted=False,
+                             commit: str | None = None) -> list[str]:
+    """Expand a deliverable's source scope in the checkout or at an exact commit.
 
     A staged deletion is absent from the index, so commit preparation also needs
-    deletions relative to HEAD. Blob inventories retain only existing files.
+    deletions relative to HEAD. Historical paths come from Git, independently of
+    the current checkout. A receipt supplies its SDLC path and deliverable name
+    instead of copying the source list. Expanded names stay in memory.
     """
+    if "sdlcPath" in record:
+        if commit is None:
+            raise SdlcContractError("Recorded build sources require their exact Git commit.")
+        contract = load_contract(repo_root / record["sdlcPath"], repo_root=repo_root, commit=commit)
+        try:
+            record = _deliverable_records(contract)[record["deliverable"]]
+        except KeyError as exc:
+            raise SdlcContractError("Recorded source declaration is absent from its SDLC commit.") from exc
     root = pathlib.PurePosixPath(record["root-dir"])
     version = record.get("version", {})
     patterns = [*record.get("additional-source-files", []),
                 *([version["file"]] if "file" in version else version.get("files", []))]
-    commands = [["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"]]
-    if include_deleted:
+    commands = ([["git", "ls-tree", "-r", "--name-only", "-z", commit, "--"]] if commit else
+                [["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"]])
+    if include_deleted and commit is None:
         commands.append(["git", "diff", "--name-only", "--diff-filter=D", "--no-renames", "-z", "HEAD", "--"])
     names = set()
     for command in commands:
@@ -299,14 +320,15 @@ def deliverable_source_files(repo_root: pathlib.Path, record: Mapping[str, Any],
         names.update(result.stdout.decode("utf-8").split("\0"))
     resolved_root = repo_root.resolve()
     return sorted({
-        name for name in names if name and not name.startswith(
+        name for name in names if name and name != ".ceratops/check_summary.json" and not name.startswith(
             (".ceratops/build/", ".ceratops/results/")) and (
             pathlib.PurePosixPath(name).is_relative_to(root)
             or any(fnmatch.fnmatchcase(name, pattern) or
                    (pattern.startswith("**/") and fnmatch.fnmatchcase(name, pattern[3:]))
                    for pattern in patterns)
-        ) and ((repo_root / name).is_file() or include_deleted and not (repo_root / name).exists())
-        and (repo_root / name).resolve().is_relative_to(resolved_root)
+        ) and (commit is not None or (
+            ((repo_root / name).is_file() or include_deleted and not (repo_root / name).exists())
+            and (repo_root / name).resolve().is_relative_to(resolved_root)))
     })
 
 
@@ -394,6 +416,11 @@ def _find_sdlc_declaration_errors(
         assert match is not None
         action_name = match.group("repository") or match.group("action")
         owner = location.split(".actions.", 1)[0]
+        if "build_receipt" in action.get("parameters", []):
+            errors.append(f"{location}.parameters cannot declare build_receipt; SDLC supplies the file path")
+        for position, step in enumerate(action.get("steps", []), 1):
+            if "{build_receipt}" in step.get("run", []) and (action_name != "build" or position != len(action["steps"])):
+                errors.append(f"{location}: only the final build command may write {{build_receipt}}")
         if "temporary_root" in action.get("parameters", []):
             errors.append(f"{location}.parameters cannot declare temporary_root; SDLC supplies the task temp directory")
         for tool in action["requires"][key]:
@@ -674,13 +701,30 @@ def read_contract(
     *,
     schema_path: pathlib.Path | None = None,
     repo_root: pathlib.Path | None = None,
+    commit: str | None = None,
 ) -> tuple[dict[str, Any] | None, list[str]]:
-    """Validate one YAML contract, retaining its version and data without writes."""
+    """Read current SDLC requirements or an accepted build's original declaration.
+
+    Historical declarations describe already accepted work. Read their data at
+    the recorded commit without applying today's schema or checkout requirements.
+    They are never used to execute an operation.
+    """
 
     try:
-        value = yaml.load(path.read_text(encoding="utf-8"), Loader=_ContractLoader)
-    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        if commit is None:
+            raw = path.read_text(encoding="utf-8")
+        else:
+            from sdlc_results import _build_blob
+
+            if repo_root is None:
+                raise ValueError("Historical SDLC reads require their repository.")
+            relative = path.absolute().relative_to(repo_root.absolute()).as_posix()
+            raw = _build_blob(repo_root, commit, relative, 1024 * 1024).decode("utf-8")
+        value = yaml.load(raw, Loader=_ContractLoader)
+    except (OSError, ValueError, UnicodeError, yaml.YAMLError) as exc:
         return None, [f"invalid YAML: {exc}"]
+    if commit is not None:
+        return (dict(value), []) if isinstance(value, Mapping) else (None, ["SDLC contract must be a mapping"])
     try:
         errors = validation_errors(value, schema_path=schema_path, repo_root=repo_root)
     except SdlcContractError as exc:
@@ -697,10 +741,11 @@ def load_contract(
     *,
     schema_path: pathlib.Path | None = None,
     repo_root: pathlib.Path | None = None,
+    commit: str | None = None,
 ) -> Mapping[str, Any]:
     """Load one valid contract or raise one compact deterministic error."""
 
-    value, errors = read_contract(path, schema_path=schema_path, repo_root=repo_root)
+    value, errors = read_contract(path, schema_path=schema_path, repo_root=repo_root, commit=commit)
     if errors or value is None:
         raise SdlcContractError(
             ("; ".join(errors[:8]) or "invalid SDLC contract")[:4096]

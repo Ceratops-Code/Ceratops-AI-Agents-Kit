@@ -72,9 +72,7 @@ COLLECTION_SCHEMA = "ceratops-ai-agents-kit-pytest-collection.v1"
 NODE_MAP_SCHEMA = "ceratops-ai-agents-kit-pytest-node-map.v1"
 PYTEST_DIAGNOSTIC_SCHEMA = "ceratops-ai-agents-kit-pytest-diagnostic.v1"
 RUNNER_DIAGNOSTIC_SCHEMA = "ceratops-ai-agents-kit-test-runner-diagnostic.v1"
-DEFAULT_DIAGNOSTIC_PATH = pathlib.Path(
-    ".build", "test-diagnostics", "pytest-failure.json"
-)
+DEFAULT_DIAGNOSTIC_PATH = pathlib.Path(".test-diagnostics", "pytest-failure.json")
 MAPPING_GAP_EXIT_CODE = 3
 COLLECTION_MISMATCH_EXIT_CODE = 4
 CONFIGURATION_EXIT_CODE = 2
@@ -99,9 +97,7 @@ def run_text(
         context = (
             pytest_environment.isolated_environment(cwd, temporary_root=temporary_root) if is_pytest else nullcontext(None)
         )
-        with context as environ, (
-            environ.scratch.child_options() if environ is not None else nullcontext({})
-        ) as process_options:
+        with context as environ:
             if environ is not None:
                 # Fixture runners own their identities; neither promotion nor
                 # durable-check inputs from this invocation belong to them.
@@ -114,17 +110,16 @@ def run_text(
                 environ.update(result_environment(command, cwd, os.environ))
                 if request := CHECK_REQUEST_INPUTS.get():
                     environ["CERATOPS_TEST_ARTIFACTS"] = json.dumps(request.get("artifacts", {}))
-                child_command = [*command, "--basetemp", str(environ.scratch.path / "pytest"),
-                                 "-o", "cache_dir=" + str(environ.scratch.path / "pytest-cache")]
-                result = pytest_progress.run_pytest(child_command, cwd, environ, **process_options)
+                child_command = [*command, "--basetemp", str(pathlib.Path(environ['TMP']) / "pytest"),
+                                 "-o", "cache_dir=" + str(pathlib.Path(environ['TMP']) / "pytest-cache")]
+                result = pytest_progress.run_pytest(child_command, cwd, environ)
             else:
                 if environ is not None:
-                    command = [*command, "--basetemp", str(environ.scratch.path / "pytest"),
-                               "-o", "cache_dir=" + str(environ.scratch.path / "pytest-cache")]
+                    command = [*command, "--basetemp", str(pathlib.Path(environ['TMP']) / "pytest"),
+                               "-o", "cache_dir=" + str(pathlib.Path(environ['TMP']) / "pytest-cache")]
                 result = subprocess.run(
                     list(command), cwd=cwd, env=environ, capture_output=True,
                     text=True, encoding="utf-8", errors="replace", check=False,
-                    **process_options,
                 )
     except (OSError, pytest_environment.PytestEnvironmentError) as exc:
         if not is_pytest:
@@ -535,15 +530,6 @@ def diagnostic_request(args: object) -> dict[str, object]:
             if (value := getattr(args, name, None)) is not None}
 
 
-def cleanup_pytest_diagnostic(
-    path: pathlib.Path, *, prune_parent: bool, root: pathlib.Path,
-    request: Mapping[str, object], completed_commands: Sequence[Sequence[str]], reused_success: bool = False,
-) -> None:
-    """Use saved corrected passes; caller-selected reports outside managed storage stay."""
-    remove_test_diagnostic(path, root=root, current=current_check_results(root) if path.exists() else None,
-                           successful_request=request if completed_commands or reused_success else None)
-
-
 def node_identity(nodeid: str) -> str:
     """Return the path-independent pytest identity, including parameter IDs."""
 
@@ -659,7 +645,7 @@ def validate_manifest(
             matching = [path for path in tracked if path_matches(pattern, path)]
             # The contract-owned result tree does not exist before the first
             # build. Its absence is expected, not an abandoned source mapping.
-            if not matching and pattern != ".build/**":
+            if not matching and pattern != ".ceratops/build/**":
                 errors.append(
                     f"stale ignored glob {ignored_group.ignore_id}: {pattern}"
                 )
@@ -796,11 +782,9 @@ def execute(
         return 0
     summary: dict[str, object] = {}
     outputs: list[dict[str, object]] = []
-    completed_commands: list[list[str]] = []
     diagnostic = resolve_data_path(root, args.diagnostic_output or DEFAULT_DIAGNOSTIC_PATH)
     try:
-        remove_test_diagnostic(diagnostic, root=root,
-                               current=current_check_results(root) if diagnostic.exists() else None)
+        remove_test_diagnostic(diagnostic, root=root)
     except (OSError, ValueError) as exc:
         emit({"status": "diagnostic-cleanup-failed", "path": str(diagnostic), "message": str(exc)})
         return CONFIGURATION_EXIT_CODE
@@ -808,8 +792,6 @@ def execute(
     def observe(command: Sequence[str], cwd: pathlib.Path) -> subprocess.CompletedProcess[str]:
         result = (run_text(command, cwd, temporary_root=args.temporary_root)
                   if text_runner is run_text else text_runner(command, cwd))
-        if result.returncode == 0 and "--collect-only" not in command:
-            completed_commands.append(list(command))
         observed.extend(getattr(result, "accepted_result_references", None) or [])
         observed.extend(getattr(result, "nonreusable_checks", None) or [])
         observed.extend(getattr(result, "skipped_checks", None) or [])
@@ -817,26 +799,32 @@ def execute(
         summary.update(getattr(result, "check_summary", None) or {})
         return result
 
-    request_executed = False
-
     def execute_request() -> int:
-        nonlocal request_executed
-        request_executed = True
         return execute_selected(argv, repo_root=repo_root, text_runner=observe,
                                 bytes_runner=bytes_runner, emit_result=outputs.append)
 
     code = run_recorded_request(args, execute_request, repo_root=root,
                                 request_error=request_error, checks=lambda: observed, summary=lambda: summary)
-    # Finished outcomes are saved before disposable failure diagnostics are removed.
-    # A later call can finish deletion while reusing the already saved outcomes.
-    if request_error is None and not args.describe_test_results and not args.select_only:
+    if code == 0 and args.release_summary:
+        if not summary or not summary["checks"]:
+            emit({"status": "release-results-missing", "message": "The full suite returned no test outcomes."})
+            return CONFIGURATION_EXIT_CODE
+        path = root / ".ceratops/check_summary.json"
         try:
-            cleanup_pytest_diagnostic(
-                resolve_data_path(root, args.diagnostic_output or DEFAULT_DIAGNOSTIC_PATH),
-                prune_parent=args.diagnostic_output is None,
-                root=root, request=diagnostic_request(args), completed_commands=completed_commands if code == 0 else (),
-                reused_success=code == 0 and not request_executed and args.probe_command is None,
-            )
+            path.write_bytes(json.dumps(summary, sort_keys=True, separators=(",", ":"), allow_nan=False).encode() + b"\n")
+        except (OSError, ValueError) as exc:
+            emit({"status": "release-summary-write-failed", "path": str(path), "message": str(exc)})
+            return CONFIGURATION_EXIT_CODE
+    # A reused whole-command pass has no fresh runner output. Only a test
+    # request can retire diagnostics; inspecting or selecting tests cannot.
+    reused_tests = (
+        not outputs and args.result_file is not None and request_error is None
+        and not (args.describe_test_results or args.select_only or args.probe_command)
+        and (args.targets or args.all or args.auto or args.worktree or args.base is not None)
+    )
+    if code == 0 and (reused_tests or (outputs and outputs[-1].get("status") == "passed")):
+        try:
+            remove_test_diagnostic(diagnostic, root=root, test_run_passed=True)
         except OSError as exc:
             code = CONFIGURATION_EXIT_CODE
             if outputs:
@@ -1063,9 +1051,8 @@ def execute_selected(
         "-q",
         *selection.pytest_targets,
     ]
-    token = BUILD_REUSE_LEVEL.set("alpha" if args.build_history else None)
-    inputs_token = CHECK_REQUEST_INPUTS.set({"checkGroup": args.check_group, "artifacts": args.artifacts,
-                                            "diagnosticPath": str(diagnostic_path)})
+    token = BUILD_REUSE_LEVEL.set("final" if args.release_summary else "alpha" if args.build_history else None)
+    inputs_token = CHECK_REQUEST_INPUTS.set({"checkGroup": args.check_group, "artifacts": args.artifacts})
     try:
         measure_selected_artifacts(root, args.artifacts)
         result = (run_text(pytest_command, root, temporary_root=args.temporary_root)

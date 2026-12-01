@@ -14,6 +14,14 @@
     }
   ],
   "parameters": {
+    "expected_actions_event_policies": {
+      "type": "object", "required": false, "default": {},
+      "description": "Declared policy subsets keyed by GitHub policy ID; unspecified intent remains agent review."
+    },
+    "required_actions_workflow_events": {
+      "type": "object", "required": false, "default": {},
+      "description": "Declared workflow paths mapped to required event names; only explicit requirements are compared with policy restrictions."
+    },
     "owner": {
       "type": "string",
       "required": true
@@ -83,6 +91,16 @@
     "destructive_or_irreversible": "always_report_only"
   },
   "fetch_bundles": [
+    {
+      "id": "actions_event_policies_bundle",
+      "requests": [{
+        "method": "GET",
+        "endpoint": "/repos/${owner}/${repo}/actions/policies?per_page=100&has_parents=true",
+        "paginate": true,
+        "applies_when": "repo.archived == false",
+        "covers_checks": ["actions.event_policies"]
+      }]
+    },
     {
       "id": "repo_identity_bundle",
       "requests": [
@@ -194,6 +212,13 @@
       "requests": [
         {
           "method": "GET",
+          "endpoint": "/repos/${owner}/${repo}/git/trees/${default_branch}?recursive=1",
+          "covers_checks": [
+            "actions.pull_request_workflow_policy"
+          ]
+        },
+        {
+          "method": "GET",
           "endpoint": "/repos/${owner}/${repo}/actions/permissions",
           "covers_checks": [
             "actions.permissions_policy"
@@ -272,9 +297,9 @@
           "method": "GET",
           "endpoint": "/repos/${owner}/${repo}/code-scanning/default-setup",
           "covers_checks": [
-            "security.code_scanning_default_setup_or_custom"
+            "actions.pull_request_workflow_policy"
           ],
-          "applies_when": "repo.visibility == public && repo.archived == false"
+          "applies_when": "repo.archived == false"
         },
         {
           "method": "GET",
@@ -670,6 +695,47 @@
       ]
     },
     {
+      "id": "actions.pull_request_workflow_policy",
+      "kind": "api_composite",
+      "applies_when": "repo.archived == false",
+      "assertions": [
+        {
+          "path": "/repository/actions/pr_workflows/push",
+          "operator": "empty"
+        },
+        {
+          "path": "/repository/actions/pr_workflows/bot_jobs",
+          "operator": "empty"
+        },
+        {
+          "path": "/repository/actions/pr_workflows/ineligible_ci",
+          "operator": "empty"
+        },
+        {
+          "path": "/repository/actions/pr_workflows/unknown",
+          "operator": "empty",
+          "level": "NEEDS_AI_AGENT_REVIEW"
+        },
+        {
+          "path": "/repository/actions/pr_workflows/missing_combined",
+          "operator": "empty"
+        }
+      ]
+    },
+    {
+      "id": "actions.event_policies",
+      "kind": "api_composite",
+      "endpoint": "/repos/${owner}/${repo}/actions/policies?per_page=100&has_parents=true",
+      "applies_when": "repo.archived == false && type.workflow_surface has has_workflows",
+      "assertions": [
+        {"path": "/repository/actions/event_policies/available", "operator": "equal", "expected": true},
+        {"path": "/repository/actions/event_policies/errors", "operator": "empty"},
+        {"path": "/repository/actions/event_policies/configuration", "operator": "subset_equal", "expected": "${expected_actions_event_policies}"},
+        {"path": "/repository/actions/event_policies/blocked_workflow_events", "operator": "empty"},
+        {"path": "/repository/actions/event_policies/evaluation_denials", "operator": "empty", "level": "INFO"}
+      ]
+    },
+    {
       "id": "actions.permissions_policy",
       "kind": "api",
       "endpoint": "/repos/${owner}/${repo}/actions/permissions",
@@ -855,7 +921,7 @@
       "id": "security.dependabot_security_updates_enabled",
       "kind": "api_status",
       "endpoint": "/repos/${owner}/${repo}/automated-security-fixes",
-      "applies_when": "repo.archived == false && repo.fork == false",
+      "applies_when": "repo.archived == false",
       "assertions": [
         {
           "path": "/repository/security/dependabot_security_updates_enabled",
@@ -923,11 +989,10 @@
         {
           "path": "/repository/security/code_scanning/enabled",
           "operator": "equal",
-          "expected": true,
+          "expected": false,
           "level": "WARN"
         }
-      ],
-      "remediation_action": "repository.enable_code_scanning"
+      ]
     },
     {
       "id": "security.open_code_scanning_alert_queue",

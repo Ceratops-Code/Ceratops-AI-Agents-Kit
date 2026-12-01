@@ -839,7 +839,7 @@ def test_pytest_failure_writes_full_diagnostic_and_emits_bounded_summary(
 ) -> None:
     runner = test_runner_module
     assert runner.DEFAULT_DIAGNOSTIC_PATH == pathlib.Path(
-        ".build/test-diagnostics/pytest-failure.json"
+        ".test-diagnostics/pytest-failure.json"
     )
     stdout = (
         "___________________________ test_contract ____________________________\n"

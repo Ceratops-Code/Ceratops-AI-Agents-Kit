@@ -15,7 +15,7 @@ a worktree lock or per-execution history.
 
 from __future__ import annotations
 
-import datetime
+import errno
 import hashlib
 import importlib.metadata
 import inspect
@@ -23,7 +23,6 @@ import json
 import os
 import pathlib
 import platform
-import re
 import runpy
 import stat
 import subprocess
@@ -38,6 +37,7 @@ from typing import Any
 
 import pytest
 from packaging.requirements import Requirement
+from read_check_environment import redact_test_diagnostic
 from select_test_groups import (
     ImpactError,
     Suite,
@@ -56,22 +56,6 @@ CONTEXT_SCHEMA = "ceratops-pytest-inputs.v1"
 SUMMARY_SCHEMA = "ceratops-check-summary.v1"
 BUILD_REUSE_LEVEL: ContextVar[str | None] = ContextVar("build_reuse_level", default=None)
 CHECK_REQUEST_INPUTS: ContextVar[dict[str, Any] | None] = ContextVar("check_request_inputs", default=None)
-
-
-def redact_test_diagnostic(value: Any) -> Any:
-    """Preserve full diagnostic streams while removing supplied credential values."""
-    if isinstance(value, dict):
-        return {key: redact_test_diagnostic(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [redact_test_diagnostic(item) for item in value]
-    if not isinstance(value, str):
-        return value
-    for key, secret in os.environ.items():
-        if len(secret) >= 4 and re.search(r"TOKEN|PASSWORD|SECRET|API_KEY|CREDENTIAL", key, re.I):
-            value = value.replace(secret, "[REDACTED]")
-    value = re.sub(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@", r"\1[REDACTED]@", value)
-    return re.sub(r"(?i)((?:token|password|secret|api[_-]?key|authorization)[\s:=]+)(?:bearer\s+)?[^\s,;]+",
-                  r"\1[REDACTED]", value)
 
 
 def _failure_scope(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -158,60 +142,46 @@ def save_test_diagnostic(path: pathlib.Path, payload: Mapping[str, Any], *,
     return _write_test_diagnostic(path, report)
 
 
-def remove_test_diagnostic(path: pathlib.Path, *, root: pathlib.Path, current: Any = None,
-                           successful_request: Mapping[str, Any] | None = None,
-                           retired_checks: set[str] | None = None) -> None:
-    """Remove a managed report after its own failures have newer saved passes.
-
-    Caller-selected reports outside .build/test-diagnostics are user-retained.
-    Startup uses only current local results; an old tagged pass never clears a
-    later failure. A complete successful command can clear an earlier launch or
-    collection error for that same request, which has no individual test result.
-    """
-    # The writer owns its partial file even beside a user-retained report.
-    try:
-        path.with_name(f".{path.stem}.in_process.json").unlink(missing_ok=True)
-    except NotADirectoryError:
-        # Neither report exists below a non-directory ancestor. If a later
-        # failure needs a report, its writer can explain why saving it failed.
+def remove_test_diagnostic(path: pathlib.Path, *, root: pathlib.Path, test_run_passed: bool = False) -> None:
+    """Discard an interrupted write on startup and this checkout's reports on success."""
+    if not test_run_passed:
+        # The writer owns its partial file even beside a caller-retained report.
+        try:
+            path.with_name(f".{path.stem}.in_process.json").unlink(missing_ok=True)
+        except NotADirectoryError:
+            pass
         return
-    if not path.resolve().is_relative_to((root / ".build/test-diagnostics").resolve()):
+    managed = root / ".test-diagnostics"
+    if not managed.is_dir() or managed.is_symlink() or managed.is_junction():
         return
-    report = _read_test_diagnostic(path, root)
-    if report is None:
-        return
-    unknown = report.get("unrepresented_failure", not report.get("saved_failures"))
-    remaining = {nodeid: failure for nodeid, failure in _unresolved_test_failures(report, current).items()
-                 if nodeid not in (retired_checks or set())}
-    changed = remaining != report.get("saved_failures", {})
-    if changed:
-        report["saved_failures"] = remaining
-        referenced = {item.get("diagnostic_id") for item in remaining.values()}
-        report["diagnostics"] = {key: value for key, value in report.get("diagnostics", {}).items()
-                                 if key in referenced}
-        report["unrepresented_failure"] = unknown
-    if remaining:
-        if changed:
-            _write_test_diagnostic(path, report)
-        return
-    if unknown and current is not None and report.get("result_request") is not None:
-        for record in current.records("repository-check"):
-            finished = record.get("execution", {}).get("finishedAt")
-            if (record.get("status") == "passed" and record.get("invocation") == report["result_request"]
-                    and finished and int(datetime.datetime.fromisoformat(finished).timestamp() * 1_000_000_000)
-                    > report.get("recorded_ns", 0)):
-                unknown = False
-                break
-    if unknown and not (successful_request is not None and report.get("request") == successful_request):
-        if changed:
-            _write_test_diagnostic(path, report)
-        return
-    path.unlink(missing_ok=True)
-    try:
-        path.parent.rmdir()
-    except OSError:
-        if path.parent.exists() and not any(path.parent.iterdir()):
-            raise
+    # The default file has a reserved path. Named reports can outlive the run
+    # that selected them, so identify those by the writer's existing format.
+    folders = [managed]
+    for folder in folders:
+        try:
+            entries = list(folder.iterdir())
+        except FileNotFoundError:
+            continue
+        for entry in entries:
+            if entry.is_symlink() or entry.is_junction():
+                continue
+            if entry.is_dir():
+                folders.append(entry)
+            elif entry.is_file():
+                if entry != managed / "pytest-failure.json" and not entry.match(".*.in_process.json"):
+                    report = _read_test_diagnostic(entry, root)
+                    if not report or report.get("schema") not in {
+                        "ceratops-ai-agents-kit-pytest-diagnostic.v1",
+                        "ceratops-ai-agents-kit-test-runner-diagnostic.v1",
+                    }:
+                        continue
+                entry.unlink(missing_ok=True)
+    for folder in reversed(folders):
+        try:
+            folder.rmdir()
+        except OSError as exc:
+            if exc.errno not in {errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST}:
+                raise
 
 
 def measure_selected_artifacts(root: pathlib.Path, selected: Mapping[str, Any]) -> dict[str, Any]:
@@ -390,6 +360,7 @@ def result_environment(
         RESULT_CONTEXT_ENV, RESULT_SUMMARY_ENV, "CERATOPS_SDLC_TEST_CONTEXT",
         "CERATOPS_REPOSITORY_CHECK_CONTEXT", "PYTEST_CURRENT_TEST",
         "CODEX_SESSION_ID", "CODEX_THREAD_ID", "CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY",
+        "CODEX_TOOL_CALL_ID",
         "CERATOPS_TEST_ARTIFACTS",
     }
     context: dict[str, Any] = {
@@ -403,13 +374,15 @@ def result_environment(
     if request := CHECK_REQUEST_INPUTS.get():
         context["checkGroup"] = request.get("checkGroup")
         context["artifacts"] = measure_selected_artifacts(root, request.get("artifacts", {}))
-        context["diagnosticPath"] = request.get("diagnosticPath")
     if raw := environ.get("CERATOPS_REPOSITORY_CHECK_CONTEXT"):
         owner = json.loads(raw)
         if (not isinstance(owner, dict) or owner.get("schema") != "ceratops-repository-check-inputs.v1"
                 or owner.get("qualificationLevel") not in LEVELS):
             raise ValueError("pytest owner lacks an explicit supported qualification level")
         context["qualificationLevel"] = owner["qualificationLevel"]
+        tool_declarations = owner.get("scope", {}).get("inputRules", {}).get("tool-declarations")
+        if tool_declarations:
+            context["tool-declarations"] = tool_declarations
     elif level := BUILD_REUSE_LEVEL.get():
         context["qualificationLevel"] = level
     else:
@@ -477,9 +450,6 @@ class ResultStore:
         self.directory = self.current.path.parent
         self.target = {"platform": platform.system(), "architecture": platform.machine()}
         self.checkout = _digest(str(self.root))
-        # Diagnostic location is observational, never a test acceptance input.
-        self.diagnostic_path = pathlib.Path(context.get("diagnosticPath") or
-                                            self.root / ".build/test-diagnostics/pytest-failure.json")
         self.unsaved_reasons: dict[str, str] = {}
         self.qualification_level = context.get("qualificationLevel")
         if self.qualification_level is not None and self.qualification_level not in LEVELS:
@@ -487,15 +457,22 @@ class ResultStore:
         self.manifest = load_manifest(self.root / "tests/test-impact.json")
         environment_reader = runpy.run_path(str(pathlib.Path(__file__).with_name("read_check_environment.py")))
         self.environment_inputs_for_reuse = environment_reader["environment_inputs_for_reuse"]
-        declared_tools = sorted({name for suite in self.manifest.suites.values()
-                                 for name in (suite.tools if suite.tools is not None else ("uv",))})
-        observed_environment = environment_reader["read_environment"](root, {"tools": declared_tools}, runtime=False)
+        declared_tools = {name for suite in self.manifest.suites.values()
+                          for name in (suite.tools if suite.tools is not None else ("uv",))}
+        # A test may require a tool absent from every suite-level declaration.
+        declared_tools.update(name for inputs in self.manifest.reuse_inputs.values()
+                              for name in (inputs.get("tools") or ()))
+        observed_environment = environment_reader["read_environment"](
+            root, {"tools": sorted(declared_tools), "tool-declarations": context.get("tool-declarations", {})},
+            runtime=False,
+        )
         ignored = [pattern for item in self.manifest.ignored_paths for pattern in item.paths]
         names = _git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z").decode("utf-8").split("\0")
         self.files: dict[str, str | None] = {}
         self.stats: dict[str, tuple[int, int] | None] = {}
+        repository_summary_path = ".ceratops/check_summary.json"
         for name in sorted(set(filter(None, names))):
-            if any(path_matches(pattern, name) for pattern in ignored):
+            if name == repository_summary_path or any(path_matches(pattern, name) for pattern in ignored):
                 continue
             path = self.root / name
             if not path.resolve().is_relative_to(self.root):
@@ -542,18 +519,66 @@ class ResultStore:
                         "setup": "passed", "call": "passed", "teardown": "passed",
                     })):
                 raise ValueError("Current pytest result conflicts with its recorded execution facts.")
-        self.tagged_by_check: dict[str, list[dict[str, Any]]] = {}
+        self.committed_by_check: dict[str, list[dict[str, Any]]] = {}
         self.reuse_reasons: dict[str, dict[str, Any]] = {}
         self.comparison_groups: dict[tuple[str, tuple[str, ...]], tuple[Suite, tuple[str, ...]]] = {}
-        if self.qualification_level is not None:
+        in_ci = os.environ.get("GITHUB_ACTIONS") == "true"
+        if self.qualification_level is not None and not in_ci:
             # This repository-owned reader is also the generated runner's
             # public result contract. No installed skill or artifact store is
             # imported or searched to discover the previous built version.
             for build in reader["select_build_check_summaries"](
                 self.root, qualification_level=self.qualification_level,
             ):
-                self._load_summary(build["summary"], self.tagged_by_check,
+                self._load_summary(build["summary"], self.committed_by_check,
                                    {"build": {key: build[key] for key in ("tag", "commit", "receiptPath")}})
+        if self.qualification_level is not None:
+            head = reader["_build_git"](
+                self.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", missing=True,
+            ).decode("ascii").strip()
+            summary_limit = 16 * 1024 * 1024
+            summaries: dict[str, str | None] = {}
+            if head and not in_ci:
+                # Use the latest promoted summary from this source's history.
+                revisions = reader["_build_git"](
+                    self.root, "log", "--full-history", "--no-merges", "--format=%H", head,
+                    "--", repository_summary_path,
+                ).decode().splitlines()
+                summaries.update(dict.fromkeys(revisions))
+            elif head and self.qualification_level == "final" and (repository := os.getenv("GITHUB_REPOSITORY")):
+                # Git supplies ancestry. GitHub supplies the published, immutable results.
+                tags = set(reader["_build_git"](self.root, "tag", "--merged", head, "--list").decode().splitlines())
+                if tags:
+                    endpoint = f"repos/{repository}/releases"
+                    releases = subprocess.check_output(
+                        ["gh", "api", "--paginate", f"{endpoint}?per_page=100", "--jq",
+                         '.[] | select(.immutable and (.draft | not) and (.prerelease | not)) | '
+                         '. as $release | .assets[] | '
+                         f'select(.name == "check_summary.json" and .state == "uploaded" and .size <= {summary_limit}) | '
+                         '[$release.published_at, $release.tag_name, .id] | @tsv'],
+                        cwd=self.root, text=True, encoding="utf-8", timeout=60,
+                    )
+                    for _, tag, asset_id in sorted((row.split("\t") for row in releases.splitlines()), reverse=True):
+                        if tag in tags:
+                            summaries[tag] = f"{endpoint}/assets/{asset_id}"
+            for revision, asset in summaries.items():
+                if asset is None:
+                    raw = reader["_build_blob"](self.root, revision, repository_summary_path, summary_limit, missing=True)
+                    origin = {"repository_summary_commit": revision}
+                else:
+                    raw = subprocess.check_output(
+                        ["gh", "api", "-H", "Accept: application/octet-stream", asset],
+                        cwd=self.root, timeout=60,
+                    )
+                    origin = {"release_summary_tag": revision}
+                if not raw:
+                    continue
+                summary = reader["parse_check_summary"](raw)
+                system = self.target["platform"]
+                if any(str(group.get("runtime", {}).get("platform", "")).partition("-")[0] == system
+                       for group in summary["inputGroups"].values()):
+                    self._load_summary(summary, self.committed_by_check, origin)
+                    break
         self.inputs_by_group: dict[str, dict[str, Any]] = {}
 
     @staticmethod
@@ -594,16 +619,11 @@ class ResultStore:
 
         The plugin supplies files whose collection was complete and unchanged.
         Missing files can also be retired inside an explicitly requested folder.
-        Read diagnostic IDs too so interruption between the two cleanup effects
-        does not strand a report after its current-result entry was removed.
         """
         covered = [(self.root / value).resolve() for value in selectors if "::" not in value]
         scope = _failure_scope({"inputs": self.context})
         known = {row["nodeid"] for row in self.current.records("pytest", target=self.target)
                  if _failure_scope(row) == scope}
-        report = _read_test_diagnostic(self.diagnostic_path, self.root) or {}
-        known.update(nodeid for nodeid, failure in report.get("saved_failures", {}).items()
-                     if failure["scope"] == scope)
         deleted = {
             nodeid for nodeid in known if nodeid not in collected
             and ((nodeid.split("::", 1)[0] in (complete_files or set())) or (
@@ -613,8 +633,6 @@ class ResultStore:
         self.current.remove_deleted("pytest", deleted, self.target)
         for nodeid in deleted:
             self.records_by_check.pop((self.checkout, nodeid), None)
-        if deleted:
-            remove_test_diagnostic(self.diagnostic_path, root=self.root, current=self.current, retired_checks=deleted)
 
     @staticmethod
     def _stat(path: pathlib.Path) -> tuple[int, int] | None:
@@ -626,16 +644,21 @@ class ResultStore:
 
     def inputs(self, nodeid: str, helpers: set[str] | None = None) -> dict[str, Any]:
         names = {nodeid.split("::", 1)[0], *(helpers or set())}
+        if nodeid in self.manifest.reuse_inputs:
+            # Declared production inputs replace broad imports for this test;
+            # its own source and test helpers still identify the check.
+            names = {name for name in names if not name.startswith(("packages/", "mcp-servers/"))}
         if any(name not in self.files or self.files[name] is None for name in names):
             raise ValueError("Check uses inputs outside the recorded inventory")
         owners = owning_suites(self.manifest, nodeid.split("::", 1)[0])
         if len(owners) != 1:
             raise ValueError(f"Check must have one input group: {nodeid}: {owners}")
-        if owners[0] not in self.inputs_by_group:
-            self.inputs_by_group[owners[0]] = self._group_context(nodeid)
+        group = nodeid if nodeid in self.manifest.reuse_inputs else owners[0]
+        if group not in self.inputs_by_group:
+            self.inputs_by_group[group] = self._group_context(nodeid)
         self._load_check(nodeid)
         return {
-            **self.inputs_by_group[owners[0]],
+            **self.inputs_by_group[group],
             "check_inputs": {name: self.files.get(name) for name in sorted(names)},
         }
 
@@ -667,7 +690,7 @@ class ResultStore:
     def matching(self, nodeid: str, inputs: Mapping[str, Any]) -> dict[str, Any] | None:
         self._load_check(nodeid)
         records = [*self.records_by_check.get((inputs["checkout"], nodeid), []),
-                   *self.tagged_by_check.get(nodeid, [])]
+                   *self.committed_by_check.get(nodeid, [])]
         candidates = sorted((record for record in records if self._same_inputs(record, inputs)),
                             key=lambda record: (record["completed_ns"], record["result_id"]), reverse=True)
         self.reuse_reasons[nodeid] = {"decision": "execute", "reason": "No recorded result for this check."}
@@ -680,9 +703,15 @@ class ResultStore:
                 return None
             changed_paths: list[str] = []
             if self._current(inputs, changed_paths=changed_paths):
+                reason = "Current worktree result."
+                if "build" in record:
+                    reason = "Git build summary."
+                elif "repository_summary_commit" in record:
+                    reason = "Committed repository check summary."
+                elif "release_summary_tag" in record:
+                    reason = f"Published release check summary ({record['release_summary_tag']})."
                 self.reuse_reasons[nodeid] = {
-                    "decision": "reuse", "reason": ("Git build summary." if "build" in record else
-                                                      "Current worktree result."),
+                    "decision": "reuse", "reason": reason,
                     "result_id": record["result_id"], **({"build": record["build"]} if "build" in record else {}),
                 }
                 return {**record, "applicable_product_inputs": dict(inputs["product_inputs"])}
@@ -728,9 +757,8 @@ class ResultStore:
         # required by this check. Keep the original group in the saved result
         # and compare the current scope against its recorded facts below.
         excluded = {"producer", "product_inputs", "group"}
-        if "build" in record or "imported" in record:
-            # Tagged facts are discovered through this checkout's .build history;
-            # their original physical checkout is not a product dependency.
+        if any(origin in record for origin in ("build", "imported", "repository_summary_commit", "release_summary_tag")):
+            # Published facts retain their original worktree as evidence.
             excluded.add("checkout")
         original = record.get("comparison_inputs", record["inputs"])
         previous = original.get("product_inputs")
@@ -745,13 +773,19 @@ class ResultStore:
         # Use the current owner, including when comparing a retained failure's
         # old inputs after that owner was renamed or split.
         owners = owning_suites(self.manifest, nodeid.split("::", 1)[0])
-        key = (owners[0] if len(owners) == 1 else nodeid,
+        key = (nodeid if nodeid in self.manifest.reuse_inputs else owners[0] if len(owners) == 1 else nodeid,
                tuple(sorted(set(previous) | set(current))))
         if key not in self.comparison_groups:
             self.comparison_groups[key] = group_inputs(self.manifest, nodeid, key[1])
         suite, required = self.comparison_groups[key]
         def metadata(source: Mapping[str, Any]) -> dict[str, Any]:
             facts = {key: value for key, value in source.items() if key not in excluded}
+            if nodeid in self.manifest.reuse_inputs and isinstance(facts.get("check_inputs"), dict):
+                facts["check_inputs"] = {name: value for name, value in facts["check_inputs"].items()
+                                        if not name.startswith(("packages/", "mcp-servers/"))}
+            if isinstance(facts.get("environment"), dict):
+                facts["environment"] = {name: value for name, value in facts["environment"].items()
+                                        if name != "CODEX_TOOL_CALL_ID"}
             # Narrowing declared inputs keeps the original pass and its check
             # version. Newly required or missing facts still differ below.
             for field, names in (("environment", suite.environment), ("tools", suite.tools)):
@@ -832,7 +866,8 @@ class ResultStore:
     def _eligible(self, original: str | None) -> bool:
         if self.qualification_level is None:
             return original is None
-        return original in LEVELS and LEVELS.index(original) >= LEVELS.index(self.qualification_level)
+        minimum = "alpha" if self.qualification_level == "beta" else self.qualification_level
+        return original in LEVELS and LEVELS.index(original) >= LEVELS.index(minimum)
 
     def reference(self, record: Mapping[str, Any], *, reused: bool) -> dict[str, Any]:
         """Return original qualification and execution, never a promoted copy."""
@@ -1121,7 +1156,6 @@ class ReusePasses:
             not self.collection_filtered and not self.collection_failed
             and not config.getoption("keyword") and not config.getoption("markexpr")
             and not config.pluginmanager.hasplugin("xdist")
-            and not any("::" in value for value in config.args)
             and self.collected == {item.nodeid for item in items} | self.reused.keys()
         )
 
@@ -1208,7 +1242,10 @@ class ReusePasses:
         if report.nodeid not in self.inputs_by_node:
             return
         phases = self.phases.setdefault(report.nodeid, {})
-        phases[report.when] = "xfail" if hasattr(report, "wasxfail") else report.outcome
+        observed = "xfail" if hasattr(report, "wasxfail") else report.outcome
+        # A later successful unittest subtest or parent report must not erase
+        # a failure already observed in that same test's call phase.
+        phases[report.when] = "failed" if phases.get(report.when) == "failed" else observed
         if report.skipped:
             self.skipped_phases.setdefault(report.nodeid, set()).add(report.when)
         if hasattr(report, "wasxfail"):
@@ -1297,8 +1334,11 @@ class ReusePasses:
         if exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED and self.original_count == len(self.reused) > 0:
             session.exitstatus = pytest.ExitCode.OK
         if session.exitstatus == pytest.ExitCode.OK and self.complete_collection:
+            partial_files = {(self.store.root / value.split("::", 1)[0]).resolve()
+                             for value in session.config.args if "::" in value}
             unchanged = {name for name, stamp in self.collected_files.items()
-                         if stamp == self.store._stat(self.store.root / name)}
+                         if (self.store.root / name).resolve() not in partial_files
+                         and stamp == self.store._stat(self.store.root / name)}
             self.store.discard_deleted_checks(self.collected, session.config.args, complete_files=unchanged)
         if destination := os.environ.get(RESULT_SUMMARY_ENV):
             # This caller-selected output belongs to pytest's isolated temp

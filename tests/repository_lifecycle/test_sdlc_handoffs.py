@@ -104,9 +104,6 @@ def _new_receipt_fixtures(
     config = b"[tool.pytest.ini_options]\n"
     wheel = f"claims-{version}-py3-none-any.whl".encode()
     dependency = b"converter-0.4.0.whl"
-    validation = b'{"status":"passed"}\n'
-    installed = b'{"installed":true,"status":"passed"}\n'
-    supporting_log = b"sanitized fixture log\n"
     artifact_path = f"artifacts/claims-{version}-py3-none-any.whl"
     identity = {
         "repository": "example/project",
@@ -213,14 +210,6 @@ def _new_receipt_fixtures(
                 "version": "ruff-0.12.0+fixture-v1",
                 "status": "passed",
                 "inputs": ["source", "dependency-lock", "tests", "test-config"],
-                "evidence": [
-                    {
-                        "root": "git",
-                        "path": f".ceratops/build/claims/{version}{target_suffix}/evidence/validation.json",
-                        "size": len(validation),
-                        "sha256": digest(validation),
-                    }
-                ],
             }
         ],
         "artifactTests": [
@@ -235,49 +224,9 @@ def _new_receipt_fixtures(
                         "sha256": digest(wheel),
                     }
                 ],
-                "evidence": [
-                    {
-                        "root": "store",
-                        "path": "evidence/installed-artifact.json",
-                        "size": len(installed),
-                        "sha256": digest(installed),
-                    },
-                    {
-                        "root": "store",
-                        "path": "evidence/install.log",
-                        "size": len(supporting_log),
-                        "sha256": digest(supporting_log),
-                    },
-                ],
             }
         ],
-        "supportingFiles": [
-            {
-                "type": "source-check-evidence",
-                "root": "git",
-                "path": f".ceratops/build/claims/{version}{target_suffix}/evidence/validation.json",
-                "size": len(validation),
-                "sha256": digest(validation),
-            },
-            {
-                "type": "artifact-test-evidence",
-                "root": "store",
-                "path": "evidence/installed-artifact.json",
-                "size": len(installed),
-                "sha256": digest(installed),
-            },
-            {
-                "type": "supporting-log",
-                "root": "store",
-                "path": "evidence/install.log",
-                "size": len(supporting_log),
-                "sha256": digest(supporting_log),
-            },
-        ],
-        "committedResultPaths": [
-            receipt_path,
-            f".ceratops/build/claims/{version}{target_suffix}/evidence/validation.json",
-        ],
+        "committedResultPaths": [receipt_path],
     }
     build_bytes = results.encode_new_receipt(build_receipt)
     build_path = tmp_path / "committed-build-receipt.json"
@@ -369,17 +318,10 @@ def _write_versioned_outputs(
             f"claims-{version}-py3-none-any.whl".encode()
         ),
         "dependencies/converter-0.4.0.whl": b"converter-0.4.0.whl",
-        "evidence/installed-artifact.json": b'{"installed":true,"status":"passed"}\n',
-        "evidence/install.log": b"sanitized fixture log\n",
     }
     output = transaction.target_output(target)
     for relative, content in contents.items():
         _write_fixture_bytes(output, relative, content)
-    for item in receipt["supportingFiles"]:
-        if item["root"] == "git":
-            _write_fixture_bytes(
-                repository, item["path"], b'{"status":"passed"}\n'
-            )
 
 
 def _checkpoint_child(repository: pathlib.Path, body: str, *arguments: str):
@@ -400,22 +342,22 @@ def _bound_test_build(repo_root, *, pre_test_commit, **selection):
     return storage.bind_artifact_inputs(allocation, pre_test_commit=pre_test_commit)
 
 
-@pytest.mark.parametrize("stage", ["mkdir", "request", "binding"])
+@pytest.mark.parametrize("stage", ["mkdir", "binding"])
 @pytest.mark.parametrize("timing", ["before", "after"])
-def test_versioned_allocation_repeats_after_directory_and_request_effects(tmp_path, monkeypatch, stage, timing):
+def test_versioned_allocation_repeats_after_directory_effects(tmp_path, monkeypatch, stage, timing):
     repository, commit = _versioned_repository(tmp_path)
     selection = dict(repository="example/project", release_bundle="claims", version="1.2.3b1",
                      required_targets=["linux", "windows"], attempt_id="attempt-interruption")
     allocation = None
     if stage == "binding":
         allocation = storage.allocate_artifact_version(repository, **selection)
-    method = pathlib.Path.mkdir if stage == "mkdir" else storage._write_transaction_record
+    method = pathlib.Path.mkdir
     fired = False
 
     def interrupted(*args, **kwargs):
         nonlocal fired
         path = args[0]
-        selected = (path.name == "1.2.3b1" if stage == "mkdir" else path.name == "build_request.json")
+        selected = path.name == ("1.2.3b1" if stage == "mkdir" else "linux")
         if selected and not fired:
             fired = True
             if timing == "after":
@@ -424,10 +366,7 @@ def test_versioned_allocation_repeats_after_directory_and_request_effects(tmp_pa
         return method(*args, **kwargs)
 
     with monkeypatch.context() as patch:
-        if stage == "mkdir":
-            patch.setattr(pathlib.Path, "mkdir", interrupted)
-        else:
-            patch.setattr(storage, "_write_transaction_record", interrupted)
+        patch.setattr(pathlib.Path, "mkdir", interrupted)
         with pytest.raises(OSError, match="interrupted allocation"):
             if allocation is None:
                 storage.allocate_artifact_version(repository, **selection)
@@ -437,11 +376,12 @@ def test_versioned_allocation_repeats_after_directory_and_request_effects(tmp_pa
     fresh = storage.allocate_artifact_version(repository, **selection)
     assert fresh.version == "1.2.3b1"
     bound = storage.bind_artifact_inputs(fresh, pre_test_commit=commit)
-    assert json.loads(bound.request_path.read_text())["preTestCommit"] == commit
+    assert bound.pre_test_commit == commit
+    assert not (bound.version_root / "build_request.json").exists()
     assert all(bound.target_output(target).is_dir() for target in bound.required_targets)
     repeated = storage.allocate_artifact_version(repository, **{**selection, "version": bound.version})
-    assert storage._build_request_record(repeated)["preTestCommit"] is None
-    assert repeated.request_path == bound.request_path
+    assert not isinstance(repeated, storage.ArtifactVersionTransaction)
+    assert repeated.version_root == bound.version_root
 
 
 def test_versioned_allocation_precedes_embedded_versions_and_commit_b(tmp_path):
@@ -450,8 +390,8 @@ def test_versioned_allocation_precedes_embedded_versions_and_commit_b(tmp_path):
                      required_targets=["linux", "windows"], attempt_id="attempt-before-b",
                      declared_input_paths=["src", "version.txt"])
     allocation = storage.allocate_artifact_version(repository, **selection)
-    record = json.loads(allocation.request_path.read_text())
-    assert record["allocationCommit"] == before and record["preTestCommit"] is None
+    assert not isinstance(allocation, storage.ArtifactVersionTransaction)
+    assert not (allocation.version_root / "build_request.json").exists()
     assert not allocation.target_output("linux").exists()
     (repository / "version.txt").write_text(allocation.version)
     assert run_git(repository, "add", "version.txt").returncode == 0
@@ -462,7 +402,7 @@ def test_versioned_allocation_precedes_embedded_versions_and_commit_b(tmp_path):
     assert (repository / "version.txt").read_text() == bound.version
     fresh = storage.allocate_artifact_version(repository, **selection)
     assert fresh.version == bound.version
-    assert storage._build_request_record(fresh)["preTestCommit"] is None
+    assert not isinstance(fresh, storage.ArtifactVersionTransaction)
 
 
 @pytest.mark.parametrize("change", ["worktree", "index", "new-file"])
@@ -510,7 +450,7 @@ def test_versioned_allocation_propagates_permission_errors_and_requires_final_ve
     assert run_git(repository, "tag", "claims/1.2.3").returncode == 0
     with pytest.raises(storage.OperationError, match="choose another final version"):
         storage.allocate_artifact_version(repository, **{**selection, "version": "1.2.3", "attempt_id": "another"})
-    assert not first.request_path.exists()
+    assert not first.version_root.exists()
 
 
 def test_versioned_competing_processes_allocate_while_retention_is_busy(tmp_path):
@@ -531,7 +471,7 @@ def test_versioned_competing_processes_allocate_while_retention_is_busy(tmp_path
         "subprocess.run(['git','-C',str(root),'commit','-m','embed version'],check=True,capture_output=True)\n"
         "b=subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip()\n"
         "t=store_artifacts.bind_artifact_inputs(a,pre_test_commit=b)\n"
-        "print(json.dumps({'version':t.version,'commit':b}),flush=True)\n"
+        "print(json.dumps({'version':t.version,'commit':t.pre_test_commit,'targets':t.required_targets}),flush=True)\n"
     )
     workers = [subprocess.Popen([sys.executable, "-c", program, str(REPOSITORY_LIFECYCLE_SCRIPTS), str(path)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -552,9 +492,11 @@ def test_versioned_competing_processes_allocate_while_retention_is_busy(tmp_path
             record = json.loads(output)
             versions.add(record["version"])
             assert (path / "version.txt").read_text() == record["version"]
-            saved = json.loads((storage._artifact_store_path(path, temporary=True) / "claims" / record["version"] / "build_request.json").read_text())
-            assert saved["preTestCommit"] == record["commit"]
-            assert saved["requiredTargets"] == ["linux", "windows"]
+            output_directory = storage._artifact_store_path(path, temporary=True) / "claims" / record["version"]
+            assert not (output_directory / "build_request.json").exists()
+            assert record["commit"] == run_git(path, "rev-parse", "HEAD").stdout.strip()
+            assert record["targets"] == ["linux", "windows"]
+            assert all((output_directory / target).is_dir() for target in record["targets"])
         assert versions == {"1.2.3b1", "1.2.3b2"}
     finally:
         for worker in workers:
@@ -564,7 +506,7 @@ def test_versioned_competing_processes_allocate_while_retention_is_busy(tmp_path
 
 
 @pytest.mark.parametrize("stage_results", [False, True])
-def test_versioned_requests_clear_only_same_checkout_and_item(tmp_path, stage_results) -> None:
+def test_versioned_attempts_clear_only_same_checkout_and_item(tmp_path, stage_results) -> None:
     repository, commit = _versioned_repository(tmp_path)
     targets = ["python-3.14-windows", "python-3.14-linux"]
     selection = dict(repository="example/project", release_bundle="claims", version="1.2.3a1",
@@ -609,7 +551,7 @@ def test_versioned_requests_clear_only_same_checkout_and_item(tmp_path, stage_re
     assert diagnostic.parent == repeated.version_root / ".diagnostics"
     completion.write_versioned_failure_diagnostic(repeated, targets[0], "replacement failure")
     assert json.loads(diagnostic.read_text())["error"] == "replacement failure"
-    repeated.request_path.write_bytes(b"interrupted request")
+    (repeated.version_root / "build_request.json").write_bytes(b"obsolete interrupted request")
     replacement = _bound_test_build(repository, pre_test_commit=commit, **selection)
     assert replacement.version == "1.2.3a1"
     assert not diagnostic.exists()
@@ -696,10 +638,7 @@ def _receipt_chain_fixture(
     _, build, _, _, artifact, _ = _new_receipt_fixtures(source, receipt_name=receipt_name)
     build["preTestCommit"] = pre_test_commit
     build_bytes = results.encode_new_receipt(build)
-    validation = b'{"status":"passed"}\n'
     build_path = _write_fixture_bytes(producer, build["receiptPath"], build_bytes)
-    validation_path = build["supportingFiles"][0]["path"]
-    _write_fixture_bytes(producer, validation_path, validation)
     assert run_git(producer, "add", ".").returncode == 0
     committed = run_git(producer, "commit", "-m", "record accepted build")
     assert committed.returncode == 0, committed.stderr
@@ -726,10 +665,6 @@ def _receipt_chain_fixture(
         build["dependencies"][0]["artifacts"][0]["path"]: (
             b"converter-0.4.0.whl"
         ),
-        build["supportingFiles"][1]["path"]: (
-            b'{"installed":true,"status":"passed"}\n'
-        ),
-        build["supportingFiles"][2]["path"]: b"sanitized fixture log\n",
     }
     for relative, content in store_contents.items():
         _write_fixture_bytes(store, relative, content)
@@ -750,7 +685,6 @@ def _receipt_chain_fixture(
         "artifact": artifact,
         "build": build,
         "build_path": build_path,
-        "validation_path": validation_path,
         "git_contents": git_contents,
         "store_contents": store_contents,
     }
@@ -831,12 +765,23 @@ def test_new_receipt_readers_preserve_exact_bytes_full_versions_and_targets(
         "runtimes": [{"id": "python", "version": "3.14.0"}],
         "tools": [{"id": "uv", "version": "0.8.15"}],
     }
-    assert any(
-        item["type"] == "supporting-log" and item["root"] == "store"
-        for item in build["supportingFiles"]
-    )
+    assert "supportingFiles" not in loaded_build.value
+    assert all("evidence" not in check for check in [*build["sourceChecks"], *build["artifactTests"]])
     assert build_bytes.endswith(b"\n") and b"\r" not in build_bytes
     assert "finalCommit" not in build and "sha256" not in build
+
+    archived = json.loads(build_bytes)
+    log = {"root": "git", "path": "reports/old-test.log", "size": 0, "sha256": hashlib.sha256(b"").hexdigest()}
+    archived["supportingFiles"] = [{"type": "source-check-evidence", **log}]
+    archived["committedResultPaths"].append(log["path"])
+    for check in [*archived["sourceChecks"], *archived["artifactTests"]]:
+        check["evidence"] = [log]
+    with pytest.raises(results.StepResultError):
+        results.encode_new_receipt(archived)
+    original = (json.dumps(archived, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    saved = results.parse_committed_build_receipt(original)
+    assert saved.raw == original and saved.sha256 == hashlib.sha256(original).hexdigest()
+    assert saved.value == build
 
 
 @pytest.mark.parametrize(
@@ -847,11 +792,9 @@ def test_new_receipt_readers_preserve_exact_bytes_full_versions_and_targets(
         "unsafe-path",
         "unknown-input",
         "required-result-mismatch",
-        "unknown-evidence",
         "unexpected-result-path",
         "unknown-installation-path",
         "machine-path",
-        "log-in-git",
     ],
 )
 def test_committed_build_receipt_reader_rejects_malformed_records(
@@ -868,8 +811,6 @@ def test_committed_build_receipt_reader_rejects_malformed_records(
         receipt["sourceChecks"][0]["inputs"].append("ambient-input")
     elif problem == "required-result-mismatch":
         receipt["requiredChecks"].pop()
-    elif problem == "unknown-evidence":
-        receipt["artifactTests"][0]["evidence"][0]["sha256"] = "d" * 64
     elif problem == "unexpected-result-path":
         receipt["committedResultPaths"].append("tests/test_claims.py")
     elif problem == "unknown-installation-path":
@@ -878,8 +819,6 @@ def test_committed_build_receipt_reader_rejects_malformed_records(
         receipt["platformAndTools"]["runtimes"][0]["version"] = (
             "C:\\Python314\\python.exe"
         )
-    else:
-        receipt["supportingFiles"][-1]["root"] = "git"
     path.write_bytes(
         (json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n").encode()
     )
@@ -963,11 +902,6 @@ def test_receipt_chain_reads_git_and_store_after_producer_removal(
         build["receiptPath"],
         b"replacement checkout receipt\n",
     )
-    _write_fixture_bytes(
-        repository,
-        fixture["validation_path"],
-        b"replacement checkout evidence\n",
-    )
     status_before = run_git(repository, "status", "--porcelain").stdout
 
     direct = results.read_artifact_receipt_chain(
@@ -1006,7 +940,6 @@ def test_receipt_chain_reads_git_and_store_after_producer_removal(
         "uv.lock",
         "tests/test_claims.py",
         "pyproject.toml",
-        fixture["validation_path"],
     }
     assert direct.recorded_acceptance == {
         "identity": build["acceptance"],
@@ -1068,8 +1001,6 @@ def test_receipt_chain_requires_the_callers_exact_selection(tmp_path) -> None:
         "committed-receipt",
         "artifact",
         "dependency",
-        "git-evidence",
-        "store-evidence",
     ],
 )
 def test_receipt_chain_rejects_modified_retained_bytes(tmp_path, problem) -> None:
@@ -1087,17 +1018,10 @@ def test_receipt_chain_rejects_modified_retained_bytes(tmp_path, problem) -> Non
             fixture["producer"], "add", "--", build["receiptPath"]
         ).returncode == 0
         _finish_receipt_chain_commit(fixture, "modify committed receipt")
-    elif problem == "git-evidence":
-        relative = fixture["validation_path"]
-        path = fixture["producer"].joinpath(*pathlib.PurePosixPath(relative).parts)
-        _corrupt_bytes(path)
-        assert run_git(fixture["producer"], "add", "--", relative).returncode == 0
-        _finish_receipt_chain_commit(fixture, "modify committed evidence")
     else:
         relative = {
             "artifact": build["artifacts"][0]["path"],
             "dependency": build["dependencies"][0]["artifacts"][0]["path"],
-            "store-evidence": build["supportingFiles"][1]["path"],
         }[problem]
         _corrupt_bytes(
             fixture["store"].joinpath(*pathlib.PurePosixPath(relative).parts)
@@ -1161,7 +1085,7 @@ def test_receipt_chain_rejects_missing_malformed_or_unsafe_data(
             (json.dumps(artifact, sort_keys=True, separators=(",", ":")) + "\n").encode()
         )
     elif problem == "git-link":
-        relative = fixture["validation_path"]
+        relative = build["artifactInputs"][0]["path"]
         blob = run_git(
             fixture["producer"],
             "hash-object",

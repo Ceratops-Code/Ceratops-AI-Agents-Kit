@@ -27,9 +27,25 @@ credential-bound fixes precisely.
   readiness without running repository validators or tests. It checks the SDLC
   contract and required validation files; missing or invalid required files
   remain findings. External-only health runs no local commands.
+- Workflow findings name the branch, workflow and job. The audit reads workflow
+  definitions on the default branch and `release/local`, follows local reusable
+  workflows, and checks PR authors across all matching target branches. It also
+  reports GitHub-managed CodeQL default setup, which can start scans on pushes
+  and bot PRs without a workflow file. Unreadable settings and job conditions
+  the audit cannot establish appear under review.
+- The release-summary check reads the current default-branch workflows on
+  GitHub. It reports publication paths that can omit `check_summary.json`.
+  Published release history does not affect this check.
+- For dependency coverage, the audit uses Renovate’s GitHub Dependency
+  Dashboard and the repository’s Dependabot settings on GitHub. Workspace
+  declarations on the scanned branch can include projects outside the
+  declaring directory.
 - SDLC package artifact fields describe build outputs. Supply
   `artifact_contracts` for external registry, version, changelog, and
-  release-policy checks when applicable.
+  release-policy checks when applicable. Routine health reads registry metadata
+  for identified packages and images. A missing package and an unavailable
+  registry both appear in the report. Publication, builds and installs have
+  their own triggers.
 - Report each `content.sdlc_migration` finding as an advisory proposal naming
   the repository, current and recommended SDLC versions, and reason.
   Supported contracts remain usable; automatic migration is outside this action.

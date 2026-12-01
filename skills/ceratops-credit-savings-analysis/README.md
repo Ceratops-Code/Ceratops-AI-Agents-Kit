@@ -404,7 +404,7 @@ turns started within the requested interval. Later appended turns do not widen
 or reject that frozen window.
 
 `quick-collect --selection SELECTION --output BATCH` writes
-`ceratops-credit-quick-batch.v1` with the original selection and one record per
+`ceratops-credit-quick-batch.v2` with the original selection and one record per
 thread. Each record is `ready`, `excluded-current`, `no-completed-runs`, or
 `unassessed`. Ready records contain `ledger`, `semantic`, `usage`, `summary`,
 and the collected source fingerprint. The registry fingerprint, project
@@ -412,6 +412,11 @@ metadata, and source fingerprint are provenance annotations; live validation
 compares the selected ledger and semantics instead of rejecting irrelevant
 changes outside the selected window. `--include-current` is an explicit caller
 override. `--pricing-profile` uses the collector's existing pricing contract.
+Each selected run also carries `original_evidence_fingerprint`, a digest of its
+complete redacted requests, results, and user messages. This binds material
+omitted from compact previews before any lead is selected; subsequent reads
+compare the same scoped content. Changes to private reasoning or unrelated
+turns do not enter that digest.
 
 `inspect-quick-calls --batch BATCH --thread THREAD_ID --turn TURN_ID
 --first-call FIRST --call-count COUNT` pages redacted evidence already retained
@@ -426,15 +431,55 @@ call evidence. These views are transient stdout, not another output group.
 
 `build-quick-classifications --batch BATCH --decisions DECISIONS --output
 CLASSIFICATIONS` assembles the collector envelope from
-`ceratops-credit-quick-decisions.v1`: a `threads` list containing `thread_id`
+`ceratops-credit-quick-decisions.v2`: a `threads` list containing `thread_id`
 and `runs`; each run contains `turn_id` and explicit `groups` with `category`,
 `indices`, and an owning `control` for avoidable calls. It supplies the retained
 session and collector schema rather than asking the model to copy them.
-Assembly makes no acceptance claim and never fills missing judgments. Run
+The required `follow_up` object contains `leads` and `analysis_calls` lists.
+Each lead has a unique `id`, the owning `control`, its causal `question`, exact
+`calls` references (`thread_id`, `turn_id`, `index`), and `missing_evidence`.
+Use an empty leads list only when the initial review found no unresolved lead.
+The assembly function ranks leads by referenced call count, then distinct-run
+recurrence, then ID. It selects the contract's three strongest leads and up to
+two distinct-run examples per lead. These ranks express inspection priority,
+not confirmed savings. All other leads remain visible as deferred.
+
+Each additional parent analysis call is recorded once in `analysis_calls` with
+a unique `id` and its selected `lead_ids`; tool invocations are not model calls.
+The helper allows at most ten recorded calls, launches no analysis children,
+and returns the remaining budget. A selected unresolved lead returns
+`follow-up-required`, its evidence questions and answer shape, without creating
+CLASSIFICATIONS. The caller answers through the same DECISIONS input and repeats
+the normal assembly command. Each assessment supplies `cause`,
+`prevention_point`, `recurrence`, `existing_correction`, `original_evidence`, and
+`producer_evidence`, plus `status` (`unresolved`, `confirmed`, or `dismissed`)
+and `implementation_status` (`implemented`, `unimplemented`, or `unknown`).
+Resolved leads require a recorded review and complete evidence; confirmation
+also requires known implementation status. Missing evidence remains explicit.
+The helper checks declared records and shape; the parent model owns their
+semantic accuracy and counting every follow-up model call against the cap.
+
+For a selected lead, use `inspect-quick-calls --batch BATCH --decisions DECISIONS
+--lead LEAD_ID --evidence-offset OFFSET`. Take LEAD_ID from the assembly result,
+start OFFSET at zero, and follow `next_offset` until null. This existing reader
+uses the selected examples' current source prefix through the original frozen
+boundary and requires their selected ledger and semantics to match the batch.
+It reuses `build_model_review_evidence` for complete redacted request/result
+records and retains the full user messages. `evidence_text` pages the complete
+JSON by character offset within `--max-bytes`; no content is shortened. The
+redaction contract still excludes private reasoning and represents binary
+bodies by metadata. A missing or changed source returns an `unassessed` result
+with the exact target and cause. Ordinary call previews retain their defaults.
+The caller examines the responsible producer or contract and supplies its
+source evidence with the assessment.
+
+At the call cap, unresolved selected leads keep their missing evidence and
+`budget-exhausted` disposition. Assembly makes no acceptance claim and never
+fills missing call judgments. Run
 `quick-validate` next; that operation remains the single source/coverage gate.
 
 `quick-validate --batch BATCH --classifications CLASSIFICATIONS --output RESULT`
-accepts `ceratops-credit-quick-classifications.v1`: a `threads` list of objects
+accepts `ceratops-credit-quick-classifications.v2`: a `threads` list of objects
 with `thread_id` and `classification`, where `classification` is the existing
 collector input described by the batch's `classification_input`. Duplicate or
 out-of-batch identities reject the request. Missing classifications, invalid
@@ -445,7 +490,13 @@ only. Additive `categories` and `controls` lists provide counts and separate tok
 fields. Controls combine the same owning correction across threads and runs,
 retain category subtotals and exact call identities, and count each accepted
 call once. Rejected threads contribute nothing to these totals. It does not
-infer semantic correctness from successful validation.
+infer semantic correctness from successful validation. The result also retains
+the complete follow-up report. An unresolved or dismissed lead cannot support
+an avoidable-call classification; affected threads retain `unassessed` status
+and contribute no totals. Existing call coverage and unique ownership still
+apply. Follow-up judgments travel in the existing caller-owned decisions,
+classification, and result files; evidence pages are stdout only. No additional
+runtime output group or public analysis action is introduced.
 
 The batch, classification, and result writers refuse output overwrite, require
 an existing output directory, and print compact counts and the output path.
@@ -604,6 +655,7 @@ needed to claim a measured result.
 | --- | --- | --- | --- |
 | Deterministic recent-days selection | The same app metadata snapshot and UTC `as_of` are selected twice | The frozen selected thread IDs and order are identical; active and archived session locations are eligible | Quick selector behavior test |
 | Quick batch validation | Some sources fail, change, or have incomplete classifications | Preserve per-source gaps and count only unchanged, fully classified threads without child model calls | Quick batch CLI behavior tests |
+| Bounded quick follow-up | Initial review leaves unresolved leads | Select three leads, inspect up to two examples each, cap recorded follow-up at ten parent analysis calls, preserve missing evidence and exclude unsupported savings | Quick assembly and evidence-reader cases |
 | Bounded quick window | A selected thread has older and recent completed runs | The quick path selects exact completed-turn IDs and ignores later appended turns while preserving changed-window gaps | Quick-window CLI behavior test |
 | Unfinished-thread coverage | A selected active thread contains completed runs and one running run | All completed runs enter evidence; the running run is reported unassessed | Session collector and thread tests |
 | Bounded discovery | Prepared evidence exceeds one Luna input but fits the global budget | The minimum ordered parts are admitted, no more than 15 run concurrently, and attempts never exceed 70 | Capacity and orchestration tests plus state totals |

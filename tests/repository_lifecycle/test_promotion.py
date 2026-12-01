@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-import copy
-import hashlib
 import json
-import os
 import pathlib
 import runpy
 import subprocess
@@ -26,7 +23,7 @@ from tests.support.repositories import (
 
 @pytest.mark.parametrize(
     "validation_mode",
-    ["absent", "discovered", "explicit", "invalid-selection", "parameter"],
+    ["absent", "discovered", "explicit", "invalid-selection", "parameter", "checks-only"],
 )
 def test_promote_repository_runs_explicit_operation_ids_in_order(
     tmp_path: pathlib.Path,
@@ -45,7 +42,7 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
         newline="\n",
     )
 
-    def operation(name: str, *, needs_generation: bool = False) -> dict[str, Any]:
+    def operation(name: str, parameter: str | None = None) -> dict[str, Any]:
         selected: dict[str, Any] = {
             "requires": {"capabilities": []},
             "steps": [
@@ -55,13 +52,13 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
                         "ordered-operation.py",
                         name,
                         str(log),
-                        *(["{generation_id}"] if needs_generation else []),
+                        *(["{" + parameter + "}"] if parameter else []),
                     ]
                 }
             ],
         }
-        if needs_generation:
-            selected["parameters"] = ["generation_id"]
+        if parameter:
+            selected["parameters"] = [parameter]
         return selected
 
     no_op = {
@@ -80,7 +77,8 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
                 "build-after": [],
                 "actions": {"pre-build-checks": {"check-groups": {'source': no_op}}, "install": operation(
                         name,
-                        needs_generation=validation_mode == "parameter",
+                        ("generation_id" if name == "promotion-check" else "destination_id")
+                        if validation_mode == "parameter" else None,
                     )},
             }
             for name in ("promotion-check", "custom-deploy")
@@ -89,22 +87,28 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
     selection: list[str] = []
     checks: list[str] = []
     if validation_mode != "absent":
-        repository["actions"]["pre-build-checks"]["check-groups"]["source"] = operation("repository-check")
+        repository["actions"]["pre-build-checks"]["check-groups"]["source"] = operation(
+            "repository-check", "check_profile" if validation_mode in {"parameter", "checks-only"} else None)
         deliverables["apps"]["custom-deploy"]["actions"]["pre-build-checks"]["check-groups"]["source"] = operation(
             "deliverable-check"
         )
         checks = ["repository-check", "deliverable-check"]
-    if validation_mode == "explicit":
+    if validation_mode in {"explicit", "checks-only"}:
         selection = [
             "--validation-operation",
             "repository.actions.pre-build-checks.check-groups.source",
             "--validation-operation",
             "deliverables.apps.custom-deploy.actions.pre-build-checks.check-groups.source",
         ]
+        if validation_mode == "checks-only":
+            selection.extend(["--parameter", "check_profile=full"])
+            checks[0] = "repository-check:full"
     elif validation_mode == "invalid-selection":
         selection = ["--run-operation", "deliverables.apps.missing.actions.install"]
     elif validation_mode == "parameter":
-        selection = ["--parameter", "generation_id=generation-123"]
+        selection = ["--parameter", "generation_id=generation-123", "--parameter", "destination_id=local",
+                     "--parameter", "check_profile=full"]
+        checks[0] = "repository-check:full"
     write_sdlc_contract(repo, repository=repository, deliverables=deliverables)
     assert run_git(repo, "add", ".").returncode == 0
     assert run_git(repo, "commit", "-m", "add ordered operations").returncode == 0
@@ -112,32 +116,21 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
     assert run_git(repo, "switch", "main").returncode == 0
     task = tmp_path / "task"
     assert run_git(repo, "worktree", "add", str(task), "approved").returncode == 0
-    task_temp = repo.parent / "tmp" / repo.name / "promotion-results"
-    task_temp.mkdir(parents=True)
-    result_file = task_temp / "promotion-result.json"
+    task_temp = repo.parent / "tmp" / repo.name / task.name
     if validation_mode == "parameter":
-        rejected_without_deployment = subprocess.run(
-            [
-                sys.executable,
-                str(PROMOTE_REPOSITORY),
-                "--repo-root",
-                str(repo),
-                "--source-branch",
-                "approved",
-                "--no-run-operation",
-                "--parameter",
-                "generation_id=generation-123",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=environment,
-        )
-        assert rejected_without_deployment.returncode == 1
-        assert (
-            "--parameter requires --run-operation"
-            in json.loads(rejected_without_deployment.stderr)["message"]
-        )
+        baseline = run_git(repo, "rev-parse", "main").stdout.strip()
+        for options, expected_error in (
+            ([], "missing check_profile"),
+            (selection, "No selected SDLC action declares: destination_id, generation_id"),
+        ):
+            rejected = subprocess.run(
+                [sys.executable, str(PROMOTE_REPOSITORY), "--repo-root", str(task),
+                 "--source-branch", "approved", "--no-run-operation", *options],
+                capture_output=True, text=True, check=False, env=environment,
+            )
+            assert rejected.returncode == 1, rejected.stdout
+            assert expected_error in json.loads(rejected.stderr)["message"]
+            assert run_git(repo, "rev-parse", "release/local").stdout.strip() == baseline
         malformed_parameter = subprocess.run(
             [
                 sys.executable,
@@ -162,20 +155,20 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
             in json.loads(malformed_parameter.stderr)["message"]
         )
         assert not log.exists()
+    operation_choice = ["--no-run-operation"] if validation_mode == "checks-only" else [
+        "--run-operation", "deliverables.apps.promotion-check.actions.install",
+        "--run-operation", "deliverables.apps.custom-deploy.actions.install",
+    ]
     promoted = subprocess.run(
         [
             sys.executable,
             str(PROMOTE_REPOSITORY),
-            "--result-file",
-            str(result_file),
             "--repo-root",
             str(task),
             "--source-branch",
             "approved",
-            "--run-operation",
-            "deliverables.apps.promotion-check.actions.install",
-            "--run-operation",
-            "deliverables.apps.custom-deploy.actions.install",
+            *operation_choice,
+            "--report-directory", str(task_temp),
             *selection,
         ],
         capture_output=True,
@@ -192,26 +185,25 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
         assert not log.exists()
         return
     assert promoted.returncode == 0, promoted.stderr
-    summary = json.loads(promoted.stdout)
-    result = json.loads(result_file.read_text(encoding="utf-8"))
-    assert summary["status"] == result["status"]
-    assert summary["result_file"] == str(result_file)
-    assert summary["result_sha256"] == hashlib.sha256(result_file.read_bytes()).hexdigest()
+    result = json.loads(promoted.stdout.splitlines()[-1])
+    if validation_mode == "checks-only":
+        assert result["status"] == "ready" and result["operations"] is None
+        assert log.read_text(encoding="utf-8").splitlines() == checks
+        return
     assert set(result["timings_seconds"]) == {"checks-and-builds", "deployment", "total"}
     assert all(
         0 <= value <= result["timings_seconds"]["total"]
         for value in result["timings_seconds"].values()
     )
-    assert not list(tmp_path.glob(".promotion-result.json*.tmp"))
+    assert json.loads(pathlib.Path(result["pending_work_scope"]).read_bytes())["timings_seconds"] == result["timings_seconds"]
     assert result["operations"]["completed_operations"] == [
         "deliverables.apps.promotion-check.actions.install",
         "deliverables.apps.custom-deploy.actions.install",
     ]
-    suffix = ":generation-123" if validation_mode == "parameter" else ""
     assert log.read_text(encoding="utf-8").splitlines() == [
         *checks,
-        "promotion-check" + suffix,
-        "custom-deploy" + suffix,
+        "promotion-check:generation-123" if validation_mode == "parameter" else "promotion-check",
+        "custom-deploy:local" if validation_mode == "parameter" else "custom-deploy",
     ]
     assert result["operations"]["status"] == "completed"
     assert "validation_handoffs" not in result
@@ -233,277 +225,10 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
             }
         ]
 
-    # The digest selects the saved bytes for cleanup. The cleanup command
-    # checks their completion fields without replaying deployment.
-    data = result_file.read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
-    assert digest.upper() != digest
-    operation_log = log.read_text(encoding="utf-8")
-    arguments = [
-        "--repo-root",
-        str(repo),
-        "--finalize-result",
-        "--result-file",
-        str(result_file),
-        "--task-temp-root",
-        str(task_temp),
-        "--expected-commit",
-        result["head"],
-        "--verified-result-sha256",
-        digest.upper(),
-    ]
-
-    def finalize(extra: list[str] | None = None) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [sys.executable, str(PROMOTE_REPOSITORY), *arguments, *(extra or [])],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=environment,
-        )
-
-    def rejected(
-        extra: list[str], message: str, path: pathlib.Path = result_file
-    ) -> None:
-        before = path.read_bytes()
-        completed = finalize(extra)
-        assert completed.returncode == 1, (extra, completed.stdout, completed.stderr)
-        failure = json.loads(completed.stderr)
-        assert failure["status"] == "result_cleanup_failed"
-        assert failure["replay_required"] is False
-        assert message.casefold() in failure["message"].casefold(), failure
-        assert path.read_bytes() == before
-        assert log.read_text(encoding="utf-8") == operation_log
-
-    rejected(["--expected-commit", "0" * 40], "expected-commit")
-    rejected(["--expected-commit", "HEAD"], "full expected-commit")
-    rejected(["--verified-result-sha256", "0" * 64], "does not match the supplied digest")
-    rejected(["--verified-result-sha256", ""], "exact completed report")
-    rejected(["--promotion-only"], "Promotion-only result is incomplete")
-    rejected(
-        ["--run-operation", "deliverables.apps.sample.actions.install"],
-        "execution options",
-    )
-    rejected(["--bundle", "sample"], "execution options")
-    rejected(["--version-choices", "{}"], "execution options")
-    rejected(["--version-source-commit", result["head"]], "execution options")
-    rejected(["--task-temp-root", str(tmp_path)], "one existing task directory")
-
-    # Even an acknowledged file must describe a complete deployment. These
-    # variations supply its new digest, so rejection exercises result semantics.
-    variations: list[tuple[list[str | int], object, str]] = [
-        (["status"], "error", "missing or incomplete"),
-        (["operations"], None, "missing or incomplete"),
-        (["operations", "status"], "operation_failed", "missing or incomplete"),
-        (["operations", "pending_operations"], ["pending"], "missing or incomplete"),
-        (
-            ["operations", "completed_operations"],
-            ["duplicate", "duplicate"],
-            "ambiguous",
-        ),
-        (["operations", "results"], [], "ambiguous"),
-        (["operations", "results", 0, "commit"], "0" * 40, "different commit"),
-        (["operations", "results", 0, "status"], "failed", "incomplete"),
-        (["operations", "results", 0, "steps"], [True], "Completed step evidence"),
-        (["operations", "results", 0, "steps"], [], "Completed step evidence"),
-        (["operations", "results", 0, "steps"], [1, 1], "Completed step evidence"),
-        (["operations", "results", 0, "steps"], None, "Completed step evidence"),
-        (["operations", "results", 0, "step_results"], None, "must be a list"),
-        (["operations", "results", 0, "step_results"], {}, "must be a list"),
-        (["operations", "results", 0, "step_results"], [None], "Step receipt"),
-        (
-            ["operations", "results", 0, "step_results"],
-            [
-                {"step": 1, "result_omitted": "stdout_limit"},
-            ],
-            "Step receipt",
-        ),
-        (
-            ["operations", "results", 0, "step_results"],
-            result["operations"]["results"][0]["step_results"] * 2,
-            "Step receipt",
-        ),
-        (["operations", "results", 0, "step_results", 0, "step"], 2, "Step receipt"),
-        (["operations", "results", 0, "step_results", 0, "step"], True, "Step receipt"),
-        (["operations", "results", 0, "step_results", 0, "step"], "1", "Step receipt"),
-        (
-            ["operations", "results", 0, "step_results", 0, "result"],
-            {},
-            "schema/status",
-        ),
-    ]
-    for field_path, value, message in variations:
-        modified = copy.deepcopy(result)
-        target: Any = modified
-        for field in field_path[:-1]:
-            target = target[field]
-        target[field_path[-1]] = value
-        case_file = task_temp / "invalid-result.json"
-        case_file.write_text(json.dumps(modified), encoding="utf-8")
-        rejected(
-            [
-                "--result-file",
-                str(case_file),
-                "--verified-result-sha256",
-                hashlib.sha256(case_file.read_bytes()).hexdigest(),
-            ],
-            message,
-            case_file,
-        )
-
-    # Structured output can be an ordered subset of numbered or named steps.
-    # Every retained receipt still has to be well formed, even after gaps.
-    receipt = result["operations"]["results"][0]["step_results"][0]["result"]
-    for steps in (
-        [1, 2, 3, 4, 5],
-        ["prepare", "install", "check", "finish", "cleanup"],
-    ):
-        for selected in ([], [1], [1, 3], [3, 1]):
-            mixed = copy.deepcopy(result)
-            outcome = mixed["operations"]["results"][0]
-            outcome["steps"] = steps
-            outcome["step_results"] = [
-                {"step": steps[index], "result": receipt} for index in selected
-            ]
-            mixed_file = task_temp / "mixed-result.json"
-            mixed_file.write_text(json.dumps(mixed), encoding="utf-8")
-            extra = [
-                "--result-file",
-                str(mixed_file),
-                "--verified-result-sha256",
-                hashlib.sha256(mixed_file.read_bytes()).hexdigest(),
-            ]
-            if selected == [3, 1]:
-                rejected(extra, "Step receipt", mixed_file)
-                continue
-            finalized = finalize(extra)
-            assert finalized.returncode == 0, finalized.stderr
-            assert finalized.stdout == "OK\n"
-            assert not mixed_file.exists()
-            assert log.read_text(encoding="utf-8") == operation_log
-
-            outcome["status"] = "state_changed"
-            outcome.pop("step_results")
-            mixed_file.write_text(json.dumps(mixed), encoding="utf-8")
-            rejected(
-                [
-                    "--result-file",
-                    str(mixed_file),
-                    "--verified-result-sha256",
-                    hashlib.sha256(mixed_file.read_bytes()).hexdigest(),
-                ],
-                "incomplete",
-                mixed_file,
-            )
-
-    duplicate = task_temp / "duplicate-result.json"
-    duplicate.write_bytes(
-        data.replace(b'"status": "ready"', b'"status": "ready", "status": "ready"', 1)
-    )
-    rejected(
-        [
-            "--result-file",
-            str(duplicate),
-            "--verified-result-sha256",
-            hashlib.sha256(duplicate.read_bytes()).hexdigest(),
-        ],
-        "Duplicate",
-        duplicate,
-    )
-    changed = task_temp / "changed-result.json"
-    changed.write_bytes(data + b"\n")
-    rejected(["--result-file", str(changed)], "does not match the supplied digest", changed)
-    outside = tmp_path / "outside-result.json"
-    outside.write_bytes(data)
-    rejected(["--result-file", str(outside)], "inside task-temp-root", outside)
-    nested_repo = task_temp / "nested-repository"
-    nested_repo.mkdir()
-    assert run_git(nested_repo, "init").returncode == 0
-    nested_file = nested_repo / "result.json"
-    nested_file.write_bytes(data)
-    rejected(["--result-file", str(nested_file)], "outside Git worktrees", nested_file)
-
-    hardlink = task_temp / "hardlink-result.json"
-    os.link(outside, hardlink)
-    rejected(["--result-file", str(hardlink)], "without hard links", hardlink)
-    link = task_temp / "linked-directory"
-    if os.name == "nt":
-        linked = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(link), str(tmp_path)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert linked.returncode == 0, linked.stderr
-    else:
-        link.symlink_to(tmp_path, target_is_directory=True)
-    try:
-        rejected(
-            ["--result-file", str(link / outside.name)],
-            "symlinks and junctions",
-            outside,
-        )
-    finally:
-        if os.name == "nt":
-            link.rmdir()
-        else:
-            link.unlink()
-
-    # Filesystem failure is separate from deployment and must preserve its
-    # receipt. This entry point cannot call promote, even on a failed cleanup.
-    loaded = runpy.run_path(str(PROMOTE_REPOSITORY))
-    original_unlink = pathlib.Path.unlink
-
-    def deny_receipt_unlink(path: pathlib.Path, *args: Any, **kwargs: Any) -> None:
-        if path == result_file:
-            raise PermissionError("receipt is locked")
-        original_unlink(path, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(pathlib.Path, "unlink", deny_receipt_unlink)
-        patch.setitem(
-            loaded["main"].__globals__,
-            "promote",
-            lambda *args, **kwargs: pytest.fail("deployment replayed"),
-        )
-        assert loaded["main"](arguments) == 1
-    cleanup_failure = json.loads(capsys.readouterr().err)
-    assert cleanup_failure["status"] == "result_cleanup_failed"
-    assert cleanup_failure["replay_required"] is False
-    assert result_file.read_bytes() == data
-
-    validate_completed = loaded["_completed_deployment"]
-
-    def change_during_validation(value: object, commit: str, **kwargs: Any) -> None:
-        validate_completed(value, commit, **kwargs)
-        result_file.write_bytes(data + b"\n")
-
-    with monkeypatch.context() as patch:
-        patch.setitem(
-            loaded["main"].__globals__,
-            "_completed_deployment",
-            change_during_validation,
-        )
-        assert loaded["main"](arguments) == 1
-    changed_failure = json.loads(capsys.readouterr().err)
-    assert "changed during cleanup" in changed_failure["message"]
-    assert changed_failure["replay_required"] is False
-    assert result_file.read_bytes() == data + b"\n"
-    result_file.write_bytes(data)
-
-    kept = task_temp / "other-task-evidence.txt"
-    kept.write_text("keep", encoding="utf-8")
-    scope = pathlib.Path(result["pending_work_scope"])
-    scope_before = scope.read_bytes()
-    finalized = finalize()
-    assert finalized.returncode == 0, finalized.stderr
-    assert finalized.stdout == "OK\n"
-    assert not result_file.exists()
-    assert kept.read_text(encoding="utf-8") == "keep"
-    assert scope.read_bytes() == scope_before
+    assert not (task_temp / "_operation-reports").exists()
     assert run_git(repo, "rev-parse", "HEAD").stdout.strip() == result["head"]
     assert run_git(repo, "show-ref", "--verify", "refs/heads/approved").returncode == 0
-    assert log.read_text(encoding="utf-8") == operation_log
+
 
 @pytest.mark.parametrize("mode", ["--prepare-release-only", "--no-run-operation"])
 @pytest.mark.parametrize("metadata", [["--title", "Custom title"], ["--body", ""]])
@@ -799,13 +524,10 @@ def test_promote_preserves_structured_operation_failure_evidence(
     assert run_git(repo, "switch", "main").returncode == 0
     task = tmp_path / "task"
     assert run_git(repo, "worktree", "add", str(task), "approved").returncode == 0
-    result_file = tmp_path / "promotion-result.json"
     promoted = subprocess.run(
         [
             sys.executable,
             str(PROMOTE_REPOSITORY),
-            "--result-file",
-            str(result_file),
             "--repo-root",
             str(task),
             "--source-branch",
@@ -820,56 +542,28 @@ def test_promote_preserves_structured_operation_failure_evidence(
     )
 
     assert promoted.returncode == 1
-    summary = json.loads(promoted.stderr)
-    result = json.loads(result_file.read_text(encoding="utf-8"))
-    assert summary["status"] == result["status"]
-    assert summary["result_file"] == str(result_file)
-    assert summary["result_sha256"] == hashlib.sha256(result_file.read_bytes()).hexdigest()
+    result = json.loads(promoted.stderr)
     assert set(result["timings_seconds"]) == {"checks-and-builds", "deployment", "total"}
     assert all(
         0 <= value <= result["timings_seconds"]["total"]
         for value in result["timings_seconds"].values()
     )
-    assert not list(tmp_path.glob(".promotion-result.json*.tmp"))
+    assert json.loads(pathlib.Path(result["pending_work_scope"]).read_bytes())["timings_seconds"] == result["timings_seconds"]
     assert result["status"] == "operation_failed"
     assert result["operation"] == "deliverables.apps.sample.actions.install"
     assert result["commit"] == target_commit
     assert result["failed_step"] == 1
-    assert result["diagnostic"] == {
+    assert result["diagnostic"]["exit_code"] == 6
+    assert "failure-11" in result["message"]
+    report_path = pathlib.Path(result["diagnostic_output"])
+    assert report_path == repo / ".git/ceratops/_operation-reports/worktree-task/deploy/failures.json"
+    recorded = json.loads(report_path.read_text())["failures"]
+    assert recorded[f"{result['operation']}:1"]["diagnostic"] == {
         "exit_code": 6,
         "message": "\n".join(f"failure-{index}" for index in range(4, 12)),
         "stdout_tail": [],
         "stderr_tail": [f"failure-{index}" for index in range(4, 12)],
     }
-
-    task_temp = repo.parent / "tmp" / repo.name / "failed-promotion"
-    task_temp.mkdir(parents=True)
-    saved = task_temp / result_file.name
-    saved.write_bytes(result_file.read_bytes())
-    finalized = subprocess.run(
-        [
-            sys.executable,
-            str(PROMOTE_REPOSITORY),
-            "--repo-root",
-            str(task),
-            "--finalize-result",
-            "--result-file",
-            str(saved),
-            "--task-temp-root",
-            str(task_temp),
-            "--expected-commit",
-            target_commit,
-            "--verified-result-sha256",
-            hashlib.sha256(saved.read_bytes()).hexdigest(),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=environment,
-    )
-    assert finalized.returncode == 1
-    assert json.loads(finalized.stderr)["replay_required"] is False
-    assert json.loads(saved.read_text(encoding="utf-8")) == result
 
 
 @pytest.mark.parametrize("gate", ["validate", "tests"])
@@ -1092,10 +786,13 @@ def test_task_merge_preserves_published_and_unpublished_commits(
         assert run_git(repo, "for-each-ref", "refs/remotes/other").stdout == ""
 
 
-@pytest.mark.parametrize("conflict", [False, True])
+@pytest.mark.parametrize(("route", "conflict"), [
+    ("local", False), ("local", True), ("remote-staging", False),
+    ("remote-staging", True), ("unapproved-staging", False),
+])
 def test_task_merge_preserves_main_merges_and_reports_conflicts(
     tmp_path: pathlib.Path,
-    conflict: bool,
+    conflict: bool, route: str, monkeypatch,
 ) -> None:
     repo, source, _, release, environment = prepare_divergent_promotion_repo(
         tmp_path / "case"
@@ -1114,14 +811,41 @@ def test_task_merge_preserves_main_merges_and_reports_conflicts(
         == 0
     )
     shared = run_git(repo, "rev-parse", "HEAD").stdout.strip()
-    assert run_git(repo, "push", "origin", "main").returncode == 0
-    # Give the task the shared dependency history, then a second ordinary commit.
-    assert run_git(source, "rebase", "main").returncode == 0
+    destination = "main" if route == "local" else "refs/heads/release/local"
+    assert run_git(repo, "push", "origin", "HEAD:" + destination).returncode == 0
+    if route == "local":
+        assert run_git(source, "rebase", "main").returncode == 0
     (source / "second.txt").write_text("second task commit\n")
     assert run_git(source, "add", ".").returncode == 0
     assert run_git(source, "commit", "-m", "second task commit").returncode == 0
     old_head = run_git(source, "rev-parse", "HEAD").stdout.strip()
     assert run_git(repo, "switch", "release/local").returncode == 0
+    if route != "local":
+        from unittest.mock import Mock
+        loaded = runpy.run_path(str(PROMOTE_REPOSITORY))
+        handoff = Mock(return_value={"status": "shipped"})
+        monkeypatch.setitem(loaded["promote"].__globals__, "_ship_after_promotion", handoff)
+        args = loaded["build_parser"]().parse_args([
+            "--repo-root", str(source), "--source-branch", "approved", "--ship-after-promotion",
+            *(["--include-unpublished-release", shared] if route == "remote-staging" else []),
+        ])
+        if conflict or route == "unapproved-staging":
+            with pytest.raises(loaded["PromotionError"]) as stopped:
+                loaded["promote"](args)
+            assert stopped.value.payload["status"] == ("merge_conflict" if conflict else "release_authority_required")
+            assert run_git(repo, "rev-parse", "release/local").stdout.strip() == release
+            assert run_git(source, "status", "--porcelain").stdout == ""
+            handoff.assert_not_called()
+        else:
+            result = loaded["promote"](args)
+            assert shared in result["incoming_release_commits"]
+            tip = run_git(repo, "rev-parse", "release/local").stdout.strip()
+            assert handoff.call_args.kwargs["target_commit"] == tip
+            for parent in (old_head, shared, release):
+                assert run_git(repo, "merge-base", "--is-ancestor", parent, tip).returncode == 0
+            assert (source / "dependency.txt").read_text() == "new dependency\n"
+        assert run_git(repo, "ls-remote", "origin", destination).stdout.split()[0] == shared
+        return
     result = subprocess.run(
         [
             sys.executable,
@@ -1158,8 +882,10 @@ def test_task_merge_preserves_main_merges_and_reports_conflicts(
 
 
 @pytest.mark.parametrize("case", ["success", "failure", "outside-writer", "interrupted-checkout",
-                                 "metadata-only", "product-change", "install-required"])
-def test_checks_finish_before_release_moves(tmp_path, case):
+                                 "metadata-only", "product-change", "install-required",
+                                 "missing-contract", "invalid-contract", "unreadable-contract",
+                                 "missing-result", "lost-check", "empty-scope", "alpha-package"])
+def test_checks_finish_before_release_moves(tmp_path, case, monkeypatch):
     fails = case == "failure"
     repo, task, submitted, release_head, _ = prepare_divergent_promotion_repo(tmp_path / "checked")
     optional_builder = None
@@ -1194,6 +920,9 @@ def test_checks_finish_before_release_moves(tmp_path, case):
         "assert context['trigger']=='promotion'\n"
         "assert context['branch']==subprocess.check_output(['git','branch','--show-current'],text=True).strip()\n"
         "assert context['commit']==subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()\n"
+        "if sys.argv[5]=='alpha-package':\n"
+        "    import tomllib\n"
+        "    assert tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version']=='1.2.20b1'\n"
         "root=pathlib.Path(sys.argv[1]); p=pathlib.Path(sys.argv[3])\n"
         "head=subprocess.check_output(['git','-C',str(root),'rev-parse','release/local'],text=True).strip()\n"
         "if sys.argv[5]=='outside-writer' and p.exists():\n"
@@ -1224,7 +953,29 @@ def test_checks_finish_before_release_moves(tmp_path, case):
     }
     if optional_builder is not None:
         contract["deliverables"] = {"apps": {"sample": optional_builder}}
+    if case == 'alpha-package':
+        from tests.repository_lifecycle.test_completed_builds import _worktree_build_case
+        (tmp_path / 'package-fixture').mkdir()
+        fixture, _ = _worktree_build_case(tmp_path / 'package-fixture')
+        contract['deliverables'] = json.loads((fixture / '.ceratops/sdlc/sdlc.yml').read_text())['deliverables']
+        for relative in ('src/claims.py', 'scripts/build.py', 'pyproject.toml'):
+            target = task / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((fixture / relative).read_bytes())
+        (task / 'pyproject.toml').write_text('[project]\nname="claims"\nversion="1.2.20a3"\n')
+        with (task / '.gitignore').open('a') as stream:
+            stream.write('\n.build-count\n')
+    assert isinstance(contract["repository"], dict)
+    if case == "empty-scope":
+        contract["repository"]["actions"]["pre-build-checks"]["check-groups"] = {
+            "not-needed": {"requires": {"tools": []}, "no-op": "This fixture requires no checks."}}
+    if case == "missing-result":
+        contract["repository"]["actions"]["pre-build-checks"]["check-groups"]["release-still-unchanged"]["check-results"].pop("result-owner")
     path.write_text(json.dumps(contract))
+    if case == "missing-contract":
+        path.unlink()
+    elif case == "invalid-contract":
+        path.write_text("not: [valid yaml")
     assert run_git(task, "add", ".").returncode == 0
     assert run_git(task, "commit", "-m", "checks must precede release movement").returncode == 0
     selected = run_git(task, "rev-parse", "HEAD").stdout.strip()
@@ -1233,6 +984,24 @@ def test_checks_finish_before_release_moves(tmp_path, case):
         "--repo-root", str(task), "--source-branch", "approved", *(
             ["--run-operation", "deliverables.apps.sample.actions.install"]
             if case == "install-required" else ["--no-run-operation"])])
+    if case == "unreadable-contract":
+        from unittest.mock import Mock
+        import repository_operation
+        monkeypatch.setattr(repository_operation, "load_contract", Mock(side_effect=PermissionError("contract cannot be read")))
+    if case == "lost-check":
+        from unittest.mock import Mock
+        import repository_operation
+        monkeypatch.setattr(repository_operation, "prepare_operations", Mock(return_value=[]))
+    if case in {"missing-contract", "invalid-contract", "unreadable-contract", "missing-result", "lost-check"}:
+        for _ in range(2):
+            with pytest.raises(module["PromotionError"]) as error:
+                module["promote"](args)
+            assert ("contract" in str(error.value).lower() or "check" in str(error.value).lower()
+                    or "yaml" in str(error.value).lower())
+            assert run_git(repo, "rev-parse", "release/local").stdout.strip() == release_head
+        if case != "missing-result":
+            assert not log.exists()
+        return
     if case in {"product-change", "install-required"}:
         for _ in range(2):
             with pytest.raises(module["PromotionError"], match="build_dir"):
@@ -1253,6 +1022,16 @@ def test_checks_finish_before_release_moves(tmp_path, case):
     assert head == run_git(task, "rev-parse", "HEAD").stdout.strip()
     assert result["submitted_commits"] == {"approved": selected}
     assert result["tested_commit"] == result["accepted_commit"] == head
+    if case == 'alpha-package':
+        assert (task / '.build-count').read_text() == 'x'
+        assert '1.2.20b1' in (repo / 'pyproject.toml').read_text()
+    if case != "empty-scope":
+        check = next(value for value in result["checks"] if value["operation"].startswith("repository."))
+        assert check["check_outcome"]["status"] == "passed"
+        assert check["check_outcome"]["result_id"] == check["check_result"]["result_id"]
+        assert check["check_outcome"]["execution"]["finishedAt"]
+    else:
+        assert all(value["status"] == "no_op" for value in result["checks"])
     for ancestor in (submitted, selected, release_head):
         assert run_git(task, "merge-base", "--is-ancestor", ancestor, head).returncode == 0
     if case == "interrupted-checkout":
@@ -1266,7 +1045,12 @@ def test_checks_finish_before_release_moves(tmp_path, case):
         head = next_head
     again = module["promote"](args)
     assert again["status"] == "ready" and again["head"] == head
-    assert log.read_text() == ("xx" if case == "outside-writer" else "x")
+    if case == "empty-scope":
+        assert not log.exists()
+    else:
+        assert log.read_text() == ("xx" if case == "outside-writer" else "x")
+        reused = next(value for value in again["checks"] if value["operation"].startswith("repository."))
+        assert reused["check_outcome"] == check["check_outcome"]
     assert run_git(repo, "status", "--porcelain").stdout == ""
     if case == "interrupted-checkout":
         assert (repo / "extra.txt").read_text() == "next source file"

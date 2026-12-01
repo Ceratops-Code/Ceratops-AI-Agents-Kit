@@ -15,6 +15,7 @@ import fnmatch
 import json
 import os
 import pathlib
+import re
 import runpy
 import shlex
 import subprocess
@@ -25,6 +26,7 @@ import tomllib
 from collections.abc import Mapping
 from typing import Any, TypedDict
 
+import psutil
 import yaml
 
 from .compatibility_contract import load_compatibility_contract, template_path
@@ -507,39 +509,47 @@ def validate_ceratops_compatibility(
             errors.append("CI workflow must declare jobs")
         else:
             ci_commands = set()
+            # NUL cannot be a literal command-line argument. It distinguishes a
+            # shell expansion from a quoted literal such as '${RUNNER_TEMP}'.
+            temp_expansion = "\0RUNNER_TEMP"
+            temp_variable = r"\$(?:RUNNER_TEMP|\{RUNNER_TEMP\})"
+            workflow_defaults = workflow.get("defaults")
+            workflow_run = workflow_defaults.get("run") if isinstance(workflow_defaults, Mapping) else None
             for job in jobs.values():
                 if not isinstance(job, Mapping) or job.get("continue-on-error"):
                     continue
                 steps = job.get("steps", [])
                 if not isinstance(steps, list):
                     continue
+                job_defaults = job.get("defaults")
+                job_run = job_defaults.get("run") if isinstance(job_defaults, Mapping) else None
+                defaults = {
+                    **(workflow_run if isinstance(workflow_run, Mapping) else {}),
+                    **(job_run if isinstance(job_run, Mapping) else {}),
+                }
                 for step in steps:
                     if not isinstance(step, Mapping) or step.get("continue-on-error"):
                         continue
                     if step.get("if") not in (None, "success()", "${{ success() }}"):
                         continue
-                    if step.get("working-directory") not in (None, "."):
-                        continue
+                    cwd = step.get("working-directory", defaults.get("working-directory", "."))
+                    shell = step.get("shell", defaults.get("shell", "bash"))
                     script = step.get("run")
-                    if not isinstance(script, str):
+                    if not isinstance(script, str) or not isinstance(cwd, str):
                         continue
                     for line in script.splitlines():
-                        log = ' 2>&1 | tee -a "$RUNNER_TEMP/repository-validation.log"'
-                        if step.get("shell") == "bash":
-                            line = line.removesuffix(log)
+                        if shell == "bash":
+                            line = re.sub(r' 2>&1 \| tee -a "' + temp_variable + r'/repository-validation\.log"$', "", line)
+                            line = re.sub(r'(?<!\S)(?P<quote>"?)' + temp_variable + r'(?P=quote)(?!\S)', temp_expansion, line)
                         try:
-                            ci_commands.add(tuple(shlex.split(line)))
+                            ci_commands.add((cwd, tuple(shlex.split(line))))
                         except ValueError:
                             continue
-            for location, check in entries.items():
-                if not location.startswith("repository.actions.pre-build-checks.check-groups."):
-                    continue
+            for location, check in operation_entries(sdlc or {}, repository_health_only=True).items():
                 for step in check.get("steps", []):
                     argv = step.get("run")
-                    if argv and tuple(
-                        "$RUNNER_TEMP" if argument == "{temporary_root}" else argument
-                        for argument in argv
-                    ) not in ci_commands:
+                    expected = tuple(temp_expansion if arg == "{temporary_root}" else arg for arg in (argv or []))
+                    if argv and (step.get("cwd", "."), expected) not in ci_commands:
                         errors.append(f"CI workflow must run the declared command for {location} and fail on errors")
     python_skills: set[str] = set()
     if "skill_manifest" in present and not _regular_file_error(root, paths["skill_manifest"]):
@@ -606,33 +616,15 @@ def _probe_command_evidence(root: pathlib.Path, result: subprocess.CompletedProc
     return detail
 
 
-def _wait_for_scratch_probe_worker(pid: int) -> None:
-    """Wait for the probe's own worker to release every inherited handle."""
+def _wait_for_scratch_probe_processes(pid: int | None, windows_children: list[psutil.Process]) -> None:
+    """Wait for the probe's worker and its Windows launchers to close their handles."""
     if sys.platform == "win32":
-        import ctypes
-        from ctypes import wintypes
-
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        open_process = kernel.OpenProcess
-        open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        open_process.restype = wintypes.HANDLE
-        wait = kernel.WaitForSingleObject
-        wait.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-        wait.restype = wintypes.DWORD
-        close = kernel.CloseHandle
-        close.argtypes = [wintypes.HANDLE]
-        close.restype = wintypes.BOOL
-        handle = open_process(0x00100000, False, pid)  # SYNCHRONIZE only.
-        if not handle:
-            error = ctypes.get_last_error()
-            if error == 87:  # The known worker already exited.
-                return
-            raise ctypes.WinError(error)
-        try:
-            if wait(handle, 10_000) != 0:
-                raise TimeoutError(f"Scratch probe worker {pid} did not exit")
-        finally:
-            close(handle)
+        _, alive = psutil.wait_procs(windows_children, timeout=10)
+        if alive:
+            owners = ", ".join(str(process.pid) for process in alive)
+            raise TimeoutError(f"Scratch probe processes did not exit: {owners}")
+        return
+    if pid is None:
         return
 
     deadline = time.monotonic() + 10
@@ -680,7 +672,7 @@ def _probe_test_scratch(root: pathlib.Path, probe: pathlib.Path, runner_relative
     ready, release = probe / "scratch-ready", probe / "scratch-release"
     environment = os.environ.copy()
     for name in ("CERATOPS_REPOSITORY_CHECK_CONTEXT", "CERATOPS_SDLC_TEST_CONTEXT",
-                 "CERATOPS_PYTEST_SCRATCH_ROOT", "CERATOPS_PYTEST_SCRATCH_PARENT"):
+                 "CERATOPS_PYTEST_SCRATCH_ROOT", "PYTEST_DEBUG_TEMPROOT"):
         environment.pop(name, None)
     environment.update({name: str(parent) for name in ("TMP", "TEMP", "TMPDIR")})
     # Use the generated entry point directly so the process handle belongs
@@ -708,22 +700,9 @@ def _probe_test_scratch(root: pathlib.Path, probe: pathlib.Path, runner_relative
             "--check-version", "1", "--probe-command", json.dumps(child),
         ]
 
-    def start_fresh(name: str, *, live_scratch: pathlib.Path | None = None) -> None:
-        result = subprocess.run(
-            invocation(name, [sys.executable, "-c", "pass"]), cwd=root,
-            env=environment, capture_output=True, text=True, check=False, timeout=15,
-        )
-        # Windows can report a busy directory after deleting part of its
-        # contents. Check the active worker's marker even if that launch fails.
-        if live_scratch is not None and not (live_scratch / "worker-active").is_file():
-            detail = ": " + _probe_command_evidence(root, result) if result.returncode else ""
-            raise ValueError(f"Managed runner removed scratch still in use: {live_scratch}{detail}")
-        if result.returncode:
-            boundary = " while the earlier worker was live" if live_scratch is not None else ""
-            raise ValueError(f"Fresh managed runner failed{boundary}: " + _probe_command_evidence(root, result))
-
     child = [sys.executable, "-c", worker, str(ready), str(release)]
     interrupted = invocation("scratch-interrupted", child)
+    windows_children: list[psutil.Process] = []
     with subprocess.Popen(
         interrupted, cwd=root, env=environment,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -732,6 +711,14 @@ def _probe_test_scratch(root: pathlib.Path, probe: pathlib.Path, runner_relative
             deadline = time.monotonic() + 10
             while not ready.is_file() and launcher.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.02)
+            if sys.platform == "win32" and launcher.poll() is None:
+                # A venv redirector can still hold scratch handles after its
+                # Python worker exits. Capture this probe's tree before killing
+                # the launcher, when Windows still reports their relationship.
+                try:
+                    windows_children = psutil.Process(launcher.pid).children(recursive=True)
+                except psutil.NoSuchProcess:
+                    pass
             if not ready.is_file():
                 launcher.kill()
                 stdout, stderr = launcher.communicate(timeout=5)
@@ -739,22 +726,33 @@ def _probe_test_scratch(root: pathlib.Path, probe: pathlib.Path, runner_relative
                 raise ValueError("Managed runner did not reach scratch: " + _probe_command_evidence(root, result))
             path, pid = json.loads(ready.read_text(encoding="utf-8"))
             scratch = pathlib.Path(path).resolve()
-            if not scratch.is_relative_to(parent) or scratch == parent or not scratch.is_dir():
+            if not scratch.is_relative_to(parent) or scratch.name != ".pytest-scratch" or not scratch.is_dir():
                 raise ValueError(f"Managed runner used scratch outside its probe scope: {scratch}")
             launcher.kill()
             launcher.wait(timeout=5)
-            start_fresh("scratch-worker-live", live_scratch=scratch)
         finally:
             release.touch()
             if launcher.poll() is None:
                 launcher.kill()
             launcher.wait(timeout=5)
-            if ready.is_file():
-                _, pid = json.loads(ready.read_text(encoding="utf-8"))
-                _wait_for_scratch_probe_worker(pid)
-    start_fresh("scratch-worker-exited")
-    if scratch.exists() or sentinel.read_text(encoding="utf-8") != "keep":
-        raise ValueError(f"Managed runner did not reclaim only abandoned scratch: {scratch}")
+            worker_pid = json.loads(ready.read_text(encoding="utf-8"))[1] if ready.is_file() else None
+            _wait_for_scratch_probe_processes(worker_pid, windows_children)
+    # This checkout may start again only after its previous worker tree exits.
+    # A neighbouring checkout's private files must survive that fresh run.
+    peer = scratch.parent.with_name(scratch.parent.name + "-peer") / ".pytest-scratch"
+    peer.mkdir(mode=0o700, parents=True)
+    peer_file = peer / sentinel.name
+    sentinel.replace(peer_file)
+    fresh = [sys.executable, "-c",
+             "import os, pathlib, sys; root=pathlib.Path(os.environ['PYTHONPYCACHEPREFIX']).parent; "
+             "assert root == pathlib.Path(sys.argv[1]) and not (root / 'worker-active').exists()",
+             str(scratch)]
+    result = subprocess.run(invocation("scratch-worker-exited", fresh), cwd=root, env=environment,
+                            capture_output=True, text=True, check=False, timeout=15)
+    if result.returncode:
+        raise ValueError("Fresh managed runner failed after worker exit: " + _probe_command_evidence(root, result))
+    if scratch.exists() or not peer_file.is_file() or peer_file.read_text(encoding="utf-8") != "keep":
+        raise ValueError(f"Managed runner did not reclaim only its checkout's scratch: {scratch}")
 
 
 def probe_test_results(

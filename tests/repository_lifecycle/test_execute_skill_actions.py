@@ -611,7 +611,7 @@ if __name__ == '__main__':
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
     return repo
 
-@pytest.mark.parametrize("mode", ["skill", "ci", "return"])
+@pytest.mark.parametrize("mode", ["skill", "ci"])
 @pytest.mark.parametrize("action", ["pre-build-checks.check-groups.source", "install"])
 def test_typed_registered_skill_handoff_preserves_selection_prerequisites_and_receipt(
     tmp_path: pathlib.Path,
@@ -628,10 +628,8 @@ def test_typed_registered_skill_handoff_preserves_selection_prerequisites_and_re
     )[0]
     result = runner.execute_prepared_operation(prepared)
     assert list(result["prerequisites"]["deliverables"]) == ["deliverables.packages.core", "deliverables.packages.claims"]
-    if mode != "skill":
-        assert result["status"] == (
-            "deferred_handoff" if mode == "ci" else "handoff_required"
-        )
+    if mode == "ci":
+        assert result["status"] == "deferred_handoff"
         assert not (repo / "calls.jsonl").exists()
         return
     assert result["status"] == "completed", result
@@ -655,26 +653,7 @@ def test_typed_registered_skill_handoff_preserves_selection_prerequisites_and_re
         assert result["step_results"][-1]["step"] == 1
         receipt = result["step_results"][-1]["result"]
         assert receipt["deployed"] == ["claims-catalog-invoice"]
-        # The public finalizer must recognize the same completion protocol.
-        import runpy
 
-        from tests.repository_lifecycle.support import PROMOTE_REPOSITORY
-
-        promote = runpy.run_path(str(PROMOTE_REPOSITORY))
-        promote["_completed_deployment"](
-            {
-                "status": "ready",
-                "head": prepared.commit,
-                "operations": {
-                    "status": "completed",
-                    "pending_operations": [],
-                    "completed_operations": [location],
-                    "results": [result],
-                },
-            },
-            prepared.commit,
-            repo_root=repo,
-        )
 
 @pytest.mark.parametrize(
     "problem",
@@ -753,13 +732,13 @@ def test_ci_failure_evidence_repeats_after_interrupted_publish_or_deletion(tmp_p
     with monkeypatch.context() as scoped:
         scoped.setattr(pathlib.Path, "replace" if failed else "unlink", interrupt)
         with pytest.raises(KeyboardInterrupt):
-            command.update_ci_failure_evidence(evidence, result, failed=failed)
+            command.update_failure_export(evidence, result, failed=failed)
     assert interrupted
     expected = (current if failed else None) if after else previous
     assert (evidence.read_bytes() if evidence.exists() else None) == expected
     assert peer.read_bytes() == b"accepted work"
     for _ in range(2):
-        command.update_ci_failure_evidence(evidence, result, failed=failed)
+        command.update_failure_export(evidence, result, failed=failed)
         assert (json.loads(evidence.read_bytes()) if evidence.exists() else None) == (result if failed else None)
         assert peer.read_bytes() == b"accepted work"
         assert not list(evidence.parent.glob("*.operation-report.tmp"))
@@ -795,62 +774,15 @@ def test_ci_evidence_retires_interrupted_staging_before_current_outcome(
     with monkeypatch.context() as scoped:
         scoped.setattr(pathlib.Path, "unlink", unlink)
         with pytest.raises(KeyboardInterrupt):
-            command.update_ci_failure_evidence(evidence, result, failed=failed)
+            command.update_failure_export(evidence, result, failed=failed)
     assert interrupted
     assert staging.exists() is not after
     assert evidence.read_bytes() == previous
     for _ in range(2):
-        command.update_ci_failure_evidence(evidence, result, failed=failed)
+        command.update_failure_export(evidence, result, failed=failed)
         assert not staging.exists()
         assert (json.loads(evidence.read_bytes()) if evidence.exists() else None) == (result if failed else None)
         assert peer.read_bytes() == b"accepted work"
-
-
-def test_completed_handoff_record_survives_removed_result_directory(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """An output directory removed during delivery must not require replay."""
-    import runpy
-
-    from tests.repository_lifecycle.support import PROMOTE_REPOSITORY
-
-    module = runpy.run_path(str(PROMOTE_REPOSITORY))
-    namespace = module["main"].__globals__
-    result_file = tmp_path / "records/promotion.json"
-    # The caller owns this directory; promotion does not create records before
-    # acquiring its release lock. Simulate its removal during completed work.
-    result_file.parent.mkdir()
-    result = {
-        "status": "ready",
-        "head": "a" * 40,
-        "operations": {"status": "completed"},
-    }
-    calls = []
-
-    def promote(args, *, timings):
-        assert result_file.parent.is_dir()
-        result_file.parent.rmdir()
-        calls.append("completed")
-        return result
-
-    monkeypatch.setitem(namespace, "promote", promote)
-    assert (
-        module["main"](
-            [
-                "--repo-root",
-                str(tmp_path / "repo"),
-                "--result-file",
-                str(result_file),
-                "--no-run-operation",
-            ]
-        )
-        == 0
-    )
-    assert calls == ["completed"]
-    assert json.loads(result_file.read_text()) == result
-    assert not list(result_file.parent.glob("*.tmp"))
 
 
 @pytest.mark.parametrize("form", ["run", "call"])
@@ -918,7 +850,7 @@ def test_mcp_handoff_selects_shared_project_lock(tmp_path, monkeypatch, missing_
     source = repo / "mcp"
     package = repo / "package"
     project = repo / "scripts"
-    output = repo / ".build"
+    output = repo / "dist"
     installed = tmp_path / "codex/skills/ceratops-mcp-server-lifecycle"
     for directory in (source, package, project, output, installed / "scripts", installed / "references"):
         directory.mkdir(parents=True)
@@ -953,7 +885,7 @@ def test_mcp_handoff_selects_shared_project_lock(tmp_path, monkeypatch, missing_
                "packages": {"sample-package": {
         "project": "package/pyproject.toml", "artifact": {
             "type": "python-wheel", "distribution": "sample-package",
-            "output-directory": ".build", "filename-pattern": "*.whl",
+            "output-directory": "dist", "filename-pattern": "*.whl",
         },
     }}}
     for _ in range(2):

@@ -12,9 +12,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import git_branch_operations as git_branches
+
 from .dependency_common import (
-    PR_ID_RE,
-    PR_URL_RE,
     RELEASE_BRANCH,
     REPO_FIELDS,
     TERMINAL_MERGE_STATES,
@@ -25,6 +25,7 @@ from .dependency_common import (
     compact_error,
     emit_result,
     load_json,
+    parse_pr_identifiers,
     refresh_snapshot,
     run_command,
     scoped_blocker,
@@ -33,13 +34,7 @@ from .dependency_common import (
     write_json,
 )
 from .dependency_evidence import fetch_pr_batch
-
-
-def parse_pr_identifier(value: str) -> tuple[str, int] | None:
-    match = PR_URL_RE.match(value.strip()) or PR_ID_RE.match(value.strip())
-    if not match:
-        return None
-    return f"{match.group('owner')}/{match.group('repo')}", int(match.group("number"))
+from .preserve_check_references import parse_promotion_scope, scope_path
 
 
 def review_pr_index(review_result: dict[str, Any]) -> dict[tuple[str, int], dict[str, Any]]:
@@ -110,6 +105,10 @@ def check_summary(live: dict[str, Any]) -> dict[str, Any]:
 
 def readiness_reasons(live: dict[str, Any], policy: dict[str, Any], admin: bool) -> list[str]:
     reasons: list[str] = []
+    if str(live.get("state") or "").upper() in {"MERGED", "CLOSED"}:
+        # Publication requires Git ancestry for a terminal PR. Only an open
+        # PR can acquire a new source review or be merged individually.
+        return []
     if str(live.get("state") or "").upper() != "OPEN":
         reasons.append(f"state:{live.get('state')}")
     if live.get("is_draft"):
@@ -266,8 +265,14 @@ def review_dependency_batches(
     configured wait and its before/after readiness checks; a failed source does
     not consume independent approvals. Bound network concurrency for large queues.
     """
-    candidates = [item for items in batches.values() for item in items]
+    candidates = []
     reviewed: dict[str, list[dict[str, Any]]] = {}
+    for repo, items in batches.items():
+        for item in items:
+            if item.get("live", {}).get("state") in {"MERGED", "CLOSED"}:
+                reviewed.setdefault(repo, []).append(item)
+            else:
+                candidates.append(item)
     blockers: list[dict[str, Any]] = []
     if not candidates:
         return reviewed, blockers
@@ -312,44 +317,6 @@ def dependency_ancestor(root: pathlib.Path, commit: str, target: str) -> bool:
     return completed.returncode == 0
 
 
-def check_dependency_batch_content(root: pathlib.Path, tip: str, allowed: list[str]) -> None:
-    """Admit approved ancestry and content-neutral automatic merge commits.
-
-    Every fresh call reads Git's graph. Unknown ordinary commits and merges
-    containing manual edits block; observational logs never authorize content.
-    """
-    extra = dependency_command(root, "git", "rev-list", tip, "--not", *allowed)
-    for commit in extra.splitlines():
-        parents = dependency_command(root, "git", "show", "-s", "--format=%P", commit).split()
-        if len(parents) != 2:
-            raise WorkflowError(f"unapproved unpublished commit {commit} in {tip}")
-        calculated = dependency_command(
-            root, "git", "merge-tree", "--write-tree", parents[0], parents[1],
-        ).splitlines()[0]
-        if dependency_command(root, "git", "show", "-s", "--format=%T", commit) != calculated:
-            raise WorkflowError(f"unapproved merge content in commit {commit}")
-
-
-def merge_dependency_head(root: pathlib.Path, head: str) -> None:
-    """Converge by ancestry; abort only a failed merge started by this call."""
-    if dependency_ancestor(root, head, "HEAD"):
-        return
-    command = ["git", "merge", "--no-ff", "--no-edit", head]
-    completed = run_command(command, cwd=root)
-    if not completed.returncode:
-        return
-    abort = run_command(["git", "merge", "--abort"], cwd=root)
-    raise WorkflowError(json.dumps({
-        "operation": "stage_dependency_head", "target": str(root), "head": head,
-        "command": command, "runtime": sys.executable, "exit_status": completed.returncode,
-        "stdout": completed.stdout or "<absent>", "stderr": completed.stderr or "<absent>",
-        "abort": {
-            "command": ["git", "merge", "--abort"], "exit_status": abort.returncode,
-            "stdout": abort.stdout or "<absent>", "stderr": abort.stderr or "<absent>",
-        },
-    }))
-
-
 def publish_dependency_batch(
     repo: str, items: list[dict[str, Any]], checkout: pathlib.Path, args: argparse.Namespace,
 ) -> tuple[dict[str, Any], str | None]:
@@ -360,8 +327,8 @@ def publish_dependency_batch(
     effects. An unresolved Git operation blocks without discarding work.
     Unrelated unpublished content needs exact caller-authorized release ancestry.
 
-    The publisher owns its single current failure report in the canonical task
-    temp root and removes resolved diagnostics on success. Snapshot/final/sync
+    Promote and Ship own their failure reports under the canonical task temp
+    directory and remove resolved diagnostics on success. Snapshot/final/sync
     outputs retain their existing adapter owners and bounded retention.
     """
     from .command import run_command_for_json
@@ -381,18 +348,18 @@ def publish_dependency_batch(
             raise WorkflowError("invalid dependency task name")
         worktree = primary.parent / "worktrees" / primary.name / task
         result.update(worktree=str(worktree), release_branch="release/local")
-        dependency_command(primary, "git", "fetch", "origin")
+        dependency_command(primary, "git", "fetch", "--prune", "origin")
         base_ref = items[0]["default_branch"]
         if not base_ref or base_ref == RELEASE_BRANCH or any(
             item["default_branch"] != base_ref for item in items
         ):
             raise WorkflowError("approved updates require one default branch distinct from release/local")
         base = dependency_command(primary, "git", "rev-parse", f"origin/{base_ref}")
-        probe = run_command(["git", "rev-parse", "--verify", "refs/heads/release/local"], cwd=primary)
-        if probe.returncode:
-            dependency_command(primary, "git", "branch", "release/local", base)
-        release = dependency_command(primary, "git", "rev-parse", "refs/heads/release/local")
+        release = git_branches._local_branch_head(primary, RELEASE_BRANCH) or base
         allowed = [base]
+        authorities = []
+        staging_ref = "refs/remotes/origin/release/local"
+        staging = git_branches._branch_head(primary, staging_ref) if git_branches._ref_exists(primary, staging_ref) else None
         for authority in getattr(args, "include_unpublished_release", []):
             identity, separator, commit = authority.partition("=")
             if not separator or len(commit) != 40 or any(
@@ -400,23 +367,58 @@ def publish_dependency_batch(
             ):
                 raise WorkflowError("release authority must be OWNER/REPO=40-character-commit")
             if identity.lower() == repo.lower():
-                if not dependency_ancestor(primary, commit, release):
+                if not any(dependency_ancestor(primary, commit, tip) for tip in (release, staging) if tip):
                     raise WorkflowError(f"authorized release commit is absent: {commit}")
                 allowed.append(commit)
+                authorities.append(commit)
+        remaining_open = []
+        published_heads = set()
         for item in items:
             number, head = item["pr"], item["approved_head"]
+            available = run_command(["git", "cat-file", "-e", f"{head}^{{commit}}"], cwd=primary).returncode == 0
+            if available and dependency_ancestor(primary, head, base):
+                published_heads.add(head)
+                allowed.append(head)
+                continue
+            if item.get("live", {}).get("state") == "CLOSED":
+                raise WorkflowError(f"PR #{number} was closed and its reviewed commit has not been published.")
+            if item.get("live", {}).get("state") == "MERGED":
+                if not any(dependency_ancestor(primary, head, tip) for tip in (base, staging) if tip):
+                    raise WorkflowError(f"PR #{number} is merged but its approved commit is absent from the remote branches")
+                allowed.append(head)
+                continue
             dependency_command(primary, "git", "fetch", "origin", f"refs/pull/{number}/head")
             fetched = dependency_command(primary, "git", "rev-parse", "FETCH_HEAD")
             if fetched != head:
                 raise WorkflowError(f"PR #{number} changed from approved head {head} to {fetched}")
             allowed.append(head)
-        already_published = all(
-            dependency_ancestor(primary, item["approved_head"], base) for item in items
-        ) and dependency_ancestor(primary, release, base)
+            remaining_open.append(head)
+        reviewed_heads = {item["approved_head"] for item in items}
+        already_published = published_heads == reviewed_heads and all(dependency_ancestor(primary, commit, base) for commit in authorities)
+        report_directory = primary.parent / "tmp" / primary.name / task
+        invocation = []
         if already_published:
             result["publication"] = {"status": "already_published"}
+            # A previous Ship may have merged and exited before local cleanup.
+            # Only its matching, already-published acceptance can resume Ship.
+            path = scope_path(primary, RELEASE_BRANCH)
+            if path.is_file():
+                record = load_json(path)
+                target = record.get("target_commit")
+                if isinstance(target, str) and dependency_ancestor(primary, target, base):
+                    scope = parse_promotion_scope(record, primary, RELEASE_BRANCH, target)
+                    branch = (dependency_command(worktree, "git", "branch", "--show-current")
+                              if (worktree / ".git").is_file() else f"codex/{task}")
+                    if (any(source["branch"] == branch for source in scope["sources"])
+                            and all(dependency_ancestor(primary, head, target) for head in reviewed_heads)):
+                        invocation = [
+                            sys.executable, str(merge_helper_directory() / "ship-repository.py"),
+                            "--repo-root", str(primary), "--head-branch", RELEASE_BRANCH,
+                            "--base-branch", base_ref, "--commit", target, "--reusable-head",
+                            "--report-directory", str(report_directory),
+                        ]
         else:
-            check_dependency_batch_content(primary, release, allowed)
+            git_branches.require_authorized_release_history(primary, release, allowed, reviewed_branch=RELEASE_BRANCH)
             branch = f"codex/{task}"
             if worktree.exists():
                 actual_root = pathlib.Path(dependency_command(
@@ -432,36 +434,38 @@ def publish_dependency_batch(
                     raise WorkflowError("dependency staging requires an attached task branch")
                 if dependency_command(worktree, "git", "status", "--porcelain"):
                     raise WorkflowError(f"task worktree contains uncommitted work: {worktree}")
-                check_dependency_batch_content(worktree, "HEAD", [release, *allowed])
+                git_branches.require_authorized_release_history(worktree, "HEAD", [release, *allowed])
             else:
                 dependency_command(primary, "git", "worktree", "add", "-b", branch, str(worktree), release)
             result["source_branch"] = branch
-            merge_dependency_head(worktree, release)
-            merge_dependency_head(worktree, base)
-            for item in items:
-                merge_dependency_head(worktree, item["approved_head"])
+            for head in remaining_open:
+                git_branches.merge_release_into_task(worktree, head)
             for item in items:
                 live, error = fresh_live(repo, item["pr"])
                 if error or live is None:
                     raise WorkflowError(str(error or "source PR was not returned"))
                 if blocker := head_binding_blocker(repo, item["pr"], item["approved_head"], live):
                     raise WorkflowError(blocker["message"])
-            diagnostics = primary.parent / "tmp" / primary.name / task / "_dependency_publication_failure.json"
-            diagnostics.parent.mkdir(parents=True, exist_ok=True)
+                original_state = item.get("live", {}).get("state")
+                if original_state and live.get("state") != original_state:
+                    raise WorkflowError(f"PR #{item['pr']} changed from {original_state} to {live.get('state')}; prepare using its current state.")
             body = "Publish approved dependency updates through release/local.\n\n" + "\n".join(
                 f"- https://github.com/{repo}/pull/{item['pr']} at {item['approved_head']}" for item in items
             )
             invocation = [
                 sys.executable, str(merge_helper_directory() / "promote-repository.py"),
-                "--repo-root", str(primary), "--source-branch", branch,
+                "--repo-root", str(worktree), "--source-branch", branch,
                 "--main-branch", base_ref, "--release-branch", "release/local",
                 "--remote-name", "origin", "--ship-after-promotion",
                 "--title", "Update approved dependencies", "--body", body,
-                "--diagnostic-output", str(diagnostics),
+                "--report-directory", str(report_directory),
+                *(arg for commit in sorted(reviewed_heads) for arg in ("--reviewed-pr-commit", commit)),
+                *(arg for commit in dict.fromkeys(authorities) for arg in ("--include-unpublished-release", commit)),
             ]
+        if invocation:
             code, publication = run_command_for_json(invocation, cwd=primary)
             result.update(publication=publication, invocation=invocation)
-            if code or publication.get("status") not in {"ready", "shipped", "completed"}:
+            if code or publication.get("status") not in {"shipped", "already_shipped"}:
                 raise WorkflowError(f"release publication incomplete; see result (exit {code})")
         dependency_command(primary, "git", "fetch", "origin")
         for item in items:
@@ -628,7 +632,7 @@ def finalize_worktree_cleanup(
             raise WorkflowError("selected worktree is not ready for cleanup; see recorded findings")
         if recorded.get("source_branches") != [plan["branch"]]:
             raise WorkflowError("pending-work selection changed during recording; cleanup preserved")
-        finalized = manager["finalize_scope"](
+        finalized = manager["remove_completed_task_work"](
             primary, scope, target_branch=base, target_commit=target,
             current_branch=base, current_commit=target,
         )
@@ -653,6 +657,26 @@ def finalize(args: argparse.Namespace) -> int:
 
     workspace_root = args.workspace_root.resolve()
     review_result = load_json(args.review)
+    if "failure" in review_result:
+        raise WorkflowError(f"Dependency review failed: {as_object(review_result['failure']).get('message')}")
+    saved_urls = review_result.get("selected_prs", [])
+    if ("selected_prs" in review_result
+            and not (isinstance(saved_urls, list) and saved_urls and all(isinstance(url, str) for url in saved_urls))):
+        raise WorkflowError("The review's PR selection is unreadable. Run dependency-review again.")
+    saved = parse_pr_identifiers(saved_urls, urls_only=True)
+    selection = parse_pr_identifiers(getattr(args, "pr", ()), urls_only=True) or saved
+    args.pr = list(selection.values())
+    if saved and (outside := [url for key, url in selection.items() if key not in saved]):
+        raise WorkflowError(f"Selected PRs outside the supplied review: {', '.join(outside)}")
+    review_index = review_pr_index(review_result)
+    reviewed_alert_prs = {
+        (repository["repo"].lower(), alert["number"]): set(as_object(alert.get("review")).get("candidate_pull_requests", []))
+        for repository in review_result.get("repositories", []) for alert in repository.get("alerts", [])
+    } if selection else {}
+    if selection and not saved:
+        for key, url in selection.items():
+            if key not in review_index:
+                raise WorkflowError(f"Selected PR {url} was not found in the supplied review.")
     review_blockers = [
         scoped_blocker(item)
         for item in as_list(review_result.get("blockers"))
@@ -669,20 +693,28 @@ def finalize(args: argparse.Namespace) -> int:
                 }
             )
         )
-    review_index = review_pr_index(review_result)
-    previous = prior_fingerprints(args.output)
-    approved: list[tuple[str, int]] = []
+    if selection:
+        review_blockers = [item for item in review_blockers
+                           if any(blocker_applies_to_pr(item, repo, number) for repo, number in selection)]
+    # A saved review can outlive the check that wrote it. An upstream version
+    # query in an older PR report cannot prevent the locked install and tests.
+    review_blockers = [item for item in review_blockers if not (
+        item.get("scope") == "pull_request" and item.get("check") == "registry_review"
+        and (str(item.get("repo", "")).lower(), item.get("pr")) in review_index
+    )]
+    approved: dict[tuple[str, int], str] = {}
     blockers: list[dict[str, Any]] = list(review_blockers)
-    seen: set[tuple[str, int]] = set()
     for raw in args.approved_pr:
-        parsed = parse_pr_identifier(raw)
-        if parsed is None:
-            blockers.append({"check": "approved_pr", "message": f"invalid PR identifier: {raw}"})
-            continue
-        key = (parsed[0].lower(), parsed[1])
-        if key not in seen:
-            approved.append(parsed)
-            seen.add(key)
+        try:
+            approved.update(parse_pr_identifiers([raw]))
+        except WorkflowError as exc:
+            if selection:
+                raise
+            blockers.append({"check": "approved_pr", "message": str(exc)})
+    for key, url in approved.items():
+        if selection and key not in selection:
+            raise WorkflowError(f"Approval for {url} is outside the selected PRs.")
+    previous = prior_fingerprints(args.output)
 
     review_summary = as_object(review_result.get("summary"))
     org = str(review_summary.get("org") or args.org)
@@ -694,13 +726,21 @@ def finalize(args: argparse.Namespace) -> int:
     exclusion_list = [str(item) for item in exclusions] if isinstance(exclusions, list) else []
     results: list[dict[str, Any]] = []
     policies: dict[str, dict[str, Any]] = {}
-    snapshot_fresh = False
     merged_count = 0
     ready_batches: dict[str, list[dict[str, Any]]] = {}
     batch_results: list[dict[str, Any]] = []
+    # Resolve the entire selection before reviewing or publishing the first approval.
+    # A PR already closed by a previous attempt still exists and can be reported.
+    initial_snapshot = None
+    if selection:
+        initial_snapshot = refresh_snapshot(args.snapshot_helper, org, exclusion_list, args.snapshot,
+                                            selection, include_closed=True, reviewed_alert_prs=reviewed_alert_prs)
 
     for repo, number in approved:
         key = (repo.lower(), number)
+        approved_item = review_index.get(key)
+        if approved_item is not None:
+            repo = approved_item["repository"]["repo"]
         applicable_review_blockers = [
             item
             for item in review_blockers
@@ -722,7 +762,6 @@ def finalize(args: argparse.Namespace) -> int:
             }
             results.append({**blocker, "status": "blocked"})
             continue
-        approved_item = review_index.get(key)
         if approved_item is None:
             blocker = {
                 "repo": repo,
@@ -787,6 +826,8 @@ def finalize(args: argparse.Namespace) -> int:
 
         live, live_blocker = fresh_live(repo, number)
         if live_blocker:
+            if selection:
+                raise WorkflowError(f"Cannot read selected PR {selection[key]}: {live_blocker.get('message')}")
             blockers.append(live_blocker)
             results.append({**live_blocker, "status": "blocked"})
             continue
@@ -833,6 +874,8 @@ def finalize(args: argparse.Namespace) -> int:
             time.sleep(min(max(1, args.interval_seconds), remaining))
             live, live_blocker = fresh_live(repo, number)
             if live_blocker:
+                if selection:
+                    raise WorkflowError(f"Cannot read selected PR {selection[key]}: {live_blocker.get('message')}")
                 blockers.append(live_blocker)
                 results.append({**live_blocker, "status": "blocked"})
                 live = None
@@ -912,13 +955,16 @@ def finalize(args: argparse.Namespace) -> int:
                 results.append({**blocker, "status": "blocked"})
 
 
-    if not snapshot_fresh:
-        final_snapshot, snapshot_process = refresh_snapshot(
-            args.snapshot_helper,
-            org,
-            exclusion_list,
-            args.snapshot,
-        )
+    sync_result = None
+    sync_error = None
+    try:
+        if initial_snapshot is not None and not ready_batches:
+            final_snapshot, snapshot_process = initial_snapshot
+        else:
+            final_snapshot, snapshot_process = refresh_snapshot(
+                args.snapshot_helper, org, exclusion_list, args.snapshot, selection, include_closed=True,
+                reviewed_alert_prs=reviewed_alert_prs,
+            )
         snapshot_fresh = snapshot_process.returncode == 0 and not bool(final_snapshot.get("outcome", {}).get("blocked"))
         if not snapshot_fresh:
             blockers.append(
@@ -930,15 +976,13 @@ def finalize(args: argparse.Namespace) -> int:
                     ),
                 }
             )
-    else:
-        final_snapshot = load_json(args.snapshot)
-
-    sync_result, sync_error = run_sync(
-        args.sync_helper,
-        args.snapshot,
-        args.sync_output,
-        workspace_root,
-    )
+        if snapshot_fresh or not selection:
+            sync_result, sync_error = run_sync(args.sync_helper, args.snapshot, args.sync_output, workspace_root)
+    except WorkflowError as exc:
+        if not selection:
+            raise
+        final_snapshot = {"outcome": {"blocked": True}, "summary": {}}
+        blockers.append({"check": "final_snapshot", "message": str(exc)})
     if sync_error:
         blockers.append({"check": "local_checkout_sync", "message": sync_error})
     elif sync_result:
@@ -959,7 +1003,10 @@ def finalize(args: argparse.Namespace) -> int:
     published_count = sum(1 for item in results if item.get("status") == "published")
     resolved_count = sum(1 for item in results if item.get("status") == "resolved_after_refresh")
     queue_present = bool(as_object(final_snapshot.get("outcome")).get("queue_present"))
+    findings = review_summary.get("dependency_findings", []) if saved or not selection else []
+    finding_needs_action = any(item.get("kind") != "information" for item in findings)
     summary = {
+        "dependency_findings": findings,
         "approved_prs": len(approved),
         "merged": merged_count,
         "blocked": len(blockers),
@@ -979,14 +1026,15 @@ def finalize(args: argparse.Namespace) -> int:
     blocked = bool(blockers)
     payload = {
         "schema": "ceratops-repo-lifecycle/dependency-finalize.v1",
+        **({"selected_prs": list(selection.values())} if selection else {}),
         "generated_at": utc_now(),
         "outcome": {
-            "routine": not blocked and not queue_present and merged_count + published_count == 0,
+            "routine": not blocked and not queue_present and not finding_needs_action and merged_count + published_count == 0,
             "changed": merged_count + published_count > 0,
             "blocked": blocked,
             "queue_present": queue_present,
             "attention_required": (
-                blocked or queue_present or merged_count + published_count > 0
+                blocked or queue_present or finding_needs_action or merged_count + published_count > 0
             ),
         },
         "summary": summary,
@@ -998,6 +1046,6 @@ def finalize(args: argparse.Namespace) -> int:
         "blockers": blockers,
     }
     write_json(args.output, payload)
-    status = "blocked" if blocked else ("changed" if merged_count + published_count else ("attention" if queue_present else "routine"))
+    status = "blocked" if blocked else ("changed" if merged_count + published_count else ("attention" if queue_present or finding_needs_action else "routine"))
     emit_result(status, args.output, summary, blockers)
     return 0

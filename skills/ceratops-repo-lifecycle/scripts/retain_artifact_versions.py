@@ -233,7 +233,6 @@ def _inventory(value: RetentionVersion, *, installed: bool = False) -> tuple[dic
     descriptors = [
         *receipt["artifactInputs"], *receipt["checkInputs"], *receipt["artifacts"],
         *(item for dep in receipt["dependencies"] for item in dep["artifacts"]),
-        *receipt["supportingFiles"],
     ]
     for item in descriptors:
         if item["root"] != "store":
@@ -343,21 +342,29 @@ def copy_retained_version(scope: RetentionScope, value: RetentionVersion) -> tup
     root = _copy_location(scope, value)
     records, sources = _inventory(value, installed=scope.pool == "deployed")
     manifest = _copy_manifest(scope, value, records)
+    marker = root / INVENTORY_FILE
+    known_files = records
     if os.path.lexists(root):
         _plain_path(root, directory=True, label="Retained version")
-        marker = root / INVENTORY_FILE
         if marker.exists():
-            if _read_record(marker) != manifest:
+            previous = _read_record(marker)
+            previous_files = previous.get("files")
+            # An older copy of this exact acceptance may list files its consumers
+            # no longer need. Its immutable inventory still describes that copy.
+            if (not isinstance(previous_files, dict) or {**previous, "files": records} != manifest
+                    or any(previous_files.get(name) != record for name, record in records.items())):
                 raise ValueError(f"Retained directory has different ownership: {root}")
+            known_files = previous_files
         elif scope.pool != "worktree" and any(root.iterdir()):
             raise ValueError(f"Occupied retained directory has unknown ownership: {root}")
-        extras = _foreign_files(root, records)
+        extras = _foreign_files(root, known_files)
         if extras:
             raise ValueError(f"Unrecorded files prevent retention of {root}: {extras}")
     else:
         _make_directory(root.parent)
         root.mkdir()
-    _write_record(root / INVENTORY_FILE, manifest)
+    if not marker.exists():
+        _write_record(marker, manifest)
     # The original approval receipt is the last file, never a partial-copy marker.
     for name in sorted(records, key=lambda name: (name == "artifact-receipt.json", name)):
         _copy_file(sources[name], root / name, records[name])
@@ -446,9 +453,15 @@ def retain_artifact_versions(
     copied: dict[str, dict[str, Any]] = {}
     for key, value in selected.items():
         try:
-            root, manifest = copy_retained_version(scope, value)
+            root = _copy_location(scope, value)
+            entry: dict[str, Any] = {"key": key, "path": root.relative_to(scope.group).as_posix()}
+            # Release Build publishes its original here. The copy inventory
+            # only exists for a transfer and is needed to repair interrupted copies.
+            if (scope.pool != "beta-stable" or root != value.build.receipt_path.parent
+                    or os.path.lexists(root / INVENTORY_FILE)):
+                root, entry["manifest"] = copy_retained_version(scope, value)
             result.paths[key] = root
-            copied[key] = {"key": key, "path": root.relative_to(scope.group).as_posix(), "manifest": manifest}
+            copied[key] = entry
         except (OSError, ValueError, TypeError, StepResultError) as exc:
             result.deferred[str(_copy_location(scope, value))] = str(exc)
     if len(copied) != len(selected):

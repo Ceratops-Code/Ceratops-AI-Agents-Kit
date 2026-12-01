@@ -328,11 +328,7 @@ class WindowsShellSanityTests(unittest.TestCase):
 
     def test_windows_powershell_repairs_module_path_and_preflights_get_file_hash(self):
         completed = SimpleNamespace(returncode=0, stdout="", stderr="")
-        with mock.patch.dict(
-            SANITY.os.environ,
-            {"PSModulePath": r"C:\Program Files\PowerShell\7\Modules"},
-            clear=True,
-        ):
+        with mock.patch.object(SANITY.os, "environ", {"PSModulePath": r"C:\Program Files\PowerShell\7\Modules"}):
             with mock.patch.object(
                 SANITY.subprocess,
                 "run",
@@ -702,11 +698,8 @@ class ProjectPythonRedirectionTests(unittest.TestCase):
         *,
         tool_input_fields: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
-        with mock.patch.dict(
-            SANITY.os.environ,
-            {SANITY.PROJECT_PYTHON_ENV: self.canonical_python},
-            clear=False,
-        ):
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv(SANITY.PROJECT_PYTHON_ENV, self.canonical_python)
             with mock.patch.object(
                 SANITY,
                 "canonical_pc_python",
@@ -797,11 +790,8 @@ class ProjectPythonRedirectionTests(unittest.TestCase):
         cwd = self.project_paths["PixelTops-Skills"]["main"]
         command = "Write-Output 'python.exe C:\\repo\\data\\py.exe' # python ignored"
 
-        with mock.patch.dict(
-            SANITY.os.environ,
-            {SANITY.PROJECT_PYTHON_ENV: ""},
-            clear=False,
-        ):
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv(SANITY.PROJECT_PYTHON_ENV, "")
             payload = WindowsShellSanityTests.hook_result(command, cwd=str(cwd))
 
         self.assertIsNone(payload)
@@ -847,11 +837,8 @@ class ProjectPythonRedirectionTests(unittest.TestCase):
 
     def test_rewritten_wrapper_is_not_wrapped_again(self):
         cwd = self.project_paths["Docs-and-Claims"]["main"]
-        with mock.patch.dict(
-            SANITY.os.environ,
-            {SANITY.PROJECT_PYTHON_ENV: self.canonical_python},
-            clear=False,
-        ):
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv(SANITY.PROJECT_PYTHON_ENV, self.canonical_python)
             with mock.patch.object(
                 SANITY,
                 "canonical_pc_python",
@@ -899,11 +886,8 @@ class ProjectPythonRedirectionTests(unittest.TestCase):
 
     def test_missing_environment_variable_denies_before_execution(self):
         cwd = self.project_paths["Docs-and-Claims"]["main"]
-        with mock.patch.dict(
-            SANITY.os.environ,
-            {SANITY.PROJECT_PYTHON_ENV: ""},
-            clear=False,
-        ):
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv(SANITY.PROJECT_PYTHON_ENV, "")
             payload = WindowsShellSanityTests.hook_result(
                 "python task.py",
                 cwd=str(cwd),
@@ -919,11 +903,8 @@ class ProjectPythonRedirectionTests(unittest.TestCase):
     def test_invalid_environment_variable_denies_before_execution(self):
         cwd = self.project_paths["pdf-form-tools"]["worktree"]
         missing = self.temporary_root / "missing-python.exe"
-        with mock.patch.dict(
-            SANITY.os.environ,
-            {SANITY.PROJECT_PYTHON_ENV: str(missing)},
-            clear=False,
-        ):
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv(SANITY.PROJECT_PYTHON_ENV, str(missing))
             payload = WindowsShellSanityTests.hook_result(
                 "py.exe task.py",
                 cwd=str(cwd),
@@ -938,11 +919,8 @@ class ProjectPythonRedirectionTests(unittest.TestCase):
 
     def test_out_of_scope_repository_preserves_python_command_byte_for_byte(self):
         command = "python task.py --flag value"
-        with mock.patch.dict(
-            SANITY.os.environ,
-            {SANITY.PROJECT_PYTHON_ENV: ""},
-            clear=False,
-        ):
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv(SANITY.PROJECT_PYTHON_ENV, "")
             payload = WindowsShellSanityTests.hook_result(
                 command,
                 cwd=str(self.out_of_scope_repository),

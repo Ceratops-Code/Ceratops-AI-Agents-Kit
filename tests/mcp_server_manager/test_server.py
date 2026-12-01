@@ -160,7 +160,8 @@ class IsolatedCodex:
         config = (
             'model = "gpt-5"\nmodel_provider = "fixture"\n'
             'approval_policy = "never"\nsandbox_mode = "read-only"\n'
-            '[features]\nmcp_tool_list_changed = ' + str(refresh_enabled).lower() + '\n'
+            '[features]\nmcp_connection_sharing = true\nmcp_tool_list_changed = '
+            + str(refresh_enabled).lower() + '\n'
             '[model_providers.fixture]\nname = "Local test endpoint"\n'
             f'base_url = "http://127.0.0.1:{self.http.server_port}/v1"\n'
             'wire_api = "responses"\nrequires_openai_auth = false\n'
@@ -364,6 +365,9 @@ def assert_no_extra_notices(client):
 def test_gateway_notifies_idle_client_once_per_selection_and_lists_new_tools(gateway_client):
     fixture = gateway_client
     client = fixture.connect()
+    client.send({"id": "discover", "method": "server/discover"})
+    assert client.receive("discover")["error"]["code"] == -32601
+    assert not (fixture_site(fixture, "1.0.0") / "requests.jsonl").exists()
     client.send({"id": 0, "method": "initialize", "params": {
         "protocolVersion": "2025-11-25", "capabilities": {},
         "clientInfo": {"name": "fixture-client", "version": "1"}}})

@@ -74,7 +74,7 @@ def test_saved_success_finishes_report_cleanup_without_repeating_tests(
     writer = runpy.run_path(str(ROOT / "scripts/result_records.py"))
     current = writer["CurrentCheckResults"](root)
     identity = str(uuid.uuid4())
-    diagnostic = root / ".build/test-diagnostics/pytest-failure.json"
+    diagnostic = root / ".test-diagnostics/pytest-failure.json"
     arguments = ["--all", "--result-file", str(current.path), "--result-id", identity,
                  "--candidate-id", "1" * 40, "--check-id", "repository.actions.pre-build-checks.check-groups.tests",
                  "--check-version", "2" * 64]
@@ -101,12 +101,15 @@ def test_saved_success_finishes_report_cleanup_without_repeating_tests(
         assert test_runner_module.execute(arguments, repo_root=root) == 0
         assert not diagnostic.exists()
     assert counter.read_text().splitlines() == ["cleanup"]
-    # A successful collection or a different check must not erase this failure.
+    # Inspecting the runner leaves the report alone. Reusing a successful
+    # test command clears it even if a different test wrote it.
     diagnostic.parent.mkdir(parents=True, exist_ok=True)
     diagnostic.write_text(json.dumps({"schema": test_runner_module.PYTEST_DIAGNOSTIC_SCHEMA,
         "cwd": str(root), "request": {"targets": ["unrelated"]}, "exit_code": 1}))
-    assert test_runner_module.execute(arguments, repo_root=root) == 0
+    assert test_runner_module.execute(["--describe-test-results"], repo_root=root) == 0
     assert diagnostic.exists()
+    assert test_runner_module.execute(arguments, repo_root=root) == 0
+    assert not diagnostic.parent.exists() and counter.read_text().splitlines() == ["cleanup"]
 
 
 def _current_outcome(identity: str, status: str = "passed") -> dict[str, Any]:
@@ -294,6 +297,21 @@ def test_repository_checks_share_current_file_with_individual_tests(check_writer
     assert shared.records("repository-check") == [stored]
     assert list(current.path.parent.iterdir()) == [current.path]
 
+    current.rewrite_current_results()
+    assert shared.records("pytest")[0]["result_id"] == "original-pass"
+    old = current.path.stat()
+    replacement = json.loads(current.path.read_bytes())
+    test_entry = next(entry for entry in replacement["entries"].values() if entry["kind"] == "pytest")
+    test_entry["record"]["result_id"] = "corrected-test-pass-with-a-larger-record"
+    # Replace the bytes in place to simulate a compacted file getting an old
+    # inode on every test platform, without depending on allocator timing.
+    current.path.write_bytes(check_writer["canonical"](replacement))
+    replaced = current.path.stat()
+    assert replaced.st_ino == old.st_ino and replaced.st_size > old.st_size
+    for store in (current, shared):
+        assert store.records("pytest")[0]["result_id"] == "corrected-test-pass-with-a-larger-record"
+        assert store.records("repository-check") == [stored]
+
 
 def _context(root: pathlib.Path) -> dict[str, Any]:
     (root / "source.py").write_text("source input\n")
@@ -346,7 +364,15 @@ def test_path_equivalent_outcomes_survive_interrupted_replacement(
         assert check_writer["run_recorded_check"](lambda: code, _request(path, result_id), {}) == code
         return path, inputs
 
+    context["qualificationLevel"] = "alpha"
     original_path, original_inputs = save_attempt(0)
+    context["qualificationLevel"] = "beta"
+    beta = {**original_inputs, "qualificationLevel": "beta"}
+    beta["fingerprint"] = reader["fingerprint"](beta)
+    inherited = store.select(beta, check_id=beta["group"])
+    assert inherited["decision"] == "reuse"
+    assert inherited["record"]["inputs"]["qualificationLevel"] == "alpha"
+    assert inherited["record"]["result_id"] == store.current.records("repository-check")[0]["result_id"]
     monkeypatch.setenv("PATH", str(tmp_path / ".git/empty-path") + os.pathsep + os.environ["PATH"])
     failure_path, current_inputs = save_attempt(7)
     assert original_inputs["fingerprint"] != current_inputs["fingerprint"]
@@ -496,6 +522,7 @@ def test_declared_writer_rejects_input_drift_at_each_execution_boundary(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     context = _context(tmp_path)
+    replacement_tool = None
     if mutation == "dependency":
         (tmp_path / "dependency.lock").write_text("locked")
         context["scope"]["inputRules"]["dependencies"] = ["dependency.lock"]
@@ -507,7 +534,10 @@ def test_declared_writer_rejects_input_drift_at_each_execution_boundary(
             "CHECK_INPUT": hashlib.sha256(check_writer["canonical"]("before")).hexdigest(),
         }
     if mutation == "tool":
-        (tmp_path / ".git/tool.exe").symlink_to(sys.executable)
+        original_tool = shutil.which("uv")
+        replacement_tool = shutil.which("rg")
+        assert original_tool is not None and replacement_tool is not None
+        shutil.copy2(original_tool, tmp_path / ".git/tool.exe")
         context["scope"]["inputRules"]["tools"] = [".git/tool.exe"]
         context["environment"] = read_environment(tmp_path, context["scope"]["inputRules"], runtime=False)
     if mutation == "runtime":
@@ -528,10 +558,8 @@ def test_declared_writer_rejects_input_drift_at_each_execution_boundary(
         elif mutation == "environment":
             monkeypatch.setenv("CHECK_INPUT", "after")
         elif mutation == "tool":
-            (tmp_path / ".git/tool.exe").unlink()
-            uv = shutil.which("uv")
-            assert uv is not None
-            (tmp_path / ".git/tool.exe").symlink_to(uv)
+            assert replacement_tool is not None
+            shutil.copy2(replacement_tool, tmp_path / ".git/tool.exe")
         else:
             monkeypatch.setattr(platform, "python_version", lambda: "0.0.0")
 
@@ -650,12 +678,9 @@ def test_custom_pytest_child_does_not_inherit_the_owning_check_context(
     monkeypatch.setenv("CERATOPS_REPOSITORY_CHECK_CONTEXT", "outer writer inputs")
     monkeypatch.setenv("CERATOPS_SDLC_TEST_CONTEXT", "outer promotion inputs")
     monkeypatch.setenv("UNRELATED_CALLER_INPUT", "keep")
-    class FixtureEnvironment(dict):
-        scratch = type("FixtureScratch", (), {"path": tmp_path / "scratch", "child_options": lambda _self: nullcontext({})})()
-
     monkeypatch.setattr(
         test_runner_module.pytest_environment, "isolated_environment",
-        lambda _root, **_options: nullcontext(FixtureEnvironment(os.environ)),
+        lambda _root, **_options: nullcontext({**os.environ, "TMP": str(tmp_path / "scratch")}),
     )
     observed = []
 

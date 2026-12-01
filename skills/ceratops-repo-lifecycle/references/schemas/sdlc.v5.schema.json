@@ -197,7 +197,7 @@
       ]
     },
     "tool": {
-      "description": "Annotation-only executable metadata. Version requirements reference target-owned native metadata through version-from; omitted requirements leave the capability unversioned. Callers must not infer setup commands or select runtimes from it.",
+      "description": "Executable used by the action. version-from points to the required version. Optional version.read observes the installed version in the action environment.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -207,6 +207,18 @@
         "executable": {
           "type": "string",
           "minLength": 1
+        },
+        "version": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "read"
+          ],
+          "properties": {
+            "read": {
+              "$ref": "#/$defs/versionReadCommand"
+            }
+          }
         },
         "version-from": {
           "type": "object",
@@ -1301,6 +1313,15 @@
         "$ref": "#/$defs/releaseBundle"
       }
     },
+    "versionReadCommand": {
+      "description": "Read-only command that prints one version on stdout in the repository checkout.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
     "declaredVersion": {
       "description": "The authoritative version source used by the shared Build operation.",
       "oneOf": [
@@ -1332,12 +1353,7 @@
           ],
           "properties": {
             "read": {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
+              "$ref": "#/$defs/versionReadCommand"
             },
             "write": {
               "type": "array",

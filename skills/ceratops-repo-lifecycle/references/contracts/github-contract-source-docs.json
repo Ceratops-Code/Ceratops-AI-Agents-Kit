@@ -16,6 +16,14 @@
   },
   "docs": [
     {
+      "id": "github.rest.actions.policies",
+      "scope": [
+        "org",
+        "repo"
+      ],
+      "url": "https://docs.github.com/en/rest/actions/policies?apiVersion=2026-03-10"
+    },
+    {
       "id": "github.rest.api_versions",
       "scope": [
         "repo",

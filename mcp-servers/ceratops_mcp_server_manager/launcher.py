@@ -525,6 +525,12 @@ class McpGateway:
                 self.forward(backend, self.task_metadata(backend, {**message, "id": original}, False))
             return
         if "id" in message:
+            if method == "server/discover":
+                # Version switches and tool-list notifications belong to the
+                # stateful initialize handshake. Fall back at the gateway
+                # even when the selected backend supports stateless discovery.
+                self.error(message, "stateless discovery is unsupported. Use initialize.", -32601)
+                return
             key = message_key(message["id"])
             if key in self.pending or key in self.waiting:
                 self.error(message, "duplicate active request ID")

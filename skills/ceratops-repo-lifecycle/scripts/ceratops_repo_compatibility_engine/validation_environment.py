@@ -81,81 +81,85 @@ def runtime_files(
     has_python_skills: bool = False,
     generate_python_test_runner: bool = False,
     source_id: str | None = None,
+    dependency_policy_only: bool = False,
+    renovate: dict[str, Any] | None = None,
 ) -> dict[pathlib.Path, str]:
     """Render repository tooling declarations without copying the SDLC engine."""
 
-    if errors := repository_configuration_errors(root, contract):
-        raise RuntimeError("; ".join(errors))
-    runtime = contract["runtime"]
     planned_files = planned_files or {}
     files: dict[pathlib.Path, str] = {}
-    # Compatibility inspects native Ruff settings even when a custom runner
-    # owns the repository checks; its locked environment must provide Ruff.
-    dependencies: set[str] = {"ruff"}
-    # Skill repositories need the standalone bootstrap's TOML editor. Other
-    # repository runtimes retain their existing dependency requirements.
-    skills = root / "skills"
-    if skills.is_dir() and any((path / "SKILL.md").is_file() for path in skills.iterdir()):
-        dependencies.add("tomlkit")
-    # Preserved runners own their framework dependencies. Only the runner this
-    # transaction generates has a known pytest dependency.
-    if generate_python_test_runner:
-        dependencies.update({"pytest", "packaging"})
-    for check in checks:
-        command = check["command"]
-        if len(command) >= 3 and command[:2] == ["{python}", "-m"]:
-            module = command[2]
-            if module in {"ruff", "mypy", "yamllint"}:
-                dependencies.add(module)
-    project = root / contract["surfaces"]["validation_project"]["path"]
-    template = bundle / "references/templates" / contract["surfaces"]["validation_project"]["template"]
-    rendered = project_text(root, template, dependencies)
-    if project.is_file():
-        document = tomllib.loads(project.read_text(encoding="utf-8"))
-        declared = [*document.get("project", {}).get("dependencies", []),
-                    *document.get("dependency-groups", {}).get("dev", [])]
-        names = {re.split(r"[<>=!~;\[ ]", value, maxsplit=1)[0].lower().replace("_", "-") for value in declared if isinstance(value, str)}
-        missing = {name for name in dependencies if name.lower().replace("_", "-") not in names}
-        if missing:
-            raise RuntimeError("existing validator project must declare: " + ", ".join(sorted(missing)))
-    if not project.is_file() or project.read_bytes().decode("utf-8") != rendered:
-        files[project] = rendered
-    surface = contract["surfaces"]["actionlint_runner"]
-    runner = root / surface["path"]
-    if runner.is_symlink() or (runner.exists() and not runner.is_file()):
-        raise RuntimeError("existing actionlint runner must be a regular file")
-    if not runner.is_file():
-        template = bundle / "references/templates" / surface["template"]
-        files[runner] = template.read_text(encoding="utf-8")
-    for surface_name, label in (
-        ("issue_template", "issue template"),
-        ("pull_request_template", "pull request template"),
-    ):
-        surface = contract["surfaces"][surface_name]
-        destination = root / surface["path"]
-        if destination.is_symlink() or (
-            destination.exists() and not destination.is_file()
-        ):
-            raise RuntimeError(f"existing {label} must be a regular file")
-        if not destination.is_file():
+    if not dependency_policy_only:
+        if errors := repository_configuration_errors(root, contract):
+            raise RuntimeError("; ".join(errors))
+        runtime = contract["runtime"]
+        # Compatibility inspects native Ruff settings even when a custom runner
+        # owns the repository checks; its locked environment must provide Ruff.
+        dependencies: set[str] = {"ruff"}
+        # Skill repositories need the standalone bootstrap's TOML editor. Other
+        # repository runtimes retain their existing dependency requirements.
+        skills = root / "skills"
+        if skills.is_dir() and any((path / "SKILL.md").is_file() for path in skills.iterdir()):
+            dependencies.add("tomlkit")
+        # Preserved runners own their framework dependencies. Only the runner this
+        # transaction generates has a known pytest dependency.
+        if generate_python_test_runner:
+            dependencies.update({"pytest", "packaging"})
+        for check in checks:
+            command = check["command"]
+            if len(command) >= 3 and command[:2] == ["{python}", "-m"]:
+                module = command[2]
+                if module in {"ruff", "mypy", "yamllint"}:
+                    dependencies.add(module)
+        project = root / contract["surfaces"]["validation_project"]["path"]
+        template = bundle / "references/templates" / contract["surfaces"]["validation_project"]["template"]
+        rendered = project_text(root, template, dependencies)
+        if project.is_file():
+            document = tomllib.loads(project.read_text(encoding="utf-8"))
+            declared = [*document.get("project", {}).get("dependencies", []),
+                        *document.get("dependency-groups", {}).get("dev", [])]
+            names = {re.split(r"[<>=!~;\[ ]", value, maxsplit=1)[0].lower().replace("_", "-") for value in declared if isinstance(value, str)}
+            missing = {name for name in dependencies if name.lower().replace("_", "-") not in names}
+            if missing:
+                raise RuntimeError("existing validator project must declare: " + ", ".join(sorted(missing)))
+        if not project.is_file() or project.read_bytes().decode("utf-8") != rendered:
+            files[project] = rendered
+        surface = contract["surfaces"]["actionlint_runner"]
+        runner = root / surface["path"]
+        if runner.is_symlink() or (runner.exists() and not runner.is_file()):
+            raise RuntimeError("existing actionlint runner must be a regular file")
+        if not runner.is_file():
             template = bundle / "references/templates" / surface["template"]
-            files[destination] = template.read_text(encoding="utf-8")
-    ignore = root / runtime["project"] / ".gitignore"
-    existing_ignore = ignore.read_text(encoding="utf-8") if ignore.is_file() else ""
-    missing_ignore = [value for value in runtime["ignored_paths"] if value not in existing_ignore.splitlines()]
-    if missing_ignore:
-        files[ignore] = existing_ignore.rstrip("\n") + ("\n" if existing_ignore else "") + "\n".join(missing_ignore) + "\n"
-    # Merge the same transaction's npm ignore plan before adding diagnostics;
-    # neither writer may overwrite the other's ignored paths or existing bytes.
-    root_ignore = root / ".gitignore"
-    existing_root_ignore = planned_files.get(".gitignore")
-    if existing_root_ignore is None:
-        existing_root_ignore = root_ignore.read_bytes().decode("utf-8") if root_ignore.is_file() else ""
-    if "/.build/" not in existing_root_ignore.splitlines():
-        newline = "\r\n" if "\r\n" in existing_root_ignore else "\n"
-        existing_root_ignore += (newline if existing_root_ignore and not existing_root_ignore.endswith("\n") else "") + "/.build/" + newline
-    if ".gitignore" in planned_files or not root_ignore.is_file() or root_ignore.read_bytes().decode("utf-8") != existing_root_ignore:
-        files[root_ignore] = existing_root_ignore
+            files[runner] = template.read_text(encoding="utf-8")
+        for surface_name, label in (
+            ("issue_template", "issue template"),
+            ("pull_request_template", "pull request template"),
+        ):
+            surface = contract["surfaces"][surface_name]
+            destination = root / surface["path"]
+            if destination.is_symlink() or (
+                destination.exists() and not destination.is_file()
+            ):
+                raise RuntimeError(f"existing {label} must be a regular file")
+            if not destination.is_file():
+                template = bundle / "references/templates" / surface["template"]
+                files[destination] = template.read_text(encoding="utf-8")
+        ignore = root / runtime["project"] / ".gitignore"
+        existing_ignore = ignore.read_text(encoding="utf-8") if ignore.is_file() else ""
+        missing_ignore = [value for value in runtime["ignored_paths"] if value not in existing_ignore.splitlines()]
+        if missing_ignore:
+            files[ignore] = existing_ignore.rstrip("\n") + ("\n" if existing_ignore else "") + "\n".join(missing_ignore) + "\n"
+        # Merge the same transaction's npm ignore plan before adding diagnostics;
+        # neither writer may overwrite the other's ignored paths or existing bytes.
+        root_ignore = root / ".gitignore"
+        existing_root_ignore = planned_files.get(".gitignore")
+        if existing_root_ignore is None:
+            existing_root_ignore = root_ignore.read_bytes().decode("utf-8") if root_ignore.is_file() else ""
+        diagnostic_ignore = "/.test-diagnostics/"
+        if diagnostic_ignore not in existing_root_ignore.splitlines():
+            newline = "\r\n" if "\r\n" in existing_root_ignore else "\n"
+            existing_root_ignore += (newline if existing_root_ignore and not existing_root_ignore.endswith("\n") else "") + diagnostic_ignore + newline
+        if ".gitignore" in planned_files or not root_ignore.is_file() or root_ignore.read_bytes().decode("utf-8") != existing_root_ignore:
+            files[root_ignore] = existing_root_ignore
     dependabot = root / ".github/dependabot.yml"
     existing_dependabot = dependabot.read_bytes().decode("utf-8") if dependabot.is_file() else None
     data = yaml.safe_load(existing_dependabot) if existing_dependabot is not None else {"version": 2, "updates": []}
@@ -186,9 +190,9 @@ def runtime_files(
         _dependabot_ecosystems,
         _dependabot_project_links,
         _local_candidates,
-        collect_dependency_coverage,
         read_renovate_configuration,
     )
+    from github_contract_engine.collectors.repository import collect_dependency_coverage
 
     candidates, inventory_error = _local_candidates(root)
     if inventory_error and (root / ".git").exists():
@@ -208,17 +212,20 @@ def runtime_files(
     }
     dependency_texts.update(planned_files)
     inventory_names = sorted(set(inventory) | set(planned_files))
-    renovate = read_renovate_configuration(root)
-    if renovate.get("config_paths") and renovate["status"] != "ok":
+    if renovate is None:
+        renovate = read_renovate_configuration(root, repository=source_id)
+    if renovate.get("status") == "blocked" or (renovate.get("config_paths") and renovate["status"] != "ok"):
         raise RuntimeError("Cannot apply dependency settings before Renovate reads the existing policy: " + json.dumps(renovate))
     declarations = renovate.get("declarations", {}).get("renovate.json", {})
-    coverage = collect_dependency_coverage({"files": inventory_names, "renovate": renovate},
-                                         is_fork=declarations.get("forkProcessing") == "enabled")
+    if renovate.get("inherited_policy"):
+        declarations = renovate.get("effective_settings", {})
+    is_fork = renovate.get("is_fork", declarations.get("forkProcessing") == "enabled")
+    coverage = collect_dependency_coverage({"files": inventory_names, "renovate": renovate}, is_fork=is_fork)
     if not coverage["ownership_known"]:
         raise RuntimeError("Cannot apply dependency settings with unknown ownership: " + json.dumps(coverage["policy_errors"]))
-    if declarations.get("forkProcessing") == "enabled" and not declarations.get("includePaths"):
-        raise RuntimeError("Fork dependency setup requires explicit owned includePaths in root renovate.json")
-    if declarations.get("includePaths") and not coverage["owned_files"]:
+    if is_fork and not coverage["owned_paths"]:
+        raise RuntimeError("Fork dependency setup requires explicit owned includePaths in the effective dependency policy")
+    if coverage["owned_paths"] and not coverage["owned_files"]:
         raise RuntimeError("The declared dependency ownership scope contains no repository files")
     owned_names = coverage["owned_files"]
     ecosystems = _dependabot_ecosystems(owned_names, dependency_texts)
@@ -232,7 +239,7 @@ def runtime_files(
             detected.setdefault("uv", []).append(tooling_project)
             if not detected["pip"]:
                 del detected["pip"]
-    if declarations.get("includePaths"):
+    if coverage["owned_paths"]:
         # Dependabot updates complete manifest/workspace directories. Do not
         # pretend its directory setting can restrict individual workflow files
         # or exclude upstream-owned workspace members.
@@ -240,24 +247,26 @@ def runtime_files(
             unowned = set(all_ecosystems.get(ecosystem, [])) - set(manifests)
             if ecosystem == "github-actions" and unowned:
                 raise RuntimeError("Dependabot cannot restrict GitHub Actions updates to individual owned workflows; keep this fork's scoped workflow updates in Renovate")
-            links = _dependabot_project_links(ecosystem, all_ecosystems.get(ecosystem, []), dependency_texts)
-            owned_dirs = {"/" if pathlib.PurePosixPath(name).parent.as_posix() == "." else "/" + pathlib.PurePosixPath(name).parent.as_posix() for name in manifests}
-            unowned_dirs = {"/" if pathlib.PurePosixPath(name).parent.as_posix() == "." else "/" + pathlib.PurePosixPath(name).parent.as_posix() for name in unowned}
-            if any(links.get(directory, set()) & unowned_dirs for directory in owned_dirs):
+            manifest_directories: dict[str, str] = {}
+            links = _dependabot_project_links(ecosystem, all_ecosystems.get(ecosystem, []), dependency_texts, manifest_directories)
+            owned_dirs = {manifest_directories[name] for name in manifests}
+            unowned_dirs = {manifest_directories[name] for name in unowned}
+            if owned_dirs & unowned_dirs or any(links.get(directory, set()) & unowned_dirs for directory in owned_dirs):
                 raise RuntimeError("Dependabot workspace updates would include upstream-owned members; specify a maintenance decision for that workspace")
     dependency_policy = contract["dependency_maintenance"]
-    if source_id and not renovate["config_paths"] and coverage["uncovered_dependency_sources"]:
+    if source_id and renovate.get("require_config", "required") == "required" and not renovate["config_paths"] and coverage["uncovered_dependency_sources"]:
         owner, separator, repository_name = source_id.partition("/")
         if not separator or not owner or not repository_name:
             raise RuntimeError("Dependency policy generation requires owner/repository as the source ID")
         # Shared behavior belongs to the owner's preset. A target root only
         # names that preset and keeps any explicit ownership restrictions.
         files[root / "renovate.json"] = json.dumps({
-            "extends": [f"github>{owner}/{dependency_policy['renovate_preset_repository']}"]
+            "extends": [f"github>{owner}/{dependency_policy['renovate_preset_repository']}:org-inherited-config"]
         }, indent=2) + "\n"
-    for ecosystem, manifests in ecosystems.items():
-        projects = ({"/": set()} if ecosystem == "github-actions" else
-                    _dependabot_project_links(ecosystem, manifests, dependency_texts))
+    project_directories: dict[str, dict[str, set[str]]] = {name: ({"/": set()} if name == "github-actions" else
+                                  _dependabot_project_links(name, paths, dependency_texts))
+                           for name, paths in ecosystems.items()}
+    for ecosystem, projects in project_directories.items():
         members = set().union(*projects.values()) if projects else set()
         for directory in sorted(set(projects) - members):
             registrations.append({
@@ -267,15 +276,10 @@ def runtime_files(
                 "groups": dependency_policy["compatible_update_groups"],
             })
     registrations = [registration for registration in registrations if (
-        registration["package-ecosystem"] in ecosystems and (
-            registration["package-ecosystem"] == "github-actions" or any(
-                pathlib.PurePosixPath(name).parent.as_posix().strip("/") == registration["directory"].strip("/")
-                for name in ecosystems[registration["package-ecosystem"]]
-            )
-        )
+        registration["directory"] in project_directories.get(registration["package-ecosystem"], {})
     )]
     # Planned tooling files participate even before their transaction writes.
-    if not declarations.get("includePaths"):
+    if not dependency_policy_only and not declarations.get("includePaths"):
         for registration in (dict(contract["dependency_updates"]),
                              {**contract["ci_dependency_updates"], "target-branch": target_branch}):
             if registration not in registrations:
@@ -287,8 +291,15 @@ def runtime_files(
     for item in data["updates"]:
         limit = item.get("open-pull-requests-limit")
         if type(limit) is int and limit == 0:
-            continue
-        if declarations.get("includePaths"):
+            if item.get("target-branch") != target_branch:
+                continue
+            # Security-only entries on the default branch remain separate.
+            # On the release branch, expand the existing entry instead of
+            # creating an overlapping updater for the same manifest directory.
+            del item["open-pull-requests-limit"]
+            item.setdefault("groups", {}).update(dependency_policy["compatible_update_groups"])
+            changed = True
+        if coverage["owned_paths"]:
             ecosystem = item.get("package-ecosystem")
             patterns = item.get("directories", [item.get("directory")])
             outside = set(all_ecosystems.get(ecosystem, [])) - set(ecosystems.get(ecosystem, []))

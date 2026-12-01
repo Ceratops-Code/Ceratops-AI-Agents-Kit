@@ -15,6 +15,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from email.message import Message
+from functools import partialmethod
 from types import SimpleNamespace
 
 import jsonschema
@@ -255,8 +256,9 @@ def _write_current_sdlc(
     target.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
 
 
+@pytest.mark.parametrize("primary", [False, True])
 def test_compatibility_materializer_supplies_target_identity_and_assignments(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, primary: bool,
 ) -> None:
     repo = tmp_path / "compatible"
     create_compatible_repo(repo, "stale/source", ["alpha-tool", "beta-tool"], skill_runtime=True)
@@ -270,7 +272,16 @@ def test_compatibility_materializer_supplies_target_identity_and_assignments(
             "actions": {"pre-build-checks": {"check-groups": {'source': {"requires": {"tools": []}, "no-op": "Covered by repository source checks."}}}, "install": {"requires": {"tools": []}, "steps": [{"run": [sys.executable, "-V"]}]}, "publish": {"requires": {"tools": []}, "steps": [{"run": [sys.executable, "-V"]}]}},
         }}},
     )
-    prepare_linked_worktree(repo)
+    if primary:
+        run_git(repo, "init", "-b", "main")
+        before = (repo / "skills/skill-sections.json").read_bytes()
+        for _ in range(2):
+            blocked = run_compatibility_engine(REPOSITORY_LIFECYCLE_SCRIPTS, "apply", "--target-repo-root", str(repo))
+            assert blocked.returncode == 1
+            assert json.loads(blocked.stdout)["rollback"] == "not_started"
+            assert (repo / "skills/skill-sections.json").read_bytes() == before
+    else:
+        prepare_linked_worktree(repo)
     (repo / "skills" / "sections" / "core.md").unlink()
     (repo / "skills" / "skill-sections.json").unlink()
     alpha_scripts = repo / "skills" / "alpha-tool" / "scripts"
@@ -321,6 +332,7 @@ def test_compatibility_materializer_supplies_target_identity_and_assignments(
         str(repo),
         "--runtime-source-id",
         "target/skills",
+        *(["--allow-primary-checkout"] if primary else []),
     )
 
     assert result.returncode == 0, result.stdout
@@ -329,6 +341,10 @@ def test_compatibility_materializer_supplies_target_identity_and_assignments(
         (repo / "skills" / "skill-sections.json").read_text(encoding="utf-8")
     )
     assert output["status"] == "ok"
+    if primary:
+        assert run_git(repo, "branch", "--show-current").stdout.strip() == "main"
+        repeated = run_compatibility_engine(REPOSITORY_LIFECYCLE_SCRIPTS, "apply", "--target-repo-root", str(repo), "--allow-primary-checkout")
+        assert repeated.returncode == 0, repeated.stdout + repeated.stderr
     assert output["markers_removed"] == ["beta-tool"]
     assert manifest["runtime_source_id"] == "target/skills"
     assert manifest["validation_profile"] == "ceratops-compatible"
@@ -455,7 +471,9 @@ def test_compatibility_materializer_supplies_target_identity_and_assignments(
         root_configuration.unlink()
         configuration.unlink()
     probe.unlink()
-    assert (repo / ".gitignore").read_text(encoding="utf-8").endswith("/scripts/node_modules/\n/.build/\n")
+    assert (repo / ".gitignore").read_text(encoding="utf-8").endswith(
+        "/scripts/node_modules/\n/.test-diagnostics/\n"
+    )
     steps = yaml.safe_load(
         (repo / ".github/workflows/validate.yml").read_text(encoding="utf-8")
     )["jobs"]["repository-checks"]["steps"]
@@ -631,8 +649,19 @@ def test_compatibility_materializer_preserves_existing_bundle_contract(
     assert "SDLC v5 requires a recorded source check for ruff" in result["errors"]
 
 
+def _interrupt_policy_write(path, content, *args, selected, after, original, **kwargs):
+    """Interrupt one exact policy-file effect while retaining its real write."""
+    if path == selected and not after:
+        raise RuntimeError("interrupted policy write")
+    result = original(path, content, *args, **kwargs)
+    if path == selected and after:
+        raise RuntimeError("interrupted policy write")
+    return result
+
+
+@pytest.mark.parametrize("security_branch", [None, "release/local"])
 def test_compatibility_routes_existing_dependabot_version_updates(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, security_branch: str | None, monkeypatch, capsys,
 ) -> None:
     repo = tmp_path / "dependabot-migration"
     create_compatible_repo(repo, "example/dependabot-migration", ["alpha-tool"])
@@ -659,6 +688,8 @@ def test_compatibility_routes_existing_dependabot_version_updates(
         "schedule": {"interval": "weekly"},
         "groups": {"security": {"applies-to": "security-updates", "patterns": ["*"]}},
     }
+    if security_branch is not None:
+        security["target-branch"] = security_branch
     path.write_text(
         yaml.safe_dump({"version": 2, "updates": [legacy_version, custom_version, security]}),
         encoding="utf-8",
@@ -672,16 +703,96 @@ def test_compatibility_routes_existing_dependabot_version_updates(
         raw = path.read_bytes()
         assert b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b"")
         updates = yaml.safe_load(raw)["updates"]
+        expected_security = dict(security)
+        if security_branch is not None:
+            expected_security.pop("open-pull-requests-limit")
+            security_groups = security["groups"]
+            assert isinstance(security_groups, dict)
+            expected_security["groups"] = {**security_groups, "compatible-updates": {"update-types": ["minor", "patch"]}}
         assert updates[:3] == [
             {**legacy_version, "target-branch": "release/local"},
             {**custom_version, "target-branch": "release/local"},
-            security,
+            expected_security,
         ]
         assert [item for item in updates if item["package-ecosystem"] == "uv"] == [updates[0]]
         actions = [item for item in updates if item["package-ecosystem"] == "github-actions"]
-        assert len(actions) == 2
-        assert actions[1]["directory"] == "/"
-        assert actions[1]["target-branch"] == "release/local"
+        assert len(actions) == (1 if security_branch else 2)
+        assert actions[-1]["directory"] == "/"
+        assert actions[-1]["target-branch"] == "release/local"
+
+    # A policy-only refresh must also work for a native non-Python application,
+    # without creating tooling projects, changing SDLC, or replacing its CI.
+    native = tmp_path / "native-application"
+    native.mkdir()
+    # Exercise the ordinary setup twice. Every distinct package manager gets
+    # its own directory, while toolchain pins alone register no package updater.
+    formats = {
+        "apm": "apm.yml", "bazel": "MODULE.bazel", "bun": "package.json",
+        "bundler": "Gemfile", "cargo": "Cargo.toml", "composer": "composer.json",
+        "conda": "environment.yaml", "deno": "deno.jsonc", "devcontainers": ".devcontainer/devcontainer.json",
+        "docker": "Dockerfile", "docker-compose": "compose.yml", "elm": "elm.json",
+        "gitsubmodule": ".gitmodules", "gomod": "go.mod", "gradle": "build.gradle.kts",
+        "helm": "Chart.yaml", "julia": "JuliaProject.toml", "maven": "pom.xml", "mix": "mix.exs",
+        "nix": "flake.nix", "npm": "package.json", "nuget": "Demo.csproj", "opentofu": "infra.tofu",
+        "pip": "requirements.txt", "pre-commit": ".pre-commit-config.yaml", "pub": "pubspec.yaml",
+        "sbt": "build.sbt", "swift": "Demo.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+        "terraform": "infra.tf", "uv": "uv.lock", "vcpkg": "vcpkg.json",
+    }
+    for ecosystem, manifest in formats.items():
+        target = native / "projects" / ecosystem / manifest
+        target.parent.mkdir(parents=True)
+        target.write_text('{"workspaces":["modules/*"]}' if ecosystem == "bun" else "{}")
+    for name in ["bun/bun.lock", "bun/modules/child/package.json", "nix/flake.lock",
+                 "opentofu/shared.tf", "tool-only/.opentofu-version", "tool-only/flake.nix", "uv/pyproject.toml"]:
+        target = native / "projects" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("{}")
+    (native / "package.json").write_text(
+        '{"name":"native","private":true,"dependencies":{"example":"^1.0.0"}}\n')
+    workflow = native / ".github/workflows/validate.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text(
+        "name: Native checks\non: push\njobs:\n  application:\n"
+        "    runs-on: ubuntu-latest\n    steps:\n      - run: echo native-check\n",
+        newline="\r\n",
+    )
+    prepare_linked_worktree(native)
+    arguments = ["apply", "--target-repo-root", str(native),
+                 "--runtime-source-id", "example/native", "--dependency-policy-only"]
+    original = {name: (native / name).read_bytes() for name in ("package.json", ".git")}
+    application = importlib.import_module("ceratops_repo_compatibility_engine.apply_ceratops_compatibility")
+    baseline = {path: path.read_bytes() for path in native.rglob('*') if path.is_file()}
+    write = pathlib.Path.write_text
+    for target in (native / ".github/dependabot.yml", workflow):
+        for after in (False, True):
+            with monkeypatch.context() as context:
+                context.setattr(pathlib.Path, "write_text", partialmethod(
+                    _interrupt_policy_write, selected=target, after=after, original=write))
+                assert application.main(arguments[1:]) == 1
+            failed = json.loads(capsys.readouterr().out)
+            assert "interrupted policy write" in failed["reason"]
+            assert failed["rollback"] == "completed"
+            assert {path: path.read_bytes() for path in native.rglob('*') if path.is_file()} == baseline
+    observed = None
+    for _ in range(2):
+        result = run_compatibility_engine(REPOSITORY_LIFECYCLE_SCRIPTS, *arguments)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert json.loads(result.stdout)["scope"] == "dependency-policy"
+        assert {name: (native / name).read_bytes() for name in original} == original
+        assert not (native / "scripts").exists()
+        assert not (native / "skills").exists()
+        assert not (native / ".ceratops").exists()
+        policies = yaml.safe_load((native / ".github/dependabot.yml").read_bytes())
+        expected_jobs = {(name, f"/projects/{name}") for name in formats} | {("npm", "/"), ("github-actions", "/")}
+        assert sorted((item["package-ecosystem"], item["directory"]) for item in policies["updates"]) == sorted(expected_jobs)
+        assert all(item["target-branch"] == "release/local" for item in policies["updates"])
+        jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
+        assert jobs["application"]["steps"] == [{"run": "echo native-check"}]
+        assert list(jobs).count("dependency-configuration") == 1
+        current = {path: path.read_bytes() for path in native.rglob('*') if path.is_file()}
+        if observed is not None:
+            assert current == observed
+        observed = current
 
 
 def test_non_python_skill_needs_no_shared_skill_runtime(
@@ -825,8 +936,8 @@ def test_explicit_app_test_ownership_does_not_generate_python_test_runner(
     (["--temporary-root"], False),
     (["--temporary-root", ".."], False),
     (["--temporary-root", "C:/external"], False),
-    (["--temporary-root=.build/alternate", "--temporary-root", ".build/other"], False),
-    (["--temporary-root=.build/alternate"], False),
+    (["--temporary-root=.test-tmp/alternate", "--temporary-root", ".test-tmp/other"], False),
+    (["--temporary-root=.test-tmp/alternate"], False),
     (["--temporary-root={temporary_root}"], False),
     (["--temporary-root", "{temporary_root}"], True),
     (["--temporary-root", "{temporary_root}", "--temporary-root", "{temporary_root}"], False),
@@ -910,6 +1021,30 @@ def test_compatibility_materializer_preserves_existing_check_and_ci(
     assert any("CI workflow must run the declared command" in error
                and "fail on errors" in error for error in checked["errors"])
 
+    declaration = repo / ".ceratops/sdlc/sdlc.yml"
+    document = yaml.safe_load(declaration.read_text(encoding="utf-8"))
+    groups = document["repository"]["actions"]["pre-build-checks"]["check-groups"]
+    groups["scratch-check"] = {**groups["source-ruff"], "steps": [
+        {"run": ["python", "scripts/check-custom.py", "--temporary-root", "{temporary_root}"]},
+    ]}
+    groups["product-tests"] = {**groups["scratch-check"], "steps": [{"run": ["python", "product-tests.py"]}]}
+    del groups["product-tests"]["validation-tools"]
+    declaration.write_text(yaml.safe_dump(document), encoding="utf-8")
+    scratch = {"shell": "bash", "run": ""}
+    payload["jobs"]["checks"]["steps"].append(scratch)
+    for argument, matches in [
+        ('"$RUNNER_TEMP"', True), ('"${RUNNER_TEMP}"', True), ("${RUNNER_TEMP}", True),
+        ("'${RUNNER_TEMP}'", False), (r"\$RUNNER_TEMP", False), ('"${RUNNER_TEMP}/ceratops-tests"', False),
+    ]:
+        scratch["run"] = ("python scripts/check-custom.py --temporary-root " + argument
+                          + ' 2>&1 | tee -a "${RUNNER_TEMP}/repository-validation.log"')
+        workflow.write_text(yaml.safe_dump(payload), encoding="utf-8")
+        errors = checker.validate_ceratops_compatibility(repo)["errors"]
+        assert any("command for repository.actions.pre-build-checks.check-groups.scratch-check" in error
+                   for error in errors) is not matches, (argument, errors)
+        assert not any("command for repository.actions.pre-build-checks.check-groups.product-tests" in error
+                       for error in errors)
+
 
 @pytest.mark.parametrize("configuration", [
     "scripts/.markdownlint.jsonc", "scripts/.markdownlint.yaml", "scripts/.markdownlintrc",
@@ -971,7 +1106,9 @@ def test_compatibility_materializer_preserves_existing_identity_and_custom_secti
     )
     assert markdown_config.read_bytes() == configuration_bytes
     assert not (repo / ".markdownlint.json").exists()
-    assert ignore.read_bytes() == b"build/\r\n!node_modules/\r\n/scripts/node_modules/\r\n/.build/\r\n"
+    assert ignore.read_bytes() == (
+        b"build/\r\n!node_modules/\r\n/scripts/node_modules/\r\n/.test-diagnostics/\r\n"
+    )
     package = json.loads((repo / "scripts/package.json").read_text(encoding="utf-8"))
     selected_configuration = pathlib.PurePosixPath(configuration).name
     assert package["scripts"]["lint:markdown"].endswith(f" --config {selected_configuration}")
@@ -995,10 +1132,11 @@ def test_compatibility_materializer_preserves_existing_identity_and_custom_secti
     assert {name: (repo / name).read_bytes() for name in preserved} == preserved
 
 
+@pytest.mark.parametrize("primary", [False, True])
 @pytest.mark.parametrize("existing_ignore", [False, True])
 def test_compatibility_materializer_rolls_back_every_target_write_on_blocker(
     tmp_path: pathlib.Path,
-    existing_ignore: bool,
+    existing_ignore: bool, primary: bool,
 ) -> None:
     lifecycle_bundle = tmp_path / "lifecycle-bundle"
     shutil.copytree(REPOSITORY_LIFECYCLE_SOURCE, lifecycle_bundle)
@@ -1021,7 +1159,10 @@ def test_compatibility_materializer_rolls_back_every_target_write_on_blocker(
     repo = tmp_path / "compatible"
     create_compatible_repo(repo, "preserved/source", ["alpha-tool"])
     _write_current_sdlc(repo)
-    prepare_linked_worktree(repo)
+    if primary:
+        run_git(repo, "init", "-b", "main")
+    else:
+        prepare_linked_worktree(repo)
     ignore = repo / ".gitignore"
     if existing_ignore:
         ignore.write_bytes(b"build/\r\n")
@@ -1049,6 +1190,7 @@ def test_compatibility_materializer_rolls_back_every_target_write_on_blocker(
         "apply",
         "--target-repo-root",
         str(repo),
+        *(["--allow-primary-checkout"] if primary else []),
     )
 
     assert result.returncode == 1
@@ -1242,8 +1384,12 @@ def test_sdlc_capabilities_reject_inline_requirements(
             "file": "tooling/package.json", "key": "engines.node",
         }
     errors = reader.validation_errors(_capability_contract(schema_version, {tool: capability}))
-    assert any(("repository.tools." if schema_version == 5 else "repository.capabilities.") + tool in error for error in errors)
-    assert any("Additional properties are not allowed" in error for error in errors)
+    collection = "tools" if schema_version == 5 else "capabilities"
+    location = f"repository.{collection}.{tool}"
+    if "version" in inline:
+        assert any(f"{location}.version" in error and "object" in error for error in errors), errors
+    else:
+        assert any(location in error and "channel" in error for error in errors), errors
 
 
 @pytest.mark.parametrize("schema_version", [4, 5])

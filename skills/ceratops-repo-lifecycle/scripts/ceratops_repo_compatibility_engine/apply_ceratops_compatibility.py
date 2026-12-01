@@ -34,6 +34,7 @@ from .compatibility_contract import (
 from .generate_test_script import (
     discover_python_tests,
     generated_test_runner,
+    generated_support_errors,
     record_generated_runner,
     test_operation,
 )
@@ -120,15 +121,35 @@ class CompatibilityPlan:
     updated_markers: list[str]
     runtime_files: dict[pathlib.Path, str]
     python_tests: list[str]
+    test_support_only: bool = False
+    dependency_policy_only: bool = False
 
 
-def require_linked_worktree(repo_root: pathlib.Path) -> None:
-    """Reject primary checkouts so compatibility writes stay task-isolated."""
+def require_authorized_checkout(
+    repo_root: pathlib.Path, *, allow_primary_checkout: bool = False,
+) -> None:
+    """Keep task isolation unless the caller explicitly permits a primary checkout."""
 
-    if not (repo_root / ".git").is_file():
-        raise RuntimeError(
-            f"target repository must be a linked task worktree: {repo_root}"
-        )
+    marker = repo_root / ".git"
+    if marker.is_file():
+        return
+    if not allow_primary_checkout or not marker.is_dir():
+        raise RuntimeError(f"target repository must be a linked task worktree: {repo_root}")
+    # The exception permits an actual primary checkout, not a nested folder,
+    # detached revision or arbitrary branch. It never changes the branch.
+    for arguments, expected in (
+        (["rev-parse", "--show-toplevel"], {repo_root.resolve().as_posix().casefold()}),
+        (["symbolic-ref", "--short", "HEAD"], {"main", "release/local"}),
+    ):
+        command = ["git", "-C", str(repo_root), *arguments]
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        actual = result.stdout.strip().replace("\\", "/").casefold()
+        if result.returncode or actual not in expected:
+            raise RuntimeError(
+                f"primary-checkout request rejected: {command!r}; "
+                f"exit={result.returncode}; stdout={result.stdout or '<empty>'}; "
+                f"stderr={result.stderr or '<empty>'}"
+            )
 
 
 def runtime_source_id(
@@ -485,8 +506,86 @@ def plan_ceratops_compatibility(
     existing: Mapping[str, object],
     *,
     apply_sdlc_contract: bool,
+    test_support_only: bool = False,
+    dependency_policy_only: bool = False,
 ) -> CompatibilityPlan:
     """Validate target evidence and compose writes without changing files."""
+
+    renovate = {}
+    if not test_support_only:
+        from github_contract_engine.collectors.local_repository import read_renovate_configuration
+
+        renovate = read_renovate_configuration(repo_root, repository=source_id)
+    if dependency_policy_only:
+        contract = load_compatibility_contract()
+        policy_files = runtime_files(repo_root, BUNDLE_ROOT, contract, [],
+                                source_id=source_id, dependency_policy_only=True, renovate=renovate)
+        policy_workflow = repository_checks.repository_workflow(
+            repo_root, [], markdown_files={}, sdlc={}, dependency_policy_only=True, central_renovate=bool(renovate.get("central_only")))
+        if policy_workflow is not None:
+            policy_files[repo_root / surface_path("workflow")] = policy_workflow
+        return CompatibilityPlan(
+            manifest=None, skill_updates={}, canonical_sources={}, sdlc_contract=None,
+            workflow_text=None, markdown_files={}, validation_checks=[], skills=[],
+            updated_markers=[], runtime_files=policy_files, python_tests=[], dependency_policy_only=True,
+        )
+
+    if test_support_only:
+        contract = load_compatibility_contract()
+        project = repo_root / surface_path("validation_project")
+        if not project.is_file():
+            raise RuntimeError(f"test support refresh requires the existing tooling project: {project}")
+        sdlc_path = repo_root / surface_path("sdlc")
+        sdlc = yaml.safe_load(sdlc_path.read_text(encoding="utf-8")) if sdlc_path.is_file() else {}
+        if not isinstance(sdlc, dict):
+            raise RuntimeError("test support refresh requires an SDLC mapping")
+        targets = discover_python_tests(repo_root, contract["python_test_detection"])
+        content = generated_test_runner(repo_root, contract, sdlc, targets)
+        outputs: dict[pathlib.Path, str] = {}
+        record_generated_runner(repo_root, contract, content, outputs, support_only=True)
+        if content is not None:
+            # A refreshed managed runner requires an explicit scratch parent.
+            # Update only its existing invocations in the same transaction.
+            pending = [sdlc]
+            changed = False
+            while pending:
+                node = pending.pop()
+                if isinstance(node, dict):
+                    argv = node.get("run")
+                    if (isinstance(argv, list) and "scripts/run-tests.py" in argv
+                            and "--temporary-root" not in argv):
+                        argv.extend(["--temporary-root", "{temporary_root}"])
+                        changed = True
+                    pending.extend(node.values())
+                elif isinstance(node, list):
+                    pending.extend(node)
+            if changed:
+                outputs[sdlc_path] = yaml.safe_dump(sdlc, sort_keys=False, allow_unicode=True)
+            for workflow in sorted((repo_root / ".github/workflows").glob("*.y*ml")):
+                workflow_source = workflow.read_text(encoding="utf-8")
+                updated_workflow = workflow_source
+                pending = [yaml.safe_load(workflow_source)]
+                while pending:
+                    node = pending.pop()
+                    if isinstance(node, dict):
+                        command = node.get("run")
+                        if (isinstance(command, str) and "scripts/run-tests.py" in command
+                                and "--temporary-root" not in command):
+                            replacement = command.replace("scripts/run-tests.py", 'scripts/run-tests.py --temporary-root "${{ runner.temp }}/ceratops-tests"')
+                            if command not in updated_workflow:
+                                raise RuntimeError(f"Cannot update managed test command without rewriting its workflow: {workflow}")
+                            updated_workflow = updated_workflow.replace(command, replacement)
+                        pending.extend(node.values())
+                    elif isinstance(node, list):
+                        pending.extend(node)
+                if updated_workflow != workflow_source:
+                    outputs[workflow] = updated_workflow
+        return CompatibilityPlan(
+            manifest=None, skill_updates={}, canonical_sources={}, sdlc_contract=None,
+            workflow_text=None, markdown_files={}, validation_checks=[], skills=[],
+            updated_markers=[], runtime_files=outputs, python_tests=targets,
+            test_support_only=True,
+        )
 
     skill_paths = sorted((repo_root / "skills").glob("*/SKILL.md"))
     skill_names = {path.parent.name for path in skill_paths}
@@ -640,6 +739,7 @@ def plan_ceratops_compatibility(
     )
     workflow_text = repository_checks.repository_workflow(
         repo_root, source_checks, markdown_files=markdown_files, sdlc=sdlc_contract,
+        central_renovate=bool(renovate.get("central_only")),
     )
     compatibility_contract = load_compatibility_contract()
     python_tests = discover_python_tests(
@@ -663,7 +763,7 @@ def plan_ceratops_compatibility(
         planned_files=markdown_files,
         has_python_skills=bool(python_skills),
         generate_python_test_runner=test_script is not None,
-        source_id=source_id,
+        source_id=source_id, renovate=renovate,
     )
     markdown_files.pop(".gitignore", None)
     require_skill_runtime_project(
@@ -703,6 +803,8 @@ def apply_compatibility_plan(
         destination.write_text(
             content.replace("\r\n", "\n"), encoding="utf-8", newline=newline
         )
+    if plan.test_support_only or plan.dependency_policy_only:
+        return
     for relative, text in plan.markdown_files.items():
         (repo_root / relative).write_text(text, encoding="utf-8", newline="")
     if plan.canonical_sources:
@@ -760,7 +862,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--target-repo-root", required=True, type=pathlib.Path)
     parser.add_argument("--runtime-source-id")
+    parser.add_argument("--allow-primary-checkout", action="store_true",
+                        help="Permit an explicitly authorized primary main or release/local checkout.")
+    parser.add_argument("--test-support-only", action="store_true",
+                        help="Refresh owned test support without changing application, skill or CI configuration.")
+    parser.add_argument("--dependency-policy-only", action="store_true",
+                        help="Update dependency declarations and their CI checks without changing application layout.")
     args = parser.parse_args(argv)
+    if args.test_support_only and args.dependency_policy_only:
+        parser.error("choose one narrow refresh mode")
     repo_root = args.target_repo_root.resolve()
     phase = "preflight"
     rollback = "not_started"
@@ -771,17 +881,22 @@ def main(argv: list[str] | None = None) -> int:
     runtime = {}
     try:
         runtime = load_compatibility_contract()["runtime"]
-        require_linked_worktree(repo_root)
-        template = repository_checks.load_mapping(template_path("skill_manifest"))
-        validate_template(template)
+        require_authorized_checkout(repo_root, allow_primary_checkout=args.allow_primary_checkout)
         existing_path = repo_root / surface_path("skill_manifest")
-        existing = repository_checks.load_mapping(existing_path) if existing_path.is_file() else {}
-        has_source_skills = any((repo_root / "skills").glob("*/SKILL.md"))
-        source_id = (
-            runtime_source_id(repo_root, args.runtime_source_id, existing)
-            if has_source_skills
-            else None
-        )
+        template = {}
+        existing = {}
+        source_id = None
+        if args.dependency_policy_only:
+            source_id = runtime_source_id(repo_root, args.runtime_source_id, {})
+        elif not args.test_support_only:
+            template = repository_checks.load_mapping(template_path("skill_manifest"))
+            validate_template(template)
+            existing = repository_checks.load_mapping(existing_path) if existing_path.is_file() else {}
+            try:
+                source_id = runtime_source_id(repo_root, args.runtime_source_id, existing)
+            except RuntimeError:
+                if any((repo_root / "skills").glob("*/SKILL.md")):
+                    raise
         phase = "compatibility_planning"
         plan = plan_ceratops_compatibility(
             repo_root,
@@ -789,6 +904,8 @@ def main(argv: list[str] | None = None) -> int:
             template,
             existing,
             apply_sdlc_contract=True,
+            test_support_only=args.test_support_only,
+            dependency_policy_only=args.dependency_policy_only,
         )
         skill_paths = sorted((repo_root / "skills").glob("*/SKILL.md"))
         mutable_paths = [
@@ -797,6 +914,8 @@ def main(argv: list[str] | None = None) -> int:
             *plan.runtime_files,
             repo_root / runtime["lockfile"],
         ]
+        if plan.test_support_only or plan.dependency_policy_only:
+            mutable_paths = list(plan.runtime_files)
         mutable_paths.extend(repo_root / name for name in plan.markdown_files)
         mutable_paths.extend(
             repo_root / "skills" / "sections" / f"{section_name}.md"
@@ -831,6 +950,8 @@ def main(argv: list[str] | None = None) -> int:
                 or plan.workflow_text is not None
             )
         ]
+        if plan.test_support_only or plan.dependency_policy_only:
+            created_dirs = []
         # Include every new ancestor before writing payloads. Rollback removes
         # only empty directories after restoring files and the owned environment.
         new_directories = set(created_dirs)
@@ -858,13 +979,32 @@ def main(argv: list[str] | None = None) -> int:
         mutation_started = True
         apply_compatibility_plan(repo_root, plan)
         bootstrap_status = "skipped"
+        if plan.dependency_policy_only:
+            print(json.dumps({
+                "status": "ok", "scope": "dependency-policy", "rollback": "not_needed",
+                "files": [path.relative_to(repo_root).as_posix() for path in plan.runtime_files],
+            }, sort_keys=True))
+            return 0
+        if plan.test_support_only:
+            phase = "test_support_files"
+            support_errors = generated_support_errors(repo_root, load_compatibility_contract())
+            if support_errors:
+                raise RuntimeError("; ".join(support_errors))
+            print(json.dumps({
+                "status": "ok", "scope": "test-support", "rollback": "not_needed",
+                "files": [path.relative_to(repo_root).as_posix() for path in plan.runtime_files],
+                "runner": "refreshed" if test_runner in plan.runtime_files else "preserved",
+            }, sort_keys=True))
+            return 0
         if plan.skills:
             phase = "bootstrap_synchronization"
             from .bootstrap_installer_synchronization import (
                 synchronize_bootstrap_installer,
             )
 
-            bootstrap = synchronize_bootstrap_installer(repo_root)
+            bootstrap = synchronize_bootstrap_installer(
+                repo_root, allow_primary_checkout=args.allow_primary_checkout,
+            )
             bootstrap_status_value = (
                 bootstrap.get("status") if isinstance(bootstrap, Mapping) else None
             )
@@ -896,7 +1036,7 @@ def main(argv: list[str] | None = None) -> int:
         ):
             detail = "; ".join(compatibility["errors"]) or "not applicable"
             raise RuntimeError(f"repository compatibility failed: {detail}")
-    except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, RuntimeError, ValueError, json.JSONDecodeError, yaml.YAMLError) as exc:
         reason = str(exc)
         if mutation_started:
             try:
@@ -904,7 +1044,8 @@ def main(argv: list[str] | None = None) -> int:
                     remove_created_environment(repo_root, runtime["environment"])
                 restore_snapshots(snapshots, created_dirs)
                 if (
-                    not environment_created
+                    not (args.test_support_only or args.dependency_policy_only)
+                    and not environment_created
                     and (repo_root / runtime["lockfile"]).is_file()
                 ):
                     setup_runtime(repo_root, runtime)
@@ -946,7 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
                 "validator_environment": runtime["environment"],
                 "markers_removed": plan.updated_markers,
                 "rollback": "not_needed",
-                "runtime_source_id": source_id,
+                "runtime_source_id": plan.manifest.get("runtime_source_id") if plan.manifest else None,
                 "skill_manifest": (
                     "applied" if plan.manifest is not None else "not_configured"
                 ),

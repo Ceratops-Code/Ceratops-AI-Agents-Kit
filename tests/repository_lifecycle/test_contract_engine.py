@@ -2,7 +2,6 @@ import argparse
 import contextlib
 import io
 import json
-import os
 import pathlib
 import subprocess
 import sys
@@ -11,10 +10,9 @@ import unittest
 from typing import Any
 from unittest import mock
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-SCRIPTS = ROOT / "skills" / "ceratops-repo-lifecycle" / "scripts"
-REFERENCES = SCRIPTS.parent / "references" / "contracts"
-sys.path.insert(0, str(SCRIPTS))
+import pytest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "skills" / "ceratops-repo-lifecycle" / "scripts"))
 
 from github_contract_engine import (
     audit_snapshot,
@@ -42,8 +40,8 @@ from github_contract_engine.collectors.local_repository import (
 )
 from github_contract_engine.collectors.repository import (
     _latest_completed_runs_per_workflow,
-    _latest_stable_release_assets_count,
     _ruleset_protection_facts,
+    collect_release_assets,
     stale_branch_candidates,
     stale_pull_request_candidates,
     stale_release_candidates,
@@ -77,6 +75,10 @@ from github_pr_workflow import cli as pr_cli
 from github_pr_workflow import codex_review as pr_codex_review
 from github_pr_workflow import merge as pr_merge
 from github_pr_workflow import readiness as pr_validator
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SCRIPTS = ROOT / "skills" / "ceratops-repo-lifecycle" / "scripts"
+REFERENCES = SCRIPTS.parent / "references" / "contracts"
 
 
 class GHContractStateEngineTests(unittest.TestCase):
@@ -521,12 +523,12 @@ class GHContractStateEngineTests(unittest.TestCase):
             mock.patch.object(
                 collect_non_deterministic_evidence,
                 "compose_desired_state",
-                return_value={"rules": []},
+                return_value={"rules": [], "contracts": []},
             ) as compose,
             mock.patch.object(
                 collect_non_deterministic_evidence,
                 "collect_observed_states",
-                return_value=[],
+                return_value={},
             ),
         ):
             collect_non_deterministic_evidence.repo_or_artifact_evidence(args, "code")
@@ -650,9 +652,9 @@ class GHContractStateEngineTests(unittest.TestCase):
             )
 
     def test_organization_parameter_file_default_uses_codex_home(self):
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            with mock.patch.dict(os.environ, {"CODEX_HOME": temporary_directory}):
-                path = organization_validator.local_param_path()
+        with tempfile.TemporaryDirectory() as temporary_directory, pytest.MonkeyPatch.context() as env:
+            env.setenv("CODEX_HOME", temporary_directory)
+            path = organization_validator.local_param_path()
 
             self.assertEqual(
                 path, pathlib.Path(temporary_directory) / "gh-contract-params.json"
@@ -694,16 +696,11 @@ class GHContractStateEngineTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            with mock.patch.dict(
-                os.environ,
-                {
-                    "CODEX_HOME": f"C:{slash}Users{slash}runner{slash}.codex",
-                    "ProgramFiles": f"C:{slash}Program Files",
-                    "ProgramFiles(x86)": f"C:{slash}Program Files (x86)",
-                    "SystemRoot": f"C:{slash}Windows",
-                },
-                clear=False,
-            ):
+            with pytest.MonkeyPatch.context() as env:
+                env.setenv("CODEX_HOME", f"C:{slash}Users{slash}runner{slash}.codex")
+                env.setenv("ProgramFiles", f"C:{slash}Program Files")
+                env.setenv("ProgramFiles(x86)", f"C:{slash}Program Files (x86)")
+                env.setenv("SystemRoot", f"C:{slash}Windows")
                 local = collect_local_repository(temporary_directory, [rule])
             self.assertEqual(
                 local["scans"][rule["id"]]["matches"],
@@ -874,7 +871,7 @@ class GHContractStateEngineTests(unittest.TestCase):
             },
         ]
 
-        self.assertEqual(_latest_stable_release_assets_count(releases), 0)
+        self.assertEqual(collect_release_assets(releases)["latest_product_count"], 0)
 
         runs = [
             {
@@ -953,7 +950,10 @@ class GHContractStateEngineTests(unittest.TestCase):
             {"owner": "owner", "repo": "repo", "default_branch": "main"},
             repo_subset_ids(self.contracts, "all"),
         )
-        self.assertEqual(len(desired_state["rules"]), 85)
+        self.assertCountEqual(
+            ((rule["surface"], rule["id"]) for rule in desired_state["rules"]),
+            ((surface, rule["id"]) for surface, contract in self.contracts.items() for rule in contract["checks"]),
+        )
         self.assertTrue(all(rule["assertions"] for rule in desired_state["rules"]))
         self.assertTrue(
             any(
@@ -2231,8 +2231,9 @@ class GHContractStateEngineTests(unittest.TestCase):
             with (
                 mock.patch.object(codeql_disposition, "fetch_alert", return_value=alert),
                 mock.patch.object(codeql_disposition, "run_gh_api") as mutate,
-                mock.patch.dict(os.environ, {"REAL_API_TOKEN": "real-secret"}),
+                pytest.MonkeyPatch.context() as env,
             ):
+                env.setenv("REAL_API_TOKEN", "real-secret")
                 result = codeql_disposition.capture(args)
 
             self.assertEqual(result["status"], "evidence_captured")
@@ -3237,12 +3238,10 @@ class GHContractStateEngineTests(unittest.TestCase):
             *,
             expected_head,
             readiness_summary,
-            recover_checkpoints,
         ):
             trace.append("merge")
             self.assertEqual(expected_head, head)
             self.assertEqual(readiness_summary["head_oid"], head)
-            self.assertFalse(recover_checkpoints)
             return {"status": "merged", "head": expected_head}
 
         args = argparse.Namespace(

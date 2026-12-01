@@ -6,11 +6,13 @@ import json
 import pathlib
 import subprocess
 from typing import Any, Self
+from unittest.mock import Mock
 
 import pytest
 
 from tests.repository_lifecycle.support import (
     load_pr_workflow_module,
+    run_pending_work,
 )
 from tests.support.repositories import run_git
 
@@ -248,6 +250,9 @@ def test_ensure_pr_metadata_preserves_overrides_and_existing_fields(
     ).returncode == 0
     head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
     pr = {"number": 66, "headRefOid": head, "state": "OPEN"}
+    accepted_push = title is None and body is None
+    if accepted_push and existing:
+        assert run_git(repo, "push", "origin", f"{local_base}:refs/heads/release/local").returncode == 0
     responses = iter([pr if existing else None, pr])
     monkeypatch.setattr(ensure_pr, "_open_pr", lambda args: next(responses))
     original_output = ensure_pr.require_output
@@ -264,10 +269,15 @@ def test_ensure_pr_metadata_preserves_overrides_and_existing_fields(
     def publish(command: list[str], *, cwd: pathlib.Path) -> None:
         assert cwd == repo
         if command[0] == "git":
-            if command[3] == "fetch":
+            if command[3] in {"fetch", "branch"}:
                 original_success(command, cwd=cwd)
                 return
-            assert command[3:] == ["push", "-u", "origin", "release/local:release/local"]
+            if accepted_push:
+                assert f"--force-with-lease=refs/heads/release/local:{local_base if existing else ''}" in command
+                assert command[-1] == f"{head}:refs/heads/release/local"
+                original_success(command, cwd=cwd)
+            else:
+                assert command[3:] == ["push", "-u", "origin", "release/local:release/local"]
             pushes.append(command)
             return
         captured_body = None
@@ -283,7 +293,14 @@ def test_ensure_pr_metadata_preserves_overrides_and_existing_fields(
         ["--repo-root", str(repo), "--head-branch", "release/local", "--base-branch", "staging"]
     )
     arguments.title, arguments.body = title, body
+    if accepted_push:
+        arguments.accepted_commit = head
+        arguments.require_base_in_source = True
+        arguments.prepared_remote_heads = {"staging": remote_base, "release/local": local_base if existing else None}
     assert ensure_pr.ensure_pr(arguments)["status"] == "pr_ready"
+    if accepted_push:
+        assert run_git(repo, "ls-remote", "origin", "refs/heads/release/local").stdout.split()[0] == head
+        assert run_git(repo, "rev-parse", "--abbrev-ref", "release/local@{upstream}").stdout.strip() == "origin/release/local"
     assert run_git(repo, "rev-parse", "staging").stdout.strip() == local_base
     assert run_git(repo, "rev-parse", "origin/staging").stdout.strip() == remote_base
     assert len(pushes) == 1
@@ -368,7 +385,6 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
     repo.mkdir()
     assert run_git(repo, "init").returncode == 0
     head = "a" * 40
-    checkpoint = tmp_path / "ship-checkpoint.json"
     events: list[str] = []
     state = {
         "phase": "gates_passed",
@@ -384,23 +400,15 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
     }
 
     monkeypatch.setattr(
-        ship.merge,
-        "restore_unfinished_checkpoints",
-        lambda root: events.append("recover"),
-    )
-    monkeypatch.setattr(
         ship.actions_availability,
         "confirmed_actions_outage",
         lambda: None,
     )
     monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", lambda *args: "example/repository")
     monkeypatch.setattr(ship, "_resolve_commit", lambda *args: head)
-    monkeypatch.setattr(ship, "load_pending_work_scope", lambda *args: (None, None))
-    monkeypatch.setattr(
-        ship,
-        "_load_or_create_checkpoint",
-        lambda *args: (checkpoint, state),
-    )
+    monkeypatch.setattr(ship, "_fresh_remote_base_head", lambda *args: "b"*40)
+    monkeypatch.setattr(ship.git_branches, "_is_ancestor", lambda *args: False)
+    monkeypatch.setattr(ship, "require_output", lambda argv, **kwargs: "release/local" if "--show-current" in argv else head)
     monkeypatch.setattr(
         ship,
         "_live_pr",
@@ -415,29 +423,26 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
             "codex": {"active_threads": 0, "unresolved_threads": 0},
         },
     )
-    monkeypatch.setattr(ship, "_write_checkpoint", lambda *args: None)
     monkeypatch.setattr(ship.sync, "sync_main", lambda args: {"head": "b" * 40})
-    monkeypatch.setattr(ship, "_remove_completed_pr_checkpoints", lambda *args: [])
 
     def delegated(
         args: argparse.Namespace,
         *,
         expected_head: str,
         readiness_summary: dict[str, object],
-        recover_checkpoints: bool,
     ) -> dict[str, Any]:
         events.append("merge")
         assert args.admin is True
         assert args.auto is False
         assert expected_head == head
         assert readiness_summary is ci
-        assert recover_checkpoints is False
         return {
             "status": "merged",
             "merged_at": "2026-08-01T00:00:00Z",
             "merge_commit": "c" * 40,
         }
 
+    monkeypatch.setattr(ship.ensure_pr, "ensure_pr", lambda *args: {"pr": 24, "url": state["url"]})
     monkeypatch.setattr(ship.merge, "merge_verified_pr", delegated)
     result = ship.ship(
         argparse.Namespace(
@@ -452,8 +457,6 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
             merge_method="merge",
             delete_branch=False,
             reusable_head=False,
-            pending_work_check=False,
-            pending_work_scope=None,
             ci_wait_seconds=0,
             review_wait_seconds=0,
             interval_seconds=0,
@@ -461,25 +464,20 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
     )
 
     assert result["status"] == "shipped"
-    assert events == ["recover", "merge"]
+    assert events == ["merge"]
 
     review_task_root = tmp_path / "tmp" / repo.name / "review-fix"
     review_task_root.mkdir(parents=True)
     review_request = review_task_root / "replies.json"
     review_request.write_text("{}\n", encoding="utf-8", newline="\n")
-    review_state: dict[str, Any] = {
-        "phase": "pr_ready",
-        "pr": 24,
-        "url": "https://example.invalid/pull/24",
-        "commit": head,
-    }
     address_calls: list[pathlib.Path] = []
 
     def address_request(
         request_path: pathlib.Path,
         *,
-        cwd: pathlib.Path | None = None,
+        cwd: pathlib.Path | None = None, expected=None,
     ) -> dict[str, Any]:
+        assert expected == ("example/repository", "24", head)
         address_calls.append(request_path)
         assert cwd == repo
         return {
@@ -494,11 +492,9 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
         }
 
     monkeypatch.setattr(ship.codex_review, "address_request", address_request)
-    review_args = argparse.Namespace(review_replies_request=review_request)
+    review_args = argparse.Namespace(review_replies_request=review_request, interval_seconds=0)
     addressed = ship._address_review_replies(
         review_args,
-        state=review_state,
-        checkpoint_path=checkpoint,
         repo_root=repo,
         repository="example/repository",
         pr="24",
@@ -513,16 +509,15 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
         "cleanup": "removed",
     }
     assert not review_request.exists() and not review_task_root.exists()
-    assert review_state["review_replies"]["cleanup"] == "removed"
-    assert ship._address_review_replies(
-        review_args,
-        state=review_state,
-        checkpoint_path=checkpoint,
-        repo_root=repo,
-        repository="example/repository",
-        pr="24",
-        commit=head,
-    ) == addressed
+    with monkeypatch.context() as finished:
+        discussion = {"head_oid": head, "active_codex_thread_count": 0, "unresolved_review_thread_count": 0}
+        finished.setattr(ship.codex_review, "wait_for_codex_threads", Mock(return_value=discussion))
+        assert ship._address_review_replies(review_args, repo_root=repo, repository="example/repository", pr="24", commit=head) is None
+        discussion["unresolved_review_thread_count"] = 1
+        with pytest.raises(ship.ShipError, match="request is missing"):
+            ship._address_review_replies(review_args, repo_root=repo, repository="example/repository", pr="24", commit=head)
+    assert ship._address_review_replies(argparse.Namespace(), repo_root=repo,
+        repository="example/repository", pr="24", commit=head) is None
     assert address_calls == [review_request.resolve()]
 
     review_result = {
@@ -955,8 +950,6 @@ def test_ship_stops_before_remote_mutation_on_confirmed_actions_outage(
     repo.mkdir()
     assert run_git(repo, "init").returncode == 0
     head = "a" * 40
-    checkpoint = tmp_path / "ship-checkpoint.json"
-    state = {"phase": "prepared", "commit": head}
     evidence: dict[str, object] = {
         "source": "https://www.githubstatus.com/api/v2/summary.json",
         "component": {"name": "Actions", "status": "major_outage"},
@@ -968,19 +961,11 @@ def test_ship_stops_before_remote_mutation_on_confirmed_actions_outage(
         events.append("probe")
         return evidence
 
-    monkeypatch.setattr(
-        ship.merge,
-        "restore_unfinished_checkpoints",
-        lambda root: events.append("recover"),
-    )
     monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", lambda *args: "example/repository")
     monkeypatch.setattr(ship, "_resolve_commit", lambda *args: head)
-    monkeypatch.setattr(ship, "load_pending_work_scope", lambda *args: (None, None))
-    monkeypatch.setattr(
-        ship,
-        "_load_or_create_checkpoint",
-        lambda *args: (checkpoint, state),
-    )
+    monkeypatch.setattr(ship, "_fresh_remote_base_head", lambda *args: "b"*40)
+    monkeypatch.setattr(ship.git_branches, "_is_ancestor", lambda *args: False)
+    monkeypatch.setattr(ship, "require_output", lambda argv, **kwargs: "release/local" if "--show-current" in argv else head)
     monkeypatch.setattr(
         ship.actions_availability,
         "confirmed_actions_outage",
@@ -1005,15 +990,13 @@ def test_ship_stops_before_remote_mutation_on_confirmed_actions_outage(
                 merge_method="merge",
                 delete_branch=False,
                 reusable_head=False,
-                pending_work_check=False,
-                pending_work_scope=None,
                 ci_wait_seconds=900,
                 review_wait_seconds=260,
                 interval_seconds=10,
                 review_replies_request=None,
             )
         )
-    assert events == ["recover", "probe"]
+    assert events == ["probe"]
     assert blocked.value.payload == {
         "status": "blocked",
         "message": "GitHub Actions has a confirmed outage; shipping stopped.",
@@ -1029,167 +1012,81 @@ def test_ship_stops_before_remote_mutation_on_confirmed_actions_outage(
     }
 
 
+@pytest.mark.parametrize("start_at_merge", [False, True], ids=["pr-head", "merge-commit"])
 def test_ship_reconciles_merged_pr_before_actions_outage(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, start_at_merge: bool,
 ) -> None:
-    ship = load_pr_workflow_module(monkeypatch, "ship")
-    repo = tmp_path / "repo"
+    workflow = load_pr_workflow_module(monkeypatch, "ship_repository")
+    ship = workflow.github_ship
+    repo, remote = tmp_path / "repo", tmp_path / "remote.git"
     repo.mkdir()
-    assert run_git(repo, "init").returncode == 0
-    head = "a" * 40
-    checkpoint = tmp_path / "ship-checkpoint.json"
-    state = {
-        "phase": "pr_ready",
-        "pr": 24,
-        "url": "https://example.invalid/pull/24",
-        "commit": head,
-    }
-    events: list[str] = []
+    remote.mkdir()
+    assert run_git(remote, "init", "--bare", "-b", "main").returncode == 0
+    for git_args in (("init", "-b", "main"), ("config", "user.name", "Test"),
+                     ("config", "user.email", "test@example.invalid"),
+                     ("commit", "--allow-empty", "-m", "base"), ("remote", "add", "origin", str(remote)),
+                     ("switch", "-c", "release/local")):
+        completed = run_git(repo, *git_args)
+        assert completed.returncode == 0, completed.stderr
+    (repo / ".gitignore").write_bytes(b"/.test-diagnostics/\n")
+    assert run_git(repo, "add", ".gitignore").returncode == 0
+    assert run_git(repo, "commit", "-m", "ignore local test reports").returncode == 0
+    diagnostic = repo / ".test-diagnostics" / "pytest-failure.json"
+    diagnostic.parent.mkdir()
+    diagnostic.write_bytes(b'{"test": "previous failure"}\n')
+    head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    worktree = tmp_path / "worktrees" / repo.name / "accepted"
+    branch = "codex/accepted"
+    assert run_git(repo, "worktree", "add", "-b", branch, str(worktree), head).returncode == 0
+    recorded = run_pending_work(repo, "record", "--target-branch", "release/local",
+                                "--target-commit", head, "--source-branch", branch)
+    assert recorded.returncode == 0, recorded.stderr
+    # Model a completed GitHub merge while the local main and remote release branches still lag.
+    merged = run_git(repo, "commit-tree", "HEAD^{tree}", "-p", "main", "-p", head, "-m", "merge release")
+    assert merged.returncode == 0, merged.stderr
+    merge_commit = merged.stdout.strip()
+    assert run_git(repo, "push", "origin", f"{merge_commit}:refs/heads/main", "release/local").returncode == 0
+    if start_at_merge:
+        assert run_git(repo, "merge", "--ff-only", merge_commit).returncode == 0
 
-    monkeypatch.setattr(
-        ship.merge,
-        "restore_unfinished_checkpoints",
-        lambda root: events.append("recover"),
-    )
-    monkeypatch.setattr(
-        ship.actions_availability,
-        "confirmed_actions_outage",
-        lambda: pytest.fail("merged PR reconciliation must bypass outage probing"),
-    )
-    monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", lambda *args: "example/repository")
-    monkeypatch.setattr(ship, "_resolve_commit", lambda *args: head)
-    monkeypatch.setattr(ship, "load_pending_work_scope", lambda *args: (None, None))
-    monkeypatch.setattr(
-        ship,
-        "_load_or_create_checkpoint",
-        lambda *args: (checkpoint, state),
-    )
-
-    def live_pr(*args: object) -> dict[str, object]:
-        events.append("live")
-        return {
-            "state": "MERGED",
-            "headRefOid": head,
-            "mergedAt": "2026-08-27T00:00:00Z",
-            "mergeCommit": {"oid": "b" * 40},
-        }
-
-    monkeypatch.setattr(ship, "_live_pr", live_pr)
-    monkeypatch.setattr(ship, "_write_checkpoint", lambda *args: None)
-
-    def synchronize(args: argparse.Namespace) -> dict[str, object]:
-        events.append("sync")
-        return {"head": "b" * 40}
-
-    monkeypatch.setattr(ship.sync, "sync_main", synchronize)
-    monkeypatch.setattr(ship, "_remove_completed_pr_checkpoints", lambda *args: [])
-
-    result = ship.ship(
-        argparse.Namespace(
-            repo_root=repo,
-            repo="example/repository",
-            commit=head,
-            head_branch="release/local",
-            base_branch="main",
-            remote_name="origin",
-            title=None,
-            body=None,
-            merge_method="merge",
-            delete_branch=False,
-            reusable_head=False,
-            pending_work_check=False,
-            pending_work_scope=None,
-            ci_wait_seconds=0,
-            review_wait_seconds=0,
-            interval_seconds=0,
-            review_replies_request=None,
+    repository = "example/repository"
+    pr = {"state": "MERGED", "number": 70, "url": "https://example.invalid/pull/70",
+          "headRefName": "release/local", "baseRefName": "main", "headRefOid": head,
+          "headRepository": {"nameWithOwner": repository}, "repository": {"nameWithOwner": repository},
+          "mergeCommit": {"oid": merge_commit}}
+    connection = {"nodes": [pr], "pageInfo": {"hasNextPage": False, "endCursor": None}}
+    lookup = Mock(return_value=Mock(ok=True, data={"data": {"repository": {"object": {"associatedPullRequests": connection}}}}))
+    monkeypatch.setattr(ship, "run_gh_graphql", lookup)
+    monkeypatch.setattr(ship.actions_availability, "confirmed_actions_outage",
+                        Mock(side_effect=AssertionError("a completed merge must bypass outage probing")))
+    monkeypatch.setattr(ship.merge, "merge_verified_pr", Mock(side_effect=AssertionError("second remote merge")))
+    args = workflow.ShipOptions(repo_root=repo, head_branch="release/local", repo=repository, reusable_head=True)
+    for selected in (merge_commit if start_at_merge else head, merge_commit):
+        args.commit = selected
+        result = workflow.ship_repository(args)
+        assert result["status"] == "already_shipped"
+        assert (result["pr"], result["commit"], result["merge_commit"], result["synchronized_head"]) == (
+            70, selected, merge_commit, merge_commit,
         )
-    )
+        assert run_git(repo, "rev-parse", "main").stdout.strip() == merge_commit
+        assert run_git(repo, "rev-parse", "release/local").stdout.strip() == merge_commit
+        assert run_git(remote, "rev-parse", "release/local").stdout.strip() == merge_commit
+        assert diagnostic.read_bytes() == b'{"test": "previous failure"}\n'
+        assert not worktree.exists()
+        assert run_git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 1
+        assert lookup.call_args.args[1] == {"owner": "example", "name": "repository", "commit": selected, "cursor": None}
+    assert lookup.call_count == 2
 
-    assert result["status"] == "shipped"
-    assert result["changes"] == ["merged_reconciled", "synchronized"]
-    assert events == ["recover", "live", "sync"]
 
-
-@pytest.mark.parametrize(
-    "prefix",
-    ["build(deps): ", "build(deps-dev): ", "chore(deps): ", "chore(deps-dev): "],
-)
-def test_dependabot_bump_title_accepts_configured_prefixes(
-    monkeypatch: pytest.MonkeyPatch,
-    prefix: str,
+@pytest.mark.parametrize(("constraint", "expected"), [
+    ("<7,>=6.14.2", "6.14.2"), (">=6.16.1,<7", "6.16.1"), (">=6.16.1,>=6.17.0,<7", None),
+    ("^8.4.0", "8.4.0"), ("==2.0.4", "2.0.4"), ("3.15", "3.15"), ("*", None),
+])
+def test_dependency_declaration_selects_unambiguous_version(
+    monkeypatch: pytest.MonkeyPatch, constraint: str, expected: str | None,
 ) -> None:
     dependency = load_pr_workflow_module(monkeypatch, "dependency_evidence")
-
-    update = dependency.parse_update(
-        f"{prefix}bump ruff from 0.16.8 to 0.16.9 in /scripts",
-        [{"path": "scripts/uv.lock"}],
-        [],
-    )
-
-    assert update == {
-        "package": "ruff",
-        "current_version": "0.16.8",
-        "target_version": "0.16.9",
-        "path_hint": "/scripts",
-        "ecosystem": "pip",
-        "update_type": "patch",
-    }
-
-
-def test_dependabot_bump_title_rejects_unconfigured_prefix(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dependency = load_pr_workflow_module(monkeypatch, "dependency_evidence")
-
-    update = dependency.parse_update(
-        "ci(deps): bump ruff from 0.16.8 to 0.16.9 in /scripts",
-        [{"path": "scripts/uv.lock"}],
-        [],
-    )
-
-    assert update["package"] is None
-    assert update["current_version"] is None
-    assert update["target_version"] is None
-
-
-def test_dependabot_requirement_range_title_projects_concrete_minimum(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dependency = load_pr_workflow_module(monkeypatch, "dependency_evidence")
-
-    update = dependency.parse_update(
-        "Update pypdf requirement from <7,>=6.14.2 to >=6.16.1,<7",
-        [{"path": "requirements-dev.txt"}],
-        [],
-    )
-
-    assert update == {
-        "package": "pypdf",
-        "current_version": "6.14.2",
-        "target_version": "6.16.1",
-        "path_hint": None,
-        "ecosystem": "pip",
-        "update_type": "minor",
-    }
-
-
-def test_dependabot_requirement_range_title_rejects_ambiguous_minimum(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dependency = load_pr_workflow_module(monkeypatch, "dependency_evidence")
-
-    update = dependency.parse_update(
-        "Update pypdf requirement from >=6.14.2,<7 to >=6.16.1,>=6.17.0,<7",
-        [{"path": "requirements-dev.txt"}],
-        [],
-    )
-
-    assert update["package"] == "pypdf"
-    assert update["current_version"] == "6.14.2"
-    assert update["target_version"] is None
-    assert update["update_type"] == "unknown"
+    assert dependency.declared_version(constraint, "package") == expected
 
 
 @pytest.mark.parametrize(
@@ -1302,7 +1199,7 @@ def test_ci_inspector_shares_run_metadata_and_selects_job_log_transport(
             raw = command[1] == "api"
             output = ("\x1b[31m" + json.dumps({"noise": "x" * 8000, "status": "mapping-gap",
                        "mapping_gaps": ["missing-map.py"]}) + "\x1b[0m") if raw else (
-                       "##[group]Run python run-tests.py --diagnostic-output pytest-failure.json\n"
+                       "##[group]Run python run-tests.py --report-directory pytest-failure.json\n"
                        "##[endgroup]\nError: Process completed with exit code 1.\n")
             return subprocess.CompletedProcess(command, 0 if raw else log_code, output, "")
         return subprocess.CompletedProcess(

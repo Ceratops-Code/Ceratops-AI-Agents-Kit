@@ -23,6 +23,7 @@
       "id": "ND.org.identity-screen-parity",
       "applies_when": "Organization profile, logo, display name, billing email, blog, location, or public profile text is user-facing.",
       "review_required": "Confirm the visible organization identity is intentional, current, and matches the intended source organization where byte equality is not the right rule.",
+      "deterministic_check_ids": ["org.settings", "org.logo_custom_avatar"],
       "evidence_keys": ["api.org.settings", "api.org.plan"]
     },
     {
@@ -35,6 +36,7 @@
       "id": "ND.org.member-role-intent",
       "applies_when": "Members, owners, outside collaborators, custom roles, or security managers differ from contract expectations.",
       "review_required": "Confirm the people and role set is intended, least-privilege, and not a stale invite, missing owner, or forgotten collaborator.",
+      "deterministic_check_ids": ["organization.members", "organization.outside_collaborators", "organization.security_managers", "organization.roles"],
       "evidence_keys": ["api.organization.members", "api.organization.outside_collaborators", "api.organization.roles"]
     },
     {
@@ -52,7 +54,8 @@
     {
       "id": "ND.org.actions-policy-fit",
       "applies_when": "Actions policy, runner groups, selected actions, OIDC templates, retention, fork approval, or hosted compute settings differ or are unavailable.",
-      "review_required": "Confirm required workflows remain possible while unwanted action, runner, trigger, OIDC, retention, and fork exposure is prevented; classify preview and plan-limited controls.",
+      "review_required": "Assess intended workflow needs and policy exceptions after consuming deterministic Actions settings and inherited event-policy results; resolve preview or plan-limit ambiguity from official evidence. Missing policy access remains blocked.",
+      "deterministic_check_ids": ["actions.event_policies", "actions.permissions", "actions.workflow_permissions", "actions.artifact_log_retention", "actions.fork_pr_contributor_approval"],
       "evidence_keys": ["api.actions.permissions", "api.actions.selected_actions", "api.actions.workflow_permissions", "api.actions.artifact_log_retention", "api.actions.fork_pr_contributor_approval", "api.actions.oidc_subject_claim_template", "api.actions.runner_groups", "api.actions.runners", "api.organization.rulesets", "api.hosted_compute.network_configurations"]
     },
     {
@@ -89,6 +92,7 @@
       "id": "ND.org.immutable-release-policy-fit",
       "applies_when": "Organization immutable-release enforcement is enabled, unavailable, or differs from contract expectations.",
       "review_required": "Confirm the enforcement scope matches the organization's release and artifact policy before changing it.",
+      "deterministic_check_ids": ["organization.immutable_releases"],
       "evidence_keys": ["api.organization.immutable_releases", "api.organization.immutable_releases_selected_repositories"]
     },
     {

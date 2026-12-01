@@ -761,7 +761,7 @@ def test_retention_removes_duplicate_instances_without_losing_previous_version(d
     assert (tmp_path / "fixture/versions/1.0.0").is_dir()
 
 
-@pytest.mark.parametrize("effect", ["installation", "artifact", "registry"])
+@pytest.mark.parametrize("effect", ["installation", "artifact", "registry", "staging"])
 @pytest.mark.parametrize("timing", ["before", "after"])
 def test_retirement_repeats_after_each_effect(deployment, tmp_path, monkeypatch, effect, timing):
     engine, _, _ = deployment
@@ -777,6 +777,8 @@ def test_retirement_repeats_after_each_effect(deployment, tmp_path, monkeypatch,
         engine.install("fixture", version)
     selected = engine.selected("fixture")
     running.clear()
+    staged = storage.Layout("fixture").directory("artifacts", "4.0.0", ".publish")
+    (staged / "manifest.json").write_bytes(b"interrupted publication")
     remove = storage.Layout._remove_tree
     write = storage.Layout.atomic_json
     fired = False
@@ -794,7 +796,11 @@ def test_retirement_repeats_after_each_effect(deployment, tmp_path, monkeypatch,
         return result
 
     def remove_tree(layout, path):
-        matches = (effect == "installation" and path == first) or (effect == "artifact" and path == first_artifact)
+        matches = (
+            (effect == "installation" and path == first)
+            or (effect == "artifact" and path == first_artifact)
+            or (effect == "staging" and path == staged)
+        )
         return around(matches, lambda: remove(layout, path))
 
     def write_json(layout, path, payload):
@@ -815,6 +821,7 @@ def test_retirement_repeats_after_each_effect(deployment, tmp_path, monkeypatch,
         assert not result["deferred"] and not result["errors"]
         assert engine.selected("fixture") == selected
     assert not first.exists() and not first.parent.exists() and not first_artifact.exists()
+    assert not staged.parent.exists()
     catalog = json.loads((tmp_path / "fixture/registry.json").read_text())
     assert sorted(catalog["versions"]) == ["2.0.0", "3.0.0"]
 

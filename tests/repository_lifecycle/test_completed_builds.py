@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import replace
+from typing import Any
 from unittest.mock import DEFAULT, Mock
 
 import pytest
@@ -53,6 +54,21 @@ def test_declared_version_source_and_decision(tmp_path, capsys, mode, owner):
         assert flow.write_declared_version(root, declaration, "2.0.0b1", reference=owner) == []
         return
     assert flow.read_declared_version(root, declaration, reference=owner) == "1.2.3b1"
+    if mode == "command" and owner == "deliverables.packages.claims":
+        environment = importlib.import_module("read_check_environment")
+        for program, code in (("pass", 0), ("print('1.2.3'); print('2.0.0')", 0),
+                              ("import sys; print('read failed', file=sys.stderr); sys.exit(7)", 7)):
+            # Both public callers must reject the same unsuccessful or ambiguous read.
+            cmd = ["{python}", "-c", program]
+            rules = {"tools": ["compiler"], "tool-declarations": {"compiler": {
+                "executable": sys.executable, "version": {"read": cmd}}}}
+            tool = environment.read_environment(root, rules, runtime=False)["tools"]["compiler"]
+            assert tool["version"] is None and tool["exit_code"] == code
+            with pytest.raises(runner.OperationError) as caught:
+                flow.read_declared_version(root, {"version": {"read": cmd}}, reference=owner)
+            detail = caught.value.payload["command_failure"]
+            assert detail["command"] == tool["command"] and detail["returncode"] == code
+            assert detail["stdout"] == tool["stdout"] and detail["stderr"] == tool["stderr"]
     assert flow.write_declared_version(root, declaration, "2.0.0b1", reference=owner) == [path.name]
     first = path.read_bytes()
     flow.write_declared_version(root, declaration, "2.0.0b1", reference=owner)
@@ -64,8 +80,52 @@ def test_declared_version_source_and_decision(tmp_path, capsys, mode, owner):
         assert flow.read_declared_version(root, declaration, reference=owner) == version
     if mode == "toml":
         assert b"# retained comment" in first
+    if mode == 'json' and owner == 'deliverables.packages.claims':
+        (root / 'pyproject.toml').write_text('[project]\nname="claims"\nversion="1.2.20a7"\n')
+        assert run_git(root, 'add', 'pyproject.toml').returncode == 0
+        assert run_git(root, 'commit', '--only', '-m', 'alpha source', '--', 'pyproject.toml').returncode == 0
+        task = tmp_path / 'beta-task'
+        assert run_git(root, 'worktree', 'add', '-b', 'beta-task', str(task)).returncode == 0
+        request = runner.OperationRequest(owner + '.actions.build', {'target': 'native'})
+        alpha = runner.execute_build(task, [request], qualification_level='alpha')
+        assert alpha['status'] == 'completed', alpha
+        assert alpha['version'] == '1.2.20a7'
+        original_alpha = pathlib.Path(alpha['build_receipts'][0]).read_bytes()
+        head = run_git(task, 'rev-parse', 'HEAD').stdout.strip()
+        rejected = runner.execute_build(task, [runner.OperationRequest(request.operation,
+            {'version': '1.2.20a8', 'target': 'native'})], qualification_level='beta')
+        assert rejected['status'] == 'version_decision_required', rejected
+        assert rejected['version_decisions'][0]['requested_version'] == '1.2.20a8'
+        assert run_git(task, 'rev-parse', 'HEAD').stdout.strip() == head
+        assert (task / '.build-count').read_text() == 'x'
+        assert run_git(task, 'tag', 'members/packages/claims/1.2.20b1').returncode == 0
+        beta = runner.execute_build(task, [request], qualification_level='beta')
+        assert beta['status'] == 'completed', beta
+        assert beta['version'] == '1.2.20b2'
+        assert pathlib.Path(alpha['build_receipts'][0]).read_bytes() == original_alpha
+        assert (task / '.build-count').read_text() == 'xx'
+        for version in ('1.2.21rc1', '1.2.21'):
+            accepted = runner.execute_build(task, [runner.OperationRequest(request.operation,
+                {'version': version, 'target': 'native'})], qualification_level='beta')
+            assert accepted['status'] == 'completed', accepted
+            assert accepted['version'] == version
+            count = (task / '.build-count').read_text()
+            repeated = runner.execute_build(task, [request], qualification_level='beta')
+            assert repeated['status'] == 'completed', repeated
+            assert repeated['final_commit'] == accepted['final_commit']
+            assert (task / '.build-count').read_text() == count
     if mode != "toml" or owner != "deliverables.packages.claims":
         return
+    # The initial version question must handle a complete source inventory
+    # larger than Windows can carry in one process command line.
+    for index in range(400):
+        (root / "src" / (f"source-{index:04d}-" + "x" * 78 + ".py")).write_text("value = 1\n")
+    notes = root / "src/release notes.txt"
+    notes.write_bytes(b"legacy \x96 before\n")
+    assert run_git(root, "add", "--", "src/release notes.txt").returncode == 0
+    assert run_git(root, "commit", "--only", "-m", "Legacy source", "--", "src/release notes.txt").returncode == 0
+    notes.write_bytes(b"legacy \x96 after\n")
+    assert sum(len(path.relative_to(root).as_posix()) + 3 for path in (root / "src").iterdir()) > 32767
     ref = "deliverables.packages.claims"
     original_head = run_git(root, "rev-parse", "HEAD").stdout.strip()
     manifest = (root / "pyproject.toml").read_bytes()
@@ -76,6 +136,10 @@ def test_declared_version_source_and_decision(tmp_path, capsys, mode, owner):
     assert decision["status"] == "version_decision_required"
     assert decision["version_decisions"][0]["current_version"] == "1.2.19"
     assert decision["version_decisions"][0]["changed_files"]
+    assert "A\tsrc/release notes.txt" in decision["version_decisions"][0]["changed_files"]
+    assert r"legacy \x96 after" in decision["version_decisions"][0]["diff"]
+    assert len(decision["version_decisions"][0]["new_files"]) == 400
+    assert "unrelated.txt" not in decision["version_decisions"][0]["diff"]
     assert "next_command" in decision
     assert run_git(root, "rev-parse", "HEAD").stdout.strip() == original_head
     assert (root / "pyproject.toml").read_bytes() == manifest
@@ -174,7 +238,7 @@ def _tag_summary(repository, version, summary, *, target="python-3.14-windows", 
         for name in ("installationArtifactPath", "commandsAndSettings", "platformAndTools"):
             receipt.pop(name)
         for name in ("artifactInputs", "checkInputs", "artifacts", "dependencies", "requiredChecks",
-                     "sourceChecks", "artifactTests", "supportingFiles"):
+                     "sourceChecks", "artifactTests"):
             receipt[name] = []
         receipt["committedResultPaths"] = [receipt["receiptPath"]]
     receipt = json.loads(json.dumps(receipt).replace(".ceratops/build/", receipt_root + "/"))
@@ -201,7 +265,7 @@ def _empty_summary():
     return {"schema": "ceratops-check-summary.v1", "inputGroups": {}, "checkGroups": {}, "checks": []}
 
 
-def _worktree_build_case(tmp_path):
+def _worktree_build_case(tmp_path, *, linked=False):
     repository, commit = _versioned_repository(tmp_path)
     version, target = "1.2.20b1", "python-3.14-windows"
     code = (
@@ -216,10 +280,13 @@ def _worktree_build_case(tmp_path):
     )
     _write_fixture_bytes(repository, "scripts/build.py", code.encode())
     _write_fixture_bytes(repository, "pyproject.toml", b'[project]\nname="claims"\nversion="1.2.19"\n')
+    # The receipt fixture's placeholder is not a native uv lockfile. Build
+    # cases either have no lock or create a real one for their local workspace.
+    (repository / 'uv.lock').unlink()
     _write_fixture_bytes(repository, "unrelated.txt", b"original")
     _write_fixture_bytes(repository, ".gitignore", b".build-count\n.fail-build\n")
     check = {"requires": {"tools": []}, "steps": [{"run": [sys.executable, "-c", "print('OK')"]}]}
-    contract = {"version": 5, "kind": "ceratops-sdlc", "repository": {"tools": {}, "actions": {
+    contract: dict[str, Any] = {"version": 5, "kind": "ceratops-sdlc", "repository": {"tools": {}, "actions": {
         "pre-build-checks": {"check-groups": {"source": check}}}},
         "deliverables": {"packages": {"claims": {
             "root-dir": "src", "additional-source-files": ["pyproject.toml", "scripts/build.py"],
@@ -231,6 +298,21 @@ def _worktree_build_case(tmp_path):
                 "steps": [{"run": [sys.executable, "scripts/build.py", "{artifact_directory}", "{version}"]}]},
                 "post-build-checks": {"check-groups": {"contents": check}}}
         }}}}
+    if linked:
+        with (repository / 'pyproject.toml').open('a') as stream:
+            stream.write('requires-python=">=3.11"\n[project.optional-dependencies]\nreports=[]\n'
+                         '[tool.uv.workspace]\nmembers=["runtime", "mcp"]\n')
+        for name, requirement in [('runtime', 'claims==1.2.19'), ('mcp', "claims[reports]==1.2.19; python_version >= '3.11'")]:
+            _write_fixture_bytes(repository, name + '/pyproject.toml', (
+                '[project]\nname="' + name + '"\nversion="9.0.0"\nrequires-python=">=3.11"\n'
+                'dependencies=[' + json.dumps(requirement) + ']\n'
+                '[project.optional-dependencies]\nrange=["claims>=1.2,<2"]\n'
+                '[tool.uv.sources]\nclaims={workspace=true}\n').encode())
+        locked = subprocess.run(['uv', 'lock', '--offline', '--project', str(repository)],
+                                capture_output=True, text=True, check=False)
+        assert locked.returncode == 0, locked.stderr
+        contract['deliverables']['packages']['claims']['additional-source-files'].append('uv.lock')
+        check['steps'] = [{'run': ['uv', 'lock', '--offline', '--check']}]
     _write_fixture_bytes(repository, runner.DEFAULT_CONTRACT.as_posix(), json.dumps(contract).encode())
     assert run_git(repository, "add", ".").returncode == 0
     assert run_git(repository, "commit", "-m", "build fixture").returncode == 0
@@ -244,7 +326,7 @@ def _worktree_build_case(tmp_path):
 @pytest.mark.parametrize("checkout", ["primary", "release-local", "task-worktree"])
 @pytest.mark.parametrize("deletion", ["unstaged", "staged"])
 @pytest.mark.parametrize("schema_version", [4, 5])
-def test_worktree_build_commits_selected_source_and_finishes_once(tmp_path, checkout, deletion, schema_version):
+def test_worktree_build_commits_selected_source_and_finishes_once(tmp_path, capsys, checkout, deletion, schema_version):
     repository, options = _worktree_build_case(tmp_path)
     if schema_version == 4:
         contract_path = repository / runner.DEFAULT_CONTRACT
@@ -264,10 +346,55 @@ def test_worktree_build_commits_selected_source_and_finishes_once(tmp_path, chec
         assert run_git(source, "worktree", "add", "-b", "task", str(repository)).returncode == 0
         (repository / "unrelated.txt").write_bytes(b"keep staged change")
         assert run_git(repository, "add", "unrelated.txt").returncode == 0
+    unusual_paths = []
+    if checkout == "task-worktree" and schema_version == 5 and deletion == "staged":
+        for index in range(19790):
+            path = repository / "src" / (f"source-{index:04d}-" + "x" * 78 + ".py")
+            path.write_text("value = 1\n")
+            unusual_paths.append(path.relative_to(repository).as_posix())
+        assert sum(len(path) + 3 for path in unusual_paths) > 32767
+        assert run_git(repository, "add", "src").returncode == 0
+        assert run_git(repository, "commit", "--only", "-m", "large source inventory", "--", "src").returncode == 0
+        old = unusual_paths.pop(0)
+        renamed = "src/-[moved] caf\u00e9.py"
+        (repository / old).rename(repository / renamed)
+        unusual_paths.extend([renamed, "src/new [literal] \u03bb.py"])
+        (repository / unusual_paths[-1]).write_text("new_value = 2\n")
     (repository / "src/claims.py").unlink()
     if deletion == "staged":
         assert run_git(repository, "add", "src/claims.py").returncode == 0
-    result = runner.execute_build(repository, **options)
+    if (checkout, deletion, schema_version) == ("release-local", "unstaged", 5):
+        contract_path = repository / runner.DEFAULT_CONTRACT
+        contract = json.loads(contract_path.read_text())
+        package = contract["deliverables"]["packages"]["claims"]
+        package["artifact"] = {"type": "windows-installer", "output-directory": ".", "filename-pattern": "*.exe"}
+        contract_path.write_text(json.dumps(contract))
+        builder = repository / "scripts/build.py"
+        builder.write_text(builder.read_text().replace("python-wheel", "windows-installer")
+                           .replace("-py3-none-any.whl", "-setup.exe"))
+        group = storage._artifact_store_path(repository) / "beta-stable/members/packages/claims"
+        target = "python-3.14-windows"
+        old = group / "1.2.19b1" / target / "old-setup.exe"
+        peer = old.parents[1] / "other-target" / old.name
+        for path in (old, peer):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"older standalone installer")
+        argv = ["--repo-root", str(repository), "--operation", "deliverables.packages.claims.actions.build",
+                "--qualification-level", "beta", "--parameter", "target=" + target, "--parameter", "version=1.2.20b1"]
+        (repository / ".fail-build").touch()
+        assert runner.main(argv) == 1
+        failed = json.loads(capsys.readouterr().err.splitlines()[-1])
+        assert failed["status"] in runner.FAILED_STATUSES and old.is_file()
+        (repository / ".fail-build").unlink()
+        assert runner.main(argv) == 0
+        result = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert not result.get("maintenance_errors"), result
+        new = group / "1.2.20b1" / target / "claims-1.2.20b1-setup.exe"
+        assert new.read_bytes() == b"package bytes"
+        assert not (new.parent / ".retained-files.json").exists()
+        assert not old.parent.exists() and peer.is_file()
+    else:
+        result = runner.execute_build(repository, **options)
     assert result["status"] == "completed", result
     assert 'version="1.2.20b1"' in run_git(repository, "show", result["tag"] + ":pyproject.toml").stdout
     assert run_git(repository, "show", result["tag"] + ":unrelated.txt").stdout == "original"
@@ -293,35 +420,100 @@ def test_worktree_build_commits_selected_source_and_finishes_once(tmp_path, chec
     assert "src/claims.py" not in {record["path"] for record in selected["receipt"]["artifactInputs"]}
     assert not run_git(repository, "diff", "--name-only", "HEAD", "--", "src/claims.py").stdout
     assert "releaseUnit" not in selected["receipt"]["identity"]
+    assert selected["receipt"]["artifactInputs"] == []
+    assert selected["receipt"]["sourceDefinition"] == {"id": "source",
+        "deliverable": "deliverables.packages.claims", "sdlcPath": ".ceratops/sdlc/sdlc.yml"}
+    if unusual_paths:
+        from ceratops_repo_compatibility_engine.sdlc_contract_validation import deliverable_source_files
+
+        assert len(json.dumps(selected["receipt"]).encode()) < 20000
+        assert set(unusual_paths) <= set(deliverable_source_files(repository,
+            selected["receipt"]["sourceDefinition"], commit=selected["receipt"]["preTestCommit"]))
+        assert not run_git(repository, "ls-tree", selected["receipt"]["preTestCommit"], "--", old).stdout
+        assert run_git(repository, "show", selected["receipt"]["preTestCommit"] + ":" + unusual_paths[-1]).stdout == "new_value = 2\n"
     again = runner.execute_build(repository, **options)
     assert again["status"] == "completed" and again["final_commit"] == result["final_commit"], again
     assert (repository / ".build-count").read_text() == "x"
 
 
-def test_release_build_consumes_existing_tagged_receipt_without_starting_builder(tmp_path):
+def test_release_build_consumes_existing_tagged_receipt_without_starting_builder(tmp_path, monkeypatch):
     repository, options = _worktree_build_case(tmp_path)
     contract_path = repository / runner.DEFAULT_CONTRACT
     contract = json.loads(contract_path.read_text())
     reference = "deliverables.packages.claims"
     contract["repository"]["release-bundles"] = {"claims": {"version": {"mode": "receipt-only"}, "members": [reference]}}
-    action = contract["deliverables"]["packages"]["claims"]["actions"]["build"]
-    action["steps"][0]["run"].append("{target}")
+    package = contract["deliverables"]["packages"]["claims"]
+    package["artifact"] = {"type": "zip", "output-directory": "dist", "filename-pattern": "*.zip"}
+    package["actions"]["build"]["steps"][0]["run"].append("{target}")
+    (repository / "scripts/build.py").write_text(
+        "import json, pathlib, sys, zipfile\n"
+        "archive = pathlib.Path(sys.argv[1]) / ('claims-' + sys.argv[2] + '.zip')\n"
+        "with zipfile.ZipFile(archive, 'x') as output: output.write('src/claims.py', 'claims.py')\n"
+        "with open('.build-count', 'a') as count: count.write('x')\n"
+        "print(json.dumps({'schema':'ceratops-builder-output','status':'passed',"
+        "'artifacts':[{'type':'zip','path':archive.name}],'installationArtifactPath':archive.name}))\n")
+    harness = "tests/infrastructure/AppTestDesktopHarness.mjs"
+    _write_fixture_bytes(repository, harness, b"")
+    groups = package["actions"]["post-build-checks"]["check-groups"]
+    for group, check_input in (("contents", "scripts/build.py"), ("harness", harness)):
+        groups[group] = {
+            "requires": {"tools": []},
+            "check-results": {"result-owner": "operation", "product-inputs": ["src/claims.py"],
+                              "check-inputs": [check_input]},
+            "steps": [{"run": [sys.executable, "-c", "import pathlib, sys\n"
+                "with open('.git/review-count', 'a') as count: print(sys.argv[1], file=count)\n"
+                "assert pathlib.Path(sys.argv[2]).read_bytes()",
+                group, check_input]}],
+        }
     contract_path.write_text(json.dumps(contract))
     assert run_git(repository, "add", ".").returncode == 0
     assert run_git(repository, "commit", "-m", "single-member unit").returncode == 0
+    failed = runner.execute_build(repository, **options)
+    assert failed["status"] in runner.FAILED_STATUSES, failed
+    pending, = runner.reuse_operation_checks.CheckResultStore(repository).current.records("pending-build")
+    assert "completed_checks" not in pending
+    original_zip = pathlib.Path(pending["result"]["artifacts"][reference][0]).read_bytes()
+    original_identity = pending["result"]["artifact_identity"]
+    (repository / harness).write_bytes(b"export const value = 1;\n")
+    saved = []
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(completion, "prepare_versioned_build_receipt", Mock(side_effect=KeyboardInterrupt))
+        for attempt in range(2):
+            with pytest.raises(KeyboardInterrupt):
+                runner.execute_build(repository, **options)
+            pending, = runner.reuse_operation_checks.CheckResultStore(repository).current.records("pending-build")
+            saved.append({row["operation"].rsplit(".", 1)[-1]: row["check_result"]["result_id"]
+                          for row in pending["completed_checks"] if row["operation"].startswith(reference + ".")})
+            archive = pathlib.Path(pending["result"]["artifacts"][reference][0])
+            assert archive.read_bytes() == original_zip
+            assert pending["result"]["artifact_identity"] == original_identity
+            if attempt == 0:
+                (repository / harness).write_bytes(b"export const value = 2;\n")
+    assert saved[0]["contents"] == saved[1]["contents"]
+    assert saved[0]["harness"] != saved[1]["harness"]
     first = runner.execute_build(repository, **options)
     assert first["status"] == "completed", first
+    receipt = json.loads(pathlib.Path(first["build_receipts"][0]).read_bytes())
+    assert receipt["identity"] == original_identity
+    assert receipt["artifacts"][0]["sha256"] == hashlib.sha256(original_zip).hexdigest()
+    summary = json.loads((repository / receipt["checkSummary"]["path"]).read_bytes())
+    assert {row["id"].rsplit(".", 1)[-1]: row["result_id"] for row in summary["checks"]
+            if row["id"].startswith(reference + ".")} == saved[1]
+    # Once tagged, a test-only edit keeps the original package acceptance.
+    (repository / harness).write_bytes(b"export const value = 3;\n")
     request = runner.OperationRequest(reference + ".actions.build", {
         "target": "python-3.14-windows", "version": first["version"],
         "artifact_directory": str(repository / ".unused-output"),
     })
     for _ in range(2):
-        result = runner.execute_build(repository, [request], qualification_level="beta")
+        result = runner.execute_build(repository, [request], qualification_level=options["qualification_level"])
         assert result["status"] == "completed", result
         built = next(item for item in result["results"] if item["operation"].endswith(".build"))
         assert built["build_decision"] == "reused" and built["build_tag"] == first["tag"]
         assert (repository / ".build-count").read_text() == "x"
         assert not (repository / ".unused-output").exists()
+        counts = (repository / ".git/review-count").read_text().splitlines()
+        assert counts.count("contents") == 1 and counts.count("harness") == 3
     # The saved receipt contains no custom builder options; their absence
     # cannot stand for proof that this package was built with today's options.
     prepared = runner.prepare_operations(repository, [request])[0]
@@ -331,10 +523,10 @@ def test_release_build_consumes_existing_tagged_receipt_without_starting_builder
 
 @pytest.mark.parametrize("failure", ["compiler", "decision", "changed-package", "changed-check",
                                       "malformed-answer", "rejected-answer", "repeated-decision", "decision-cli",
-                                      "missing-tool", "tool-version-failed"])
+                                      "missing-tool", "tool-version-failed", "wrong-installed-version"])
 def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path, failure):
     repository, options = _worktree_build_case(tmp_path)
-    if failure in {"missing-tool", "tool-version-failed"}:
+    if failure in {"missing-tool", "tool-version-failed", "wrong-installed-version"}:
         contract_path = repository / runner.DEFAULT_CONTRACT
         contract = json.loads(contract_path.read_text())
         executable = repository / "scripts" / ("version-tool.cmd" if os.name == "nt" else "version-tool")
@@ -343,28 +535,69 @@ def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path,
                                   if os.name == "nt" else
                                   "#!/bin/sh\necho probe output\necho probe failure >&2\nexit 7\n")
             executable.chmod(0o755)
-        contract["repository"]["tools"] = {"builder": {"executable": str(executable)}}
+        tool: dict[str, Any] = {"executable": str(executable)}
+        if failure == "wrong-installed-version":
+            tool = {"executable": sys.executable,
+                    "version": {"read": ["{python}", "-c", "print('6.7.2')"]},
+                    "version-from": {"file": "package.json", "key": "tools.compiler"}}
+            (repository / "package.json").write_text(json.dumps({"tools": {"compiler": "6.7.3"}}))
+        contract["repository"]["tools"] = {"builder": tool}
         contract["deliverables"]["packages"]["claims"]["actions"]["build"]["requires"]["tools"] = ["builder"]
         contract_path.write_text(json.dumps(contract))
         for _ in range(2):
             failed = runner.execute_build(repository, **options)
             assert failed["status"] in runner.FAILED_STATUSES, failed
-            assert "Cannot read required build tool builder" in failed["message"]
+            assert "builder" in failed["message"]
             assert run_git(repository, "tag", "--list").stdout == ""
             assert not list((repository / ".ceratops/build").glob("**/build_receipt.json"))
             details = failed["tool_failure"]
-            assert details["version"] is None and details["tool"] == "builder"
-            if failure == "tool-version-failed":
+            assert details["tool"] == "builder"
+            if failure == "wrong-installed-version":
+                assert details["version"] == "6.7.2" and details["required"] == "6.7.3"
+                assert "6.7.2" in failed["message"] and "6.7.3" in failed["message"]
+                assert not (repository / ".build-count").exists()
+            elif failure == "tool-version-failed":
+                assert details["version"] is None
                 assert details["exit_code"] == 7
                 assert details["command"] == [str(executable), "--version"]
                 assert "probe output" in details["stdout"] and "probe failure" in details["stderr"]
             else:
                 assert "not installed" in details["error"]
-        contract["repository"]["tools"]["builder"]["executable"] = sys.executable
+        tool["executable"] = sys.executable
+        if failure == "wrong-installed-version":
+            tool["version"]["read"][-1] = (
+                "from pathlib import Path; assert not Path('.build-count').exists(); print('6.7.3')")
         contract_path.write_text(json.dumps(contract))
         repaired = runner.execute_build(repository, **options)
         assert repaired["status"] == "completed", repaired
-        assert list((repository / ".ceratops/build").glob("**/build_receipt.json"))
+        receipt_path, = (repository / ".ceratops/build").glob("**/build_receipt.json")
+        if failure == "wrong-installed-version":
+            assert any(entry["version"] == "6.7.3" for entry in
+                       json.loads(receipt_path.read_text())["platformAndTools"]["tools"])
+            from run_build_operations import check_required_tool_version
+            project = repository / "pyproject.toml"
+            project.write_text('[project]\nrequires-python = ">=3.12, <4"\n')
+            source = {"file": project.name, "key": "project.requires-python"}
+            check_required_tool_version(repository, "python", source, "3.13.4")
+            with pytest.raises(runner.OperationError, match="3.11.9"):
+                check_required_tool_version(repository, "python", source, "3.11.9")
+            manifest = repository / "package.json"
+            manifest.write_text(json.dumps({"engines": {"node": "^22.4.0 || >=24 <25"}}))
+            source = {"file": manifest.name, "key": "engines.node"}
+            check_required_tool_version(repository, "node", source, "24.1.0")
+            with pytest.raises(runner.OperationError, match="23.0.0"):
+                check_required_tool_version(repository, "node", source, "23.0.0")
+            for filename, content, key in (
+                ("VERSION", "6.7.3\n", None),
+                ("tools.ini", "[compiler]\nversion=6.7.3\n", "compiler.version"),
+                ("tools.xml", '<project><compiler version="6.7.3"/></project>', "project.compiler.version"),
+                ("tools.yml", "compiler:\n  version: 6.7.3\n", "compiler.version"),
+            ):
+                (tmp_path / filename).write_text(content)
+                source = {"file": filename, **({"key": key} if key else {})}
+                check_required_tool_version(tmp_path, "compiler", source, "6.7.3")
+                with pytest.raises(runner.OperationError, match="6.7.2"):
+                    check_required_tool_version(tmp_path, "compiler", source, "6.7.2")
         return
     if failure != "compiler":
         check_path = repository / "scripts/review.py"
@@ -458,7 +691,7 @@ def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path,
     assert "compiler rejected source" in json.dumps(result)
     assert run_git(repository, "tag", "--list").stdout == ""
     assert not list((repository / ".ceratops/build").glob("**/build_receipt.json"))
-    assert list(storage._artifact_store_path(repository, temporary=True).rglob("build_request.json"))
+    assert not list(storage._artifact_store_path(repository, temporary=True).rglob("build_request.json"))
     assert not list(storage._artifact_store_path(repository, worktree=True).glob("members/*/*/*/*/artifact-receipt.json"))
     temporary = storage._artifact_store_path(repository, temporary=True) / "members/packages/claims"
     previous = next(temporary.iterdir()) / "partial.bin"
@@ -479,17 +712,44 @@ def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path,
     assert (repository / ".build-count").read_text() == "x"
 
 
-@pytest.mark.parametrize("effect", ["source-commit", "completion", "temporary-cleanup"])
+@pytest.mark.parametrize("effect", ["source-stage", "source-commit", "git-failure", "receipt", "completion", "temporary-cleanup",
+                                  "version-write", "pin-write", "lock-write", "lock-failure", "pin-conflict"])
 @pytest.mark.parametrize("timing", ["before", "after"])
 @pytest.mark.parametrize("release", [False, True])
 def test_worktree_build_repeats_commit_and_completion_handoffs(tmp_path, monkeypatch, effect, timing, release):
-    repository, options = _worktree_build_case(tmp_path)
+    linked = effect in {'source-commit', 'version-write', 'pin-write', 'lock-write', 'lock-failure', 'pin-conflict'}
+    repository, options = _worktree_build_case(tmp_path, linked=linked)
+    if linked:
+        options['version_source_commit'] = run_git(repository, 'rev-parse', 'HEAD').stdout.strip()
     if release:
         assert run_git(repository, "branch", "-m", "release/local").returncode == 0
     flow = importlib.import_module("execute_worktree_build")
-    owner = flow if effect == "source-commit" else storage if effect == "temporary-cleanup" else completion
-    name = ("_git" if effect == "source-commit" else "_remove_versioned_tree"
+    if effect == 'pin-conflict':
+        source = repository / 'runtime/pyproject.toml'
+        before = source.read_bytes()
+        source.write_bytes(before + b'[tool.uv]\nconstraint-dependencies=["claims<1.2.20"]\n')
+        head = run_git(repository, 'rev-parse', 'HEAD').stdout.strip()
+        failed = runner.execute_build(repository, **options)
+        assert failed['status'] == 'version_decision_required', failed
+        assert failed['version_decisions'][0]['requirement'] == 'claims<1.2.20'
+        assert run_git(repository, 'rev-parse', 'HEAD').stdout.strip() == head
+        assert not (repository / '.build-count').exists()
+        source.write_bytes(before)
+        result = runner.execute_build(repository, **options)
+        assert result['status'] == 'completed', result
+        return
+    source_effect = effect in {"source-stage", "source-commit", "git-failure"}
+    owner = flow if source_effect else storage if effect == "temporary-cleanup" else completion
+    name = ("_git" if source_effect else "_remove_versioned_tree"
             if effect == "temporary-cleanup" else "complete_versioned_artifacts")
+    if effect == 'version-write':
+        owner, name = flow, 'write_declared_version'
+    elif effect == 'receipt':
+        owner, name = completion, 'prepare_versioned_build_receipt'
+    elif effect == 'pin-write':
+        owner, name = flow.os, 'replace'
+    elif effect in {'lock-write', 'lock-failure'}:
+        owner, name = flow.release_lock_module(), 'run_protected_command'
     if effect == "temporary-cleanup":
         stale = storage._artifact_store_path(repository, temporary=True) / "members/packages/claims/1.1.0b1"
         stale.mkdir(parents=True)
@@ -499,9 +759,18 @@ def test_worktree_build_repeats_commit_and_completion_handoffs(tmp_path, monkeyp
 
     def interrupted(*args, **kwargs):
         nonlocal fired
-        match = not fired and (effect != "source-commit" or "commit" in args[1:])
+        match = not fired and (not source_effect or ("add" if effect == "source-stage" else "commit") in args[1:])
+        if effect == 'pin-write':
+            match = not fired and pathlib.Path(args[1]) == repository / 'mcp/pyproject.toml'
+        elif effect in {'lock-write', 'lock-failure'}:
+            match = not fired and args[0][:2] == ['uv', 'lock'] and '--check' not in args[0]
         if match:
             fired = True
+        if match and effect in {"git-failure", 'lock-failure'}:
+            if timing == "after":
+                original(*args, **kwargs)
+            return subprocess.CompletedProcess(args[0] if linked else ["git", *args[1:]], 7,
+                                               "preparation output", "preparation failed")
         if match and timing == "before":
             raise KeyboardInterrupt("test interruption")
         result = original(*args, **kwargs)
@@ -511,15 +780,36 @@ def test_worktree_build_repeats_commit_and_completion_handoffs(tmp_path, monkeyp
 
     with monkeypatch.context() as scoped:
         scoped.setattr(owner, name, interrupted)
-        with pytest.raises(KeyboardInterrupt, match="test interruption"):
-            runner.execute_build(repository, **options)
+        if effect in {"git-failure", 'lock-failure'}:
+            failed = runner.execute_build(repository, **options)
+            assert failed["status"] in runner.FAILED_STATUSES, failed
+            assert "preparation failed" in json.dumps(failed) and "preparation output" in json.dumps(failed)
+            assert not (repository / ".build-count").exists()
+        else:
+            with pytest.raises(KeyboardInterrupt, match="test interruption"):
+                runner.execute_build(repository, **options)
     assert fired
     result = runner.execute_build(repository, **options)
     assert result["status"] == "completed", result
-    # Before acceptance, a fresh call discards unfinished bytes and builds again.
-    expected_count = "xx" if effect == "completion" and timing == "before" else "x"
-    assert (repository / ".build-count").read_text() == expected_count
+    # Passed checks survive interruption before the receipt or its final commit.
+    assert (repository / ".build-count").read_text() == "x"
     assert not list(storage._artifact_store_path(repository, temporary=True).rglob("partial.bin"))
+    if linked:
+        import tomllib
+        for name in ('runtime', 'mcp'):
+            manifest = tomllib.loads((repository / name / 'pyproject.toml').read_text())
+            assert manifest['project']['version'] == '9.0.0'
+            assert '==1.2.20b1' in manifest['project']['dependencies'][0]
+            assert manifest['project']['optional-dependencies']['range'] == ['claims>=1.2,<2']
+        assert '[reports]' in (repository / 'mcp/pyproject.toml').read_text()
+        assert "python_version >= '3.11'" in (repository / 'mcp/pyproject.toml').read_text()
+        locked = subprocess.run(['uv', 'lock', '--offline', '--check', '--project', str(repository)],
+                                capture_output=True, text=True, check=False)
+        assert locked.returncode == 0, locked.stderr
+        repeated = runner.execute_build(repository, **options)
+        assert repeated['status'] == 'completed', repeated
+        assert (repository / '.build-count').read_text() == 'x'
+        assert run_git(repository, 'diff', '--cached', '--name-only').stdout.strip() == 'unrelated.txt'
 
 
 @pytest.fixture(params=["installed", "portable", "generated", "reference"])
@@ -538,16 +828,18 @@ def build_reader(request, tmp_path):
 
 
 @pytest.mark.parametrize("key", ["claims", "members/packages/claims", "bundles/claims"])
-def test_build_selection_uses_checkout_records_and_levels_not_other_tags(tmp_path, build_reader, key):
+def test_build_selection_uses_tags_in_current_history(tmp_path, build_reader, key):
     repository, _ = _versioned_repository(tmp_path)
-    for version in ("1.2.0", "1.3.0rc1", "1.3.0b1", "1.3.0a1"):
+    for version in ("1.2.0", "1.3.0rc1", "1.3.0b1", "1.3.1a1"):
         _tag_summary(repository, version, _empty_summary(), key=key)
     # A newer unfinished preparation and a completed build from another branch
     # cannot replace this checkout's previous completed build.
     _tag_summary(repository, "1.4.0a1", _empty_summary(), tagged=False, key=key)
-    _, unrelated = _tag_summary(repository, "9.0.0", _empty_summary(), key=key)
-    shutil.rmtree(unrelated.parent)
-    for level, version in {"alpha": "1.3.0rc1", "beta": "1.3.0rc1", "rc": "1.3.0rc1", "final": "1.2.0"}.items():
+    original_branch = run_git(repository, "branch", "--show-current").stdout.strip()
+    assert run_git(repository, "switch", "-c", "different-history").returncode == 0
+    _tag_summary(repository, "9.0.0", _empty_summary(), key=key)
+    assert run_git(repository, "switch", original_branch).returncode == 0
+    for level, version in {"alpha": "1.3.1a1", "beta": "1.3.1a1", "rc": "1.3.0rc1", "final": "1.2.0"}.items():
         selected = build_reader["select_build_check_summaries"](repository, qualification_level=level)
         assert [item["tag"] for item in selected] == [key + "/" + version]
     assert build_reader["select_build_check_summaries"](repository, target="absent") == []
@@ -559,18 +851,21 @@ def test_git_summary_survives_missing_logs_and_ignores_checkout_summary_edits(tm
     summary = _empty_summary()
     summary["checks"] = [{"kind": "source-check", "id": "original", "status": "passed", "result_id": "stable-original"}]
     tag, path = _tag_summary(repository, "1.2.9b1", summary,
-                             receipt_root=".build" if moved else ".ceratops/build")
+                             receipt_root="prior-build-records" if moved else ".ceratops/build")
     if moved:
+        assert build_reader["select_build_check_summaries"](repository) == []
         original = path.read_bytes()
-        relative = path.relative_to(repository / ".build")
+        relative = path.relative_to(repository / "prior-build-records")
         (repository / ".ceratops").mkdir(exist_ok=True)
-        (repository / ".build").rename(repository / ".ceratops/build")
+        (repository / "prior-build-records").rename(repository / ".ceratops/build")
         path = repository / ".ceratops/build" / relative
         assert path.read_bytes() == original
+        assert run_git(repository, "add", "-A", "--", "prior-build-records", ".ceratops/build").returncode == 0
+        assert run_git(repository, "commit", "-m", "Move unchanged build records").returncode == 0
     path.with_name("check_summary.json").write_text("broken local bytes")
     selected = build_reader["select_build_check_summaries"](repository)[0]
     assert selected["summary"] == summary and selected["tag"] == tag
-    assert selected["receiptPath"].startswith(".build/" if moved else ".ceratops/build/")
+    assert selected["receiptPath"].startswith("prior-build-records/" if moved else ".ceratops/build/")
     assert not (repository / ".git/ceratops/artifacts").exists()
     _tag_summary(repository, "1.2.9b2", None)
     selected = build_reader["select_build_check_summaries"](repository)[0]
@@ -797,7 +1092,7 @@ def test_versioned_completion_repeats_before_and_after_each_effect(tmp_path, mon
     done = completion.complete_versioned_artifacts(fresh)
     assert completion.complete_versioned_artifacts(fresh) == done
     assert run_git(repository, "rev-list", "--count", f"{checkpoint}..HEAD").stdout.strip() == "1"
-    assert not fresh.request_path.exists()
+    assert not (storage._artifact_store_path(repository, temporary=True) / transaction.release_bundle / transaction.version).exists()
     assert all(path.is_file() for path in done.artifact_receipts)
 
 
@@ -842,7 +1137,7 @@ def test_versioned_completion_commits_only_results_and_binds_every_target(
     assert run_git(repository, "diff", "--cached", "--name-only").stdout.strip() == (
         unrelated.relative_to(repository).as_posix()
     )
-    assert not transaction.request_path.exists()
+    assert not transaction.version_root.exists()
     assert not (transaction.store / ".pending").exists()
     assert not (transaction.store / ".staging").exists()
     assert all(path.is_file() for path in completed.artifact_receipts)
@@ -864,7 +1159,10 @@ def test_versioned_completion_commits_only_results_and_binds_every_target(
 def test_versioned_fresh_instance_discovers_attempt_and_reuses_prepared_results(tmp_path) -> None:
     repository, checkpoint, transaction, prepared, _receipts = _prepared_versioned_completion(tmp_path)
     mtimes = {item.worktree_path: item.worktree_path.stat().st_mtime_ns for item in prepared}
-    request_bytes = transaction.request_path.read_bytes()
+    receipt_bytes = {item.worktree_path: item.raw for item in prepared}
+    # An old interrupted producer may have left its request beside passing files.
+    obsolete_request = transaction.version_root / "build_request.json"
+    obsolete_request.write_bytes(b"obsolete request data")
     fresh = _checkpoint_child(repository,
         "transaction=complete_artifact_builds.read_artifact_build(repo,repository='example/project',release_bundle='claims',"
         "version='1.2.5b1',required_targets=['python-3.14-linux','python-3.14-windows'])\n"
@@ -873,7 +1171,8 @@ def test_versioned_fresh_instance_discovers_attempt_and_reuses_prepared_results(
         "assert len(prepared)==2\n")
     assert fresh.returncode == 0, fresh.stderr
     assert fresh.stdout.strip() == transaction.attempt_id
-    assert transaction.request_path.read_bytes() == request_bytes
+    assert not obsolete_request.exists()
+    assert all(path.read_bytes() == raw for path, raw in receipt_bytes.items())
     assert all(path.stat().st_mtime_ns == mtime for path, mtime in mtimes.items())
     assert not (transaction.store.parent / "operations/artifact-versions").exists()
     assert not (transaction.store.parent / "locks/artifact-versions").exists()
@@ -882,16 +1181,16 @@ def test_versioned_fresh_instance_discovers_attempt_and_reuses_prepared_results(
         version=transaction.version, required_targets=transaction.required_targets,
         pre_test_commit=checkpoint,
     )
-    assert repeated.attempt_id != transaction.attempt_id
-    assert not any(path.exists() for path in mtimes)
-    # A fresh build also discards an uncommitted attempt after unrelated commits.
+    assert repeated.attempt_id == transaction.attempt_id
+    assert all(path.exists() for path in mtimes)
+    # An unrelated commit cannot discard the already checked package.
     assert run_git(repository, "commit", "--allow-empty", "-m", "unrelated").returncode == 0
     reused = storage.allocate_artifact_version(
         repository, repository=transaction.repository, release_bundle=transaction.release_bundle,
         version=transaction.version, required_targets=transaction.required_targets,
     )
-    assert reused.attempt_id != repeated.attempt_id
-    assert storage._build_request_record(reused)["preTestCommit"] is None
+    assert reused.attempt_id == repeated.attempt_id
+    assert reused.pre_test_commit == checkpoint
 
 
 def test_versioned_completion_needs_no_checkpoint_directory(tmp_path, monkeypatch) -> None:
@@ -933,7 +1232,7 @@ def test_versioned_request_may_own_multiple_units_without_premature_cleanup(tmp_
         release_bundle="other-unit", version="1.0.0", required_targets=["any"],
         pre_test_commit=checkpoint, attempt_id="other-unit-attempt")
     completion.complete_versioned_artifacts(transaction, prepared)
-    assert other.request_path.is_file()
+    assert other.target_output("any").is_dir()
     assert not (transaction.store.parent / "operations/artifact-versions").exists()
 
 
@@ -946,7 +1245,7 @@ def test_versioned_cleanup_failure_retries_without_repeating_completed_effects(t
         with pytest.raises(storage.OperationError, match="cleanup interrupted"):
             completion.complete_versioned_artifacts(transaction, prepared)
     final = run_git(repository, "rev-parse", "HEAD").stdout.strip()
-    assert transaction.request_path.exists()
+    assert transaction.version_root.is_dir()
     retained_root = storage._artifact_store_path(repository, worktree=True) / transaction.release_bundle / transaction.version
     mtimes = {path: path.stat().st_mtime_ns for path in retained_root.rglob("*") if path.is_file()}
     # Completed results are Git data; a cleanup retry must not need the mutable
@@ -964,9 +1263,8 @@ def test_versioned_cleanup_failure_retries_without_repeating_completed_effects(t
     assert fresh.stdout.strip() == final
     assert run_git(repository, "rev-parse", "HEAD").stdout.strip() == final
     assert prepared[0].worktree_path.read_bytes() == b"unrelated subsequent work"
-    assert all(path.stat().st_mtime_ns == mtime for path, mtime in mtimes.items()
-               if path != transaction.request_path)
-    assert not transaction.request_path.exists()
+    assert all(path.stat().st_mtime_ns == mtime for path, mtime in mtimes.items())
+    assert not transaction.version_root.exists()
     assert not (transaction.store.parent / "operations/artifact-versions").exists()
 
 
@@ -1026,7 +1324,7 @@ def test_versioned_completion_resumes_effects_without_duplicate_commit(
         assert storage._artifact_tag_exists(
             repository, transaction.release_bundle, transaction.version
         )
-        assert transaction.request_path.is_file()
+        assert transaction.version_root.is_dir()
     monkeypatch.setattr(completion, name, original)
 
     completed = completion.complete_versioned_artifacts(transaction)
@@ -1035,7 +1333,7 @@ def test_versioned_completion_resumes_effects_without_duplicate_commit(
     assert run_git(
         repository, "rev-list", "--count", f"{checkpoint}..{transaction.branch}"
     ).stdout.strip() == "1"
-    assert not transaction.request_path.exists()
+    assert not transaction.version_root.exists()
     assert run_git(
         repository, "rev-parse", f"refs/tags/{completed.tag}^{{commit}}"
     ).stdout.strip() == created
@@ -1072,7 +1370,7 @@ def test_versioned_completion_rejects_changed_declared_inputs(tmp_path, change) 
     assert not storage._artifact_tag_exists(
         repository, transaction.release_bundle, transaction.version
     )
-    assert transaction.request_path.is_file()
+    assert transaction.version_root.is_dir()
 
 
 def test_versioned_completion_rejects_changed_prepared_result(tmp_path) -> None:
@@ -1083,8 +1381,8 @@ def test_versioned_completion_rejects_changed_prepared_result(tmp_path) -> None:
             attempt_id="attempt-result-change",
         )
     )
-    evidence = receipts[transaction.required_targets[0]]["supportingFiles"][0]
-    _write_fixture_bytes(repository, evidence["path"], b'{"status":"changed"}\n')
+    summary = prepared[0].git_files[0]
+    _write_fixture_bytes(repository, summary["path"], b'{"status":"changed"}\n')
 
     with pytest.raises(storage.RecoveryRequired, match="result bytes changed"):
         completion.complete_versioned_artifacts(transaction, prepared)
@@ -1120,7 +1418,7 @@ def test_receipt_identities_require_release_bundle_without_an_old_name_alias(
     ("native", False, None), ("android-arm64", True, None), ("linux", True, "windows"),
 ])
 def test_build_recipe_and_independent_member_versions(tmp_path, capsys, target, implicit_engine, second_target):
-    repository, _ = _worktree_build_case(tmp_path)
+    repository, _ = _worktree_build_case(tmp_path, linked=target == 'native')
     path = repository / runner.DEFAULT_CONTRACT
     contract = json.loads(path.read_text())
     tool = contract["deliverables"]["packages"]["claims"]
@@ -1141,6 +1439,22 @@ def test_build_recipe_and_independent_member_versions(tmp_path, capsys, target, 
     engine_code = (repository / "scripts/build.py").read_text().replace(
         "pyproject.toml", "engine/pyproject.toml").replace(".build-count", ".engine-count")
     _write_fixture_bytes(repository, "scripts/engine.py", engine_code.encode())
+    if target == 'native':
+        _write_fixture_bytes(repository, 'engine/pyproject.toml',
+            b'[project]\nname="engine"\nversion="3.1.0"\nrequires-python=">=3.11"\n'
+            b'dependencies=["claims>=1.2,<2"]\n[tool.uv.sources]\nclaims={workspace=true}\n')
+        manifest = (repository / 'pyproject.toml').read_text().replace(
+            'version="1.2.19"', 'version="1.2.19"\ndependencies=["engine==3.1.0"]')
+        manifest = manifest.replace('members=["runtime", "mcp"]',
+                                    'members=["runtime", "mcp", "engine"]\n[tool.uv.sources]\nengine={workspace=true}')
+        (repository / 'pyproject.toml').write_text(manifest)
+        _write_fixture_bytes(repository, 'older/pyproject.toml',
+            b'[project]\nname="older"\nversion="1.0.0"\nrequires-python=">=3.11"\ndependencies=["claims==1.0.0"]\n')
+        contract['repository']['tools']['older-python'] = {'executable': sys.executable,
+            'version-from': {'file': 'older/pyproject.toml', 'key': 'project.requires-python'}}
+        locked = subprocess.run(['uv', 'lock', '--offline', '--project', str(repository)],
+                                capture_output=True, text=True, check=False)
+        assert locked.returncode == 0, locked.stderr
     with (repository / ".gitignore").open("a") as output:
         output.write(".engine-count\n")
     path.write_text(json.dumps(contract))
@@ -1163,6 +1477,13 @@ def test_build_recipe_and_independent_member_versions(tmp_path, capsys, target, 
         choices["deliverables.packages.engine"] = {"version": "3.2.0"}
     first = runner.execute_build(repository, requests, qualification_level="final", bundles=["suite"], version_choices=choices)
     assert first["status"] == "completed", first
+    if target == 'native':
+        assert 'engine==3.2.0' in (repository / 'pyproject.toml').read_text()
+        assert 'claims==1.4.0' in (repository / 'runtime/pyproject.toml').read_text()
+        assert 'claims==1.0.0' in (repository / 'older/pyproject.toml').read_text()
+        source_commit = json.loads(pathlib.Path(first['build_receipts'][0]).read_text())['preTestCommit']
+        for name in ('pyproject.toml', 'engine/pyproject.toml', 'runtime/pyproject.toml', 'mcp/pyproject.toml', 'uv.lock'):
+            assert run_git(repository, 'show', source_commit + ':' + name).returncode == 0
     bundle = results.read_artifact_receipt_chain(repository, tag="bundles/suite/2.0.0",
         expected=results.artifact_identity(repository.name, "bundles/suite", "2.0.0", target))
     assert [member.identity["version"] for member in bundle.members] == ["1.4.0", "3.2.0"]
@@ -1269,6 +1590,8 @@ def test_grouped_completion_interruption(tmp_path, monkeypatch, effect):
         with pytest.raises(KeyboardInterrupt, match="group interrupted"):
             unexpected = runner.execute_build(repository, **options, bundles=["suite"], version_choices={"repository.release-bundles.suite": {"version": "2.0.0b1"}})
             assert unexpected["status"] == "completed", json.dumps(unexpected, indent=2)
+    original_records = {path: (path.read_bytes(), path.stat().st_mtime_ns)
+                        for path in (repository / ".ceratops/build").rglob("*.json")}
     finished = runner.execute_build(repository, **options, bundles=["suite"], version_choices={"repository.release-bundles.suite": {"version": "2.0.0b1"}})
     assert finished["status"] == "completed", finished
     repeated = runner.execute_build(repository, **options, bundles=["suite"], version_choices={"repository.release-bundles.suite": {"version": "2.0.0b1"}})
@@ -1277,6 +1600,8 @@ def test_grouped_completion_interruption(tmp_path, monkeypatch, effect):
         expected=results.artifact_identity(repository.name, "bundles/suite", "2.0.0b1", "python-3.14-windows"))
     assert len(selected.members) == 1
     assert selected.members[0].final_commit == selected.final_commit
-    assert (repository / ".build-count").read_text() == ("xx" if effect == "result-commit" else "x")
+    assert (repository / ".build-count").read_text() == "x"
+    assert all((path.read_bytes(), path.stat().st_mtime_ns) == original
+               for path, original in original_records.items())
     assert len(run_git(repository, "tag", "--list").stdout.splitlines()) == 2
     assert not list((repository / ".git/ceratops/artifacts").rglob("build_request.json"))

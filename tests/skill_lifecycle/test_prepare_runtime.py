@@ -177,7 +177,7 @@ def test_bootstrap_full_install_materializes_lifecycle_bundle_with_source_runtim
     # qualification its own input tree instead of borrowing that live lock.
     managed_source = tmp_path / "managed-source"
     shutil.copytree(ROOT, managed_source, ignore=shutil.ignore_patterns(
-        ".git", ".venv", ".build", "node_modules", "__pycache__",
+        ".git", ".venv", "dist", "node_modules", "__pycache__",
         ".pytest_cache", ".ruff_cache", ".mypy_cache",
     ))
     managed_root = tmp_path / "managed-installed"

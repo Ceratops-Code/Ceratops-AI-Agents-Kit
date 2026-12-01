@@ -158,7 +158,7 @@
       "additionalProperties": false,
       "required": ["type", "required"],
       "properties": {
-        "type": { "enum": ["string", "boolean", "array"] },
+        "type": { "enum": ["string", "boolean", "array", "object"] },
         "required": { "type": "boolean" },
         "default": {},
         "default_from": { "type": "string", "minLength": 1 },

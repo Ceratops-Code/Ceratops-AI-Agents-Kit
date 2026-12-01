@@ -258,6 +258,7 @@
     "github-contracts": {
       "pytest": [
         "tests/repository_lifecycle/test_contract_engine.py",
+        "tests/repository_lifecycle/test_action_policies.py",
         "tests/repository_lifecycle/test_code_scanning.py"
       ],
       "depends_on": [],
@@ -594,6 +595,7 @@
         "uv",
         "node",
         "npm",
+        "rg",
         "powershell"
       ],
       "environment": [
@@ -1210,9 +1212,9 @@
       "id": "source-search-source",
       "paths": [
         "hooks/bounded-source-search.py",
-        "tools/source_search_mcp.py",
-        "tools/pyproject.toml",
-        "tools/mcp-server.json"
+        "mcp-servers/source_search_mcp/source_search_mcp.py",
+        "mcp-servers/source_search_mcp/pyproject.toml",
+        "mcp-servers/source_search_mcp/mcp-server.json"
       ],
       "suites": [
         "source-search"
@@ -1241,6 +1243,7 @@
         "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/collect_observed_states.py",
         "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/collectors/__init__.py",
         "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/collectors/organization.py",
+        "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/collectors/collect_actions_policies.py",
         "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/collectors/registries.py",
         "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/operations.py",
         "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/organization_validator.py",
@@ -1265,6 +1268,7 @@
       "suites": [
         "repository-compatibility",
         "repository-checks",
+        "repository-health",
         "repository-operations",
         "mcp-identities",
         "artifact-storage",
@@ -1348,7 +1352,6 @@
         "skills/ceratops-repo-lifecycle/scripts/repository_operation.py",
         "skills/ceratops-repo-lifecycle/scripts/run_build_operations.py",
         "skills/ceratops-repo-lifecycle/scripts/execute_skill_actions.py",
-        "skills/ceratops-repo-lifecycle/scripts/check_deployment_receipts.py",
         "skills/ceratops-repo-lifecycle/references/schemas/sdlc.v*.schema.json"
       ],
       "suites": [
@@ -1572,11 +1575,20 @@
         "skills/ceratops-repo-lifecycle/references/contracts/github-org-deterministic-contract.json",
         "skills/ceratops-repo-lifecycle/references/contracts/github-org-nondeterministic-contract.json",
         "skills/ceratops-repo-lifecycle/references/contracts/github-pr-readiness-nondeterministic-contract.json",
-        "skills/ceratops-repo-lifecycle/references/contracts/github-repo-deterministic-contract.json",
         "skills/ceratops-repo-lifecycle/references/contracts/github-repo-nondeterministic-contract.json"
       ],
       "suites": [
         "github-contracts"
+      ]
+    },
+    {
+      "id": "repository-health-contract",
+      "paths": [
+        "skills/ceratops-repo-lifecycle/references/contracts/github-repo-deterministic-contract.json"
+      ],
+      "suites": [
+        "github-contracts",
+        "repository-health"
       ]
     },
     {
@@ -1985,6 +1997,9 @@
         "github-contracts",
         "repository-checks",
         "dependabot-coverage",
+        "github-dependencies",
+        "repository-compatibility",
+        "repository-health",
         "repository-operations"
       ]
     },
@@ -2163,7 +2178,11 @@
       ],
       "suites": [
         "github-contracts",
+        "repository-health",
+        "repository-checks",
         "dependabot-coverage",
+        "github-dependencies",
+        "repository-compatibility",
         "github-workflows"
       ]
     },
@@ -2257,7 +2276,7 @@
     {
       "id": "completed-build-records",
       "paths": [
-        ".build/**"
+        ".ceratops/build/**"
       ],
       "reason": "Build receipts and compact outcomes select reuse; they are not executable inputs to the checks they record."
     },

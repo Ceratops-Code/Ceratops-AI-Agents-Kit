@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build one bounded evidence packet for a manifest-backed installed skill.
 
-The caller names the installed skill and every non-repository automation root.
+The caller names one installed skill or supplies a completed inventory of them.
 This helper never discovers sibling installed skills. It resolves attributable
 source surfaces and runs the installed source checker with its pinned Python
 runtime so the subsequent semantic review can stay inside the packet.
@@ -65,6 +65,19 @@ def read_json(path: pathlib.Path, label: str) -> dict[str, Any]:
         raise PacketError(f"{label} is unreadable: {path}") from exc
     if not isinstance(value, dict):
         raise PacketError(f"{label} must be one JSON object: {path}")
+    if label == "review inventory":
+        rows = value.get("skills")
+        if value.get("status") != "inventory" or not isinstance(rows, list):
+            raise PacketError(f"Expected an installed-skill inventory: {path}")
+        names: set[str] = set()
+        for row in rows:
+            name = row.get("skill") if isinstance(row, dict) else None
+            if not isinstance(name, str) or not SKILL_RE.fullmatch(name) or name in names:
+                raise PacketError(f"Invalid or repeated inventory skill: {name!r}")
+            if not all(isinstance(row.get(field), str) and pathlib.Path(row[field]).is_absolute()
+                       for field in ("source_repository_root", "installed_path")):
+                raise PacketError(f"Inventory paths must be absolute for {name}")
+            names.add(name)
     return value
 
 
@@ -275,7 +288,12 @@ def run_validator(
             timeout=180,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise PacketError("skill-scoped source validator was unavailable or timed out") from exc
+        raise source_provenance.SourceError(
+            f"Could not run the source checker for {skill}: {exc}",
+            details={"command": command, "cwd": str(repo), "exit_code": None,
+                     "stdout": str(getattr(exc, "stdout", None) or "<absent>")[:CAPTURE_LIMIT],
+                     "stderr": str(getattr(exc, "stderr", None) or "<absent>")[:CAPTURE_LIMIT]},
+        ) from exc
     return {
         "path": relative(repo, validator),
         "origin": origin,
@@ -319,7 +337,9 @@ def configured_root_settings(installed_skill: pathlib.Path, blockers: list[str])
     return evidence
 
 
-def packet(args: argparse.Namespace) -> dict[str, Any]:
+def packet(
+    args: argparse.Namespace, *, shared_sources: source_provenance.ReviewSources | None = None,
+) -> dict[str, Any]:
     """Resolve the selected installed skill and its attributable review surfaces."""
 
     skill = args.skill.strip()
@@ -344,7 +364,7 @@ def packet(args: argparse.Namespace) -> dict[str, Any]:
     if runtime["schema"] != RUNTIME_SCHEMA or runtime["skill"] != skill:
         raise PacketError("direct runtime manifest identity is unsupported")
     repo, retained_paths, source_origin = source_provenance.resolve_review_source(
-        runtime, args.repo_root, args.output.resolve())
+        runtime, args.repo_root, args.output.resolve(), shared_sources=shared_sources)
 
     source_value = str(runtime["source_path"])
     source_pure = pathlib.PurePosixPath(source_value)
@@ -483,8 +503,11 @@ def packet(args: argparse.Namespace) -> dict[str, Any]:
 def output_path(path: pathlib.Path) -> pathlib.Path:
     """Require one new evidence file under an existing directory."""
 
-    target = path.expanduser().resolve()
-    if target.exists() or target.is_symlink():
+    supplied = path.expanduser()
+    if supplied.is_symlink() or supplied.is_junction():
+        raise PacketError(f"output cannot be a link: {supplied}")
+    target = supplied.resolve()
+    if target.exists():
         raise PacketError(f"output already exists: {target}")
     if not target.parent.is_dir():
         raise PacketError(f"output parent is unavailable: {target.parent}")
@@ -492,9 +515,11 @@ def output_path(path: pathlib.Path) -> pathlib.Path:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Create the one-skill packet command line."""
+    """Select individual packet, inventory or cleanup operation."""
 
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inventory", type=pathlib.Path,
+                        help="prepare the supplied inventory's reports and keep their sources open until finish or EOF")
     parser.add_argument("--skill")
     parser.add_argument("--repo-root", type=pathlib.Path)
     parser.add_argument("--installed-skill", type=pathlib.Path)
@@ -512,27 +537,97 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Write one packet and return payload-free success."""
+    """Prepare the requested evidence and retire views after their readers finish."""
 
     parser = build_parser()
     args = parser.parse_args(argv)
     building = (args.skill, args.repo_root, args.installed_skill, args.output)
-    if args.cleanup_output is not None:
+    if args.inventory is not None:
+        if any(value is not None for value in building) or args.cleanup_output is not None:
+            parser.error("--inventory cannot be combined with individual packet inputs or cleanup")
+    elif args.cleanup_output is not None:
         if any(value is not None for value in building) or args.automation_root:
             parser.error("--cleanup-output cannot be combined with packet inputs")
     elif any(value is None for value in building):
         parser.error("--skill, --repo-root, --installed-skill and --output are required")
-    supplied = (args.cleanup_output or args.output).expanduser()
-    if supplied.is_symlink() or getattr(supplied, "is_junction", lambda: False)():
+    supplied = (args.inventory or args.cleanup_output or args.output).expanduser()
+    if supplied.is_symlink() or supplied.is_junction() or supplied.parent.is_symlink() or supplied.parent.is_junction():
         parser.error("packet output cannot be a link")
     target = supplied.resolve()
     try:
         if not target.parent.is_dir():
             raise PacketError(f"output parent is unavailable: {target.parent}")
-        # A single parent lock protects packet creation and cleanup, without
-        # leaving one lock file per report. Fresh calls discard only owned views.
-        with source_provenance.source_lock(target.parent / "._skill-source-reports.lock"):
-            if args.cleanup_output is not None:
+        workspace = target.parent
+        family = "_global-skills-consistency-review-"
+        if args.inventory is not None:
+            # The scheduled caller already supplies a private project-temp run
+            # directory. Only this named family reserves sources/ and packet files.
+            if not workspace.name.startswith(family) or workspace.name == family:
+                raise PacketError(f"Use the dedicated {family}<run> temporary directory for inventory reviews")
+            if target.name != "_inventory.json":
+                raise PacketError("Use _inventory.json in the run directory so every skill can use <skill>.json")
+            # Each scheduled run has its own existing temp directory and inventory.
+            # An OS lock held through the review distinguishes a live reader from
+            # an abandoned tree. Standalone packet directories have no shared sources.
+            for previous in workspace.parent.glob(family + "*"):
+                if previous == workspace or previous.is_symlink() or previous.is_junction() or not previous.is_dir():
+                    continue
+                previous_lock = previous / "._skill-source-reports.lock"
+                old_inventory = previous / target.name
+                if not (previous_lock.is_file() or (old_inventory.is_file() and (previous / "sources").is_dir())):
+                    continue
+                try:
+                    with source_provenance.source_lock(previous_lock, wait=False, retire_empty_directory=True):
+                        if not old_inventory.exists():
+                            continue
+                        if old_inventory.is_symlink() or old_inventory.is_junction():
+                            raise PacketError(f"Previous inventory is a link: {old_inventory}")
+                        old_rows = read_json(old_inventory, "review inventory")["skills"]
+                        source_provenance.remove_review_source(old_inventory, retire_inventory=True, packets=[
+                            previous / (entry["skill"] + ".json") for entry in old_rows
+                        ])
+                except source_provenance.SourceBusy:
+                    continue
+
+        with source_provenance.source_lock(workspace / "._skill-source-reports.lock",
+                                           wait=args.inventory is None, retire_empty_directory=args.inventory is not None):
+            if args.inventory is not None:
+                inventory = read_json(target, "review inventory")
+                rows = inventory["skills"]
+                packets = [workspace / (entry["skill"] + ".json") for entry in rows]
+                source_provenance.remove_review_source(target, packets=packets)
+                for output in packets:
+                    output_path(output)
+                shared_sources: source_provenance.ReviewSources = {}
+                blocked = []
+                try:
+                    (workspace / "sources").mkdir()
+                    for entry, output in zip(rows, packets, strict=True):
+                        selection = argparse.Namespace(
+                            skill=entry["skill"], repo_root=pathlib.Path(entry["source_repository_root"]),
+                            installed_skill=pathlib.Path(entry["installed_path"]), output=output,
+                            automation_root=args.automation_root,
+                        )
+                        try:
+                            result = packet(selection, shared_sources=shared_sources)
+                        except (PacketError, source_provenance.SourceError, OSError, ValueError) as exc:
+                            # An unavailable revision blocks only the skills that depend on it.
+                            blocked.append(entry["skill"])
+                            result = {"schema": SCHEMA, "status": "blocked", "identity": entry,
+                                      "blockers": [str(exc)], "details": getattr(exc, "details", {})}
+                        output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n",
+                                          encoding="utf-8", newline="\n")
+                    print(json.dumps({"status": "packets_ready", "reports": [str(path) for path in packets],
+                                      "blocked_skills": blocked,
+                                      "inventory_blockers": inventory.get("blockers", [])}), flush=True)
+                    # The caller keeps stdin open while using the paths in these
+                    # reports. No timers, polling or age guesses about other readers.
+                    answer = sys.stdin.readline()
+                    if answer and answer.strip() != "finish":
+                        raise PacketError("Expected finish after consuming the review packets")
+                finally:
+                    source_provenance.remove_review_source(target, packets=packets, retire_inventory=True)
+            elif args.cleanup_output is not None:
                 if target.exists() and read_json(target, "review packet").get("schema") != SCHEMA:
                     raise PacketError("cleanup target is not a skill review packet")
                 source_provenance.remove_review_source(target)

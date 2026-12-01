@@ -1,7 +1,7 @@
 [project]
 name = "ceratops-ai-agents-kit-tooling"
 version = "0.0.0"
-requires-python = "==3.14.9"
+requires-python = "==3.14.10"
 dependencies = [
   "filelock==4.2.9",
   "PyYAML==6.0.3",
@@ -11,6 +11,7 @@ dependencies = [
   "tzdata==2026.6",
   "tomlkit==0.15.2",
   "psutil==7.2.2",
+  "semantic-version==2.10.0",
 ]
 
 [dependency-groups]
@@ -20,7 +21,7 @@ dev = ["mcp==2.3.0", "mypy==2.4.1", "pytest==9.2.0", "ruff==0.17.3", "yamllint==
 package = false
 
 [tool.uv.workspace]
-members = ["../tools", "../mcp-servers/ceratops_mcp_server_manager"]
+members = ["../mcp-servers/source_search_mcp", "../mcp-servers/ceratops_mcp_server_manager"]
 
 [tool.ceratops.test-support]
 managed = true

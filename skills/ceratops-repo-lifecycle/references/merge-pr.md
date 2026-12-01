@@ -23,9 +23,8 @@ detected before merge.
   merge --pr NUMBER_OR_URL --repo-root PATH
   --repo OWNER/REPO [--expected-head SHA] [--admin] [--delete-branch]
   [--merge-method merge|squash|rebase]`.
-  `--admin` is the explicit authorization for the helper's narrowly scoped,
-  temporary admin-enforcement bypass when required review is the sole accepted
-  blocker for an immediate merge.
+  With `--admin` the helper requests GitHub's administrator merge for that exact
+  PR head.
 - (D) Post-merge sync helper:
   `python "<skill-root>/scripts/github_pr_workflow/__main__.py"
   sync --repo-root PATH --main-branch main
@@ -88,8 +87,7 @@ detected before merge.
   merge --repo-root PATH --repo
   OWNER/REPO` for ready direct merges; it runs PR readiness, waits on the Codex
   review and conversation-resolution gates, revalidates CI and requested-change
-  state, merges the exact head, verifies the live PR state, restores any
-  unfinished admin-enforcement checkpoint, and emits compact JSON.
+  state, merges the exact head, and reports the resulting GitHub PR state.
 - (D) When not using the merge subcommand, run
   `python "<skill-root>/scripts/github_pr_workflow/__main__.py"
   validate --cwd PATH` before merge or auto-merge decisions and run `python
@@ -118,25 +116,14 @@ detected before merge.
 - Confirm required checks, conversations, Codex review gate, and strict
   status-check freshness are satisfied; `REVIEW_REQUIRED` does not block
   explicitly requested direct admin merges, but requested changes still block.
-- (D) The merge helper may change protection only for an immediate `--admin`
-  merge when final gated readiness reports `REVIEW_REQUIRED` and the base
-  branch's dedicated `enforce_admins` state is enabled. Ordinary and auto
-  merges never create this bypass.
-- (D) Before disabling, the helper persists the minimum repo-scoped restore
-  checkpoint. It DELETEs only the dedicated admin-enforcement endpoint
-  immediately before the exact-head merge, restores the initial state in
-  `finally`, reads it back on the fixed 0-, 2-, and 5-second schedule, and
-  removes the checkpoint only after an exact Boolean match. Later merge work
-  restores unfinished checkpoints first.
-- If disabling fails, do not attempt merge. If restoration cannot be verified,
-  treat the result as critical and retain repository, base branch, PR, exact
-  head, observed merge state, and the dedicated-endpoint recovery action.
+- An immediate administrator merge uses `gh pr merge --admin --match-head-commit`
+  with the head that passed the gates. GitHub decides whether its rules permit it.
+  If GitHub refuses, return its error.
 - If workflow refs or Actions permissions changed, confirm no mutable external
   action refs violate the repo policy.
 - Use `python "<skill-root>/scripts/github_pr_workflow/__main__.py"
   merge --repo-root PATH --repo OWNER/REPO`
-  for admin direct merges; do not reproduce its protection toggle in callers or
-  replace it with raw `gh pr merge --admin` when required-review bypass is needed.
+  for direct administrator merges after the required gates.
 - For remote-only PR merges, run `gh pr merge <number> --repo OWNER/REPO` from
   an existing non-repo directory such as `$CODEX_HOME`.
 - Use `gh pr merge --auto` only when the user explicitly wants GitHub to defer
@@ -166,7 +153,6 @@ detected before merge.
 - A fresh pre-merge PR readiness check and fresh Codex review gate backed the
   merge decision.
 - Post-merge state was verified separately from the live PR endpoint.
-- Any admin-enforcement bypass was restored and read back before success.
 - Local repo state, branch, remotes, refs, worktree cleanliness, and retained
   safety branches were verified.
 

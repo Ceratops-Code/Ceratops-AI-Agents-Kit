@@ -83,7 +83,7 @@ def _scope_path(repo_root: pathlib.Path, target_branch: str) -> pathlib.Path:
     digest = hashlib.sha256(target_branch.encode("utf-8")).hexdigest()
     return (
         _common_git_dir(repo_root)
-        / "codex"
+        / "ceratops"
         / "repository-lifecycle"
         / "promotions"
         / f"sha256-{digest}.json"
@@ -104,7 +104,7 @@ def _preflight_preserved_worktrees(
     repo_root: pathlib.Path,
     scope: dict[str, Any],
 ) -> list[dict[str, str]]:
-    """Classify every registered selected path before remote mutation."""
+    """Identify registered worktree paths outside automatic cleanup."""
 
     preserved: list[dict[str, str]] = []
     for source in scope["sources"]:
@@ -230,15 +230,11 @@ def _validated_scope(
         raise PendingWorkError(
             "Pending-work manager accepts only its generated scope path."
         )
-    args = argparse.Namespace(
-        pending_work_check=True,
-        pending_work_scope=path,
-        head_branch=target_branch,
+    raw_scope = _read_scope(path)
+    scope = preserve_check_references.parse_promotion_scope(
+        raw_scope, repo_root, target_branch, target_commit, ship.ShipError,
     )
-    _, scope = preserve_check_references.load_pending_work_scope(args, repo_root, target_commit, ship.ShipError)
-    if scope is None:
-        raise PendingWorkError("Pending-work scope unexpectedly disabled its check.")
-    if _read_scope(path) != scope:
+    if raw_scope != scope:
         preserve_check_references.write_scope(path, scope)
     return scope
 
@@ -261,7 +257,9 @@ def _branch_exists(repo_root: pathlib.Path, branch: str) -> bool:
         cwd=repo_root,
     )
     if result.returncode not in {0, 1}:
-        raise PendingWorkError(f"Could not verify pending-work branch {branch!r}.")
+        raise CommandError(
+            f"Could not read pending-work branch {branch!r}.", completed=result
+        )
     return result.returncode == 0
 
 
@@ -317,53 +315,28 @@ def _scope_with_sources(
     }
 
 
-def _recover_completed_deletions(
+def _remove_missing_source_records(
     repo_root: pathlib.Path,
     path: pathlib.Path,
     scope: dict[str, Any],
-) -> dict[str, Any] | None:
-    """Retire only evidence-proven interruptions after helper-owned deletion.
+) -> dict[str, Any]:
+    """Remove absent branch names without authorizing any filesystem cleanup.
 
-    ``deleting`` is written before cleanup begins. A missing branch alone is
-    never sufficient: its recorded source commit must still exist and be
-    contained in this scope's recorded target. Any residual-worktree record is
-    completed before the source identity is discarded.
+    Complete every Git lookup before writing so a lookup failure preserves the
+    original record. A branch's absence says nothing about residual worktrees.
     """
 
-    retained: list[dict[str, str]] = []
-    changed = False
-    target_commit = str(scope["target_commit"])
-    for source in scope["sources"]:
-        normalized = {
-            "branch": str(source["branch"]),
-            "commit": str(source["commit"]),
-            "state": str(source["state"]),
-        }
-        branch = normalized["branch"]
-        if (
-            normalized["state"] != "deleting"
-            or _branch_exists(repo_root, branch)
-            or not _commit_exists(repo_root, normalized["commit"])
-            or not _is_ancestor(repo_root, normalized["commit"], target_commit)
-        ):
-            retained.append(normalized)
-            continue
-        residual_record = _residual_cleanup_record_path(path, branch)
-        if residual_record.exists():
-            residual_preserved = _finish_recorded_residual_cleanup(
-                repo_root, residual_record
-            )
-            if residual_preserved is not None:
-                _remove_completed_state_file(residual_record)
-        changed = True
-    if not changed:
+    retained = [
+        dict(source) for source in scope["sources"]
+        if _branch_exists(repo_root, str(source["branch"]))
+    ]
+    if len(retained) == len(scope["sources"]):
         return scope
-    if retained:
-        recovered = _scope_with_sources(scope, retained)
-        preserve_check_references.write_scope(path, recovered)
-        return recovered
-    _remove_completed_state_file(path)
-    return None
+    # A deleted task branch leaves no cleanup work. The target commit still
+    # records the promotion that accepted this release.
+    updated = _scope_with_sources(scope, retained)
+    preserve_check_references.write_scope(path, updated)
+    return updated
 
 
 def _set_source_state(
@@ -504,6 +477,7 @@ def record_scope(
     target_commit: str,
     source_branches: list[str],
     preserve_divergent_target: bool = False,
+    reviewed_release_inputs: list[str] | None = None,
 ) -> dict[str, object]:
     """Atomically advance one integration target's selected source scope."""
 
@@ -512,6 +486,8 @@ def record_scope(
     _validate_branch(repo_root, target_branch)
     if ship.FULL_SHA_RE.fullmatch(target_commit) is None:
         raise PendingWorkError("Target commit must be a full Git SHA.")
+    if any(not ship.FULL_SHA_RE.fullmatch(commit) for commit in reviewed_release_inputs or ()):
+        raise PendingWorkError("Reviewed release inputs must be full Git commit IDs.")
     if len(set(source_branches)) != len(source_branches):
         raise PendingWorkError("Source branches must be unique.")
     if target_branch in source_branches:
@@ -574,6 +550,7 @@ def record_scope(
             target_branch=target_branch,
             target_commit=recorded_target.lower(),
         )
+        existing = _remove_missing_source_records(repo_root, path, existing)
         old_target = str(existing["target_commit"])
         target_history_diverged = False
         if old_target != target_commit:
@@ -613,9 +590,7 @@ def record_scope(
                 target_branch=target_branch,
             )
         else:
-            recovered_existing = _recover_completed_deletions(
-                repo_root, path, existing
-            )
+            recovered_existing = existing
         if not target_history_diverged and recovered_existing is not None:
             existing = recovered_existing
             candidate_existing = {**existing, "target_commit": target_commit}
@@ -711,13 +686,13 @@ def record_scope(
         "target_commit": target_commit,
         "sources": merged,
     }
+    if reviewed_release_inputs:
+        scope["reviewed_release_inputs"] = sorted(set(reviewed_release_inputs))
+    elif raw_existing and raw_existing.get("target_commit") == target_commit and raw_existing.get("reviewed_release_inputs"):
+        scope["reviewed_release_inputs"] = raw_existing["reviewed_release_inputs"]
+    if raw_existing and raw_existing.get("target_commit") == target_commit and "timings_seconds" in raw_existing:
+        scope["timings_seconds"] = raw_existing["timings_seconds"]
     preserve_check_references.write_scope(path, scope)
-    _validated_scope(
-        repo_root,
-        path,
-        target_branch=target_branch,
-        target_commit=target_commit,
-    )
     result: dict[str, object] = {
         "status": "ready",
         "target_branch": target_branch,
@@ -736,8 +711,9 @@ def check_scope(
     *,
     target_branch: str,
     target_commit: str,
+    preserve_changed_work: bool = False,
 ) -> dict[str, object]:
-    """Recheck every branch named by one exact persisted scope."""
+    """Inspect recorded branches, preserving changed work during post-merge cleanup."""
 
     expected_path = _scope_path(repo_root, target_branch)
     if path.resolve() != expected_path:
@@ -761,12 +737,15 @@ def check_scope(
         target_branch=target_branch,
         target_commit=target_commit,
     )
-    recovered_scope = _recover_completed_deletions(repo_root, path, scope)
-    if recovered_scope is None:
-        return _ready_without_scope()
-    scope = recovered_scope
-    preserved_worktrees = _preflight_preserved_worktrees(repo_root, scope)
+    scope = _remove_missing_source_records(repo_root, path, scope)
     findings = ship._pending_work_findings(repo_root, scope)
+    if preserve_changed_work and findings:
+        scope, preserved_sources = _preserve_evolved_sources(scope, findings)
+        if preserved_sources:
+            preserve_check_references.write_scope(path, scope)
+            preserved_branches = {source["branch"] for source in preserved_sources}
+            findings = [finding for finding in findings if finding["subject"] not in preserved_branches]
+    preserved_worktrees = _preflight_preserved_worktrees(repo_root, scope)
     if findings:
         result: dict[str, object] = {
             "status": "pending_work",
@@ -789,52 +768,36 @@ def check_scope(
     return result
 
 
-def prepare_scope(
+def select_promotion_for_cleanup(
     repo_root: pathlib.Path,
     *,
     target_branch: str,
     target_commit: str | None = None,
 ) -> dict[str, object]:
-    """Resume the recorded target identity and recheck its selected scope."""
+    """Select a recorded promotion only when the shipped commit contains it."""
 
     _validate_branch(repo_root, target_branch)
     path = _scope_path(repo_root, target_branch)
     if not path.exists():
         return _ready_without_scope()
-    recorded_scope = _normalize_legacy_scope(
-        repo_root,
-        path,
-        target_branch=target_branch,
-    )
-    if recorded_scope is None:
-        return _ready_without_scope()
-    recorded_commit = recorded_scope.get("target_commit")
-    if (
-        not isinstance(recorded_commit, str)
-        or ship.FULL_SHA_RE.fullmatch(recorded_commit) is None
-    ):
+    recorded_commit = _read_scope(path).get("target_commit")
+    if not isinstance(recorded_commit, str) or ship.FULL_SHA_RE.fullmatch(recorded_commit) is None:
         raise PendingWorkError("Pending-work scope has an invalid target commit.")
     if target_commit is not None:
-        target_commit = target_commit.lower()
         if ship.FULL_SHA_RE.fullmatch(target_commit) is None:
             raise PendingWorkError("Target commit must be a full Git SHA.")
-        if target_commit != recorded_commit:
-            raise PendingWorkError(
-                "Explicit target commit does not match the retained pending-work scope."
-            )
-    require_success(
-        _git(repo_root, "cat-file", "-e", f"{recorded_commit}^{{commit}}"),
-        cwd=repo_root,
-    )
+        if not _commit_exists(repo_root, recorded_commit) or not _is_ancestor(
+            repo_root, recorded_commit, target_commit
+        ):
+            # Another release's record stays available to its own cleanup.
+            return _ready_without_scope()
     return check_scope(
-        repo_root,
-        path,
-        target_branch=target_branch,
-        target_commit=recorded_commit,
+        repo_root, path, target_branch=target_branch, target_commit=recorded_commit,
+        preserve_changed_work=target_commit is not None,
     )
 
 
-def finalize_scope(
+def remove_completed_task_work(
     repo_root: pathlib.Path,
     path: pathlib.Path,
     *,
@@ -845,7 +808,7 @@ def finalize_scope(
     retention_reason: Callable[[str, pathlib.Path | None], str | None] | None = None,
     remove_branch: Callable[[pathlib.Path, str, str], None] | None = None,
 ) -> dict[str, object]:
-    """Late-recheck selected work and prune only eligible cleanup parents.
+    """Remove eligible finished task branches and worktrees after shipping.
 
     Ship supplies its thread/path retention guard and expected-head ref remover;
     standalone scope callers retain the native Git merged-branch deletion gate.
@@ -856,6 +819,7 @@ def finalize_scope(
         path,
         target_branch=target_branch,
         target_commit=target_commit,
+        preserve_changed_work=True,
     )
     if checked["status"] != "ready":
         return checked
@@ -889,6 +853,8 @@ def finalize_scope(
     preserved_worktrees: list[dict[str, str]] = []
     cleanup_roots: set[pathlib.Path] = set()
     sources = list(scope["sources"])
+    if not sources:
+        _remove_completed_state_file(path)
     for source in sources:
         branch = str(source["branch"])
         if branch in {current_branch, target_branch}:
@@ -999,6 +965,7 @@ def build_parser() -> argparse.ArgumentParser:
     record.add_argument("--target-branch", required=True)
     record.add_argument("--target-commit", required=True)
     record.add_argument("--source-branch", action="append", required=True)
+    record.add_argument("--reviewed-release-input", action="append", default=[])
     record.add_argument("--preserve-divergent-target", action="store_true")
 
     check = subparsers.add_parser("check")
@@ -1031,7 +998,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "discard-check-references":
             result = preserve_check_references.discard_check_references(repo_root, args.target_branch)
         elif args.command == "prepare":
-            result = prepare_scope(
+            result = select_promotion_for_cleanup(
                 repo_root,
                 target_branch=args.target_branch,
                 target_commit=(
@@ -1045,6 +1012,7 @@ def main(argv: list[str] | None = None) -> int:
                 target_commit=args.target_commit.lower(),
                 source_branches=args.source_branch,
                 preserve_divergent_target=args.preserve_divergent_target,
+                reviewed_release_inputs=args.reviewed_release_input,
             )
         elif args.command == "check":
             result = check_scope(
@@ -1054,7 +1022,7 @@ def main(argv: list[str] | None = None) -> int:
                 target_commit=args.target_commit.lower(),
             )
         else:
-            result = finalize_scope(
+            result = remove_completed_task_work(
                 repo_root,
                 args.scope,
                 target_branch=args.target_branch,
