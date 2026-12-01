@@ -992,19 +992,19 @@ class RepositoryHealthTests(unittest.TestCase):
                 for attempt in range(2):
                     with self.subTest(fault=fault, attempt=attempt):
                         process = mock.Mock(pid=101)
-                        parent = mock.Mock(pid=101)
+                        parent_process = mock.Mock(pid=101)
                         child_process = mock.Mock(pid=202)
-                        parent.children.return_value = [child_process]
-                        with mock.patch.object(health_targets.psutil, "Process", return_value=parent), \
+                        parent_process.children.return_value = [child_process]
+                        with mock.patch.object(health_targets.psutil, "Process", return_value=parent_process), \
                              mock.patch.object(health_targets.psutil, "wait_procs", return_value=([], [])) as wait:
                             if fault == "child_gone":
                                 child_process.kill.side_effect = health_targets.psutil.NoSuchProcess(202)
                             elif fault == "root_gone":
-                                parent.kill.side_effect = health_targets.psutil.NoSuchProcess(101)
+                                parent_process.kill.side_effect = health_targets.psutil.NoSuchProcess(101)
                             elif fault == "child_denied":
                                 child_process.kill.side_effect = health_targets.psutil.AccessDenied(202)
                             elif fault == "enumeration_denied":
-                                parent.children.side_effect = health_targets.psutil.AccessDenied(101)
+                                parent_process.children.side_effect = health_targets.psutil.AccessDenied(101)
                             elif fault == "wait_denied":
                                 wait.side_effect = health_targets.psutil.AccessDenied(101)
                             elif fault == "survivor":
@@ -1012,14 +1012,14 @@ class RepositoryHealthTests(unittest.TestCase):
                             elif fault == "child_interrupt":
                                 child_process.kill.side_effect = KeyboardInterrupt
                             elif fault == "root_interrupt":
-                                parent.kill.side_effect = KeyboardInterrupt
+                                parent_process.kill.side_effect = KeyboardInterrupt
                             elif fault == "wait_interrupt":
                                 wait.side_effect = KeyboardInterrupt
                             if fault.endswith("interrupt"):
                                 with self.assertRaises(KeyboardInterrupt):
                                     health_targets.stop_health_process_tree(process)
                                 child_process.kill.side_effect = None
-                                parent.kill.side_effect = None
+                                parent_process.kill.side_effect = None
                                 wait.side_effect = None
                                 self.assertIsNone(health_targets.stop_health_process_tree(process))
                             else:
@@ -1029,7 +1029,7 @@ class RepositoryHealthTests(unittest.TestCase):
                                     process.kill.assert_called_once()
                                 else:
                                     self.assertIsNone(error)
-                                    parent.children.assert_called_once_with(recursive=True)
+                                    parent_process.children.assert_called_once_with(recursive=True)
                                     process.wait.assert_called_once_with(timeout=health_targets.HEALTH_CLEANUP_SECONDS)
 
         def running(pid: int) -> bool:
