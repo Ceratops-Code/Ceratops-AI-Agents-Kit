@@ -983,6 +983,55 @@ class RepositoryHealthTests(unittest.TestCase):
     def test_health_contract_timeout_stops_descendants_and_preserves_evidence(self) -> None:
         """Exercise the native tree stop, including inherited output handles."""
 
+        if sys.platform == "win32":
+            # Completed kills may race with process exit; unavailable ownership
+            # or surviving members must still retain the contract's evidence.
+            for fault in ("none", "child_gone", "root_gone", "child_denied",
+                          "enumeration_denied", "wait_denied", "survivor",
+                          "child_interrupt", "root_interrupt", "wait_interrupt"):
+                for attempt in range(2):
+                    with self.subTest(fault=fault, attempt=attempt):
+                        process = mock.Mock(pid=101)
+                        parent = mock.Mock(pid=101)
+                        child_process = mock.Mock(pid=202)
+                        parent.children.return_value = [child_process]
+                        with mock.patch.object(health_targets.psutil, "Process", return_value=parent), \
+                             mock.patch.object(health_targets.psutil, "wait_procs", return_value=([], [])) as wait:
+                            if fault == "child_gone":
+                                child_process.kill.side_effect = health_targets.psutil.NoSuchProcess(202)
+                            elif fault == "root_gone":
+                                parent.kill.side_effect = health_targets.psutil.NoSuchProcess(101)
+                            elif fault == "child_denied":
+                                child_process.kill.side_effect = health_targets.psutil.AccessDenied(202)
+                            elif fault == "enumeration_denied":
+                                parent.children.side_effect = health_targets.psutil.AccessDenied(101)
+                            elif fault == "wait_denied":
+                                wait.side_effect = health_targets.psutil.AccessDenied(101)
+                            elif fault == "survivor":
+                                wait.return_value = ([], [child_process])
+                            elif fault == "child_interrupt":
+                                child_process.kill.side_effect = KeyboardInterrupt
+                            elif fault == "root_interrupt":
+                                parent.kill.side_effect = KeyboardInterrupt
+                            elif fault == "wait_interrupt":
+                                wait.side_effect = KeyboardInterrupt
+                            if fault.endswith("interrupt"):
+                                with self.assertRaises(KeyboardInterrupt):
+                                    health_targets.stop_health_process_tree(process)
+                                child_process.kill.side_effect = None
+                                parent.kill.side_effect = None
+                                wait.side_effect = None
+                                self.assertIsNone(health_targets.stop_health_process_tree(process))
+                            else:
+                                error = health_targets.stop_health_process_tree(process)
+                                if fault in {"child_denied", "enumeration_denied", "wait_denied", "survivor"}:
+                                    self.assertIn("process-tree cleanup failed", error)
+                                    process.kill.assert_called_once()
+                                else:
+                                    self.assertIsNone(error)
+                                    parent.children.assert_called_once_with(recursive=True)
+                                    process.wait.assert_called_once_with(timeout=health_targets.HEALTH_CLEANUP_SECONDS)
+
         def running(pid: int) -> bool:
             if os.name == "nt":
                 result = subprocess.run(

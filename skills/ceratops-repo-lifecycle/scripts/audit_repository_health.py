@@ -30,6 +30,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import psutil
+
 from collect_repository_targets import (
     RepositoryScopeConfig,
     RepositoryScopeError,
@@ -550,7 +552,8 @@ def running_linux_process_group_pids(process_group_id: int) -> list[int]:
 def stop_health_process_tree(process: subprocess.Popen[Any]) -> str | None:
     """Stop only this contract's descendants, then reap its root with a deadline.
 
-    Windows needs the root alive for taskkill to discover its descendants. Unix
+    Windows captures descendants while the root is alive and uses psutil's
+    process identities instead of taskkill's recursive PID traversal. Unix
     contracts start a separate session so killing their group cannot hit another
     concurrent check. Linux also waits for live group members to stop, since
     reaping the root alone does not wait for its children. A failed tree stop
@@ -562,23 +565,26 @@ def stop_health_process_tree(process: subprocess.Popen[Any]) -> str | None:
     cleanup_deadline = time.monotonic() + HEALTH_CLEANUP_SECONDS
     try:
         if sys.platform == "win32":
-            result = subprocess.run(
-                ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=HEALTH_CLEANUP_SECONDS,
-                creationflags=subprocess.CREATE_NO_WINDOW,
+            root = psutil.Process(process.pid)
+            members = root.children(recursive=True) + [root]
+            for member in members:
+                try:
+                    member.kill()
+                except psutil.NoSuchProcess:
+                    pass  # This captured process has already stopped.
+                except psutil.Error as exc:
+                    errors.append(f"termination failed for PID {member.pid}: {exc}")
+            _, alive = psutil.wait_procs(
+                members, timeout=max(0.0, cleanup_deadline - time.monotonic())
             )
-            if result.returncode:
-                detail = (result.stderr or result.stdout).strip()
-                errors.append(f"taskkill exited {result.returncode}: {detail}")
+            if alive:
+                errors.append(f"processes still running: {sorted(member.pid for member in alive)}")
         else:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass  # The entire group already exited before the stop request.
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, psutil.Error) as exc:
         errors.append(str(exc))
     if errors:
         try:
