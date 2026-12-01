@@ -7,15 +7,17 @@ Trixie is an emerald triceratops companion packaged in the Codex v2 pet format.
 - [spritesheet.png](spritesheet.png) is the **1536 × 2288** atlas that Codex loads. Each cell is 192 × 208 pixels. [pet.json](pet.json) points to this file.
 - [spritesheet-6144x9152.png](spritesheet-6144x9152.png) is the **6144 × 9152** master. Each cell is 768 × 832 pixels. Keep it for editing; do not install it in place of the runtime atlas.
 
-[All Rows.png](<All Rows.png>) is a separate **12672 × 9344** comparison sheet, not an installable atlas. It keeps all 11 rows of each master at their original resolution. The earlier V2 with the bounding run is on the left; the V2 with the original run, wrist wave, and tongue gesture is on the right. Row labels sit between the two sheets, outside the artwork.
+[All Rows.png](<All Rows.png>) is a **19200 × 10368** reference sheet, not an installable atlas. Read it left to right: the original bounding-run version, the version with the tongue gesture, then the final version with the front-facing hop and ready nod. The first two panels retain their original pixels and headings; the panel marked **FINAL TRIXIE V2** is an exact copy of the current 11-row master. Below the first two panels are the original and continuous eight-frame bounds. These bonus strips do not play in the pet.
 
-Both files have 8 columns and 11 rows. The first nine rows hold 57 animation frames. The third row uses the previous Trixie's eight-frame leftward run, with only the purple edge tint removed. The second row mirrors each frame separately for rightward movement, in the same order. The last two rows hold 16 look directions, clockwise from up in 22.5° steps. Unused cells are transparent.
+The installable atlas and editing master each have 8 columns and 11 rows. The first nine rows hold 57 animation frames. In row 1 Trixie sleeps and breathes without getting up. Rows 2 and 3 use the earlier eight-frame run in opposite directions, with the purple edge tint removed and the same reduced scale in both. The last two rows hold 16 look directions, clockwise from up in 22.5° steps, at one shared scale. Unused cells are transparent.
 
-Row 4 keeps Trixie’s paw raised throughout the greeting. Frames 1–3 repeat the same inward wrist pose (420 ms total); frame 4 turns the wrist outward (280 ms). On a repeat, the wrist turns inward again without dropping the paw.
+In row 4 Trixie faces the viewer and waves, with the other front leg planted. Frames 1–3 repeat the same inward wrist pose (420 ms total); frame 4 turns the wrist outward (280 ms).
 
-Row 5 uses Codex’s five-frame `jumping` slot for a different gesture: Trixie looks at you, sticks out her tongue, and pulls it back in without leaving the ground. Its first and last frames match. All five share the same four back spikes.
+In row 5 Trixie hops toward the viewer with her beak closed. She crouches, raises both front paws while the rear paws push, leaves the ground, lands on the front paws first, then settles on all four.
 
-All four greeting frames contain high-resolution paw artwork. To export those frames, average each 4 × 4 block with premultiplied alpha. Row 5 was assembled from the 2172 × 724 tongue artwork; reduce its occupied cells separately with Lanczos filtering and premultiplied alpha, removing faint detached edge specks. Clear RGB in fully transparent output pixels. All other cells, including the original run, preserve each runtime pixel as a 4 × 4 block; use nearest-neighbor sampling for those.
+In row 7 she looks at the viewer and tilts her head right and left while waiting for input. In row 8 she taps her front paws in turn while a task is running. In row 9 she looks straight ahead, raises her head in frames 2–3, and lowers it back to level in frames 4–5. In frame 6 only her gaze shifts down and to screen-left. The first five frames last 150 ms each; she holds the final glance for 280 ms.
+
+Use the supplied native PNG for installation. The master combines artwork from different source resolutions; a single nearest-neighbour reduction of the whole master is not the approved native atlas. For future edits, keep one scale and ground reference per animation and preserve transparency when resampling.
 
 ## Install
 
