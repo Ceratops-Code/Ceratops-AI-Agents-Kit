@@ -3,3 +3,4 @@
 *.yml text eol=lf
 *.yaml text eol=lf
 *.py text eol=lf
+codex-pet/Trixie/install.sh text eol=lf

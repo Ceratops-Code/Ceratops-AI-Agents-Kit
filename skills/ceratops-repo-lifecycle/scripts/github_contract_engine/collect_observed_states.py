@@ -119,6 +119,7 @@ CONDITION_STATE_PATTERNS = (
     "published_release_present",
     "linked_artifacts_claimed",
     "local.compatibility.applicable",
+    "local.repository_validation.sdlc_required",
     "local.sdlc_contract.present",
     "local.workflows.unpinned_external_refs",
     "local_repo_path",

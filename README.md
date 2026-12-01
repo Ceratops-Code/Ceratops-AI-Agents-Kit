@@ -6,6 +6,12 @@ The [design draft](docs/design-draft.md) records decisions from the repository
 lifecycle discussion. It is a thread-scoped draft, not an architecture review
 or another governing contract.
 
+## Codex pet: Trixie
+
+The [Trixie pet package and installation guide](codex-pet/Trixie/README.md)
+contains both transparent sprite atlases, the v2 pet definition, and the
+installation scripts.
+
 ## Skills
 
 | Skill | Purpose |
@@ -29,6 +35,11 @@ scope collection and bounded batch execution through
 under `<projects-root>/tmp/Ceratops-AI-Agents-Kit/<task-id>` until the model
 finishes result handling and any requested code-consistency handoff; the health
 cleanup entrypoint then removes only its declared files and empty task root.
+The inherited Renovate preset repositories identified by the shared owner policy
+use their configuration CI without requiring an SDLC declaration. Explicit
+Ceratops declarations retain their ordinary checks. Community scores stay
+visible for every repository; unsupported fork profiles carry an accepted
+unavailability reason and do not fail the community requirement.
 
 The code-consistency skill owns `scripts/prepare_repository_audit.{cmd,py}` in
 its own bundle. Preflight discovers the selected Git root, runtime commands and
@@ -255,7 +266,7 @@ without repository deduplication.
 | `skills/ceratops-repo-lifecycle/references/templates/sdlc.yml.tmpl`, `validate.yml.tmpl`, and `run-actionlint.py.tmpl` | Compatibility generates individual source check groups from the shared check contract. The templates supply SDLC and CI scaffolding and a pinned Actionlint runner. Existing check commands, tooling and Markdown settings are preserved. |
 | `skills/ceratops-repo-lifecycle/scripts/ceratops_repo_compatibility_engine/` | Skill-owned package with the shared compatibility-contract loader, read-only compatibility checks, SDLC-contract validation, rollback-protected Ceratops compatibility application, and version-only bootstrap synchronization; it operates on explicit target repositories and is never copied into them. |
 | `skills/ceratops-repo-lifecycle/scripts/github_pr_workflow/dependency_evidence.py` | Collects exact-commit dependency context and official release metadata, including Android application-plugin POM coordinates from Google Maven and literal Kotlin plugin declarations. Dynamic or ambiguous declarations remain blocked; candidate builds own compatibility checks. |
-| `skills/ceratops-repo-lifecycle/scripts/github_pr_workflow/dependency_finalization.py` | Reviews approved dependency heads against `release/local` with at most 32 concurrent read-only workers. After all workers stop, publishes each eligible release batch to its default branch and checks that it contains the approved commits. |
+| `skills/ceratops-repo-lifecycle/scripts/github_pr_workflow/dependency_finalization.py` | Reviews approved dependency heads against `release/local` with at most 32 concurrent read-only workers. After all workers stop, publishes each eligible release batch to its default branch and checks that it contains the approved commits. Passes each reviewed repository's exact checkout path to the independent sync adapter, preserving owner identity for same-named repositories. |
 | `skills/ceratops-repo-lifecycle/references/templates/skill-sections.json.tmpl` | Repository-neutral template for creating a target repository's live `skills/skill-sections.json`; never a live manifest. |
 | `skills/ceratops-skill-lifecycle/scripts/runtime/install-managed-skills.py` | Owns the managed deployment callable and its CLI: checks installation inputs and the exact source selection before one runtime transaction; handles inventory and explicit prior-owner migration; returns the actual installed/removed skills, source commit, transaction and runtime-cleanup debt. It receives no promotion report and never calls repository cleanup. |
 | `skills/ceratops-skill-lifecycle/scripts/runtime/managed_runtime_builder.py` | Renders desired files before copying, leaves current skills in place, atomically applies manifest-only changes, and stages, activates, rolls back, recovers, and cleans changed skills in one locked transaction. |

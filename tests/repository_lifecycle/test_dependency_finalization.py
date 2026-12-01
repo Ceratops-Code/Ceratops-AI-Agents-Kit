@@ -61,7 +61,7 @@ class DependencyFinalizationTests(unittest.TestCase):
     ) -> tuple[dict[str, Any], list[tuple[str, list[int]]]]:
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
-            repositories = []
+            repositories: list[dict[str, Any]] = []
             states = {}
             for repo in dict.fromkeys(repo for repo, _ in approved):
                 prs = []
@@ -140,6 +140,11 @@ class DependencyFinalizationTests(unittest.TestCase):
                 if missing_after_publication and selected_urls:
                     refresh.side_effect = [refresh.return_value, flow.WorkflowError(f"Cannot find selected PR {selected_urls[0]}")]
                 self.assertEqual(flow.finalize(args), 0)
+                if sync.called:
+                    self.assertEqual(sync.call_args.args[4], {
+                        repository["repo"]: repository["checkout"]["path"]
+                        for repository in repositories
+                    })
                 if selected_urls:
                     selected = flow.parse_pr_identifiers(finalize_urls or selected_urls, urls_only=True)
                     self.assertEqual([item.args for item in live.call_args_list], [item for item in approved if item in selected])
@@ -162,6 +167,47 @@ class DependencyFinalizationTests(unittest.TestCase):
             self.assertEqual(reported["outcome"]["attention_required"], kind == "download_update")
             self.assertFalse(reported["outcome"]["blocked"])
             self.assertEqual(calls, [])
+
+    def test_sync_preserves_reviewed_checkout_paths(self):
+        """The child adapter receives owner-qualified paths and full failures."""
+        self.finalize_case([("public/renovate-config", 1), ("private/renovate-config", 2)])
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            paths = {
+                "public/renovate-config": str(root / "public-renovate-config"),
+                "private/renovate-config": str(root / "private-renovate-config"),
+            }
+            expected = [
+                sys.executable, str(root / "sync.py"),
+                "--snapshot", str(root / "snapshot.json"),
+                "--output", str(root / "sync.json"), "--workspace-root", str(root),
+                *[argument for repo, path in sorted(paths.items())
+                  for argument in ("--checkout", f"{repo}={path}")],
+            ]
+            for returncode in (0, 7):
+                with (
+                    self.subTest(returncode=returncode),
+                    mock.patch.object(flow, "run_command", return_value=subprocess.CompletedProcess(
+                        expected, returncode, "adapter output" if returncode else "", "adapter error" if returncode else "",
+                    )) as command,
+                    mock.patch.object(flow, "load_json", return_value={"repositories": []}) as load,
+                ):
+                    result, error = flow.run_sync(
+                        root / "sync.py", root / "snapshot.json", root / "sync.json", root, paths,
+                    )
+                    command.assert_called_once_with(expected)
+                    if returncode:
+                        self.assertIsNone(result)
+                        assert error is not None
+                        failure = json.loads(error)
+                        self.assertEqual(failure["command"], expected)
+                        self.assertEqual(failure["runtime"], sys.executable)
+                        self.assertEqual(failure["exit_status"], returncode)
+                        self.assertEqual((failure["stdout"], failure["stderr"]), ("adapter output", "adapter error"))
+                        load.assert_not_called()
+                    else:
+                        self.assertEqual(result, {"repositories": []})
+                        self.assertIsNone(error)
 
     def test_failed_ci_does_not_consume_a_repository_limit(self):
         payload, calls = self.finalize_case([("owner/one", 1), ("owner/one", 2)], failed={1})
