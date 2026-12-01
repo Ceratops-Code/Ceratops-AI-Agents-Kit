@@ -621,68 +621,69 @@ class RepositoryHealthTests(unittest.TestCase):
                 self.assertEqual(findings[registry_check]["level"], "SKIP")
                 get_package.assert_not_called()
 
-        # The health entry point reads the release at GitHub and its workflow
-        # at the tag. Today's workflow already requires a summary in every case.
+        # Use GitHub's current default branch even when an older release or the
+        # local checkout tells a different story. No per-tag requests are needed.
         from github_contract_engine.github_api import ApiResult
         release_script = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         path = ".github/workflows/release.yml"
-        local_files = {"files": [path], "texts": {path: release_script}}
-        url = "/repos/Ceratops-Code/example/releases?per_page=100"
-        old = {"tag_name": "v1.0.0", "assets": []}
-        current = {"tag_name": "v1.0.1", "assets": []}
-        passed = {"tag_name": "v1.0.2", "assets": [{"name": "check_summary.json", "state": "uploaded"}]}
-        started = {**current, "assets": [{"name": "check_summary.json", "state": "starter"}]}
-        ignored: list[dict[str, Any]] = [{**current, "draft": True}, {**current, "prerelease": True},
-                                         {"tag_name": "installer-v3"}]
-        tagged = {"t0": {"oid": "old"}, "yml0": None, "yaml0": None,
-                  "t1": {"oid": "published"}, "yml1": {"text": release_script}, "yaml1": None}
-        no_summary_workflow = {"t0": {"oid": "old"}, "yml0": {"text": release_script.replace(
-            ".ceratops/check_summary.json", ".ceratops/build-log.txt")}, "yaml0": None}
-        direct_workflow = {
-            "on": {"workflow_dispatch": {"inputs": {"version": {}, "source_commit": {}}}},
-            "jobs": {"publish": {"steps": [{"uses": "softprops/action-gh-release@v2",
-                                            "with": {"files": ".ceratops/check_summary.json"}}]}},
-        }
-        direct = {"t0": {"oid": "published"}, "yml0": None,
-                  "yaml0": {"text": json.dumps(direct_workflow)}}
-        actions_only = {"t0": {"oid": "old"}, "yaml0": None, "yml0": {"text": release_script.split("\n  publish:")[0]}}
+        repo_url = "/repos/Ceratops-Code/example"
+        tree_url = repo_url + "/git/trees/main?recursive=1"
+        inventory_url = repo_url + "/releases?per_page=100"
         summary_check = "github_release_assets.check_summaries"
-        cases: list[tuple[list[dict[str, Any]], dict[str, Any] | None, list[str], bool]] = [
-            ([], None, [], False), ([passed, *ignored], None, [], False),
-            ([old], no_summary_workflow, [], False),
-            ([old], actions_only, [], False), ([current], direct, ["v1.0.1: check_summary.json"], False),
-            ([old, current, passed], tagged, ["v1.0.1: check_summary.json"], False),
-            ([old, started], tagged, ["v1.0.1: check_summary.json"], False),
-            ([current], {}, [], True), ([old, current, passed], tagged, ["v1.0.1: check_summary.json"], False),
-        ]
-        for inventory, history, missing, unknown in cases:
-            fetched = {("GET", url): ApiResult(True, "GET", url, data=inventory)}
+        missing = "jobs:\n  publish:\n    steps:\n      - run: gh release create v1 --title check_summary.json\n"
+        strict = {"uses": "softprops/action-gh-release@v2", "with": {
+            "files": ".ceratops/check_summary.json", "fail_on_unmatched_files": True}}
+        direct = {"jobs": {"publish": {"steps": [strict]}}}
+        create = {"run": "gh release create v2"}
+        handoff = {"uses": "actions/upload-artifact@v4", "with": {"path": "check_summary.json"}}
+        conditional = {"run": 'if ready; then\n  gh release upload v2 check_summary.json\nfi\ngh release edit v2 --draft=false'}
+        old = [{"tag_name": "v1.0.0", "assets": []}]
+        cases: tuple[tuple[str | None, list[dict[str, Any]], bool, bool], ...] = (
+            (None, old, False, False), (release_script, old, False, False),
+            (release_script, [], False, False), (missing, [], True, False),
+            (json.dumps(direct), [], False, False),
+            (json.dumps({"jobs": {"publish": {"steps": [{"run": "python scripts/publish_release.py"}]}}}), [], False, True),
+            (json.dumps({"jobs": {"publish": {"steps": [{"run": "gh release create v1 \"$ASSET\""}]}}}), [], False, True),
+            (json.dumps({"jobs": {"publish": {"steps": [{"run": "gh release upload v2 check_summary.json"},
+                {"run": "gh release edit v2 --draft=false"}]}}}), [], False, False),
+            (json.dumps({"jobs": {"publish": {"uses": "example/shared/.github/workflows/publish.yml@v1"}}}), [], False, True),
+            (json.dumps({"jobs": {"publish": {"steps": [{"run": "gh release create v1 && echo check_summary.json"}]}}}), [], True, False),
+            (json.dumps({"jobs": {"publish": {"steps": [{"uses": "ncipollo/release-action@v1",
+                "with": {"artifacts": "check_summary.json", "artifactErrorsFailBuild": True}}]}}}), [], True, False),
+            (json.dumps({"jobs": {"publish": {"steps": [strict, create]}}}), old, True, False),
+            (json.dumps({"jobs": {"publish": {"steps": [handoff, create]}}}), [], True, False),
+            (json.dumps({"jobs": {"publish": {"steps": [conditional]}}}), [], True, False),
+            ("invalid: [", old, False, True), ("unreadable", old, False, True),
+        )
+        for source, inventory, expect_missing, expect_unknown in cases:
+            entries = [] if source is None else [{"path": path, "sha": "current", "type": "blob", "mode": "100644"}]
+            fetched = {
+                ("GET", repo_url): ApiResult(True, "GET", repo_url, {"archived": False, "default_branch": "main"}),
+                ("GET", tree_url): ApiResult(True, "GET", tree_url, {"tree": entries}),
+                ("GET", inventory_url): ApiResult(True, "GET", inventory_url, inventory),
+            }
+            blob_url = repo_url + "/git/blobs/current"
+            blob = ApiResult(source != "unreadable", "GET", blob_url, {"encoding": "base64",
+                "content": base64.b64encode((source or "").encode()).decode()}, message="unreadable")
             with (
-                self.subTest(inventory=inventory, unknown=unknown),
+                self.subTest(source=(source or "")[:60], old_release=bool(inventory)),
                 mock.patch.object(observations, "_fetch_all", return_value=fetched),
-                mock.patch.object(observations, "collect_local_repository", return_value=local_files),
-                mock.patch("github_contract_engine.collectors.repository.run_gh_api",
-                           return_value=ApiResult(True, "POST", "graphql", data={"data": {"repository": history}})) as query,
+                mock.patch.object(observations, "collect_local_repository", return_value={
+                    "files": [path], "texts": {path: release_script if expect_missing else missing}}),
+                mock.patch("github_contract_engine.collectors.repository.run_gh_api", return_value=blob) as query,
                 mock.patch.object(repository_validator, "write_json") as report,
             ):
                 case_args = command[command.index("repo") + 1:]
                 case_args[case_args.index("--levels") + 1] = "ERROR,WARN,NEEDS_AI_AGENT_REVIEW"
-                case_args.extend(("--param", "artifact_contracts=[]", "--check-id", summary_check,
-                                  "--check-id", "common.identity_contract", "--check-id", "github_release_assets.assets_and_tags"))
+                case_args.extend(("--param", "artifact_contracts=[]", "--check-id", summary_check))
                 repository_validator.main(case_args)
                 findings = report.call_args.args[0]["findings"]
-                self.assertFalse(any(item["check_id"] != summary_check for item in findings), findings)
-                self.assertEqual([item["actual"]["sample"] for item in findings if item["path"].endswith("/missing_summaries")],
-                                 [missing] if missing else [])
-                self.assertEqual(any(item["path"].endswith("/unknown_summary_policy") for item in findings), unknown)
-                if history is None:
+                self.assertEqual(any(item["path"].endswith("/workflows_missing_summary") for item in findings), expect_missing, findings)
+                self.assertEqual(any(item["path"].endswith("/unknown_summary_policy") for item in findings), expect_unknown, findings)
+                if source is None:
                     query.assert_not_called()
                 else:
-                    self.assertEqual(query.call_count, 1)
-                    request = query.call_args.args[2]
-                    self.assertEqual(request["variables"], {"owner": "Ceratops-Code", "name": "example"})
-                    self.assertIn("refs/tags/" + inventory[0]["tag_name"] + ":" + path, request["query"])
-                    self.assertNotIn("refs/tags/v1.0.2", request["query"])
+                    query.assert_called_once_with("GET", blob_url)
 
     def test_health_command_resolves_local_path_before_runner_changes_cwd(self) -> None:
         relative_repo = pathlib.Path(os.path.relpath(REPO_ROOT, pathlib.Path.cwd()))

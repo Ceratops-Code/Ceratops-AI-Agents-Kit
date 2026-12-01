@@ -175,7 +175,8 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
             {"number": 3, "title": "Dependency Dashboard", "user": {"login": "renovate[bot]"},
              "html_url": "https://github.com/owner/repo/issues/3", "updated_at": "2026-11-01T00:00:00Z",
              "body": ("## Configuration Errors\nInvalid registry setting\n" if bot_state == "renovate" else "")
-                      + "## Detected Dependencies\n<details><summary>rust-toolchain.toml (1)</summary>\n\n - `rust 1.87.0`\n\n</details>\n## Open\nTwo PRs"},
+                      + "## Detected Dependencies\n<details><summary>rust-toolchain (1)</summary>\n<blockquote>\n"
+                        "<details><summary>rust-toolchain.toml (1)</summary>\n\n - `rust 1.87.0`\n</details>\n</blockquote>\n</details>\n## Open\nTwo PRs"},
         ]
         if not has_prs:
             observed = [issue for issue in observed if "pull_request" not in issue]
@@ -404,13 +405,29 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
         snapshot["outcome"]["queue_present"] = False
         monkeypatch.setattr(queue, "fetch_pr_batch", Mock(return_value=({}, [])))
         snapshot["repositories"].append({"full_name": second_repo, "default_branch": "main"})
-        native_read.return_value.update(require_config="ignored", inherited_policy="shared/renovate-config",
-            config_paths=[], inactive_managers=["new-opt-in"], dependabot_version_ecosystems=["uv"])
+        import base64
+
+        from github_contract_engine.collectors import local_repository
+        from github_contract_engine.collectors import repository as github_repository
+
+        preset = {"requireConfig": "ignored", "baseBranchPatterns": ["release/local"]}
+        monkeypatch.setattr(local_repository, "run_gh_api", Mock(return_value=SimpleNamespace(ok=True, data={
+            "content": base64.b64encode(json.dumps(preset).encode()).decode()})))
+        monkeypatch.setattr(local_repository, "run_gh_graphql", Mock(return_value=SimpleNamespace(ok=True, data={
+            "data": {"repository": {"db0": {"text": "version: 2\nupdates:\n- {package-ecosystem: uv, directory: /scripts, target-branch: release/local, schedule: {interval: weekly}}"}}}})))
+        monkeypatch.setattr(queue, "read_renovate_configuration", local_repository.read_renovate_configuration)
+        schema.return_value["definitions"]["enabledManagers"]["items"]["enum"].append("new-opt-in")
+        schema.return_value["definitions"]["new-opt-in"] = {"default": {"managerFilePatterns": []}}
+        groups = {"cargo": "scripts/Cargo.toml", "pep621": "scripts/pyproject.toml", "maven": "vendor/pom.xml"}
         api.return_value.data = [{"number": 3, "title": "Dependency Dashboard", "user": {"login": "renovate[bot]"},
-            "body": "## Detected Dependencies\n<details><summary>cargo (1)</summary>\n<blockquote>\n"
-                    "<details><summary>scripts/Cargo.toml (1)</summary>\n\n - `serde 1`\n</details>\n</blockquote>\n"
-                    "<details><summary>scripts/pyproject.toml (1)</summary>\n\n - `python 3.14`\n"
-                    "<details><summary>vendor/pom.xml (1)</summary>\n\n - `imported 1`\n"}]
+            "body": "## Detected Dependencies\n" + "".join(
+                f"<details><summary>{manager} (1)</summary>\n<blockquote>\n<details><summary>{path} (1)</summary>\n\n - \x60dependency\x60\n</details>\n</blockquote>\n</details>\n"
+                for manager, path in groups.items())}]
+        tree = {"tree": [{"type": "blob", "path": path, "sha": str(index)}
+                         for index, path in enumerate([*groups.values(), "scripts/uv.lock"])]}
+        monkeypatch.setattr(github_repository, "run_gh_api", Mock(return_value=SimpleNamespace(ok=True, data=tree)))
+        monkeypatch.setattr(github_repository, "run_gh_graphql", Mock(return_value=SimpleNamespace(ok=True, data={
+            "data": {"repository": {"f0": {"text": ""}, "f1": {"text": "[project]"}, "f2": {"text": "<project/>"}}}})))
         assert queue.prepare_dependency_review(args) == 0
         assert catalog.call_count == schema.call_count == 2
         changed = json.loads(output.read_text())

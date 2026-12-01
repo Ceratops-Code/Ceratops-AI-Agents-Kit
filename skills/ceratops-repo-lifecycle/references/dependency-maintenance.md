@@ -106,8 +106,9 @@ first.
   with the repository setup rules. It also identifies native Renovate managers
   that need enabling or filename patterns in the shared policy. A newly added
   manager with working defaults is picked up automatically. For maintained
-  manifests listed on a dashboard, the report names missing Dependabot version
-  update entries. An unavailable catalog appears in the report and PR
+  manifests listed on a dashboard, the report uses GitHub’s Dependabot settings
+  and workspace declarations to name projects without a matching version-update
+  entry. An unavailable catalog appears in the report and PR
   processing continues.
 - In the managed repositories, the shared Renovate policy enables supported
   language and toolchain upgrades. Dependabot handles supported libraries and

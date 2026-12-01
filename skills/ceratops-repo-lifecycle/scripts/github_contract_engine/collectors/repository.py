@@ -5,8 +5,11 @@ from __future__ import annotations
 import ast
 import base64
 import datetime as dt
+import html
 import json
+import pathlib
 import re
+import shlex
 from fnmatch import fnmatchcase
 from typing import Any
 from urllib.parse import quote
@@ -15,11 +18,25 @@ import yaml
 from ceratops_repo_compatibility_engine.compatibility_contract import (
     DEPENDENCY_PR_AUTHORS,
     PR_PAYLOAD_EVENTS,
+    load_compatibility_contract,
 )
 
-from ..github_api import ApiResult, run_gh_api, run_json_command, substitute
+from ..github_api import (
+    ApiResult,
+    run_gh_api,
+    run_gh_graphql,
+    run_json_command,
+    substitute,
+)
 from .collect_actions_policies import collect_actions_event_policies
-from .local_repository import classify_repository, collect_dependency_coverage
+from .local_repository import (
+    _dependabot_ecosystems,
+    _dependabot_project_links,
+    _workspace_member,
+    _workspace_patterns,
+    classify_repository,
+    read_renovate_configuration,
+)
 
 COLLECTION_KEYS = {
     "report_open_prs_older_than_days",
@@ -75,131 +92,487 @@ def _parse_datetime(value: Any) -> dt.datetime | None:
         return None
 
 
-def collect_release_assets(
-    releases: list[Any], *, summary_repository: str | None = None,
+def collect_dependency_coverage(
+    local: dict[str, Any] | None, default_branch: str = "", *, is_fork: bool = False,
+    repository: str | None = None, configuration: dict[str, Any] | None = None,
+    dependabot_files: dict[str, str] | None = None, issues: list[Any] | ApiResult | None = None,
 ) -> dict[str, Any]:
-    """Separate published products from test evidence and check the tagged release policy."""
+    """Match Dependabot update directories and workspace members to known package files.
+
+    Hosted reviews take discovery from Renovate's issue and workspace declarations
+    from GitHub. Setup and PR ownership checks may supply their own explicit files.
+    Keep raw configuration in memory, outside the published report.
+    """
+    hosted = local is None
+    dashboard = None
+    manager_files: dict[str, list[str]] = {}
+    read_errors: list[str] = []
+    if hosted:
+        if not repository:
+            raise ValueError("GitHub dependency coverage requires a repository")
+        if dependabot_files is None:
+            dependabot_files = {}
+        if configuration is None:
+            configuration = read_renovate_configuration(
+                None, repository=repository, is_fork=is_fork, dependabot_files=dependabot_files,
+            )
+        if issues is None:
+            issues = run_gh_api("GET", f"/repos/{repository}/issues?state=open&per_page=100&sort=updated&direction=desc", paginate=True)
+    if isinstance(issues, ApiResult):
+        if not issues.ok or not isinstance(issues.data, list):
+            read_errors.append(issues.message or f"Could not read Renovate's dashboard in {repository}")
+            issues = []
+        else:
+            issues = issues.data
+    if issues is not None:
+        dashboards = [item for item in issues if isinstance(item, dict) and "pull_request" not in item
+                      and str((item.get("user") or {}).get("login", "")).lower() in {"renovate[bot]", "renovate"}
+                      and ("dashboard" in str(item.get("title", "")).lower() or "<!-- manual job -->" in str(item.get("body") or ""))]
+        if dashboards:
+            for item in dashboards:
+                if dashboard is None or str(item.get("updated_at", "")) > str(dashboard.get("updated_at", "")):
+                    dashboard = item
+            assert dashboard is not None
+            sections = re.split(r"(?m)^## ", str(dashboard.get("body") or "").replace("\r\n", "\n"))
+            file_row = r"(?m)^<details><summary>([^<>\n]+?) \(\d+\)</summary>"
+            for section in sections:
+                if section.startswith("Detected Dependencies\n"):
+                    groups = re.findall(r"(?ms)^<details><summary>([^<>\n]+?) \(\d+\)</summary>\s*<blockquote>\n(.*?)^</blockquote>", section)
+                    for manager, contents in groups:
+                        manager_files.setdefault(manager, []).extend(html.unescape(path) for path in re.findall(file_row, contents))
+    dashboard_files = sorted({path for files in manager_files.values() for path in files})
+    if hosted:
+        assert repository and configuration is not None and dependabot_files is not None
+        texts = dict(dependabot_files)
+        config_path = next(iter(dependabot_files), None)
+        inventory: set[str] = set()
+        workspace_texts: dict[str, str] = {}
+        branches = configuration.get("effective_settings", {}).get("baseBranchPatterns") or ["$default"]
+        if dashboard_files and (not isinstance(branches, list) or len(branches) != 1
+                                or not isinstance(branches[0], str) or str(branches[0]).startswith(("/", "!"))):
+            read_errors.append(f"{repository}: the detected files cannot be attributed to a single configured GitHub branch")
+        if dashboard_files and not read_errors and configuration.get("status") != "blocked":
+            branch = (default_branch or "HEAD") if branches[0] == "$default" else branches[0]
+            tree = run_gh_api("GET", f"/repos/{repository}/git/trees/{quote(branch, safe='')}?recursive=1")
+            if not tree.ok or not isinstance(tree.data, dict) or tree.data.get("truncated") or not isinstance(tree.data.get("tree"), list):
+                read_errors.append(f"{repository} at {branch}: {tree.message or 'GitHub did not return a complete file list'}")
+            else:
+                blobs = {e["path"]: e["sha"] for e in tree.data["tree"] if isinstance(e, dict) and e.get("type") == "blob"
+                         and e.get("mode") != "120000" and e.get("path") and e.get("sha")}
+                inventory.update(path for path in dashboard_files if path in blobs)
+                # Read only declarations used by the workspace matcher, plus adjacent
+                # locks which distinguish tools sharing the same manifest format.
+                declarations = set()
+                for path in tuple(inventory):
+                    file = pathlib.PurePosixPath(path)
+                    if file.name in {"pyproject.toml", "Cargo.toml", "package.json", "pom.xml"} or file.suffix == ".sln":
+                        declarations.add(path)
+                    related = {"pyproject.toml": ("uv.lock",), "package.json": ("bun.lock", "bun.lockb", "pnpm-workspace.yaml"),
+                               "flake.nix": ("flake.lock",)}.get(file.name, ())
+                    if file.name.endswith((".gradle", ".gradle.kts")):
+                        related = ("settings.gradle", "settings.gradle.kts")
+                    if file.suffix == ".tf":
+                        related = (".opentofu-version",)
+                    for relative in related:
+                        sibling = str(file.with_name(relative))
+                        if sibling not in blobs:
+                            continue
+                        inventory.add(sibling)
+                        if relative in {"pnpm-workspace.yaml", "settings.gradle", "settings.gradle.kts"}:
+                            declarations.add(sibling)
+                        elif relative == "uv.lock":
+                            manager_files.setdefault("uv", []).append(sibling)
+                        elif relative == ".opentofu-version":
+                            manager_files.setdefault("opentofu", []).append(sibling)
+                owner, name = repository.split("/", 1)
+                ordered = sorted(declarations)
+                for offset in range(0, len(ordered), 50):
+                    batch = ordered[offset:offset + 50]
+                    fields = " ".join(f"f{i}:object(oid:{json.dumps(blobs[path])}){{... on Blob{{text isTruncated}}}}" for i, path in enumerate(batch))
+                    query = "query($owner:String!, $name:String!){repository(owner:$owner,name:$name){" + fields + "}}"
+                    data = run_gh_graphql(query, {"owner": owner, "name": name}, f"Dependency workspaces in {repository} at {branch}")
+                    documents = ((data.data or {}).get("data") or {}).get("repository") if data.ok else None
+                    if not isinstance(documents, dict):
+                        read_errors.append(data.message or f"Could not read dependency workspaces in {repository}")
+                        break
+                    for i, path in enumerate(batch):
+                        document = documents.get(f"f{i}") or {}
+                        if document.get("isTruncated") or not isinstance(document.get("text"), str):
+                            read_errors.append(f"{repository} at {branch}: GitHub did not return the complete {path}")
+                        else:
+                            workspace_texts[path] = document["text"]
+                # A uv root's dashboard entry can represent several member packages.
+                # Follow only its own declared members, even when they sit beside it.
+                for lock in set(manager_files.get("uv", [])):
+                    root = pathlib.PurePosixPath(lock).parent
+                    manifest = str(root / "pyproject.toml")
+                    members, excluded = _workspace_patterns("uv", manifest, workspace_texts)
+                    if members:
+                        inventory.update(path for path in blobs if path.endswith("/pyproject.toml") and
+                                         _workspace_member(root, pathlib.PurePosixPath(path).parent, members, excluded))
+        texts.update(workspace_texts)
+        ecosystems = _dependabot_ecosystems(sorted(inventory), texts, manager_files, dashboard_inventory=True) if not read_errors else {}
+        local = {"files": sorted(inventory), "texts": texts, "renovate": configuration,
+                 "dependabot": {"config_path": config_path, "ecosystems": ecosystems}}
+    assert local is not None
+    policy = load_compatibility_contract()["dependency_maintenance"]
+    renovate = local.get("renovate", {})
+    effective = renovate.get("effective_settings", {})
+    policy_errors = [*renovate.get("errors", []), *read_errors]
+    declaration = renovate.get("declarations", {}).get("renovate.json", {})
+    if renovate.get("inherited_policy"):
+        declaration = effective
+    # Declared maintenance paths are available even for a GitHub-only health check.
+    identity = (repository or renovate.get("repository") or "").casefold()
+    maintenance_scope: list[str] = next(
+        (paths for name, paths in policy["dependency_owned_paths"].items() if name.casefold() == identity),
+        [],
+    )
+    scope = maintenance_scope if renovate.get("central_only") else declaration.get("includePaths") or maintenance_scope
+    known_fork = bool(maintenance_scope and renovate.get("central_only")) or declaration.get("forkProcessing") == "enabled"
+    scope_valid = True
+    if scope and (not isinstance(scope, list) or any(
+        not isinstance(item, str) or not item or item.startswith(("!", "/"))
+        or ".." in item.split("/") or any(char in item for char in "{}\\") for item in scope
+    )):
+        policy_errors.append("Dependency ownership includePaths must use positive repository-relative paths or glob patterns")
+        scope = []
+        scope_valid = False
+    if is_fork and policy["require_explicit_fork_scope"] and (not known_fork or not scope):
+        policy_errors.append("Maintained forks require effective forkProcessing enabled and explicit owned includePaths")
+    files = local.get("files", [])
+    owned_files = [name for name in files if (not scope and not is_fork or any(
+        pathlib.PurePosixPath(name).full_match(pattern, case_sensitive=True) for pattern in scope
+    )) and (not maintenance_scope or maintenance_scope == scope or any(
+        pathlib.PurePosixPath(name).full_match(pattern, case_sensitive=True) for pattern in maintenance_scope
+    ))]
+    metadata = local.get("dependabot", {})
+    ecosystems = {name: [path for path in paths if path in owned_files]
+                  for name, paths in metadata.get("ecosystems", {}).items()}
+    ecosystems = {name: paths for name, paths in ecosystems.items() if paths}
+    if (renovate.get("config_paths") or renovate.get("inherited_policy")) and renovate.get("status") == "ok":
+        for key, expected in policy["renovate_expected_settings"].items():
+            actual = effective.get(key)
+            matches = (isinstance(actual, dict) and all(actual.get(k) == v for k, v in expected.items())
+                       if isinstance(expected, dict) else actual == expected)
+            if not matches:
+                policy_errors.append(f"Renovate {key} must be {json.dumps(expected)} after presets are applied")
+    # Files outside Dependabot's manifest vocabulary must be explicitly covered
+    # by Renovate extraction or remain visible as manual maintenance. This is
+    # source inventory, not a second dependency-version resolver.
+    other_sources = [name for name in owned_files if not hosted and pathlib.PurePosixPath(name).name in {
+        ".nvmrc", ".node-version", ".python-version", ".tool-versions", "mise.toml", ".mise.toml",
+        "global.json", "rust-toolchain.toml", "rust-toolchain", "gradle-wrapper.properties",
+        "conanfile.py", "conanfile.txt", "CMakePresets.json",
+    }]
+    missing_other_sources = (sorted(set(other_sources) - set(renovate.get("dependency_files", [])))
+                             if renovate.get("mode") != "hosted" else [])
+    if missing_other_sources:
+        policy_errors.append("Dependency sources without automated coverage: " + ", ".join(missing_other_sources))
+    text = local.get("texts", {}).get(metadata.get("config_path"), "")
+    result: dict[str, Any] = {
+        "renovate": renovate,
+        "dashboard": dashboard,
+        "dashboard_files": dashboard_files,
+        "read_errors": read_errors,
+        "dependencies_label": "dependencies" in text,
+        "policy_errors": policy_errors,
+        "owned_files": owned_files,
+        "owned_paths": scope,
+        "upstream_dependency_manifests": next(
+            (paths for name, paths in policy["upstream_dependency_manifests"].items() if name.casefold() == identity), []
+        ),
+        "ownership_known": scope_valid and not renovate.get("unresolved_repository_scope") and (bool(maintenance_scope) or renovate.get("status") not in {"blocked", "unavailable"}) and (not is_fork or bool(scope) and known_fork),
+        "outside_owned_scope": sorted(set(files) - set(owned_files)),
+        "uncovered_dependency_sources": missing_other_sources,
+        "requires_dependabot": bool(ecosystems),
+        "config_present": bool(metadata.get("config_path")),
+        "text_available": bool(text),
+        "ecosystems": sorted(ecosystems),
+        "configured_ecosystems": [],
+        "missing_ecosystems": [],
+        "missing_manifest_directories": [],
+        "uncovered_manifests": [],
+        "unmatched_configured_directories": [],
+        "config_errors": [],
+        "version_update_target_errors": [],
+        "updates_present": False,
+        "schedule_present": False,
+    }
+    errors = result["config_errors"]
+    if not ecosystems and not metadata.get("config_path"):
+        return result
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError:
+        document = None
+        errors.append("Dependabot configuration is not valid YAML")
+    updates = document.get("updates") if isinstance(document, dict) else None
+    if (not hosted or metadata.get("config_path")) and (not isinstance(document, dict) or document.get("version") != 2):
+        errors.append("Dependabot configuration must be a version 2 mapping")
+    if not isinstance(updates, list) or not updates:
+        if not hosted or metadata.get("config_path"):
+            errors.append("updates must be a nonempty list")
+        updates = []
+    result["updates_present"] = bool(updates)
+    schedules = []
+    manifest_directories: dict[str, str] = {}
+    projects: dict[str, dict[str, set[str]]] = {
+        name: (
+            {"/": set()}
+            if name == "github-actions"
+            else _dependabot_project_links(name, paths, local.get("texts", {}), manifest_directories)
+        )
+        for name, paths in ecosystems.items()
+    }
+    covered: dict[str, set[str]] = {name: set() for name in ecosystems}
+    configured = set()
+    for index, update in enumerate(updates, 1):
+        label = f"updates[{index}]"
+        if not isinstance(update, dict):
+            errors.append(f"{label} must be a mapping")
+            schedules.append(False)
+            continue
+        ecosystem = update.get("package-ecosystem")
+        if not isinstance(ecosystem, str) or not ecosystem:
+            errors.append(f"{label}.package-ecosystem must be a nonempty string")
+            continue
+        schedule = update.get("schedule")
+        schedules.append(isinstance(schedule, dict) and bool(schedule.get("interval")))
+        target = update.get("target-branch")
+        limit = update.get("open-pull-requests-limit")
+        security_only = type(limit) is int and limit == 0
+        if not security_only and target != "release/local":
+            target_branch = load_compatibility_contract()["dependency_updates"]["target-branch"]
+            result["version_update_target_errors"].append(
+                f"{label}.target-branch must be {target_branch} for version updates"
+            )
+        if security_only:
+            continue
+        if target not in (None, default_branch, "release/local"):
+            continue
+        configured.add(ecosystem)
+        plural = "directories" in update
+        if plural == ("directory" in update):
+            errors.append(
+                f"{label} must specify exactly one of directory or directories"
+            )
+            continue
+        directories = update.get("directories") if plural else [update.get("directory")]
+        if not isinstance(directories, list) or not directories:
+            errors.append(f"{label}.directories must be a nonempty list")
+            continue
+        for pattern in directories:
+            if (
+                not isinstance(pattern, str)
+                or not pattern.startswith("/")
+                or pattern.startswith("//")
+                or "\\" in pattern
+                or any(part in {".", ".."} for part in pattern.split("/"))
+                or (not plural and any(char in pattern for char in "*?[]"))
+            ):
+                errors.append(f"{label} has an invalid manifest directory: {pattern!r}")
+                continue
+            pattern = pattern.rstrip("/") or "/"
+            matched = {
+                directory
+                for directory in projects.get(ecosystem, {})
+                if pathlib.PurePosixPath(directory).full_match(
+                    pattern, case_sensitive=True
+                )
+            }
+            if not hosted and not matched and ecosystem in ecosystems:
+                result["unmatched_configured_directories"].append(
+                    f"{ecosystem}: {pattern}"
+                )
+            # Follow declared workspace/module edges, including nested workspaces.
+            pending = list(matched)
+            while pending:
+                directory = pending.pop()
+                if directory in covered[ecosystem]:
+                    continue
+                covered[ecosystem].add(directory)
+                pending.extend(projects[ecosystem][directory] - covered[ecosystem])
+    result["schedule_present"] = bool(schedules) and all(schedules)
+    result["configured_ecosystems"] = sorted(configured)
+    result["missing_ecosystems"] = sorted(set(ecosystems) - configured)
+    result["missing_manifest_directories"] = sorted(
+        f"{name}: {directory}"
+        for name, directories in projects.items()
+        for directory in set(directories) - covered[name]
+    )
+    result["uncovered_manifests"] = sorted({
+        (name, path) for name, paths in ecosystems.items() for path in paths
+        if ("/" if name == "github-actions" else manifest_directories[path]) not in covered[name]
+    })
+    result["unmatched_configured_directories"] = sorted(
+        set(result["unmatched_configured_directories"])
+    )
+    return result
+
+
+def collect_release_assets(
+    releases: list[Any], *, workflows: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Count shipped products and check how current GitHub workflows attach the summary."""
     published = [item for item in releases if isinstance(item, dict) and not item.get("draft")]
     stable = [item for item in published if not item.get("prerelease")]
     facts: dict[str, Any] = {
-        "published": bool(published),
-        "latest_product_count": 0, "missing_summaries": [], "unknown_summary_policy": [],
+        "published": bool(published), "latest_product_count": 0,
+        "workflows_missing_summary": [], "unknown_summary_policy": [],
     }
-    if not stable:
-        return facts
 
     def published_timestamp(release: dict[str, Any]) -> float:
-        published = _parse_datetime(
-            release.get("published_at") or release.get("created_at")
-        )
+        published = _parse_datetime(release.get("published_at") or release.get("created_at"))
         if published is None:
             return float("-inf")
         if published.tzinfo is None:
             published = published.replace(tzinfo=dt.UTC)
         return published.timestamp()
 
-    latest = max(stable, key=published_timestamp)
-    facts["latest_product_count"] = sum(
-        isinstance(asset, dict) and asset.get("name") != "check_summary.json"
-        for asset in _items(latest.get("assets"))
-    )
-    if not summary_repository:
-        return facts
+    if stable:
+        latest = max(stable, key=published_timestamp)
+        facts["latest_product_count"] = sum(
+            isinstance(asset, dict) and asset.get("name") != "check_summary.json"
+            for asset in _items(latest.get("assets"))
+        )
 
-    # The repository Release workflow publishes final vMAJOR.MINOR.PATCH tags.
-    # A completed attachment already answers the question without any history read.
-    tags = sorted({
-        tag for release in stable if isinstance(tag := release.get("tag_name"), str)
-        and re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", tag)
-        and not any(isinstance(a, dict) and a.get("name") == "check_summary.json"
-                    and a.get("state") == "uploaded" for a in _items(release.get("assets")))
-    })
-    owner, name = summary_repository.split("/", 1)
-    # Query exact refs together. An existing tag without a Release workflow is
-    # different from a missing tag or an inaccessible repository.
-    for start in range(0, len(tags), 50):
-        batch = tags[start:start + 50]
-        fields = []
-        for index, tag in enumerate(batch):
-            ref = f"refs/tags/{tag}"
-            fields.append(f't{index}:object(expression:{json.dumps(ref)}) {{oid}}')
-            for ext in ("yml", "yaml"):
-                path = f"{ref}:.github/workflows/release.{ext}"
-                fields.append(f'{ext}{index}:object(expression:{json.dumps(path)}) {{... on Blob {{text}}}}')
-        query = ("query($owner:String!,$name:String!) {repository(owner:$owner,name:$name) {"
-                 + " ".join(fields) + "}}")
-        result = run_gh_api("POST", "graphql", {"query": query, "variables": {"owner": owner, "name": name}})
-        body = result.data if isinstance(result.data, dict) else {}
-        repo = (body.get("data") or {}).get("repository")
-        if not result.ok or body.get("errors") or not isinstance(repo, dict):
-            cause = result.message or str(body.get("errors") or "GitHub did not return the repository")
-            facts["unknown_summary_policy"].append(f"{', '.join(batch)}: {cause}")
+    for path, source in (workflows or {}).items():
+        canonical = path.rsplit("/", 1)[-1] in {"release.yml", "release.yaml"}
+        try:
+            workflow = yaml.safe_load(source)
+            if not isinstance(workflow, dict) or not isinstance(workflow.get("jobs"), dict):
+                raise ValueError("expected workflow jobs")
+        except (ValueError, yaml.YAMLError) as exc:
+            if canonical:
+                facts["unknown_summary_policy"].append(f"{path}: {exc}")
             continue
-        for index, tag in enumerate(batch):
-            if not repo.get(f"t{index}"):
-                facts["unknown_summary_policy"].append(f"{tag}: release tag unavailable")
+        publishers = 0
+        for name, job in workflow["jobs"].items():
+            if not isinstance(job, dict) or str(job.get("if", "")).lower().strip(" $}{") == "false":
                 continue
-            for ext in ("yml", "yaml"):
-                key = f"{ext}{index}"
-                if key in repo and repo[key] is None:
+            location = f"{path}: {name}"
+            job_uploads: set[str] = set()
+            reusable = str(job.get("uses") or "")
+            if canonical and reusable and reusable.removeprefix("./") not in (workflows or {}):
+                facts["unknown_summary_policy"].append(f"{location}: release workflow calls {reusable}")
+            for step in job.get("steps") or []:
+                if not isinstance(step, dict) or str(step.get("if", "")).lower().strip(" $}{") == "false":
                     continue
-                blob = repo.get(key)
-                try:
-                    if not isinstance(blob, dict) or not isinstance(blob.get("text"), str):
-                        raise ValueError("workflow contents unavailable")
-                    workflow = yaml.safe_load(blob["text"])
-                    if not isinstance(workflow, dict):
-                        raise ValueError("workflow is not a mapping")
-                except (ValueError, yaml.YAMLError) as exc:
-                    facts["unknown_summary_policy"].append(f"{tag} release.{ext}: {exc}")
-                    continue
-                events = workflow.get("on", workflow.get(True))
-                dispatch = events.get("workflow_dispatch") if isinstance(events, dict) else None
-                inputs = dispatch.get("inputs") if isinstance(dispatch, dict) else None
-                if not isinstance(inputs, dict) or not {"version", "source_commit"} <= inputs.keys():
-                    continue
-                jobs = workflow.get("jobs")
-                if not isinstance(jobs, dict):
-                    continue
-                # Follow the summary from the producing job to the publication
-                # job. Job IDs and the temporary Actions artifact name may differ.
-                summaries: set[tuple[str, str]] = set()
-                downloads: set[tuple[str, str]] = set()
-                attaches_summary = False
-                for job_id, job in jobs.items():
-                    if not isinstance(job, dict) or not isinstance(job.get("steps"), list):
+                action = str(step.get("uses", "")).partition("@")[0].lower()
+                if action in {"softprops/action-gh-release", "ncipollo/release-action", "actions/create-release"}:
+                    options = step.get("with") or {}
+                    if not isinstance(options, dict) or str(options.get("draft", "")).lower() == "true":
                         continue
-                    needs = job.get("needs", [])
-                    needs = [needs] if isinstance(needs, str) else needs
-                    permissions = job.get("permissions", workflow.get("permissions"))
-                    can_publish = permissions == "write-all" or (
-                        isinstance(permissions, dict) and permissions.get("contents") == "write")
-                    for step in job["steps"]:
-                        if not isinstance(step, dict) or not isinstance(step.get("with"), dict):
-                            continue
-                        settings = step["with"]
-                        action = str(step.get("uses", "")).partition("@")[0].lower()
-                        if action in {"softprops/action-gh-release", "actions/upload-release-asset"}:
-                            # These actions declare release attachments directly.
-                            # An artifact retained only by Actions is not a release asset.
-                            paths = settings.get("files" if action == "softprops/action-gh-release" else "asset_path")
-                            if isinstance(paths, str) and any(
-                                path.strip().rsplit("/", 1)[-1] == "check_summary.json" for path in paths.splitlines()
-                            ) and settings.get("asset_name", "check_summary.json") == "check_summary.json":
-                                attaches_summary = True
-                        artifact = settings.get("name")
-                        if not isinstance(artifact, str):
-                            continue
-                        if action == "actions/upload-artifact" and settings.get("if-no-files-found") == "error" and any(
-                            path.strip().removeprefix("./") == ".ceratops/check_summary.json"
-                            for path in str(settings.get("path", "")).splitlines()
-                        ):
-                            summaries.add((job_id, artifact))
-                        if action == "actions/download-artifact" and can_publish and isinstance(needs, list):
-                            downloads.update((producer, artifact) for producer in needs if isinstance(producer, str))
-                if attaches_summary or summaries & downloads:
-                    facts["missing_summaries"].append(f"{tag}: check_summary.json")
-                    break
+                    publishers += 1
+                    # Otherwise a missing file can leave a published release with no asset.
+                    files_key, strict_key = ("files", "fail_on_unmatched_files") if action == "softprops/action-gh-release" else (
+                        "artifacts", "artifactErrorsFailBuild")
+                    files = re.split(r"[,\n]", str(options.get(files_key, "")))
+                    waits_for_upload = action != "ncipollo/release-action" or str(options.get("immutableCreate", "")).lower() == "true"
+                    if not (any(f.strip().rsplit("/", 1)[-1] == "check_summary.json" for f in files)
+                            and str(options.get(strict_key, "")).lower() == "true" and waits_for_upload):
+                        facts["workflows_missing_summary"].append(f"{location}: {action} can publish without check_summary.json")
+                    continue
+                options = step.get("with") or {}
+                if not isinstance(options, dict):
+                    options = {}
+                if (action == "goreleaser/goreleaser-action" and "release" in str(options.get("args", "")).split()
+                        or action == "googleapis/release-please-action" and str(options.get("skip-github-release", "")).lower() != "true"):
+                    facts["unknown_summary_policy"].append(f"{location}: asset publication is configured by {action}")
+                script = step.get("run")
+                if not isinstance(script, str) or not re.search(r"\bgh\s+release\s+(?:create|upload|edit)\b", script):
+                    commands = re.findall(r"""(?im)^\s*(?:(?:python3?|bash|pwsh(?:\s+-File)?|node|sh)\s+|(?=["']?\./))["']?([^\s"']+)""",
+                                          script) if canonical and isinstance(script, str) else []
+                    if any(re.search(r"(?:^|[/._-])(?:publish|release)(?:$|[/._-])", executable, re.I) for executable in commands):
+                        facts["unknown_summary_policy"].append(f"{location}: a separate release script selects the assets")
+                    continue
+                variables = {}
+                for scope in (workflow, job, step):
+                    if isinstance(scope.get("env"), dict):
+                        variables.update(scope["env"])
+                # An upload in an unrelated shell branch cannot protect a draft publication.
+                guards: list[tuple[int, str]] = []
+                uploads: dict[str, list[tuple[tuple[int, str], ...]]] = {}
+                for index, line in enumerate(script.replace("\\\n", " ").splitlines()):
+                    stripped = line.strip()
+                    if stripped.startswith("if "):
+                        guards.append((index, stripped))
+                    elif (stripped == "else" or stripped.startswith("elif ")) and guards:
+                        guards[-1] = (index, stripped)
+                    elif stripped == "fi" and guards:
+                        guards.pop()
+                    assignment = re.match(r"^(\w+)=(.*)$", stripped)
+                    if assignment and not re.search(r"\bgh\s+release\s+(?:create|edit)\b", stripped):
+                        variable, value = assignment.groups()
+                        variables.pop(variable, None)
+                        if not guards and re.fullmatch(r"""["']?[\w./$-]+["']?""", value):
+                            variables[variable] = value.strip("'\"")
+                        continue
+                    command = re.match(r"gh\s+release\s+(create|edit|upload)\s+(.+)", stripped)
+                    if not command:
+                        if not stripped.startswith("#") and re.search(r"\bgh\s+release\s+(?:create|edit)\b", stripped):
+                            facts["unknown_summary_policy"].append(f"{location}: could not determine the assets of a shell release command")
+                        continue
+                    try:
+                        args = shlex.split(command[2], comments=True)
+                    except ValueError as exc:
+                        facts["unknown_summary_policy"].append(f"{location}: {exc}")
+                        continue
+                    positionals = []
+                    skip_value = False
+                    for arg in args:
+                        if skip_value:
+                            skip_value = False
+                        elif arg in {"--repo", "-R", "--notes", "-n", "--notes-file", "-F", "--title", "-t",
+                                     "--target", "--notes-start-tag", "--discussion-category"}:
+                            skip_value = True
+                        elif not arg.startswith("-"):
+                            positionals.append(arg)
+                    if not positionals:
+                        continue
+                    tag, *assets = positionals
+                    # Shell control operators end this command; later arguments
+                    # cannot supply assets to an earlier publication.
+                    command_args = []
+                    for arg in assets:
+                        if arg in {"||", ";", "&", "&&", "|"}:
+                            break
+                        command_args.append(arg)
+                    assets = [str(variables.get(a[1:].strip("{}"), a)) if re.fullmatch(r"\$\{?\w+\}?", a) else a for a in command_args]
+                    summary = any(a.partition("#")[0].rsplit("/", 1)[-1] == "check_summary.json" for a in assets)
+                    operation = command[1]
+                    if operation == "upload" and summary and not any(arg in {"||", ";", "&", "&&"} for arg in args):
+                        scope_guards = tuple(guards)
+                        # The managed publisher skips uploading an existing asset only
+                        # when GitHub reports the digest of the same local summary.
+                        if (guards and guards[-1][1] == 'if [[ "$asset" != "sha256:${digest%% *}" ]]; then'
+                                and 'digest=$(sha256sum "$summary")' in script
+                                and variables.get("summary", "").rsplit("/", 1)[-1] == "check_summary.json"
+                                and '.name == "check_summary.json" and .state == "uploaded"' in script.replace('\\"', '"')):
+                            scope_guards = scope_guards[:-1]
+                        uploads.setdefault(tag, []).append(scope_guards)
+                        # Literal tags also identify the same draft across required steps in this job.
+                        if not scope_guards and "$" not in tag and not step.get("if") and not step.get("continue-on-error"):
+                            job_uploads.add(tag)
+                    elif operation == "create" and not any(arg in {"--draft", "-d", "--draft=true"} for arg in args):
+                        publishers += 1
+                        if not summary:
+                            if any("$" in a or any(c in a for c in "*?[") for a in assets):
+                                facts["unknown_summary_policy"].append(f"{location}: gh release create chooses its assets at runtime")
+                            else:
+                                facts["workflows_missing_summary"].append(f"{location}: gh release create omits check_summary.json")
+                    elif operation == "edit" and "--draft=false" in args:
+                        publishers += 1
+                        if tag not in job_uploads and not any(tuple(guards[:len(prefix)]) == prefix for prefix in uploads.get(tag, [])):
+                            facts["workflows_missing_summary"].append(f"{location}: publishes a draft without a required check_summary.json upload")
+        if canonical and not publishers:
+            events = workflow.get("on", workflow.get(True))
+            dispatch = events.get("workflow_dispatch") if isinstance(events, dict) else None
+            inputs = dispatch.get("inputs") if isinstance(dispatch, dict) else None
+            if isinstance(inputs, dict) and {"version", "source_commit"} <= inputs.keys() and not any(
+                    detail.startswith(f"{path}:") for detail in facts["unknown_summary_policy"]):
+                facts["unknown_summary_policy"].append(f"{path}: could not determine how the Release workflow attaches check_summary.json")
     return facts
 
 
@@ -1053,8 +1426,11 @@ def collect_repository(
     default_setup = _result(
         fetched, "/repos/${owner}/${repo}/code-scanning/default-setup", parameters
     )
-    if not repo.get("archived") and _uses_state_path(rules, "/repository/actions/pr_workflows/"):
-        slug = f"{parameters['owner']}/{parameters['repo']}"
+    check_prs = _uses_state_path(rules, "/repository/actions/pr_workflows/")
+    check_summaries = _uses_state_path(rules, "/repository/release_assets/workflows_missing_summary")
+    release_read_errors: list[str] = []
+    slug = f"{parameters['owner']}/{parameters['repo']}"
+    if not repo.get("archived") and check_prs:
         # GitHub also starts this scanner without a repository workflow file.
         # A plain 403/404 cannot distinguish missing access from a disabled scan.
         setup_state = default_setup.data.get("state") if default_setup.ok and isinstance(default_setup.data, dict) else None
@@ -1074,9 +1450,11 @@ def collect_repository(
             )
             if not feature_unavailable:
                 workflow_policy["unknown"] = [f"GitHub-managed CodeQL default setup: {message or 'unknown API state'}"]
+    if not repo.get("archived") and (check_prs or check_summaries):
         blob_cache: dict[str, str] = {}
-        for branch in dict.fromkeys((default_branch, "release/local")):
+        for branch in dict.fromkeys((default_branch, "release/local") if check_prs else (default_branch,)):
             if not branch:
+                release_read_errors.append("GitHub did not return the default branch")
                 workflow_policy.setdefault("unknown", []).append("GitHub did not return the default branch")
                 continue
             tree = tree_response if branch == default_branch else run_gh_api(
@@ -1086,9 +1464,10 @@ def collect_repository(
                 continue
             if (not tree.ok or not isinstance(tree.data, dict) or tree.data.get("truncated") is True
                     or not isinstance(tree.data.get("tree"), list)):
-                workflow_policy.setdefault("unknown", []).append(
-                    f"{branch}: {tree.message or 'GitHub did not return a complete file list'}"
-                )
+                message = f"{branch}: {tree.message or 'GitHub did not return a complete file list'}"
+                if branch == default_branch:
+                    release_read_errors.append(message)
+                workflow_policy.setdefault("unknown", []).append(message)
                 continue
             files: dict[str, str] = {}
             for entry in tree.data["tree"]:
@@ -1098,7 +1477,10 @@ def collect_repository(
                     continue
                 name, sha = entry["path"], str(entry.get("sha") or "")
                 if not sha or entry.get("type") != "blob" or entry.get("mode") == "120000":
-                    workflow_policy.setdefault("unknown", []).append(f"{branch}: {name}: not a regular workflow file")
+                    message = f"{branch}: {name}: not a regular workflow file"
+                    if branch == default_branch:
+                        release_read_errors.append(message)
+                    workflow_policy.setdefault("unknown", []).append(message)
                     continue
                 if sha not in blob_cache:
                     blob = run_gh_api("GET", f"/repos/{slug}/git/blobs/{sha}")
@@ -1109,11 +1491,16 @@ def collect_repository(
                             "".join(blob.data["content"].split()), validate=True
                         ).decode("utf-8-sig")
                     except (ValueError, KeyError, AttributeError) as exc:
-                        workflow_policy.setdefault("unknown", []).append(f"{branch}: {name}: {exc}")
+                        message = f"{branch}: {name}: {exc}"
+                        if branch == default_branch:
+                            release_read_errors.append(message)
+                        workflow_policy.setdefault("unknown", []).append(message)
                         continue
                 files[name] = blob_cache[sha]
             if branch == default_branch:
                 default_workflows = files
+            if not check_prs:
+                continue
             assessed = assess_workflow_triggers(files, slug, default_branch)
             for key, items in assessed.items():
                 workflow_policy.setdefault(key, []).extend(f"{branch}: {item}" for item in items)
@@ -1129,12 +1516,9 @@ def collect_repository(
     local_for_types = {**local, "files": paths}
     release_response = _result(fetched, "/repos/${owner}/${repo}/releases?per_page=100", parameters)
     releases = _items(release_response.data)
-    check_summaries = _uses_state_path(rules, "/repository/release_assets/")
-    release_assets = collect_release_assets(releases, summary_repository=(
-        f"{parameters['owner']}/{parameters['repo']}" if check_summaries and release_response.ok else None
-    ))
-    if check_summaries and not release_response.ok:
-        release_assets["unknown_summary_policy"].append(release_response.message or "GitHub release inventory unavailable")
+    release_assets = collect_release_assets(releases, workflows=default_workflows if check_summaries else None)
+    if check_summaries:
+        release_assets["unknown_summary_policy"].extend(release_read_errors)
     declared_artifact_types = [
         str(contract["artifact_type"])
         for contract in parameters.get("artifact_contracts", [])
@@ -1269,10 +1653,13 @@ def collect_repository(
     runs = _items(runs_response.data)
     relevant_runs = _latest_completed_runs_per_workflow(runs)
     workflow_text = local.get("workflows", {}).get("text", "")
-    dependabot_path = local.get("dependabot", {}).get("config_path")
-    dependabot_text = (
-        local.get("texts", {}).get(dependabot_path, "") if dependabot_path else ""
-    )
+    hosted_dependencies = bool(not repo.get("archived") and (
+        _uses_state_path(rules, "/repository/content/dependency_updates/")
+        or _uses_state_path(rules, "/repository/content/dependabot_label_referenced")
+    ))
+    issues = fetched.get(("GET", f"/repos/{slug}/issues?state=open&per_page=100&sort=updated&direction=desc")) if hosted_dependencies else None
+    coverage = collect_dependency_coverage(None if hosted_dependencies else local, default_branch,
+        is_fork=repo.get("fork") is True, repository=slug, issues=issues)
     community = _result(
         fetched, "/repos/${owner}/${repo}/community/profile", parameters
     )
@@ -1513,13 +1900,12 @@ def collect_repository(
             "community_profile": community_data,
             "codeowners_errors_available": codeowners.ok,
             "codeowners_errors": codeowners_errors,
-            "dependabot_label_referenced": "dependencies" in dependabot_text,
+            "dependabot_label_referenced": coverage["dependencies_label"],
             "dependabot_label_exists": dependency_label.ok,
             "dependency_updates": {
-                key: value for key, value in collect_dependency_coverage(
-                    local, default_branch, is_fork=repo.get("fork") is True,
-                    repository=f"{parameters['owner']}/{parameters['repo']}",
-                ).items() if key not in {"owned_files", "outside_owned_scope"}
+                key: value for key, value in coverage.items() if key not in {
+                    "owned_files", "outside_owned_scope", "dashboard", "dashboard_files", "dependencies_label", "read_errors",
+                }
             },
             "workflow_write_all": local.get("workflows", {}).get(
                 "permissions_write_all", []

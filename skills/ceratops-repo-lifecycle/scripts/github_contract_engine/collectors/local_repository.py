@@ -190,26 +190,20 @@ def _dependabot_ecosystems(
     paths: list[str],
     texts: dict[str, str] | None = None,
     native_files: dict[str, list[str]] | None = None,
+    *, dashboard_inventory: bool = False,
 ) -> dict[str, list[str]]:
     """Identify package manifests for repository setup and health. Runtime pins belong to Renovate."""
 
     # Dependency manifests may live under a tooling or application directory.
     # Keep workflow patterns anchored, while basename patterns cover any depth.
-    patterns_by_ecosystem = {
-        name: [
-            item
-            for pattern in patterns
-            for item in (
-                [pattern, "**/" + pattern] if "/" not in pattern else [pattern]
-            )
-        ]
-        for name, patterns in DEPENDABOT_PATTERNS.items()
-    }
-    ecosystems = {
-        name: matching_paths(paths, patterns)
-        for name, patterns in patterns_by_ecosystem.items()
-        if path_matches(paths, patterns)
-    }
+    ecosystems: dict[str, list[str]] = {}
+    if not dashboard_inventory:
+        for name, patterns in DEPENDABOT_PATTERNS.items():
+            globs = [item for pattern in patterns for item in
+                     ([pattern, "**/" + pattern] if "/" not in pattern else [pattern])]
+            matched = matching_paths(paths, globs)
+            if matched:
+                ecosystems[name] = matched
     # Renovate identifies the files. Only translate ecosystem names where
     # the two providers use different names for the same package format.
     aliases = {
@@ -338,14 +332,16 @@ def _workspace_member(
     members: list[str],
     excluded: list[str],
 ) -> bool:
-    if candidate == root or not candidate.is_relative_to(root):
+    if candidate == root or candidate.is_absolute() or ".." in candidate.parts:
         return False
-    relative = candidate.relative_to(root)
-    return any(
-        relative.full_match(pattern, case_sensitive=True) for pattern in members
-    ) and not any(
-        relative.full_match(pattern, case_sensitive=True) for pattern in excluded
-    )
+    # Anchor globs at the declaring project. Explicit ../ members can reach a
+    # sibling inside the repository, while ** alone stays inside the workspace.
+    for patterns, included in ((excluded, False), (members, True)):
+        for pattern in patterns:
+            anchored = pathlib.PurePosixPath(posixpath.normpath(root / pattern))
+            if not anchored.is_absolute() and ".." not in anchored.parts and candidate.full_match(anchored, case_sensitive=True):
+                return included
+    return False
 
 
 def _dependabot_project_links(
@@ -436,207 +432,6 @@ def _dependabot_project_links(
             if candidate in directories and candidate != directory:
                 links[directory].add(candidate)
     return links
-
-
-def collect_dependency_coverage(
-    local: dict[str, Any], default_branch: str = "", *, is_fork: bool = False,
-    repository: str | None = None,
-) -> dict[str, Any]:
-    """Report each bot's settings and the dependency files covered by its role.
-
-    GitHub's singular directory is literal; directories may contain globs.
-    Matching uses POSIX case-sensitive paths even when this collector runs on
-    Windows. No network, package installation, or project execution occurs.
-    """
-    policy = load_compatibility_contract()["dependency_maintenance"]
-    renovate = local.get("renovate", {})
-    effective = renovate.get("effective_settings", {})
-    policy_errors = list(renovate.get("errors", []))
-    declaration = renovate.get("declarations", {}).get("renovate.json", {})
-    if renovate.get("inherited_policy"):
-        declaration = effective
-    # Declared maintenance paths are available even for a GitHub-only health check.
-    identity = (repository or renovate.get("repository") or "").casefold()
-    maintenance_scope: list[str] = next(
-        (paths for name, paths in policy["dependency_owned_paths"].items() if name.casefold() == identity),
-        [],
-    )
-    scope = maintenance_scope if renovate.get("central_only") else declaration.get("includePaths") or maintenance_scope
-    known_fork = bool(maintenance_scope and renovate.get("central_only")) or declaration.get("forkProcessing") == "enabled"
-    scope_valid = True
-    if scope and (not isinstance(scope, list) or any(
-        not isinstance(item, str) or not item or item.startswith(("!", "/"))
-        or ".." in item.split("/") or any(char in item for char in "{}\\") for item in scope
-    )):
-        policy_errors.append("Dependency ownership includePaths must use positive repository-relative paths or glob patterns")
-        scope = []
-        scope_valid = False
-    if is_fork and policy["require_explicit_fork_scope"] and (not known_fork or not scope):
-        policy_errors.append("Maintained forks require effective forkProcessing enabled and explicit owned includePaths")
-    files = local.get("files", [])
-    owned_files = [name for name in files if (not scope and not is_fork or any(
-        pathlib.PurePosixPath(name).full_match(pattern, case_sensitive=True) for pattern in scope
-    )) and (not maintenance_scope or maintenance_scope == scope or any(
-        pathlib.PurePosixPath(name).full_match(pattern, case_sensitive=True) for pattern in maintenance_scope
-    ))]
-    metadata = local.get("dependabot", {})
-    ecosystems = {name: [path for path in paths if path in owned_files]
-                  for name, paths in metadata.get("ecosystems", {}).items()}
-    ecosystems = {name: paths for name, paths in ecosystems.items() if paths}
-    if (renovate.get("config_paths") or renovate.get("inherited_policy")) and renovate.get("status") == "ok":
-        for key, expected in policy["renovate_expected_settings"].items():
-            actual = effective.get(key)
-            matches = (isinstance(actual, dict) and all(actual.get(k) == v for k, v in expected.items())
-                       if isinstance(expected, dict) else actual == expected)
-            if not matches:
-                policy_errors.append(f"Renovate {key} must be {json.dumps(expected)} after presets are applied")
-    # Files outside Dependabot's manifest vocabulary must be explicitly covered
-    # by Renovate extraction or remain visible as manual maintenance. This is
-    # source inventory, not a second dependency-version resolver.
-    other_sources = [name for name in owned_files if pathlib.PurePosixPath(name).name in {
-        ".nvmrc", ".node-version", ".python-version", ".tool-versions", "mise.toml", ".mise.toml",
-        "global.json", "rust-toolchain.toml", "rust-toolchain", "gradle-wrapper.properties",
-        "conanfile.py", "conanfile.txt", "CMakePresets.json",
-    }]
-    missing_other_sources = (sorted(set(other_sources) - set(renovate.get("dependency_files", [])))
-                             if renovate.get("mode") != "hosted" else [])
-    if missing_other_sources:
-        policy_errors.append("Dependency sources without automated coverage: " + ", ".join(missing_other_sources))
-    text = local.get("texts", {}).get(metadata.get("config_path"), "")
-    result: dict[str, Any] = {
-        "renovate": renovate,
-        "policy_errors": policy_errors,
-        "owned_files": owned_files,
-        "owned_paths": scope,
-        "upstream_dependency_manifests": next(
-            (paths for name, paths in policy["upstream_dependency_manifests"].items() if name.casefold() == identity), []
-        ),
-        "ownership_known": scope_valid and not renovate.get("unresolved_repository_scope") and (bool(maintenance_scope) or renovate.get("status") not in {"blocked", "unavailable"}) and (not is_fork or bool(scope) and known_fork),
-        "outside_owned_scope": sorted(set(files) - set(owned_files)),
-        "uncovered_dependency_sources": missing_other_sources,
-        "requires_dependabot": bool(ecosystems),
-        "config_present": bool(metadata.get("config_path")),
-        "text_available": bool(text),
-        "ecosystems": sorted(ecosystems),
-        "configured_ecosystems": [],
-        "missing_ecosystems": [],
-        "missing_manifest_directories": [],
-        "uncovered_manifests": [],
-        "unmatched_configured_directories": [],
-        "config_errors": [],
-        "version_update_target_errors": [],
-        "updates_present": False,
-        "schedule_present": False,
-    }
-    errors = result["config_errors"]
-    if not ecosystems and not metadata.get("config_path"):
-        return result
-    try:
-        document = yaml.safe_load(text)
-    except yaml.YAMLError:
-        document = None
-        errors.append("Dependabot configuration is not valid YAML")
-    updates = document.get("updates") if isinstance(document, dict) else None
-    if not isinstance(document, dict) or document.get("version") != 2:
-        errors.append("Dependabot configuration must be a version 2 mapping")
-    if not isinstance(updates, list) or not updates:
-        errors.append("updates must be a nonempty list")
-        updates = []
-    result["updates_present"] = bool(updates)
-    schedules = []
-    manifest_directories: dict[str, str] = {}
-    projects: dict[str, dict[str, set[str]]] = {
-        name: (
-            {"/": set()}
-            if name == "github-actions"
-            else _dependabot_project_links(name, paths, local.get("texts", {}), manifest_directories)
-        )
-        for name, paths in ecosystems.items()
-    }
-    covered: dict[str, set[str]] = {name: set() for name in ecosystems}
-    configured = set()
-    for index, update in enumerate(updates, 1):
-        label = f"updates[{index}]"
-        if not isinstance(update, dict):
-            errors.append(f"{label} must be a mapping")
-            schedules.append(False)
-            continue
-        ecosystem = update.get("package-ecosystem")
-        if not isinstance(ecosystem, str) or not ecosystem:
-            errors.append(f"{label}.package-ecosystem must be a nonempty string")
-            continue
-        schedule = update.get("schedule")
-        schedules.append(isinstance(schedule, dict) and bool(schedule.get("interval")))
-        target = update.get("target-branch")
-        limit = update.get("open-pull-requests-limit")
-        security_only = type(limit) is int and limit == 0
-        if not security_only and target != "release/local":
-            target_branch = load_compatibility_contract()["dependency_updates"]["target-branch"]
-            result["version_update_target_errors"].append(
-                f"{label}.target-branch must be {target_branch} for version updates"
-            )
-        if security_only:
-            continue
-        if target not in (None, default_branch, "release/local"):
-            continue
-        configured.add(ecosystem)
-        plural = "directories" in update
-        if plural == ("directory" in update):
-            errors.append(
-                f"{label} must specify exactly one of directory or directories"
-            )
-            continue
-        directories = update.get("directories") if plural else [update.get("directory")]
-        if not isinstance(directories, list) or not directories:
-            errors.append(f"{label}.directories must be a nonempty list")
-            continue
-        for pattern in directories:
-            if (
-                not isinstance(pattern, str)
-                or not pattern.startswith("/")
-                or pattern.startswith("//")
-                or "\\" in pattern
-                or any(part in {".", ".."} for part in pattern.split("/"))
-                or (not plural and any(char in pattern for char in "*?[]"))
-            ):
-                errors.append(f"{label} has an invalid manifest directory: {pattern!r}")
-                continue
-            pattern = pattern.rstrip("/") or "/"
-            matched = {
-                directory
-                for directory in projects.get(ecosystem, {})
-                if pathlib.PurePosixPath(directory).full_match(
-                    pattern, case_sensitive=True
-                )
-            }
-            if not matched and ecosystem in ecosystems:
-                result["unmatched_configured_directories"].append(
-                    f"{ecosystem}: {pattern}"
-                )
-            # Follow declared workspace/module edges, including nested workspaces.
-            pending = list(matched)
-            while pending:
-                directory = pending.pop()
-                if directory in covered[ecosystem]:
-                    continue
-                covered[ecosystem].add(directory)
-                pending.extend(projects[ecosystem][directory] - covered[ecosystem])
-    result["schedule_present"] = bool(schedules) and all(schedules)
-    result["configured_ecosystems"] = sorted(configured)
-    result["missing_ecosystems"] = sorted(set(ecosystems) - configured)
-    result["missing_manifest_directories"] = sorted(
-        f"{name}: {directory}"
-        for name, directories in projects.items()
-        for directory in set(directories) - covered[name]
-    )
-    result["uncovered_manifests"] = sorted({
-        (name, path) for name, paths in ecosystems.items() for path in paths
-        if ("/" if name == "github-actions" else manifest_directories[path]) not in covered[name]
-    })
-    result["unmatched_configured_directories"] = sorted(
-        set(result["unmatched_configured_directories"])
-    )
-    return result
 
 
 def _readable_text(path: pathlib.Path) -> bool:
@@ -1466,6 +1261,7 @@ def _repository_validation_facts(
 def read_renovate_configuration(
     root: pathlib.Path | None, *, repository: str | None = None, is_fork: bool | None = None,
     manager_defaults: dict[str, dict[str, Any]] | None = None,
+    dependabot_files: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Read the shared policy and report ignored repository settings.
 
@@ -1474,6 +1270,8 @@ def read_renovate_configuration(
     A standalone repository setup can run the pinned CLI to resolve its own
     settings and presets, with one disposable cache per checkout in common Git.
     """
+    if dependabot_files is not None:
+        dependabot_files.clear()
     if root is not None:
         root = root.resolve()
     names = ("renovate.json", "renovate.jsonc", "renovate.json5", ".github/renovate.json", ".github/renovate.jsonc", ".github/renovate.json5",
@@ -1530,30 +1328,24 @@ def read_renovate_configuration(
                 content = " ... on Blob { text }" if path == "package.json" or mode != "ignored" else ""
                 objects.append(f'f{i}: object(expression: "HEAD:{path}") {{ __typename{content} }}')
             dependabot_paths = (".github/dependabot.yml", ".github/dependabot.yaml")
-            if manager_defaults is not None:
+            if dependabot_files is not None:
                 for index, path in enumerate(dependabot_paths):
-                    objects.append(f'db{index}: object(expression: "HEAD:{path}") {{ ... on Blob {{ text }} }}')
+                    objects.append(f'db{index}: object(expression: "HEAD:{path}") {{ ... on Blob {{ text isTruncated }} }}')
             query = "query($owner:String!, $name:String!) { repository(owner:$owner, name:$name) {" + " ".join(objects) + "} }"
             observed = run_gh_graphql(query, {"owner": owner, "name": name}, f"Renovate configuration paths in {repository}")
             remote = ((observed.data or {}).get("data") or {}).get("repository") if observed.ok else None
             if not isinstance(remote, dict):
                 result.update(status="blocked", errors=[observed.message or f"Could not read configuration paths in {repository}"])
                 return result
-            if manager_defaults is not None:
-                # Parse registrations with the same rules as repository setup. Keep
-                # registry URLs and other repository settings out of the report.
-                result["dependabot_version_ecosystems"] = []
+            if dependabot_files is not None:
                 for index, path in enumerate(dependabot_paths):
                     blob = remote.get(f"db{index}")
-                    if blob is None:
-                        continue
-                    coverage = collect_dependency_coverage({
-                        "dependabot": {"config_path": path}, "texts": {path: blob.get("text") or ""},
-                    })
-                    if coverage["config_errors"]:
-                        result["dependabot_config_errors"] = coverage["config_errors"]
-                    result["dependabot_version_ecosystems"] = coverage["configured_ecosystems"]
-                    break
+                    if blob is not None:
+                        if blob.get("isTruncated") or not isinstance(blob.get("text"), str):
+                            result.update(status="blocked", errors=[f"GitHub did not return the complete {repository}/{path}"])
+                            return result
+                        dependabot_files[path] = blob["text"]
+                        break
             for i, path in enumerate((*names, "package.json")):
                 blob = remote.get(f"f{i}") or {}
                 if blob.get("__typename") != "Blob":
@@ -1867,11 +1659,11 @@ def collect_local_repository(
                 ):
                     matches.append({"path": name, "pattern": pattern})
         scans[rule["id"]] = {"matches": matches}
-    read_dependencies = not rules or any(
+    read_dependencies = not repository and (not rules or any(
         "/dependency_updates/" in str(assertion.get("path", ""))
         or "/renovate/" in str(assertion.get("path", ""))
         for rule in rules for assertion in rule.get("assertions", [])
-    )
+    ))
     renovate: dict[str, Any] = (read_renovate_configuration(pathlib.Path(path), repository=repository) if path else {
         "config_paths": [], "status": "unavailable", "errors": ["Local checkout is unavailable"],
     }) if read_dependencies else {"status": "not_requested", "config_paths": [], "errors": []}
@@ -1928,7 +1720,7 @@ def collect_local_repository(
                 ),
                 None,
             ),
-            "ecosystems": _dependabot_ecosystems(local["files"], local["texts"], renovate.get("manager_files")),
+            "ecosystems": _dependabot_ecosystems(local["files"], local["texts"], renovate.get("manager_files")) if not repository else {},
         },
         "manifests": _manifest_facts(local),
         "sdlc_contract": _sdlc_contract_facts(local),

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from typing import Any
 from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -15,11 +16,11 @@ sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(ROOT / "skills/sections/scripts"))
 
 from github_contract_engine.collectors.local_repository import (  # noqa: E402
-    collect_dependency_coverage,
     collect_local_repository,
     read_renovate_configuration,
 )
 from github_contract_engine.collectors.repository import (  # noqa: E402
+    collect_dependency_coverage,
     collect_repository,
 )
 from github_contract_engine.compare_states import compare_states  # noqa: E402
@@ -251,6 +252,13 @@ class DependabotCoverageTests(unittest.TestCase):
         self.assertEqual(local["dependabot"]["ecosystems"]["pip"], ["packages/standalone/pyproject.toml"])
         self.assertEqual(collect_dependency_coverage(local)["missing_manifest_directories"], [])
 
+        sibling = self.facts({"scripts/uv.lock": "", "scripts/pyproject.toml":
+            '[tool.uv.workspace]\nmembers=["../mcp-servers/*", "../../outside/*"]\nexclude=["../mcp-servers/skipped"]',
+            "mcp-servers/search/pyproject.toml": "", "mcp-servers/skipped/pyproject.toml": "",
+            "elsewhere/pyproject.toml": ""}, [self.entry("uv", directory="/scripts")])
+        self.assertEqual(collect_dependency_coverage(sibling)["uncovered_manifests"],
+                         [("pip", "elsewhere/pyproject.toml"), ("pip", "mcp-servers/skipped/pyproject.toml")])
+
     def test_npm_and_pnpm_workspaces_do_not_cover_unrelated_nested_packages(self):
         for extra in [{"package.json": '{"workspaces":["packages/*"]}'},
                       {"package.json": "{}", "pnpm-workspace.yaml": "packages: ['packages/*']"}]:
@@ -289,6 +297,63 @@ class DependabotCoverageTests(unittest.TestCase):
         result = compare_states({"repo": {"archived": False}, "repository": repository}, {"rules": [rule], "contracts": []})
         self.assertTrue(any(finding["path"].endswith("/missing_manifest_directories")
                             and finding["level"] == "WARN" for finding in result["findings"]))
+
+        # The working copy has a /tools pip job. The hosted policy has a /scripts
+        # uv job whose member lives beside it, and a second project it does not own.
+        source = "github_contract_engine.collectors.repository"
+        config_source = "github_contract_engine.collectors.local_repository"
+        entry = {**self.entry("uv", directory="/scripts"), "target-branch": "release/local"}
+        config = json.dumps({"version": 2, "updates": [entry]})
+        remote_settings: dict[str, Any] = {"data": {"repository": {"db1": {"text": config}}}}
+        paths = ["scripts/pyproject.toml", "scripts/uv.lock", "mcp-servers/search/pyproject.toml",
+                 "excluded/pyproject.toml", "unused/Cargo.toml"]
+        graph = {"tree": [{"path": name, "sha": str(i), "type": "blob"} for i, name in enumerate(paths)]}
+        groups = {"pep621": [paths[0], paths[3]]}
+        listing = "## Detected Dependencies\n" + "".join(
+            f"<details><summary>{kind} (2)</summary>\n<blockquote>\n"
+            + "".join(f"<details><summary>{manifest} (1)</summary>\n\n - \x60dependency\x60\n</details>\n" for manifest in members)
+            + "</blockquote>\n</details>\n" for kind, members in groups.items())
+        issue = {"title": "Dependency Dashboard", "user": {"login": "renovate[bot]"}, "body": listing}
+        workspace = {"data": {"repository": {"f0": {"text": "[project]"}, "f1": {
+            "text": '[tool.uv.workspace]\nmembers=["../mcp-servers/*"]'}}}}
+        parameters = {"owner": "example", "repo": "demo", "default_branch": "main"}
+        with (
+            patch(config_source + ".run_gh_graphql", return_value=ApiResult(True, "POST", "graphql", remote_settings)) as jobs,
+            patch(source + ".run_gh_graphql", return_value=ApiResult(True, "POST", "graphql", workspace)) as declarations,
+            patch(source + ".run_gh_api") as api,
+        ):
+            for _ in range(2):
+                api.side_effect = [ApiResult(True, "GET", "issues", [issue]), ApiResult(True, "GET", "tree", graph)]
+                facts = collect_repository({}, parameters, local, [rule])["content"]["dependency_updates"]
+                self.assertEqual(facts["configured_ecosystems"], ["uv"])
+                self.assertEqual(facts["uncovered_manifests"], [("pip", paths[3])])
+                self.assertEqual(facts["missing_manifest_directories"], ["pip: /excluded"])
+                self.assertEqual(facts["ecosystems"], ["pip", "uv"])
+            self.assertIn("HEAD:.github/dependabot.yaml", jobs.call_args.args[0])
+            self.assertEqual(api.call_args.args[1], "/repos/example/demo/git/trees/main?recursive=1")
+            self.assertIn('object(oid:"0")', declarations.call_args.args[0])
+            self.assertNotIn("Cargo.toml", str(facts))
+            api.side_effect = [ApiResult(True, "GET", "issues", [issue]), ApiResult(False, "GET", "tree", message="read denied")]
+            failed = collect_repository({}, parameters, local, [rule])["content"]["dependency_updates"]
+            self.assertTrue(any("read denied" in error for error in failed["policy_errors"]))
+            self.assertEqual(failed["uncovered_manifests"], [])
+            api.side_effect = [ApiResult(True, "GET", "issues", [])]
+            quiet = collect_repository({}, parameters, local, [rule])["content"]["dependency_updates"]
+            self.assertEqual(quiet["uncovered_manifests"], [])
+            self.assertEqual(quiet["unmatched_configured_directories"], [])
+            api.side_effect = [ApiResult(True, "GET", "issues", [issue])]
+            remote_settings["data"]["repository"]["db1"]["isTruncated"] = True
+            incomplete = collect_repository({}, parameters, local, [rule])["content"]["dependency_updates"]
+            self.assertFalse(incomplete["requires_dependabot"])
+            self.assertEqual(incomplete["uncovered_manifests"], [])
+            self.assertTrue(any("complete" in error for error in incomplete["policy_errors"]))
+            api.reset_mock()
+            ambiguous = collect_dependency_coverage(None, "main", repository="example/demo", issues=[issue],
+                configuration={"effective_settings": {"baseBranchPatterns": ["main", "release/local"]}},
+                dependabot_files={".github/dependabot.yaml": config})
+            self.assertTrue(ambiguous["read_errors"])
+            self.assertEqual(ambiguous["uncovered_manifests"], [])
+            api.assert_not_called()
 
         contract_path = SCRIPTS.parent / "references/contracts/github-repo-deterministic-contract.json"
         contract = json.loads(contract_path.read_text(encoding="utf-8"))
@@ -569,9 +634,12 @@ class DependabotCoverageTests(unittest.TestCase):
                 "disabled-default": {"enabled": False, "managerFilePatterns": ["project.disabled"]},
             }
             remote["db0"] = {"text": "version: 2\nupdates:\n- {package-ecosystem: cargo, directory: /, target-branch: release/local, schedule: {interval: weekly}}\n- {package-ecosystem: npm, directory: /, open-pull-requests-limit: 0, schedule: {interval: weekly}}"}
-            active = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True, manager_defaults=defaults)
+            settings: dict[str, str] = {}
+            active = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True,
+                                                 manager_defaults=defaults, dependabot_files=settings)
             self.assertEqual(active["inactive_managers"], ["disabled-default", "new-opt-in"])
-            self.assertEqual(active["dependabot_version_ecosystems"], ["cargo"])
+            self.assertEqual(settings, {".github/dependabot.yml": remote["db0"]["text"]})
+            self.assertNotIn("updates:", json.dumps(active))
             policy.update({"disabled-default": {"enabled": True}, "new-opt-in": {"managerFilePatterns": ["*.new"]}})
             inherited.data["content"] = base64.b64encode(json.dumps(policy).encode()).decode()
             active = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True, manager_defaults=defaults)
@@ -579,9 +647,12 @@ class DependabotCoverageTests(unittest.TestCase):
             policy["enabledManagers"] = ["new-opt-in", "disabled-default"]
             inherited.data["content"] = base64.b64encode(json.dumps(policy).encode()).decode()
             remote["db0"]["text"] = "invalid: ["
-            active = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True, manager_defaults=defaults)
+            active = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True,
+                                                 manager_defaults=defaults, dependabot_files=settings)
             self.assertEqual(active["inactive_managers"], ["new-default"])
-            self.assertTrue(active["dependabot_config_errors"])
+            self.assertEqual(settings[".github/dependabot.yml"], "invalid: [")
+            self.assertTrue(collect_dependency_coverage(None, repository="Ceratops-Code/AuTopsy", configuration=active,
+                            dependabot_files=settings, issues=[])["config_errors"])
             policy["enabledManagers"] = "invalid"
             inherited.data["content"] = base64.b64encode(json.dumps(policy).encode()).decode()
             bad_settings = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True, manager_defaults=defaults)

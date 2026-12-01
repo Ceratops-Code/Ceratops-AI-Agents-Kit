@@ -16,10 +16,9 @@ from typing import Any
 
 from github_contract_engine.collectors.local_repository import (
     DEPENDABOT_PATTERNS,
-    _dependabot_ecosystems,
-    collect_dependency_coverage,
     read_renovate_configuration,
 )
+from github_contract_engine.collectors.repository import collect_dependency_coverage
 from github_contract_engine.github_api import http_json, run_gh_api
 from packaging.utils import canonicalize_name
 
@@ -40,6 +39,7 @@ from .dependency_common import (
     write_json,
 )
 from .dependency_evidence import (
+    alert_registry_evidence,
     branch_freshness,
     dependency_tree_evidence,
     exact_ci_evidence,
@@ -49,7 +49,6 @@ from .dependency_evidence import (
     minimum_patched_version,
     queued_repositories,
     read_pr_dependency_changes,
-    alert_registry_evidence,
 )
 from .dependency_finalization import finalize
 
@@ -400,8 +399,9 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
         full_name = repository.get("full_name") if isinstance(repository, dict) else None
         if not full_name or repository.get("archived"):
             continue
+        dependabot_files: dict[str, str] = {}
         configuration = read_renovate_configuration(None, repository=full_name, is_fork=repository.get("fork") is True,
-            **({"manager_defaults": manager_defaults} if weekly else {}))
+            manager_defaults=manager_defaults if weekly else None, dependabot_files=dependabot_files if weekly else None)
         dependency_configurations[full_name.lower()] = configuration
         if selection:
             if configuration.get("status") == "blocked":
@@ -416,9 +416,6 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             reported_policies.add(policy_key)
             dependency_findings.append({"repo": policy_key[0], "kind": "ecosystem_coverage",
                 "message": "Enable Renovate discovery or supply matching filenames for " + ", ".join(inactive) + "."})
-        for configuration_error in configuration.get("dependabot_config_errors", []):
-            dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",
-                                        "message": f"Could not establish Dependabot version-update coverage. {configuration_error}"})
         if configuration.get("manager_coverage_error"):
             dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",
                                         "message": configuration["manager_coverage_error"]})
@@ -438,15 +435,22 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             if "pull_request" in item:
                 dependency_prs.append({"repo": full_name, "number": item["number"], "title": item.get("title"),
                                        "url": item.get("html_url"), "provider": "renovate"})
-        dashboards = [item for item in bot_issues if "pull_request" not in item
-                      and ("dashboard" in str(item.get("title", "")).lower()
-                           or "<!-- manual job -->" in str(item.get("body") or ""))]
-        if not bot_issues and not configured:
+        if not bot_issues and not configured and not weekly:
             continue
-        latest = None
-        for item in dashboards:
-            if latest is None or str(item.get("updated_at", "")) > str(latest.get("updated_at", "")):
-                latest = item
+        coverage = collect_dependency_coverage(None if weekly else {"renovate": configuration},
+            repository.get("default_branch") or "HEAD", repository=full_name, is_fork=repository.get("fork") is True,
+            configuration=configuration, dependabot_files=dependabot_files, issues=bot_issues)
+        latest = coverage["dashboard"]
+        if weekly:
+            configuration["dependabot_version_ecosystems"] = coverage["configured_ecosystems"]
+            if coverage["config_errors"]:
+                configuration["dependabot_config_errors"] = coverage["config_errors"]
+            for message in [*coverage["read_errors"], *coverage["config_errors"]]:
+                dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage", "message": message})
+            if coverage["ownership_known"] and not coverage["config_errors"]:
+                for ecosystem, manifest in coverage["uncovered_manifests"]:
+                    dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",
+                        "message": f"Renovate found {manifest}. No Dependabot {ecosystem} version-update entry covers that project."})
         details: dict[str, Any] = {"provider": "renovate", "dashboard": None, "problems": []}
         if latest:
             body = str(latest.get("body") or "")
@@ -454,36 +458,8 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             details["dashboard"] = {"url": latest.get("html_url"), "updated_at": latest.get("updated_at")}
             details["problems"] = [section[:4000] for section in sections
                                    if re.search(r"(?i)^(?:configuration|repository|package lookup|dependency lookup).*(?:error|warning|problem)", section)]
+            details["dashboard"]["dependency_files"] = coverage["dashboard_files"]
             for section in sections:
-                if section.startswith("Detected Dependencies\n"):
-                    # Dashboard summary rows precede the packages in each file.
-                    # Preserve the bot's own paths, including nested manifests.
-                    file_row = r"(?m)^<details><summary>([^<>\n]+?) \(\d+\)</summary>\n+(?= - `)"
-                    files = re.findall(file_row, section)
-                    details["dashboard"]["dependency_files"] = files
-                    if weekly and "dependabot_version_ecosystems" in configuration and not configuration.get("dependabot_config_errors"):
-                        scope = collect_dependency_coverage({"files": files, "renovate": configuration},
-                            repository=full_name, is_fork=repository.get("fork") is True)
-                        if scope["ownership_known"]:
-                            groups = re.findall(r"(?ms)^<details><summary>([^<>\n]+?) \(\d+\)</summary>\n<blockquote>\n(.*?)^</blockquote>", section)
-                            by_manager = {name: re.findall(file_row, contents) for name, contents in groups}
-                            detected = _dependabot_ecosystems(scope["owned_files"], native_files=by_manager)
-                            registered = set(configuration["dependabot_version_ecosystems"])
-                            for ecosystem, paths in sorted(detected.items()):
-                                if ecosystem in registered:
-                                    continue
-                                # A dashboard lists manifests, and need not list adjacent locks.
-                                # A shared manifest alone cannot distinguish uv, Bun or OpenTofu.
-                                alternatives = {"pip": ("uv", {"pyproject.toml"}), "npm": ("bun", {"package.json"})}
-                                if ecosystem in alternatives:
-                                    alternate, ambiguous = alternatives[ecosystem]
-                                    if alternate in registered:
-                                        paths = [p for p in paths if pathlib.PurePosixPath(p).name not in ambiguous]
-                                if ecosystem == "terraform" and "opentofu" in registered:
-                                    continue
-                                if paths:
-                                    dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",
-                                        "message": f"Renovate found {paths[0]}. Dependabot has no {ecosystem} version-update entry. Refresh this repository's dependency settings."})
                 if not section.startswith("Pending Approval\n"):
                     continue
                 for category in re.split(r"(?m)^### ", section)[1:]:
