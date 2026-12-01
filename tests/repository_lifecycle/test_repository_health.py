@@ -157,7 +157,7 @@ class RepositoryHealthTests(unittest.TestCase):
                         compose_desired_state(
                             {"code": str(code_path)},
                             {"owner": repository.split("/")[0], "repo": repository.split("/")[1], "local_repo_path": str(root)},
-                            {"code": [rule["id"]]},
+                            {"code": {rule["id"]}},
                         ),
                     )
                     errors = [item for item in compared["findings"] if item["level"] == "ERROR"]

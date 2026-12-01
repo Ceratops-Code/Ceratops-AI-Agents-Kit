@@ -12,6 +12,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from github_contract_engine.format_report import sanitize_for_output
+
 from .dependency_common import (
     RELEASE_BRANCH,
     REPO_FIELDS,
@@ -492,21 +494,30 @@ def run_sync(
     snapshot: pathlib.Path,
     output: pathlib.Path,
     workspace_root: pathlib.Path,
+    reviewed_checkout_paths: dict[str, str],
 ) -> tuple[dict[str, Any] | None, str | None]:
-    completed = run_command(
-        [
-            sys.executable,
-            str(helper),
-            "--snapshot",
-            str(snapshot),
-            "--output",
-            str(output),
-            "--workspace-root",
-            str(workspace_root),
-        ]
-    )
+    """Keep each reviewed repository bound to its exact checkout during sync."""
+    invocation = [
+        sys.executable,
+        str(helper),
+        "--snapshot",
+        str(snapshot),
+        "--output",
+        str(output),
+        "--workspace-root",
+        str(workspace_root),
+    ]
+    for repo, path in sorted(reviewed_checkout_paths.items()):
+        invocation.extend(["--checkout", f"{repo}={path}"])
+    completed = run_command(invocation)
     if completed.returncode != 0:
-        return None, compact_error(completed)
+        return None, json.dumps(sanitize_for_output({
+            "operation": "local_checkout_sync", "target": str(workspace_root),
+            "command": invocation, "runtime": sys.executable,
+            "exit_status": completed.returncode,
+            "stdout": completed.stdout or "<absent>",
+            "stderr": completed.stderr or "<absent>",
+        }, retain_diagnostics=True))
     try:
         return load_json(output), None
     except WorkflowError as exc:
@@ -960,7 +971,17 @@ def finalize(args: argparse.Namespace) -> int:
                 }
             )
         if snapshot_fresh or not selection:
-            sync_result, sync_error = run_sync(args.sync_helper, args.snapshot, args.sync_output, workspace_root)
+            reviewed_checkout_paths = {
+                repository["repo"]: as_object(repository.get("checkout"))["path"]
+                for repository in as_list(review_result.get("repositories"))
+                if isinstance(repository, dict) and isinstance(repository.get("repo"), str)
+                and isinstance(as_object(repository.get("checkout")).get("path"), str)
+                and as_object(repository.get("checkout"))["path"]
+            }
+            sync_result, sync_error = run_sync(
+                args.sync_helper, args.snapshot, args.sync_output, workspace_root,
+                reviewed_checkout_paths,
+            )
     except WorkflowError as exc:
         if not selection:
             raise
