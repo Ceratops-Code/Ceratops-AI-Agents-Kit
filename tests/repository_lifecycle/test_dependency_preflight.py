@@ -175,7 +175,8 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
             {"number": 3, "title": "Dependency Dashboard", "user": {"login": "renovate[bot]"},
              "html_url": "https://github.com/owner/repo/issues/3", "updated_at": "2026-11-01T00:00:00Z",
              "body": ("## Configuration Errors\nInvalid registry setting\n" if bot_state == "renovate" else "")
-                      + "## Detected Dependencies\n<details><summary>rust-toolchain.toml (1)</summary>\n\n - `rust 1.87.0`\n\n</details>\n## Open\nTwo PRs"},
+                      + "## Detected Dependencies\n<details><summary>rust-toolchain (1)</summary>\n<blockquote>\n"
+                        "<details><summary>rust-toolchain.toml (1)</summary>\n\n - `rust 1.87.0`\n</details>\n</blockquote>\n</details>\n## Open\nTwo PRs"},
         ]
         if not has_prs:
             observed = [issue for issue in observed if "pull_request" not in issue]
@@ -226,7 +227,7 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
         return {"status": "ok"}
 
     monkeypatch.setattr(queue, "exact_ci_evidence", ci)
-    monkeypatch.setattr(queue, "registry_evidence", lambda _: {"status": "ok"})
+    monkeypatch.setattr(queue, "alert_registry_evidence", Mock(side_effect=AssertionError("Unexpected PR lookup")))
     annotations: dict[str, Any] = {
         "status": "unavailable" if annotation_state == "unavailable" else "ok",
         "counts": {"warning": int(annotation_state == "warning"), "failure": 0, "notice": 1},
@@ -404,13 +405,29 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
         snapshot["outcome"]["queue_present"] = False
         monkeypatch.setattr(queue, "fetch_pr_batch", Mock(return_value=({}, [])))
         snapshot["repositories"].append({"full_name": second_repo, "default_branch": "main"})
-        native_read.return_value.update(require_config="ignored", inherited_policy="shared/renovate-config",
-            config_paths=[], inactive_managers=["new-opt-in"], dependabot_version_ecosystems=["uv"])
+        import base64
+
+        from github_contract_engine.collectors import local_repository
+        from github_contract_engine.collectors import repository as github_repository
+
+        preset = {"requireConfig": "ignored", "baseBranchPatterns": ["release/local"]}
+        monkeypatch.setattr(local_repository, "run_gh_api", Mock(return_value=SimpleNamespace(ok=True, data={
+            "content": base64.b64encode(json.dumps(preset).encode()).decode()})))
+        monkeypatch.setattr(local_repository, "run_gh_graphql", Mock(return_value=SimpleNamespace(ok=True, data={
+            "data": {"repository": {"db0": {"text": "version: 2\nupdates:\n- {package-ecosystem: uv, directory: /scripts, target-branch: release/local, schedule: {interval: weekly}}"}}}})))
+        monkeypatch.setattr(queue, "read_renovate_configuration", local_repository.read_renovate_configuration)
+        schema.return_value["definitions"]["enabledManagers"]["items"]["enum"].append("new-opt-in")
+        schema.return_value["definitions"]["new-opt-in"] = {"default": {"managerFilePatterns": []}}
+        groups = {"cargo": "scripts/Cargo.toml", "pep621": "scripts/pyproject.toml", "maven": "vendor/pom.xml"}
         api.return_value.data = [{"number": 3, "title": "Dependency Dashboard", "user": {"login": "renovate[bot]"},
-            "body": "## Detected Dependencies\n<details><summary>cargo (1)</summary>\n<blockquote>\n"
-                    "<details><summary>scripts/Cargo.toml (1)</summary>\n\n - `serde 1`\n</details>\n</blockquote>\n"
-                    "<details><summary>scripts/pyproject.toml (1)</summary>\n\n - `python 3.14`\n"
-                    "<details><summary>vendor/pom.xml (1)</summary>\n\n - `imported 1`\n"}]
+            "body": "## Detected Dependencies\n" + "".join(
+                f"<details><summary>{manager} (1)</summary>\n<blockquote>\n<details><summary>{path} (1)</summary>\n\n - \x60dependency\x60\n</details>\n</blockquote>\n</details>\n"
+                for manager, path in groups.items())}]
+        tree = {"tree": [{"type": "blob", "path": path, "sha": str(index)}
+                         for index, path in enumerate([*groups.values(), "scripts/uv.lock"])]}
+        monkeypatch.setattr(github_repository, "run_gh_api", Mock(return_value=SimpleNamespace(ok=True, data=tree)))
+        monkeypatch.setattr(github_repository, "run_gh_graphql", Mock(return_value=SimpleNamespace(ok=True, data={
+            "data": {"repository": {"f0": {"text": ""}, "f1": {"text": "[project]"}, "f2": {"text": "<project/>"}}}})))
         assert queue.prepare_dependency_review(args) == 0
         assert catalog.call_count == schema.call_count == 2
         changed = json.loads(output.read_text())
@@ -511,11 +528,33 @@ def test_dependency_changes_follow_pr_commits(tmp_path, monkeypatch, case):
         else:
             assert [(row["package"], row["update_type"]) for row in updates] == (
                 [("actions/checkout", "major")] if case == "action" else [("gradle-wrapper", "patch")])
-    if case == "runtime":
-        metadata = Mock(return_value={"ref": "refs/tags/v3.15.0", "object": {"sha": "c" * 40}})
-        monkeypatch.setattr(evidence, "fetch_url_json", metadata)
-        assert evidence.registry_evidence(updates[0])["release_tag"] == "v3.15.0"
-        metadata.assert_called_once_with("https://api.github.com/repos/python/cpython/git/ref/tags/v3.15.0")
+    if case not in {"malformed", "unsupported"}:
+        # These are real changes in Git. Only the GitHub PR, CI and queue
+        # transport are fixtures. Any extra release lookup fails the review.
+        queue = load_pr_workflow_module(monkeypatch, "dependency_queue")
+        pr = {"repo": "owner/repo", "number": 1}
+        live = {("owner/repo", 1): {"head_oid": head, "base_oid": tip, "base_ref": "release/local", "state": "OPEN",
+                                    "author": "renovate[bot]" if case == "runtime" else "dependabot[bot]"}}
+        snapshot = {"outcome": {"blocked": False}, "open_dependabot_prs": [pr]}
+        monkeypatch.setattr(queue, "refresh_snapshot", Mock(return_value=(snapshot, subprocess.CompletedProcess([], 0))))
+        monkeypatch.setattr(queue, "fetch_pr_batch", Mock(return_value=(live, [])))
+        monkeypatch.setattr(queue, "wait_for_dependency_rebases", Mock(return_value=(live, [])))
+        monkeypatch.setattr(queue, "queued_repositories", Mock(return_value=[{"repo": "owner/repo"}]))
+        monkeypatch.setattr(queue, "resolve_checkout", Mock(return_value={"status": "found", "path": str(checkout)}))
+        ci = Mock(return_value={"status": "ok"})
+        monkeypatch.setattr(queue, "exact_ci_evidence", ci)
+        monkeypatch.setattr(queue, "fetch_ci_annotations", Mock(return_value={"status": "ok", "counts": {"warning": 0, "failure": 0}}))
+        monkeypatch.setattr(queue, "alert_registry_evidence", Mock(side_effect=AssertionError("PR requested alert metadata")))
+        monkeypatch.setattr(evidence, "fetch_url_json", Mock(side_effect=AssertionError("PR contacted a registry")))
+        report = tmp_path / "review.json"
+        assert queue.main(["review", "--org", "owner", "--snapshot-helper", str(tmp_path / "snapshot.py"),
+                           "--snapshot", str(tmp_path / "snapshot.json"), "--output", str(report)]) == 0
+        reviewed = json.loads(report.read_text())
+        ci.assert_called_once_with(checkout)
+        assert reviewed["blockers"] == []
+        item = reviewed["repositories"][0]["pull_requests"][0]
+        assert item["live"]["head_oid"] == head and item["decision_gates"]["exact_ci_available"]
+        assert item["dependency_tree"]["status"] == "ok" and "registry" not in item
     missing = evidence.read_pr_dependency_changes(checkout, "", head)
     assert missing["errors"] and missing["updates"] == []
 
@@ -637,7 +676,7 @@ def test_alert_review_distinguishes_missing_patch_and_repeats_after_interruption
         registry_targets.append(update["target_version"])
         return {"status": "ok"}
 
-    monkeypatch.setattr(queue, "registry_evidence", registry)
+    monkeypatch.setattr(queue, "alert_registry_evidence", registry)
     monkeypatch.setattr(queue, "emit_result", lambda *_: None)
     original_write = queue.write_json
     writes = 0
@@ -736,7 +775,7 @@ def test_gradle_registry_checks_exact_release_and_repeats_after_interruption(
     assert update["ecosystem"] == "gradle" and update["update_type"] == "patch"
     interruptions = {"before_response", "during_read", "after_read"}
     for attempt in range(2):
-        result = evidence.registry_evidence(update)
+        result = evidence.alert_registry_evidence(update)
         expected_ok = fault == "none" or (fault in interruptions and attempt == 1)
         assert result["status"] == ("ok" if expected_ok else "blocked")
         if expected_ok:
@@ -800,7 +839,7 @@ def test_android_gradle_registry_keeps_exact_coordinates_and_interruption_causes
     monkeypatch.setattr(evidence.urllib.request, "urlopen", open_metadata)
     update = {"package": "com.android.application", "ecosystem": "gradle", "target_version": "9.5.0"}
     for attempt in range(2):
-        result = evidence.registry_evidence(update)
+        result = evidence.alert_registry_evidence(update)
         expected_ok = fault == "none" or (fault.endswith(("response", "read")) and attempt == 1)
         assert result["status"] == ("ok" if expected_ok else "blocked"), result
         if expected_ok:
@@ -808,7 +847,7 @@ def test_android_gradle_registry_keeps_exact_coordinates_and_interruption_causes
                 "9.5.0", "com.android.tools.build", "gradle",
             )
         else:
-            assert "registry_evidence com.android.application@9.5.0:" in result["error"]
+            assert "alert_registry_evidence com.android.application@9.5.0:" in result["error"]
     assert attempts == 2
 
 
@@ -874,7 +913,7 @@ def test_gradle_wrapper_context_requires_unambiguous_checkout_bound_files(
         if fault == "none":
             assert result["sources"][0]["version"] == "9.8.0"
             assert result["sources"][0]["wrapper_sha256"] == hashlib.sha256(jar_bytes).hexdigest()
-    unsupported = evidence.registry_evidence({"package": "another-tool", "ecosystem": "gradle", "target_version": "9.8.1"})
+    unsupported = evidence.alert_registry_evidence({"package": "another-tool", "ecosystem": "gradle", "target_version": "9.8.1"})
     assert unsupported["reason"] == "unsupported_ecosystem:gradle"
 
 
@@ -1209,7 +1248,7 @@ def test_alert_review_reads_live_default_tree_without_touching_release_checkout(
     monkeypatch.setattr(queue, "queued_repositories", lambda _: [{"repo": "owner/repo", "default_branch": "main"}])
     monkeypatch.setattr(queue, "resolve_checkout", lambda *_, **__: {"status": "found", "path": str(checkout)})
     monkeypatch.setattr(queue, "exact_ci_evidence", lambda _: {"status": "ok"})
-    monkeypatch.setattr(queue, "registry_evidence", lambda _: {"status": "ok"})
+    monkeypatch.setattr(queue, "alert_registry_evidence", lambda _: {"status": "ok"})
     monkeypatch.setattr(queue, "emit_result", lambda *_: None)
     heads = []
 

@@ -6,6 +6,12 @@ The [design draft](docs/design-draft.md) records decisions from the repository
 lifecycle discussion. It is a thread-scoped draft, not an architecture review
 or another governing contract.
 
+## Codex pet: Trixie
+
+The [Trixie pet package and installation guide](codex-pet/Trixie/README.md)
+contains both transparent sprite atlases, the v2 pet definition, and the
+installation scripts.
+
 ## Skills
 
 | Skill | Purpose |
@@ -120,17 +126,16 @@ mcp-servers/
   ceratops_mcp_server_manager/
     mcp-server.json
     pyproject.toml
+  source_search_mcp/
+    mcp-server.json
+    pyproject.toml
+    source_search_mcp.py
 hooks/
   bounded-source-search.py
   command-probe.py
   preserve-eol-for-apply-patch-tool.py
   windows-shell-sanity.py
   README.md
-tools/
-  source_search_mcp.py
-  pyproject.toml
-  mcp-server.json
-  uv.lock
 ```
 
 Source `SKILL.md` and action-reference files are portable, delta-only
@@ -239,7 +244,7 @@ without repository deduplication.
 | --- | --- |
 | `skills/ceratops-design-document-lifecycle/scripts/validate_design_document.py` | Validates document metadata, mapped sections, fences, local paths, and Mermaid through an existing official CLI; generates the human contract and minimal template from its skill-owned JSON contract. Mermaid checks require the CLI/browser and a caller-selected task temp root. |
 | `hooks/bounded-source-search.py` | Owns bounded source-search logic and complete MCP inventory pages; denies recognizable broad ripgrep content commands in PreToolUse and bounds oversized successful PostToolUse output. |
-| `tools/source_search_mcp.py` | Read-only local STDIO `source_search` adapter using the pinned MCP SDK; exposes overview, complete paginated files, and selected-file inspect within an 8,000-byte tool-result ceiling. The MCP lifecycle skill packages and installs its declared release. See [installation and search semantics](hooks/README.md#bounded-source-search). |
+| `mcp-servers/source_search_mcp/source_search_mcp.py` | Read-only local STDIO `source_search` adapter using the pinned MCP SDK; exposes overview, complete paginated files, and selected-file inspect within an 8,000-byte tool-result ceiling. The MCP lifecycle skill packages and installs its declared release. See [installation and search semantics](hooks/README.md#bounded-source-search). |
 | `hooks/preserve-eol-for-apply-patch-tool.py` | Preserves each updated text file's existing encoding and uniform line-ending convention around `apply_patch`. |
 | `hooks/windows-shell-sanity.py` | Repository-owned source for the user-global Windows PowerShell preflight; rewrites exact command defects, annotates ordinary failures, and blocks unreliable or policy-prohibited forms. |
 | `scripts/deploy-skills.py` | Independent installation and updates; renders selected skills, overlays their files, and adds missing native command roots. See [native command roots](#native-command-roots). |
@@ -1772,10 +1777,9 @@ Shared helper libraries belong in `project.dependencies`; repository-only tools
 belong in `dependency-groups.dev`. Add a helper library once to the former and
 run `uv lock --project scripts`: both repository commands and the next managed
 installation use that declaration. Dependabot maintains this common project.
-The independently packaged products in `tools/` and
-`mcp-servers/ceratops_mcp_server_manager/` are uv workspace members. Their native
-metadata still owns each product's name, version, requirements and entry points;
-the common lock resolves them without separate development environments.
+The two independently packaged servers under `mcp-servers/` are uv workspace
+members. Each server's pyproject declares its name, version, requirements and
+entry points. The common lock resolves dependencies for both.
 Compatibility setup requires repositories with Python helper skills to supply
 their own project and lock at these paths. It reports missing files before
 changing the repository and does not copy Ceratops dependencies. Deployment
@@ -1955,7 +1959,7 @@ binary content, and disables personal ripgrep configuration. Pagination freezes
 the matching inventory in memory; expired or mismatched cursors and changed
 context files fail explicitly. Restart discovery to observe source changes.
 
-`ceratops-mcp-server-lifecycle` owns packaging and installation from `tools/`,
+`ceratops-mcp-server-lifecycle` owns packaging and installation from `mcp-servers/source_search_mcp/`,
 including the pinned MCP SDK, search helper, and isolated ripgrep executable.
 The installed release runs without its source checkout. Register its stable
 launcher with Codex before deploying the guard; installation, client
@@ -2038,9 +2042,12 @@ Promote runs the required SDLC checks and accounts for the required test groups
 through the repository test runner. It supplies the assembled branch and commit
 and commits reusable passes to .ceratops/check_summary.json. The runner removes
 the promotion context from the child environment for nested test calls.
-GitHub PR and main-push CI run repository health checks. The separately
-requested Release workflow accounts for the Ubuntu full suite and attaches
-the summary to the published GitHub release.
+GitHub runs repository health checks for a same-repository `release/local` PR
+into `main`. The PR workflow uses the repository pre-build groups that declare
+their health tools. Product tests run through Promote and the separately
+requested Release workflow. Release runs the Ubuntu suite and attaches its
+summary to the published GitHub release. RepoHealth reports a missing summary
+only for a published final release whose tagged workflow required it.
 Run an individual case with
 `uv run --project scripts --locked python scripts/testing/run-tests.py tests/path.py::test_name`.
 Local uncommitted selection is explicit

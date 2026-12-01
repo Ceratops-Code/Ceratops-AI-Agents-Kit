@@ -593,26 +593,14 @@ def android_gradle_plugin_registry_evidence(target: str) -> dict[str, Any]:
     }
 
 
-def registry_evidence(update: dict[str, Any]) -> dict[str, Any]:
+def alert_registry_evidence(update: dict[str, Any]) -> dict[str, Any]:
+    """Read remediation metadata for a standalone security alert without a candidate PR."""
     package = update.get("package")
     target = update.get("target_version")
     ecosystem = str(update.get("ecosystem") or "").lower()
-    if update.get("change") == "removed":
-        return {"status": "ok", "reason": "no_new_release_for_removal"}
     if not package or not target:
         return {"status": "unavailable", "reason": "no_concrete_target_version"}
     try:
-        if update.get("dependency_kind") == "runtime" and package in {"python", "node"}:
-            # The Git tag belongs to the interpreter's publisher. A minor series
-            # is established by its first stable release, e.g. Python 3.14.0.
-            if not re.fullmatch(r"\d+(?:\.\d+){0,2}", str(target)):
-                raise WorkflowError("runtime release selector is not a literal version")
-            repository = "python/cpython" if package == "python" else "nodejs/node"
-            tag = "v" + ".".join((str(target).split(".") + ["0", "0"])[:3])
-            raw = fetch_url_json(f"https://api.github.com/repos/{repository}/git/ref/tags/{tag}")
-            if raw.get("ref") != f"refs/tags/{tag}" or not as_object(raw.get("object")).get("sha"):
-                raise WorkflowError("runtime publisher did not return the requested release tag")
-            return {"status": "ok", "source": repository, "release_tag": tag, "version": target}
         if ecosystem.lower() in {"npm", "npm_and_yarn"}:
             encoded_package = urllib.parse.quote(str(package), safe="")
             encoded_target = urllib.parse.quote(str(target).removeprefix("v"), safe="")
@@ -690,7 +678,7 @@ def registry_evidence(update: dict[str, Any]) -> dict[str, Any]:
                 "wrapper_sha256": raw["wrapperChecksum"],
             }
     except (OSError, ValueError, ET.ParseError, json.JSONDecodeError, urllib.error.URLError, WorkflowError) as exc:
-        return {"status": "blocked", "error": f"registry_evidence {package}@{target}: {exc}"[:360]}
+        return {"status": "blocked", "error": f"alert_registry_evidence {package}@{target}: {exc}"[:360]}
     return {"status": "unavailable", "reason": f"unsupported_ecosystem:{ecosystem or 'unknown'}"}
 
 

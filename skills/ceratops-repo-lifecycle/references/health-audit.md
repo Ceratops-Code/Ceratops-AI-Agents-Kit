@@ -33,6 +33,13 @@ credential-bound fixes precisely.
   reports GitHub-managed CodeQL default setup, which can start scans on pushes
   and bot PRs without a workflow file. Unreadable settings and job conditions
   the audit cannot establish appear under review.
+- The release-summary check reads the current default-branch workflows on
+  GitHub. It reports publication paths that can omit `check_summary.json`.
+  Published release history does not affect this check.
+- For dependency coverage, the audit uses Renovate’s GitHub Dependency
+  Dashboard and the repository’s Dependabot settings on GitHub. Workspace
+  declarations on the scanned branch can include projects outside the
+  declaring directory.
 - SDLC package artifact fields describe build outputs. Supply
   `artifact_contracts` for external registry, version, changelog, and
   release-policy checks when applicable. Routine health reads registry metadata

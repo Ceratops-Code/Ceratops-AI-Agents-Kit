@@ -1193,12 +1193,17 @@ class ShipTests(unittest.TestCase):
                 mock.patch.object(ship.git_branches, "_is_ancestor", return_value=False),
                 mock.patch.object(ship.ensure_pr, "ensure_pr", return_value={"pr": 17, "url": "https://example.test/pr/17"}),
                 mock.patch.object(ship, "_live_pr", return_value={"state": "OPEN", "headRefOid": head}),
-                mock.patch.object(ship, "run_parallel_gates", side_effect=[answered, ship.ShipError("failed check")]),
+                mock.patch.object(ship, "run_parallel_gates", side_effect=[answered, ship.ShipError("failed check")]) as gates,
                 mock.patch.object(ship.merge, "merge_verified_pr", return_value={"status": "merged", "merge_commit": head}) as merge_pr,
                 mock.patch.object(ship.sync, "sync_main", return_value={"head": head}) as sync_main,
             ):
                 with self.assertRaisesRegex(ship.ShipError, "failed check"):
                     ship.ship(args)
+                args.prepared_remote_heads = {args.head_branch: head, args.base_branch: head}
+                gates.side_effect = [answered, ship.ShipError("review head changed")]
+                with mock.patch.object(ship.git_branches, "remote_branch_head", return_value="c" * 40):
+                    moved = ship.ship(args)
+                self.assertEqual((moved["status"], moved["branch"]), ("release_preparation_required", args.head_branch))
                 merge_pr.assert_not_called()
                 sync_main.assert_not_called()
 
@@ -1266,7 +1271,7 @@ class ShipTests(unittest.TestCase):
     def test_reusable_branch_restoration_preserves_new_work(self) -> None:
         with (
             mock.patch.object(ship, "require_output", return_value="b" * 40),
-            mock.patch.object(ship, "_remote_head", return_value=None),
+            mock.patch.object(ship.git_branches, "remote_branch_head", return_value=None),
             mock.patch.object(ship, "require_success") as push,
         ):
             result = ship.restore_reusable_branch(
@@ -1282,7 +1287,7 @@ class ShipTests(unittest.TestCase):
 
         with (
             mock.patch.object(ship, "require_output", return_value="b" * 40),
-            mock.patch.object(ship, "_remote_head", return_value="c" * 40),
+            mock.patch.object(ship.git_branches, "remote_branch_head", return_value="c" * 40),
             mock.patch.object(ship, "require_success") as push,
             self.assertRaisesRegex(ship.ShipError, "refusing to overwrite"),
         ):

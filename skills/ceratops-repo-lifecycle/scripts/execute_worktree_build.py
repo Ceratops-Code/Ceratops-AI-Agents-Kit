@@ -513,7 +513,7 @@ def execute_build(
     wait_seconds=60, test_context=None, delivery_baseline=None, run_delivery=True,
     bundles: Sequence[str] = (), version_choices: Mapping[str, Mapping[str, str]] | None = None,
     version_source_commit: str | None = None,
-    compare_builds_from: str | None = None,
+    compare_builds_from: str | None = None, prepare_environment: bool = False,
     promotion_parameters: Mapping[str, str] | None = None,
     check_answers: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -590,6 +590,8 @@ def execute_build(
                 requests = [operations.OperationRequest(name, parameters_if_declared=promotion_parameters)
                             for name in operations.validation_operations(root, (), validation_operations, contract_path)
                             if name.startswith("repository.") or name in (validation_operations or ())]
+            if prepare_environment and "repository.actions.bootstrap" in entries:
+                requests.insert(0, operations.OperationRequest("repository.actions.bootstrap", parameters_if_declared=promotion_parameters))
             groups: dict[str | None, list[Any]] = {}
             for request in requests:
                 parameters = {**(request.parameters_if_declared or {}), **(request.parameters or {})}

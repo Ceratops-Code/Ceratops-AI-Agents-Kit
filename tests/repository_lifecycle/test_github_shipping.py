@@ -250,6 +250,9 @@ def test_ensure_pr_metadata_preserves_overrides_and_existing_fields(
     ).returncode == 0
     head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
     pr = {"number": 66, "headRefOid": head, "state": "OPEN"}
+    accepted_push = title is None and body is None
+    if accepted_push and existing:
+        assert run_git(repo, "push", "origin", f"{local_base}:refs/heads/release/local").returncode == 0
     responses = iter([pr if existing else None, pr])
     monkeypatch.setattr(ensure_pr, "_open_pr", lambda args: next(responses))
     original_output = ensure_pr.require_output
@@ -266,10 +269,15 @@ def test_ensure_pr_metadata_preserves_overrides_and_existing_fields(
     def publish(command: list[str], *, cwd: pathlib.Path) -> None:
         assert cwd == repo
         if command[0] == "git":
-            if command[3] == "fetch":
+            if command[3] in {"fetch", "branch"}:
                 original_success(command, cwd=cwd)
                 return
-            assert command[3:] == ["push", "-u", "origin", "release/local:release/local"]
+            if accepted_push:
+                assert f"--force-with-lease=refs/heads/release/local:{local_base if existing else ''}" in command
+                assert command[-1] == f"{head}:refs/heads/release/local"
+                original_success(command, cwd=cwd)
+            else:
+                assert command[3:] == ["push", "-u", "origin", "release/local:release/local"]
             pushes.append(command)
             return
         captured_body = None
@@ -285,7 +293,14 @@ def test_ensure_pr_metadata_preserves_overrides_and_existing_fields(
         ["--repo-root", str(repo), "--head-branch", "release/local", "--base-branch", "staging"]
     )
     arguments.title, arguments.body = title, body
+    if accepted_push:
+        arguments.accepted_commit = head
+        arguments.require_base_in_source = True
+        arguments.prepared_remote_heads = {"staging": remote_base, "release/local": local_base if existing else None}
     assert ensure_pr.ensure_pr(arguments)["status"] == "pr_ready"
+    if accepted_push:
+        assert run_git(repo, "ls-remote", "origin", "refs/heads/release/local").stdout.split()[0] == head
+        assert run_git(repo, "rev-parse", "--abbrev-ref", "release/local@{upstream}").stdout.strip() == "origin/release/local"
     assert run_git(repo, "rev-parse", "staging").stdout.strip() == local_base
     assert run_git(repo, "rev-parse", "origin/staging").stdout.strip() == remote_base
     assert len(pushes) == 1

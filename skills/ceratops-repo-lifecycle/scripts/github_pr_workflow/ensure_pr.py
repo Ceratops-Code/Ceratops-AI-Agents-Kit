@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
+import git_branch_operations as git_branches
 from github_contract_engine.github_api import (
     RETRY_DELAY_SECONDS,
     run_gh_api,
@@ -438,6 +439,9 @@ def ensure_pr(args: argparse.Namespace) -> dict[str, object]:
         local_head = require_output(
             _git(repo_root, "rev-parse", "HEAD"), cwd=repo_root
         ).splitlines()[0].strip()
+        accepted = getattr(args, "accepted_commit", None)
+        if accepted is not None and local_head != accepted:
+            raise EnsurePrError("The checked-out release moved after acceptance. Prepare the current release before publishing.")
         args.local_head = local_head
         args.publication_phase = "prepared"
         # Pin the fetched remote base so readiness and metadata describe the
@@ -455,6 +459,9 @@ def ensure_pr(args: argparse.Namespace) -> dict[str, object]:
             _git(repo_root, "rev-parse", "--verify", f"{remote_base}^{{commit}}"),
             cwd=repo_root,
         ).strip()
+        if getattr(args, "require_base_in_source", False) and (base_head == local_head or not git_branches._is_ancestor(repo_root, base_head, local_head)):
+            return {"status": "release_preparation_required", "branch": args.base_branch,
+                    "observed": base_head, "commit": local_head}
         ahead_raw = require_output(
             _git(repo_root, "rev-list", "--count", f"{base_head}..HEAD"),
             cwd=repo_root,
@@ -473,18 +480,39 @@ def ensure_pr(args: argparse.Namespace) -> dict[str, object]:
                 or require_output(_git(repo_root, "branch", "--show-current"), cwd=repo_root) != args.head_branch
             ):
                 raise EnsurePrError("Validation changed the prepared state; inspect it before publishing")
-        args.publication_phase = "validated"
+        lease = []
+        remote_heads = getattr(args, "prepared_remote_heads", None)
+        if remote_heads is None and getattr(args, "require_base_in_source", False):
+            staging = git_branches.remote_branch_head(repo_root, args.remote_name, args.head_branch)
+            remote_heads = {args.base_branch: base_head, args.head_branch: staging}
+            args.prepared_remote_heads = remote_heads
+        if remote_heads is not None:
+            # Preparation merged this exact staging tip. A lease also protects an
+            # absent branch against creation and an existing branch against rewind.
+            expected = remote_heads[args.head_branch]
+            if expected and (run_command(_git(repo_root, "cat-file", "-e", expected), cwd=repo_root).returncode
+                             or not git_branches._is_ancestor(repo_root, expected, local_head)):
+                return {"status": "release_preparation_required", "branch": args.head_branch,
+                        "observed": expected, "commit": local_head}
+            lease.append(f"--force-with-lease=refs/heads/{args.head_branch}:{expected or ''}")
+        args.publication_phase = "pushing"
         require_success(
             _git(
                 repo_root,
                 "push",
-                "-u",
+                *lease,
+                *([] if accepted else ["-u"]),
                 args.remote_name,
-                f"{args.head_branch}:{args.head_branch}",
+                f"{accepted}:refs/heads/{args.head_branch}" if accepted else f"{args.head_branch}:{args.head_branch}",
             ),
             cwd=repo_root,
         )
         args.publication_phase = "pushed"
+        if accepted:
+            # A refspec with a commit ID has no source branch for Git's -u.
+            # Keep the release branch tracking its published counterpart.
+            require_success(_git(repo_root, "branch", "--set-upstream-to",
+                                 f"{args.remote_name}/{args.head_branch}", args.head_branch), cwd=repo_root)
         pr = _open_pr(args)
         if pr is None:
             title, body = args.title, args.body

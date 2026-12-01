@@ -401,9 +401,9 @@ The implemented search boundary has two callers and one search owner:
 | Surface | Responsibility |
 | --- | --- |
 | `hooks/bounded-source-search.py` | Own ripgrep discovery, counts, context extraction, path validation, byte budgeting, in-memory inventories, and direct/pre/post hook interfaces. |
-| `tools/source_search_mcp.py` | Adapt that helper to one read-only STDIO MCP tool, validate the closed input schema, serialize SDK results, and report canonical deployment readiness. |
+| `mcp-servers/source_search_mcp/source_search_mcp.py` | Adapt that helper to one read-only STDIO MCP tool, validate the closed input schema, serialize SDK results, and report canonical deployment readiness. |
 | `scripts/deploy-hooks.py` | Install hook files and merge registrations atomically, placing the search guard before Windows command wrapping. |
-| `tools/pyproject.toml`, `mcp-server.json`, and `pylock.toml` | Declare the managed MCP release, readiness module, package contents, and locked dependencies. |
+| `mcp-servers/source_search_mcp/pyproject.toml`, its `mcp-server.json`, and `scripts/uv.lock` | Declare the managed MCP release, readiness module, package contents, and locked dependencies. |
 
 The MCP adapter uses the repository's pinned MCP SDK. Its wheel carries the
 owning search helper as package data rather than maintaining another search
@@ -2489,14 +2489,14 @@ writers compare the same inputs before and after their actual callback.
 the `dependency-review` command. It extends the caller's existing repository
 scope with Renovate PRs and dashboard problems, alongside Dependabot PRs and
 alerts. Both providers use the existing PR evidence and approval handling.
-GitHub activity does not establish a successful hosted Renovate job. Repository
-health's existing local collector invokes the pinned Renovate CLI to read JSON,
-JSONC or JSON5 and apply shared presets. It returns the resulting settings,
-detected dependency files, and native errors. It does not implement another
-preset or package-version resolver, and it does not read hosted job logs.
+RepoHealth and the weekly review share `collect_dependency_coverage()`. It
+reads the files Renovate lists in its GitHub Dependency Dashboard and matches
+them against the default branch’s Dependabot settings. It reads workspace
+declarations from GitHub on the branch Renovate scans, including members
+beside the workspace directory. Dashboard omissions do not establish a
+coverage gap. Repository setup can still use the pinned Renovate CLI on its
+own checkout.
 
-`collect_dependency_coverage()` extends the previous Dependabot collection. Setup,
-health and dependency review honor the repository’s effective dependency scope.
 The compatibility contract limits updates to the files maintained locally in
 AuTopsy and the two imported Codex application repositories. A narrower Renovate
 scope narrows coverage further.
@@ -2507,15 +2507,13 @@ an entry when it would also update upstream-owned files. New entries cover the
 actual manifest/workspace directories and group minor/patch updates while
 preserving existing schedules and custom groups. Shared defaults and the native
 Renovate version live in the compatibility contract. For the configured GitHub owners,
-Ceratops reads `renovate-config/org-inherited-config.json`. When `requireConfig`
-is
-`ignored`, the owner’s policy controls extraction, including `.python-version`.
-Setup omits the local preset file and its CI steps. A checkout that still contains
-an ignored local config reports incomplete coverage because the pinned CLI would
-read it. The shared preset repository
-keeps the CI checks for the policy it publishes. Other installations can still
-use a repository config. The GitHub alert and Dependabot settings keep their own
-scope.
+Ceratops reads `renovate-config/org-inherited-config.json`. When
+`requireConfig` is `ignored`, the owner’s policy controls extraction, including
+`.python-version`. Setup omits the local preset file and its CI steps. The
+weekly review lists an ignored local configuration as an informational finding.
+The shared preset repository keeps the CI checks for the policy it publishes.
+Other installations can still use a repository config. GitHub alerts and
+Dependabot settings keep their own scope.
 
 The compatibility command's `--dependency-policy-only` mode calls that same
 dependency collection and policy writer without preparing skills, SDLC,

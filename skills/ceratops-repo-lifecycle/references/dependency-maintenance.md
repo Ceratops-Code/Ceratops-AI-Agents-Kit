@@ -49,7 +49,8 @@ first.
   from the default branch to the repository's published `release/local`.
   It refreshes the moved PRs before collecting readiness evidence. Use this
   option when the caller authorizes the target changes.
-  The automation entrypoint enables this option during review. It also closes
+  The weekly job passes this option explicitly. A manual review with only
+  `--automation-dir` reads GitHub. The retargeting option also closes
   an existing bot PR when GitHub's complete list of changes consists of known
   upstream imports. It checks both names of a renamed file, posts one
   explanation on the PR, and includes the closure in the report. A PR that
@@ -85,11 +86,10 @@ first.
 
 #### 1. Inspect queue and risk
 
-- Inspect git state, dependency-bot PRs, dependency alerts, bot config,
-  manifests, lockfiles, CI, security settings, tags, releases, and registry
-  metadata.
-- Check GitHub auth, registry auth, and connected tooling before asking for
-  credentials.
+- Inspect Git state, dependency-bot PRs, alerts, bot config, the changed
+  declarations and locks, CI, and security settings.
+- Check access to GitHub when review needs it. Diagnose package registry
+  access if the repository's locked install or a standalone alert lookup fails.
 - Build an update queue from live dependency-bot PRs, alerts, alert-linked
   update PRs, and local manifests; classify each update by risk.
 - When a caller supplies a complete queue-snapshot adapter, use its review
@@ -106,8 +106,9 @@ first.
   with the repository setup rules. It also identifies native Renovate managers
   that need enabling or filename patterns in the shared policy. A newly added
   manager with working defaults is picked up automatically. For maintained
-  manifests listed on a dashboard, the report names missing Dependabot version
-  update entries. An unavailable catalog appears in the report and PR
+  manifests listed on a dashboard, the report uses GitHub’s Dependabot settings
+  and workspace declarations to name projects without a matching version-update
+  entry. An unavailable catalog appears in the report and PR
   processing continues.
 - In the managed repositories, the shared Renovate policy enables supported
   language and toolchain upgrades. Dependabot handles supported libraries and
@@ -130,9 +131,12 @@ first.
 
 #### 2. Research update evidence
 
-- Use official package metadata, release notes, changelogs, advisories,
-  compatibility notes, migration guides, and package-manager docs before merging
-  meaningful updates.
+- Review compatibility and security using the committed changes, advisories
+  and migration notes as applicable. For every version proposed by either bot,
+  the repository's locked setup, build, tests and required CI exercise that
+  version. A separate query to a registry, release API or upstream tag to
+  establish its existence is outside PR review and finalization. An alert
+  without a matching PR retains its own remediation research.
 - Use strong current reference repos only when ecosystem-specific update
   patterns are unclear and comparison will reduce risk.
 - Do not infer that an update is safe from version number alone.
@@ -142,9 +146,12 @@ first.
 - Publish dependency updates through `release/local` in every repository.
   Preserve the source PR readiness and Codex review gates, then use the
   repository shipping workflow for the assembled release.
-- Treat a dependency PR merged into staging as staged work until the approved
-  head is an ancestor of the published default branch. Resume a blocked release
-  through its Ship result and retained worktree.
+- The task worktree receives the exact reviewed heads of selected open PRs.
+  A PR already merged into GitHub's `release/local` arrives with the staging
+  history during shared release preparation. Publication completes when the
+  approved changes reach the default branch and Ship finishes local cleanup.
+  Repeating finalization after the merge uses the recorded acceptance to finish
+  that cleanup from the primary checkout, even when GitHub has removed the PR ref.
 - Pass every model-approved PR to queue finalization. Process all eligible
   updates without a per-repository merge limit; changed PR heads require fresh
   review and approval.

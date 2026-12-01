@@ -75,6 +75,7 @@ class ShipOptions:
     confirm_previous_commands_stopped: bool = False
     report_directory: pathlib.Path | None = None
     diagnostic_owner: tuple[pathlib.Path, str] | None = None
+    prepared_remote_heads: dict[str, str | None] | None = None
     # A composed Promote times installation separately from remote CI and merge.
     deployment_timer: Callable[[], AbstractContextManager[None]] | None = None
 
@@ -781,6 +782,8 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
             if release_commit:
                 require_clean_commit(repo_root, requested_commit or release_commit)
             shipped = _call_github_ship(args, repo_root, requested_commit)
+            if shipped.get("status") == "release_preparation_required":
+                return shipped
             if shipped.get("status") not in {"shipped", "already_shipped"}:
                 raise RepositoryShipError("GitHub ship returned a non-terminal result.")
             target_commit = shipped.get("commit")

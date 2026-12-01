@@ -35,6 +35,7 @@ PRODUCER_REGISTRY = {
         "/repository/paths",
         "/repository/protection_facts/*",
         "/repository/release_branch/*",
+        "/repository/release_assets/*",
         "/repository/rulesets/*",
         "/repository/security/*",
         "/repository/stale/*",
@@ -115,6 +116,7 @@ CONDITION_STATE_PATTERNS = (
     "final_answer_makes_artifact_claim",
     "final_answer_makes_no_artifact_claim",
     "immutable_release_detected",
+    "published_release_present",
     "linked_artifacts_claimed",
     "local.compatibility.applicable",
     "local.repository_validation.sdlc_required",
@@ -322,11 +324,9 @@ def _artifact_state(
         for release in releases
     )
     release_assets = [
-        asset
-        for release in releases
-        if isinstance(release, dict)
+        asset for release in releases if isinstance(release, dict) and not release.get("draft")
         for asset in release.get("assets", [])
-        if isinstance(asset, dict)
+        if isinstance(asset, dict) and asset.get("name") != "check_summary.json"
     ]
     registry_resolutions = [
         metadata
@@ -507,6 +507,7 @@ def collect_observed_states(desired_state: dict[str, Any]) -> dict[str, Any]:
         ],
         "workflow_emits_attestation_or_provenance": artifact["attestation_detected"],
         "immutable_release_detected": artifact["immutable_release_detected"],
+        "published_release_present": repository.get("release_assets", {}).get("published", False),
         "workflow_contains_artifact_metadata_write": bool(
             local.get("workflows", {}).get("any_write", {}).get("artifact-metadata")
         ),

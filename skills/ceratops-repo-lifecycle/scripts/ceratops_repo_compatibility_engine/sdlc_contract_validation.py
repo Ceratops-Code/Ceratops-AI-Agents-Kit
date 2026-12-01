@@ -113,13 +113,22 @@ class _ContractLoader(yaml.SafeLoader):
         return result
 
 
-def operation_entries(contract: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+def operation_entries(
+    contract: Mapping[str, Any], *, repository_health_only: bool = False,
+) -> dict[str, Mapping[str, Any]]:
     """Index executable groups and ordinary actions in lifecycle order.
 
     Before/after containers are not commands. Each returned check location names
     exactly one group's command and result contract. Builders remain one command
     even when they report several internal checks.
     """
+    if repository_health_only:
+        # Only repository groups declaring what they check belong on pull requests.
+        # Product test commands remain available to Build and Promote.
+        groups = contract.get("repository", {}).get("actions", {}).get("pre-build-checks", {}).get("check-groups", {})
+        declared_tools = "validation-" + tools_key(contract.get("version", 5))
+        return {f"repository.actions.pre-build-checks.check-groups.{name}": group
+                for name, group in groups.items() if group.get(declared_tools)}
     entries: dict[str, Mapping[str, Any]] = {}
     owners = {"repository": contract.get("repository", {})}
     for kind, deliverables in contract.get("deliverables", {}).items():

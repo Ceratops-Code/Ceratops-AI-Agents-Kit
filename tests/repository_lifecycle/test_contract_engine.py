@@ -40,8 +40,8 @@ from github_contract_engine.collectors.local_repository import (
 )
 from github_contract_engine.collectors.repository import (
     _latest_completed_runs_per_workflow,
-    _latest_stable_release_assets_count,
     _ruleset_protection_facts,
+    collect_release_assets,
     stale_branch_candidates,
     stale_pull_request_candidates,
     stale_release_candidates,
@@ -871,7 +871,7 @@ class GHContractStateEngineTests(unittest.TestCase):
             },
         ]
 
-        self.assertEqual(_latest_stable_release_assets_count(releases), 0)
+        self.assertEqual(collect_release_assets(releases)["latest_product_count"], 0)
 
         runs = [
             {
@@ -950,7 +950,10 @@ class GHContractStateEngineTests(unittest.TestCase):
             {"owner": "owner", "repo": "repo", "default_branch": "main"},
             repo_subset_ids(self.contracts, "all"),
         )
-        self.assertEqual(len(desired_state["rules"]), 87)
+        self.assertCountEqual(
+            ((rule["surface"], rule["id"]) for rule in desired_state["rules"]),
+            ((surface, rule["id"]) for surface, contract in self.contracts.items() for rule in contract["checks"]),
+        )
         self.assertTrue(all(rule["assertions"] for rule in desired_state["rules"]))
         self.assertTrue(
             any(

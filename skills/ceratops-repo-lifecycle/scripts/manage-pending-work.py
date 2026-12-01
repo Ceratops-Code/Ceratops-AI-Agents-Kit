@@ -477,6 +477,7 @@ def record_scope(
     target_commit: str,
     source_branches: list[str],
     preserve_divergent_target: bool = False,
+    reviewed_release_inputs: list[str] | None = None,
 ) -> dict[str, object]:
     """Atomically advance one integration target's selected source scope."""
 
@@ -485,6 +486,8 @@ def record_scope(
     _validate_branch(repo_root, target_branch)
     if ship.FULL_SHA_RE.fullmatch(target_commit) is None:
         raise PendingWorkError("Target commit must be a full Git SHA.")
+    if any(not ship.FULL_SHA_RE.fullmatch(commit) for commit in reviewed_release_inputs or ()):
+        raise PendingWorkError("Reviewed release inputs must be full Git commit IDs.")
     if len(set(source_branches)) != len(source_branches):
         raise PendingWorkError("Source branches must be unique.")
     if target_branch in source_branches:
@@ -683,6 +686,10 @@ def record_scope(
         "target_commit": target_commit,
         "sources": merged,
     }
+    if reviewed_release_inputs:
+        scope["reviewed_release_inputs"] = sorted(set(reviewed_release_inputs))
+    elif raw_existing and raw_existing.get("target_commit") == target_commit and raw_existing.get("reviewed_release_inputs"):
+        scope["reviewed_release_inputs"] = raw_existing["reviewed_release_inputs"]
     if raw_existing and raw_existing.get("target_commit") == target_commit and "timings_seconds" in raw_existing:
         scope["timings_seconds"] = raw_existing["timings_seconds"]
     preserve_check_references.write_scope(path, scope)
@@ -958,6 +965,7 @@ def build_parser() -> argparse.ArgumentParser:
     record.add_argument("--target-branch", required=True)
     record.add_argument("--target-commit", required=True)
     record.add_argument("--source-branch", action="append", required=True)
+    record.add_argument("--reviewed-release-input", action="append", default=[])
     record.add_argument("--preserve-divergent-target", action="store_true")
 
     check = subparsers.add_parser("check")
@@ -1004,6 +1012,7 @@ def main(argv: list[str] | None = None) -> int:
                 target_commit=args.target_commit.lower(),
                 source_branches=args.source_branch,
                 preserve_divergent_target=args.preserve_divergent_target,
+                reviewed_release_inputs=args.reviewed_release_input,
             )
         elif args.command == "check":
             result = check_scope(

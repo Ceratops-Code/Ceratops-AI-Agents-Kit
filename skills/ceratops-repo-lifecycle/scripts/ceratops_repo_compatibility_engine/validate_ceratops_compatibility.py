@@ -15,6 +15,7 @@ import fnmatch
 import json
 import os
 import pathlib
+import re
 import runpy
 import shlex
 import subprocess
@@ -508,39 +509,47 @@ def validate_ceratops_compatibility(
             errors.append("CI workflow must declare jobs")
         else:
             ci_commands = set()
+            # NUL cannot be a literal command-line argument. It distinguishes a
+            # shell expansion from a quoted literal such as '${RUNNER_TEMP}'.
+            temp_expansion = "\0RUNNER_TEMP"
+            temp_variable = r"\$(?:RUNNER_TEMP|\{RUNNER_TEMP\})"
+            workflow_defaults = workflow.get("defaults")
+            workflow_run = workflow_defaults.get("run") if isinstance(workflow_defaults, Mapping) else None
             for job in jobs.values():
                 if not isinstance(job, Mapping) or job.get("continue-on-error"):
                     continue
                 steps = job.get("steps", [])
                 if not isinstance(steps, list):
                     continue
+                job_defaults = job.get("defaults")
+                job_run = job_defaults.get("run") if isinstance(job_defaults, Mapping) else None
+                defaults = {
+                    **(workflow_run if isinstance(workflow_run, Mapping) else {}),
+                    **(job_run if isinstance(job_run, Mapping) else {}),
+                }
                 for step in steps:
                     if not isinstance(step, Mapping) or step.get("continue-on-error"):
                         continue
                     if step.get("if") not in (None, "success()", "${{ success() }}"):
                         continue
-                    if step.get("working-directory") not in (None, "."):
-                        continue
+                    cwd = step.get("working-directory", defaults.get("working-directory", "."))
+                    shell = step.get("shell", defaults.get("shell", "bash"))
                     script = step.get("run")
-                    if not isinstance(script, str):
+                    if not isinstance(script, str) or not isinstance(cwd, str):
                         continue
                     for line in script.splitlines():
-                        log = ' 2>&1 | tee -a "$RUNNER_TEMP/repository-validation.log"'
-                        if step.get("shell") == "bash":
-                            line = line.removesuffix(log)
+                        if shell == "bash":
+                            line = re.sub(r' 2>&1 \| tee -a "' + temp_variable + r'/repository-validation\.log"$', "", line)
+                            line = re.sub(r'(?<!\S)(?P<quote>"?)' + temp_variable + r'(?P=quote)(?!\S)', temp_expansion, line)
                         try:
-                            ci_commands.add(tuple(shlex.split(line)))
+                            ci_commands.add((cwd, tuple(shlex.split(line))))
                         except ValueError:
                             continue
-            for location, check in entries.items():
-                if not location.startswith("repository.actions.pre-build-checks.check-groups."):
-                    continue
+            for location, check in operation_entries(sdlc or {}, repository_health_only=True).items():
                 for step in check.get("steps", []):
                     argv = step.get("run")
-                    if argv and tuple(
-                        "$RUNNER_TEMP" if argument == "{temporary_root}" else argument
-                        for argument in argv
-                    ) not in ci_commands:
+                    expected = tuple(temp_expansion if arg == "{temporary_root}" else arg for arg in (argv or []))
+                    if argv and (step.get("cwd", "."), expected) not in ci_commands:
                         errors.append(f"CI workflow must run the declared command for {location} and fail on errors")
     python_skills: set[str] = set()
     if "skill_manifest" in present and not _regular_file_error(root, paths["skill_manifest"]):
