@@ -34,10 +34,9 @@ Synchronize local main and perform requested installation and task cleanup.
   staging tip used to prepare it. A concurrent staging update or new main
   content returns to preparation in the task worktree. A standalone Ship
   reports when its candidate needs that preparation.
-- After a successful merge, local synchronization and any requested install,
-  Ship looks for Promote's list of task branches. If the shipped commit contains
-  the recorded promotion, Ship can retire the listed branches at their recorded
-  tips. A missing or unrelated record selects no worktrees for removal.
+- After the merge, local synchronization and any requested installation, Ship
+  uses the remote default branch to find local work eligible for retirement.
+  The same cleanup is available independently in preview or apply mode.
 
 ### Callable implementation and lock lifetime
 
@@ -179,18 +178,20 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
    any untracked or ignored file in its way. Other local files stay in place.
    When Ship also aligns a separate integration checkout, a local file that
    would be overwritten there still blocks that update.
-7. After synchronization, run explicitly requested Install operations. Then look
-   for Promote's record. Use its task branches only when its recorded commit
-   belongs to the shipped history, even if later direct commits also shipped.
-   Remove listed worktrees only while clean, unlocked, inside the repository's
-   task-worktree directory and still at their recorded commits. Drop entries
-   for branches already gone. Preserve advanced, dirty or protected work.
-   Ship also removes Promote and Deploy failure reports for worktrees Git no
-   longer registers, including after a Ship with no promotion record. A damaged
-   record or removal
-   failure reports the completed merge and the remaining local cleanup.
-   The separate `retire_shipped_work.py cleanup` command owns repository-wide
-   worktree discovery and its unfinished removals.
+7. After synchronization and any requested installation, Ship runs the same Git-based
+   retirement as standalone cleanup while holding the release lock. It fetches the
+   remote's advertised default branch. Every local branch qualifies by its exact
+   current tip, including branches shipped earlier, branches without a checkout
+   and branches integrated directly. Primary, default, release and explicitly
+   protected branches are kept. Cleanup preserves dirty, locked, unavailable
+   and in-use worktrees and reports branches that advance. An interrupted local
+   removal can resume after a completed merge using the ordinary Ship command.
+   Cleanup removes a worktree’s local check results only when their stored owner
+   matches the missing checkout and Git no longer registers it. An unreadable or
+   mismatched owner is reported for review. Accepted results stay with their build.
+   For an independent preview use `uv run --no-project --python "PYTHON_RUNTIME"
+   python "SKILL_ROOT/scripts/retire_shipped_work.py" --repo-root REPO cleanup`.
+   Add `--apply` to remove the eligible work. The default remote is `origin`.
 8. After each declared deployment operation succeeds,
    the helper checkpoints its result independently against the exact target,
    ordered position, operation ID, and resolved contract before continuing. A
@@ -202,7 +203,7 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
    directory; consumed review-reply input is excluded. A deployment failure
    blocks finalization.
    Terminal success also removes every exact helper-owned atomic-write `.tmp`
-   sibling for retired scopes, residual-cleanup records and delivery records; it
+   sibling for completed removal and delivery records; it
    never scans for or removes unrelated temporary files.
    Every selected operation must remain retry-safe across interruption.
 9. Use returned advisory handoffs for requested domain work against synchronized
@@ -215,12 +216,11 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
 
 - GitHub merged the selected release commit, local branches were synchronized
   and explicitly requested installations finished.
-- Ship processed the applicable promotion's recorded branches, if any.
-- Absent task branch names were retired from the cleanup scope.
+- Ship considered local branches against the freshly fetched GitHub default branch.
 - Dirty, unavailable, or advanced work, locked worktrees, and protected checkouts
   or branches were retained with reasons.
-- Every removed task worktree or branch was clean and had its exact head included
-  in the shipped commit; thread archive status did not prevent removal.
+- The freshly fetched GitHub default branch contains the exact tip of each
+  retired branch. Each retired checkout was clean and available.
 
 ### Output Contract
 
@@ -228,6 +228,6 @@ Report only:
 
 - PR URL and merge outcome
 - synchronized main and requested local deployment outcome
-- cleanup outcome for recorded branches, reasons and paths for preserved worktrees,
+- cleanup outcome for local branches, reasons and paths for preserved worktrees,
   and recovery data
   for terminal post-mutation blockers

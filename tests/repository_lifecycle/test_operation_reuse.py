@@ -167,7 +167,7 @@ def test_release_builds_expand_all_kinds_and_pass_exact_outputs(tmp_path, monkey
                                              artifacts=built["artifacts"])
         prepared = [runner.replace(item, selected_artifacts=built["artifacts"]) for item in prepared]
         accepted = module["CompletedPromotion"](
-            {"status": "ready", "head": runner.repository_commit(tmp_path), "pending_work_scope": "fixture"},
+            {"status": "ready", "head": runner.repository_commit(tmp_path)},
             tmp_path, prepared, built)
         args = module["build_parser"]().parse_args([
             "--repo-root", str(tmp_path), "--validation-operation", lifecycle,

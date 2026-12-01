@@ -298,20 +298,7 @@ def test_promote_repository_requires_an_explicit_deployment_choice(
             {"operation": expected_operation["operation"], "handoff": expected_handoff}
         ]
     assert result.get("handoffs", []) == expected_handoffs
-    scope_path = pathlib.Path(result["pending_work_scope"])
-    assert json.loads(scope_path.read_text(encoding="utf-8")) == {
-        "timings_seconds": (failure if declared_handoff is not None else result)["timings_seconds"],
-        "sources": [
-            {
-                "branch": "approved",
-                "commit": approved_head,
-                "state": "retained",
-            }
-        ],
-        "target_branch": "release/local",
-        "target_commit": approved_head,
-        "version": 2,
-    }
+    assert not (repo / ".git/ceratops/repository-lifecycle/promotions").exists()
     assert run_git(repo, "branch", "--show-current").stdout.strip() == "release/local"
     assert run_git(repo, "status", "--porcelain").stdout == ""
     if expects_base_revision is None:
@@ -393,39 +380,8 @@ def test_promote_and_deploy_does_not_inject_base_revision(
     second_result = json.loads(second.stdout)
     assert second_result["release_start"] == approved_head
     assert "handoffs" not in second_result
-    assert second_result["preserved_sources"] == [
-        {
-            "branch": "approved",
-            "findings": [
-                {
-                    "kind": "dirty_worktree",
-                    "subject": "approved",
-                    "detail": "1 status entry",
-                }
-            ],
-        }
-    ]
-    second_head = run_git(repo, "rev-parse", "release/local").stdout.strip()
-    assert json.loads(
-        pathlib.Path(second_result["pending_work_scope"]).read_text(encoding="utf-8")
-    ) == {
-        "timings_seconds": second_result["timings_seconds"],
-        "sources": [
-            {
-                "branch": "approved",
-                "commit": approved_head,
-                "state": "preserved",
-            },
-            {
-                "branch": "approved-second",
-                "commit": second_head,
-                "state": "retained",
-            },
-        ],
-        "target_branch": "release/local",
-        "target_commit": second_head,
-        "version": 2,
-    }
+    assert second_result["merged_branches"] == ["approved-second"]
+    assert not (repo / ".git/ceratops/repository-lifecycle/promotions").exists()
     assert retained_file.read_text(encoding="utf-8") == "preserve me\n"
     assert log.read_text(encoding="utf-8") == "no-base\n"
 

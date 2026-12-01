@@ -449,7 +449,7 @@ def test_installed_repo_lifecycle_helpers_use_regular_runtime(
     runtime = json.loads((skill / RUNTIME_MANIFEST).read_text(encoding="utf-8"))
     interpreter = pathlib.Path(runtime["python_runtime"])
     assert interpreter.is_file() and not interpreter.is_symlink()
-    for script in ("manage-pending-work.py", "repository_operation.py", "ship-repository.py"):
+    for script in ("retire_shipped_work.py", "repository_operation.py", "ship-repository.py"):
         command = subprocess.run(
             [str(interpreter), str(skill / "scripts" / script), "--help"],
             capture_output=True,

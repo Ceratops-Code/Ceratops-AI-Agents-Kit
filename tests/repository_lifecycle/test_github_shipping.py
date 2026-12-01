@@ -12,7 +12,6 @@ import pytest
 
 from tests.repository_lifecycle.support import (
     load_pr_workflow_module,
-    run_pending_work,
 )
 from tests.support.repositories import run_git
 
@@ -1038,9 +1037,6 @@ def test_ship_reconciles_merged_pr_before_actions_outage(
     worktree = tmp_path / "worktrees" / repo.name / "accepted"
     branch = "codex/accepted"
     assert run_git(repo, "worktree", "add", "-b", branch, str(worktree), head).returncode == 0
-    recorded = run_pending_work(repo, "record", "--target-branch", "release/local",
-                                "--target-commit", head, "--source-branch", branch)
-    assert recorded.returncode == 0, recorded.stderr
     # Model a completed GitHub merge while the local main and remote release branches still lag.
     merged = run_git(repo, "commit-tree", "HEAD^{tree}", "-p", "main", "-p", head, "-m", "merge release")
     assert merged.returncode == 0, merged.stderr

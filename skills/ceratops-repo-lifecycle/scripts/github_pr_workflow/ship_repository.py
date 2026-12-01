@@ -1,4 +1,4 @@
-"""Ship the exact accepted promotion through GitHub and finish selected cleanup."""
+"""Publish the selected release through GitHub, synchronize, and retire shipped work."""
 
 from __future__ import annotations
 
@@ -25,9 +25,9 @@ from repository_operation import (
     repository_commit,
     require_clean_commit,
 )
+from retire_shipped_work import retire_shipped_work
 from sdlc_results import _result_git
 
-from github_pr_workflow import preserve_check_references
 from github_pr_workflow import ship as github_ship
 from github_pr_workflow.command import (
     CommandError,
@@ -36,13 +36,10 @@ from github_pr_workflow.command import (
     release_write_context,
     remove_resolved_failures,
     report_phase,
-    run_command_for_json,
     write_operation_report,
 )
 
 SCRIPT_ROOT = pathlib.Path(__file__).resolve().parents[1]
-PENDING_MANAGER = SCRIPT_ROOT / "manage-pending-work.py"
-SHIPPED_CLEANUP = SCRIPT_ROOT / "retire_shipped_work.py"
 DEFAULT_SDLC_CONTRACT = pathlib.Path(".ceratops/sdlc/sdlc.yml")
 RELEASE_BRANCH = "release/local"
 
@@ -159,24 +156,6 @@ def _prepare_operation_batch(
         raise RepositoryShipError(str(exc), {"phase": "operation_preparation", "remote_mutation": False}) from exc
 
 
-def _run_finalization(
-    command: list[str], *, repo_root: pathlib.Path
-) -> tuple[int, dict[str, Any]]:
-    """Run cleanup outside any selected worktree that it may remove.
-
-    Windows will not delete a directory used as a process working directory, so
-    both this wrapper and the cleanup child must leave the selected worktree.
-    """
-
-    previous_cwd = pathlib.Path.cwd().resolve()
-    os.chdir(repo_root)
-    try:
-        return run_command_for_json(command, cwd=repo_root)
-    finally:
-        if previous_cwd.exists():
-            os.chdir(previous_cwd)
-
-
 def _operation_checkpoint_directory(repo_root: pathlib.Path) -> pathlib.Path:
     """Return the repository-owned directory for completed operations."""
 
@@ -249,75 +228,6 @@ def _remove_completed_operation_checkpoint(path: pathlib.Path) -> None:
     ):
         raise RepositoryShipError(
             f"Completed operation checkpoint cleanup left an artifact: {path}"
-        )
-
-
-def _branch_worktree(repo_root: pathlib.Path, branch: str) -> pathlib.Path | None:
-    """Return the registered worktree for one selected source branch."""
-
-    result = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(repo_root),
-            "for-each-ref",
-            "--format=%(worktreepath)",
-            f"refs/heads/{branch}",
-        ],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode:
-        raise RepositoryShipError(f"Could not locate selected branch {branch!r}.")
-    raw = result.stdout.strip()
-    return pathlib.Path(raw).resolve() if raw else None
-
-
-def _require_cleanup_safe_caller(
-    repo_root: pathlib.Path,
-    scope: pathlib.Path | None,
-    preserved_worktrees: list[dict[str, str]],
-) -> None:
-    """Keep a parent shell from pinning the worktree being removed after merge.
-
-    A child process cannot change its parent shell's working directory. On
-    Windows that shell would prevent finalization from deleting the worktree.
-    Paths preflight has classified for preservation are never cleanup targets.
-    """
-
-    if scope is None:
-        return
-    try:
-        value = json.loads(scope.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RepositoryShipError(f"Could not read pending-work scope: {exc}") from exc
-    if not isinstance(value, dict):
-        raise RepositoryShipError("Pending-work scope has invalid sources.")
-    selected = preserve_check_references.parse_promotion_scope(
-        value, repo_root, value.get("target_branch", ""), value.get("target_commit", ""), RepositoryShipError,
-    )
-    branches = [source["branch"] for source in selected["sources"] if source["state"] != "preserved"]
-
-    preserved = {
-        (item["branch"], pathlib.Path(item["path"]).resolve())
-        for item in preserved_worktrees
-    }
-    caller = pathlib.Path.cwd().resolve()
-    for branch in branches:
-        worktree = _branch_worktree(repo_root, branch)
-        if worktree is None:
-            continue
-        if (branch, worktree) in preserved:
-            continue
-        try:
-            caller.relative_to(worktree)
-        except ValueError:
-            continue
-        raise RepositoryShipError(
-            "Run ship-repository.py from outside selected worktree "
-            f"{branch!r} so finalization can remove it."
         )
 
 
@@ -538,103 +448,6 @@ def _call_github_ship(
         raise RepositoryShipError(str(exc), payload) from exc
 
 
-def _select_cleanup_command(
-    *,
-    repo_root: pathlib.Path,
-    target_branch: str,
-    target_commit: str | None,
-) -> list[str]:
-    """Select worktrees from a promotion included in the completed GitHub merge."""
-
-    command = [
-        sys.executable,
-        str(PENDING_MANAGER),
-        "--repo-root",
-        str(repo_root),
-        "prepare",
-        "--target-branch",
-        target_branch,
-    ]
-    if target_commit:
-        command.extend(("--target-commit", target_commit))
-    return command
-
-
-def _prepared_scope(result: dict[str, Any]) -> pathlib.Path | None:
-    """Normalize the pending manager's compact optional-scope result."""
-
-    if result.get("status") != "ready":
-        raise RepositoryShipError(
-            "Pending-work preparation returned an invalid status."
-        )
-    value = result.get("pending_work_scope")
-    if not isinstance(value, str):
-        raise RepositoryShipError("Pending-work preparation lacks its scope result.")
-    return pathlib.Path(value).resolve() if value else None
-
-
-def _prepared_preserved_worktrees(
-    result: dict[str, Any],
-) -> list[dict[str, str]]:
-    """Read the worktree paths excluded from post-merge cleanup."""
-
-    raw = result.get("preserved_worktrees", [])
-    if not isinstance(raw, list):
-        raise RepositoryShipError("Pending-work preservation result is invalid.")
-    normalized: list[dict[str, str]] = []
-    for index, item in enumerate(raw):
-        if (
-            not isinstance(item, dict)
-            or set(item) != {"branch", "path", "reason"}
-            or any(
-                not isinstance(item.get(field), str) or not item[field]
-                for field in ("branch", "path", "reason")
-            )
-            or not pathlib.Path(item["path"]).is_absolute()
-        ):
-            raise RepositoryShipError(
-                f"Pending-work preservation item {index} is invalid."
-            )
-        normalized.append(
-            {
-                "branch": item["branch"],
-                "path": str(pathlib.Path(item["path"]).resolve()),
-                "reason": item["reason"],
-            }
-        )
-    return normalized
-
-
-def _with_preserved_worktrees(
-    result: dict[str, Any],
-    preserved_worktrees: list[dict[str, str]],
-) -> dict[str, Any]:
-    """Attach preflight preservation evidence to one later phase result."""
-
-    if preserved_worktrees and "preserved_worktrees" not in result:
-        return {**result, "preserved_worktrees": preserved_worktrees}
-    return result
-
-
-def _finalize_cleanup_command(
-    *,
-    repo_root: pathlib.Path,
-    scope: pathlib.Path | None,
-    target_branch: str,
-    target_commit: str,
-    current_branch: str,
-    current_commit: str,
-) -> list[str]:
-    command = [
-        sys.executable, str(SHIPPED_CLEANUP), "--repo-root", str(repo_root), "finalize",
-        "--target-branch", target_branch, "--target-commit", target_commit,
-        "--current-branch", current_branch, "--current-commit", current_commit,
-    ]
-    if scope is not None:
-        command.extend(("--scope", str(scope)))
-    return command
-
-
 def _resume_ship_command(
     args: ShipOptions,
     repo_root: pathlib.Path,
@@ -642,9 +455,8 @@ def _resume_ship_command(
 ) -> list[str]:
     """Return the exact idempotent owner command for post-mutation recovery.
 
-    A direct pending-work command would bypass release and deployment checkpoint
-    cleanup. The recovery action therefore reruns this wrapper with the stable
-    operation inputs while omitting any consumed review-reply request.
+    Rerunning Ship also finishes local synchronization and deployment checkpoint
+    cleanup. Use the same operation inputs and omit the consumed review reply.
     """
 
     command = [
@@ -842,56 +654,18 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                         },
                     )
 
-            # GitHub has already merged and synchronized this exact commit.
-            # Promotion records only select worktrees for local cleanup.
-            prepare_code, prepared = run_command_for_json(
-                _select_cleanup_command(repo_root=repo_root, target_branch=args.head_branch,
-                                        target_commit=target_commit),
-                cwd=repo_root,
-            )
-            preserved_worktrees: list[dict[str, str]] = []
-            if prepare_code:
-                finalize_code, finalized = prepare_code, prepared
-            else:
-                try:
-                    pending_scope = _prepared_scope(prepared)
-                    preserved_worktrees = _prepared_preserved_worktrees(prepared)
-                    _require_cleanup_safe_caller(repo_root, pending_scope, preserved_worktrees)
-                    finalize_code, finalized = _run_finalization(
-                        _finalize_cleanup_command(
-                            repo_root=repo_root, scope=pending_scope,
-                            target_branch=args.head_branch,
-                            target_commit=prepared["target_commit"] if pending_scope else target_commit,
-                            current_branch=args.base_branch, current_commit=synchronized_head,
-                        ),
-                        repo_root=repo_root,
-                    )
-                except RepositoryShipError as exc:
-                    finalize_code, finalized = 1, exc.payload
-            if finalize_code == 2:
-                completed_result = _with_preserved_worktrees({
-                    **finalized,
-                    "phase": "post_operations",
-                    "repository": shipped.get("repository"),
-                    "commit": target_commit,
-                    "pr": shipped.get("pr"),
-                    "url": shipped.get("url"),
-                    "deployment": deployment,
-                    "remote_mutation": True,
-                    **_phase_recovery(
-                        args,
-                        repo_root=repo_root,
-                        shipped=shipped,
-                        target_commit=target_commit,
-                        synchronized_head=synchronized_head,
-                        remaining="finalization",
-                        deployment=deployment,
-                    ),
-                }, preserved_worktrees)
-                return completed_result
-            if finalize_code:
+            # The common retirement owner inspects the remote default branch
+            # after synchronization, including work shipped on earlier runs.
+            try:
+                finalized = retire_shipped_work(
+                    repo_root, remote_name=args.remote_name, apply=True,
+                    protected_branches=(args.head_branch, args.base_branch),
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                finalized = describe_command_failure(exc)
+            if finalized.get("status") != "completed":
                 raise RepositoryShipError(
-                    str(finalized.get("message", "Selected-work cleanup failed.")),
+                    str(finalized.get("message") or finalized.get("errors") or "Shipped work cleanup failed."),
                     {
                         **finalized,
                         "phase": "finalization",
@@ -926,7 +700,7 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                 "deployment": deployment,
                 "finalization": finalized,
             }
-            completed_result = _with_preserved_worktrees(result, preserved_worktrees)
+            completed_result = result
             return completed_result
         except PromotionError as exc:
             raise RepositoryShipError(str(exc), exc.payload) from exc

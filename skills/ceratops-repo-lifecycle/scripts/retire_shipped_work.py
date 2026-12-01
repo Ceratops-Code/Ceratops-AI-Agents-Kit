@@ -25,8 +25,7 @@ import runpy
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing
-from functools import cache
+from contextlib import closing, nullcontext
 from typing import Any
 
 from github_pr_workflow.command import release_write_context, retire_checkout_failures
@@ -228,16 +227,17 @@ def plan_cleanup(
     codex_home: pathlib.Path | None = None,
     include_branch_only: bool = True,
     selected_worktree: pathlib.Path | None = None,
+    directory_ids: dict[pathlib.Path, tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
-    """Discover candidates from Git, independently of promotion scope records."""
+    """Plan retirement against the immutable commit fetched by the caller."""
     repo = _primary(repo_root.resolve(strict=True))
     root = (worktree_root or repo.parent / "worktrees" / repo.name).absolute()
     if root != root.resolve():
         raise CleanupError("Worktree cleanup root contains a link or redirected path.")
     selected = _selected_worktree_path(root, selected_worktree)
-    shipped = _git(repo, "rev-parse", "--verify", f"{shipped_ref}^{{commit}}")
+    shipped = _git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{shipped_ref}^{{commit}}", allowed=(0, 1))
     if not SHA.fullmatch(shipped):
-        raise CleanupError("Shipped ref did not resolve to one full commit ID.")
+        raise CleanupError("Published commit is unavailable after fetch. Retry cleanup against the current default branch.")
     protected = {"main", "master", "release/local", *protected_branches}
     current = _git(repo, "branch", "--show-current")
     if current:
@@ -266,18 +266,21 @@ def plan_cleanup(
             elif locked:
                 reason = "locked_worktree"
             elif path is not None:
-                _paths["_validate_worktree_path"](path, root, allow_inaccessible=False)
-                if path.parent != root or _paths["_common_git_dir"](path) != _paths[
-                    "_common_git_dir"
-                ](repo):
+                _, reason = _paths["_classify_worktree_cleanup"](path)
+                if reason is None and (
+                    path.parent != root or _paths["_common_git_dir"](path) != _paths["_common_git_dir"](repo)
+                ):
                     raise CleanupError(
                         "Worktree path does not belong to the selected repository root."
                     )
-                if _git(path, "status", "--porcelain=v1", "--untracked-files=all"):
+                if reason is None and _git(path, "status", "--porcelain=v1", "--untracked-files=all"):
                     reason = "dirty_worktree"
             if reason is None and not _contained(repo, head, shipped):
                 reason = "head_not_shipped"
             if reason is None:
+                if path is not None and directory_ids is not None:
+                    attributes = path.stat(follow_symlinks=False)
+                    directory_ids[path] = (attributes.st_dev, attributes.st_ino)
                 if catalog is None:
                     marker_id = _paths["_worktree_thread_id"](path) if path else None
                     thread["ids"] = [marker_id] if marker_id else []
@@ -300,26 +303,54 @@ def plan_cleanup(
         path = pathlib.Path(record["worktree"]).absolute()
         if selected is not None and path != selected:
             continue
-        if path != root and root in path.parents:
+        if path != repo:
             branch = record.get("branch", "").removeprefix("refs/heads/") or None
-            candidate(branch, record["HEAD"], path, "locked" in record)
+            candidate(branch, record.get("HEAD", ""), path, "locked" in record)
     if include_branch_only and selected is None:
         for line in _git(
             repo,
             "for-each-ref",
-            "--format=%(refname:short)%09%(objectname)",
+            "--format=%(refname:lstrip=2)%09%(objectname)",
             "refs/heads/",
         ).splitlines():
             branch, head = line.split("\t")
-            if (
-                branch.startswith("codex/")
-                and branch not in checked_out
-                and branch not in protected
-            ):
+            if branch not in checked_out:
                 candidate(branch, head, None)
+    # Stores of unregistered worktrees have no branch or tip to discover in Git.
+    # Complete result records identify the checkout that owns each store.
+    kept_stores: list[dict[str, str]] = []
+    stores = _paths["_common_git_dir"](repo) / "ceratops/results/repository-checks"
+    if stores != stores.resolve():
+        raise CleanupError(f"Worktree check-result storage is redirected: {stores}")
+    registered_ids = {
+        hashlib.sha256(os.path.normcase(str(pathlib.Path(row["worktree"]))).encode()).hexdigest()
+        for row in records
+    }
+    selected_id = hashlib.sha256(os.path.normcase(str(selected)).encode()).hexdigest() if selected else None
+    for directory in sorted(stores.iterdir()) if stores.is_dir() else ():
+        if (not re.fullmatch(r"[0-9a-f]{64}", directory.name) or directory.name in registered_ids
+                or (selected_id is not None and directory.name != selected_id)):
+            continue
+        try:
+            attributes = directory.lstat()
+            worktree = _paths["_retire_worktree_check_results"](
+                repo, None, directory=directory, apply=False,
+                expected_directory=(attributes.st_dev, attributes.st_ino),
+            )
+            if worktree is None:
+                continue
+            if directory_ids is not None:
+                directory_ids[worktree] = (attributes.st_dev, attributes.st_ino)
+            candidates.append({
+                "branch": None, "head": None, "path": str(worktree), "eligible": True,
+                "reason": None, "thread": {"status": "unavailable", "ids": []},
+            })
+        except (OSError, ValueError, CleanupError) as exc:
+            kept_stores.append({"directory": str(directory), "reason": str(exc)})
     return {
         "schema": SCHEMA,
         "status": "planned",
+        "retained_result_stores": kept_stores,
         "repo_root": str(repo),
         "worktree_root": str(root),
         "shipped_commit": shipped,
@@ -337,122 +368,30 @@ def _record_path(directory: pathlib.Path, candidate: dict[str, Any]) -> pathlib.
 
 def _save_record(path: pathlib.Path, record: dict[str, Any]) -> None:
     """One atomic current record; successful retirement removes both siblings."""
-    _paths["_write_scope"](path, record)
+    _paths["_write_removal_record"](path, record)
 
 
-@cache
-def _scope_manager() -> dict[str, Any]:
-    """Use the promotion owner's schema and atomic source-state operations."""
-    return runpy.run_path(str(SCRIPT_ROOT / "manage-pending-work.py"))
-
-
-def _matching_promotion_sources(
-    repo: pathlib.Path, branch: str, expected: str
-) -> list[tuple[pathlib.Path, dict[str, Any]]]:
-    directory = (
-        _paths["_common_git_dir"](repo)
-        / "ceratops"
-        / "repository-lifecycle"
-        / "promotions"
-    )
-    if not directory.exists():
-        return []
-    if directory != directory.resolve():
-        raise CleanupError("Promotion scope directory is redirected.")
-    manager = _scope_manager()
-    matches = []
-    try:
-        for path in sorted(directory.glob("*.json")):
-            if path.is_symlink() or path != path.resolve():
-                raise CleanupError("Promotion scope path is redirected.")
-            raw = manager["_read_scope"](path)
-            sources = raw.get("sources", [])
-            if not isinstance(sources, list) or not any(
-                isinstance(source, dict) and source.get("branch") == branch
-                for source in sources
-            ):
-                continue
-            if not isinstance(raw.get("target_branch"), str) or not isinstance(
-                raw.get("target_commit"), str
-            ):
-                raise CleanupError(
-                    "Matching promotion scope lacks its target identity."
-                )
-            scope = manager["_validated_scope"](
-                repo,
-                path,
-                target_branch=raw["target_branch"],
-                target_commit=raw["target_commit"],
-            )
-            source = next(
-                value for value in scope["sources"] if value["branch"] == branch
-            )
-            if source["commit"] != expected or not _contained(
-                repo, expected, scope["target_commit"]
-            ):
-                raise CleanupError(
-                    "Matching promotion source has another recorded head."
-                )
-            if manager["_residual_cleanup_record_path"](path, branch).exists():
-                raise CleanupError(
-                    "Matching promotion source retains unfinished residual recovery."
-                )
-            matches.append((path, scope))
-    except RuntimeError as exc:
-        raise CleanupError(str(exc)) from exc
-    return matches
-
-
-def _prepare_promotion_source_retirement(
-    repo: pathlib.Path, branch: str, expected: str
-) -> None:
-    """Mark each recorded source so cleanup can finish after its ref is removed."""
-    manager = _scope_manager()
-    try:
-        for path, scope in _matching_promotion_sources(repo, branch, expected):
-            source = next(
-                value for value in scope["sources"] if value["branch"] == branch
-            )
-            if source["state"] != "deleting":
-                manager["_set_source_state"](path, scope, branch, "deleting")
-    except RuntimeError as exc:
-        raise CleanupError(str(exc)) from exc
-
-
-def _retire_promotion_source(repo: pathlib.Path, branch: str, expected: str) -> None:
-    """Retire only this completed source; preserve every unrelated scope entry."""
-    if _git(
-        repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", allowed=(0, 1)
-    ):
-        raise CleanupError("Promotion source branch exists after cleanup.")
-    manager = _scope_manager()
-    try:
-        for path, scope in _matching_promotion_sources(repo, branch, expected):
-            source = next(
-                value for value in scope["sources"] if value["branch"] == branch
-            )
-            if source["state"] != "deleting":
-                raise CleanupError("Promotion source retirement was not prepared.")
-            manager["_remove_source_record"](path, scope, branch)
-    except RuntimeError as exc:
-        raise CleanupError(str(exc)) from exc
-
-
-def _remove_branch(repo: pathlib.Path, branch: str, expected: str) -> None:
+def _remove_branch(repo: pathlib.Path, branch: str, expected: str) -> str | None:
     """Ref deletion is conditional on the exact checked head and no checkout."""
     if any(
         record.get("branch") == f"refs/heads/{branch}" for record in _worktrees(repo)
     ):
-        raise CleanupError(f"Branch acquired a worktree during cleanup: {branch}")
+        return "branch_acquired_worktree"
     actual = _git(
         repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", allowed=(0, 1)
     )
     if actual:
         if actual != expected:
-            raise CleanupError(f"Branch advanced during cleanup: {branch}")
+            return "branch_advanced"
         # A ref may be shipped even when this primary checkout is behind its
         # remote. Git's expected-old-value transaction guards that exact ref.
-        _git(repo, "update-ref", "-d", f"refs/heads/{branch}", expected)
+        try:
+            _git(repo, "update-ref", "-d", f"refs/heads/{branch}", expected)
+        except CleanupError:
+            current = _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", allowed=(0, 1))
+            if current and current != expected:
+                return "branch_advanced"
+            raise
     config = _git(
         repo,
         "config",
@@ -462,7 +401,10 @@ def _remove_branch(repo: pathlib.Path, branch: str, expected: str) -> None:
         allowed=(0, 1),
     )
     if config:
+        if _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", allowed=(0, 1)):
+            return "branch_recreated"
         _git(repo, "config", "--local", "--remove-section", f"branch.{branch}")
+    return None
 
 
 def _finish_record(
@@ -474,7 +416,7 @@ def _finish_record(
     protected_branches: tuple[str, ...] = (),
     include_branch_only: bool = True,
     selected_worktree: pathlib.Path | None = None,
-) -> None:
+) -> str | None:
     """Finish an exact shipped target using current Git and directory identity."""
     required = {
         "version",
@@ -498,11 +440,11 @@ def _finish_record(
     ):
         raise CleanupError("Shipped cleanup record lacks its shipped commit.")
     item = record["candidate"]
+    results_only = isinstance(item, dict) and item.get("branch") is None and item.get("head") is None
     if (
         not isinstance(item, dict)
         or set(item) != {"branch", "head", "path", "eligible", "reason", "thread"}
-        or not isinstance(item.get("head"), str)
-        or not SHA.fullmatch(item["head"])
+        or (not results_only and (not isinstance(item.get("head"), str) or not SHA.fullmatch(item["head"])))
         or item["eligible"] is not True
         or item["reason"] is not None
         or not isinstance(item["thread"], dict)
@@ -534,6 +476,17 @@ def _finish_record(
         not isinstance(record["device"], int) or not isinstance(record["inode"], int)
     ):
         raise CleanupError("Recorded worktree lacks its original directory identity.")
+    if results_only:
+        if path is None or not path.is_absolute() or path != path.resolve() or item["thread"]["ids"]:
+            raise CleanupError("Result cleanup record does not name one canonical checkout.")
+        if _paths["_lstat"](path) is not None or path in _paths["_registered_worktree_paths"](repo):
+            _paths["_remove_completed_state_file"](record_path)
+            return "check_results_have_live_owner"
+        _paths["_retire_worktree_check_results"](
+            repo, path, expected_directory=(record["device"], record["inode"]),
+        )
+        _paths["_remove_completed_state_file"](record_path)
+        return None
     if path is not None and (path.parent != root or path != path.resolve()):
         raise CleanupError("Shipped cleanup record escaped its worktree root.")
     if item["branch"] in {
@@ -559,26 +512,34 @@ def _finish_record(
     )
     if registered is not None:
         assert path is not None
-        attributes = path.stat()
-        if (attributes.st_dev, attributes.st_ino) != (
+        attributes = _paths["_lstat"](path)
+        if attributes is None:
+            _paths["_remove_completed_state_file"](record_path)
+            return "unavailable_worktree"
+        if _paths["_is_reparse"](path, attributes) or (attributes.st_dev, attributes.st_ino) != (
             record["device"],
             record["inode"],
         ):
             raise CleanupError("Recorded worktree directory was replaced.")
-        if registered.get("HEAD") != item["head"] or registered.get(
-            "branch", ""
-        ).removeprefix("refs/heads/") != (item["branch"] or ""):
-            raise CleanupError("Recorded worktree identity changed.")
-        if "locked" in registered or _git(
-            path, "status", "--porcelain=v1", "--untracked-files=all"
-        ):
-            raise CleanupError("Recorded worktree is locked or dirty.")
+        branch = registered.get("branch", "").removeprefix("refs/heads/")
+        reason = None
+        if branch != (item["branch"] or ""):
+            reason = "worktree_changed_branch"
+        elif registered.get("HEAD") != item["head"]:
+            reason = "branch_advanced"
+        elif "locked" in registered:
+            reason = "locked_worktree"
+        else:
+            _, reason = _paths["_classify_worktree_cleanup"](path)
+            if reason is None and _git(path, "status", "--porcelain=v1", "--untracked-files=all"):
+                reason = "dirty_worktree"
+        if reason:
+            _paths["_remove_completed_state_file"](record_path)
+            return reason
         _paths["_validate_worktree_path"](path, root, allow_inaccessible=False)
     task_temp_root = _paths["project_task_temp_root"](repo)
     if path is not None and task_temp_root != task_temp_root.resolve():
         raise CleanupError("Task-temp root is redirected.")
-    if item["branch"]:
-        _prepare_promotion_source_retirement(repo, item["branch"], item["head"])
     if registered is not None:
         _git(repo, "worktree", "remove", str(path))
     if path is not None and path.exists():
@@ -596,7 +557,7 @@ def _finish_record(
             raise CleanupError("Residual path was replaced after cleanup started.")
         _paths["_remove_tree"](path)
     if path is not None:
-        _paths["_remove_retired_worktree_check_results"](repo, path)
+        _paths["_retire_worktree_check_results"](repo, path)
         # Keep the existing removal record through temp failures. Its captured
         # exact owners still identify UUID-named scratch after Git removal.
         for thread_id in sorted(original_ids) or [None]:
@@ -606,16 +567,16 @@ def _finish_record(
                 worktree_name=path.name,
                 thread_id=thread_id,
             )
-    if item["branch"]:
-        _remove_branch(repo, item["branch"], item["head"])
-        _retire_promotion_source(repo, item["branch"], item["head"])
+    reason = _remove_branch(repo, item["branch"], item["head"]) if item["branch"] else None
     _paths["_remove_completed_state_file"](record_path)
+    return reason
 
 
 def retire_shipped_work(
     repo_root: pathlib.Path,
-    shipped_ref: str,
+    shipped_ref: str | None = None,
     *,
+    remote_name: str = "origin",
     apply: bool = False,
     worktree_root: pathlib.Path | None = None,
     protected_branches: tuple[str, ...] = (),
@@ -624,19 +585,39 @@ def retire_shipped_work(
     selected_worktree: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Preview or remove eligible work, preserving unfinished removal evidence."""
-    options: dict[str, Any] = {
-        "worktree_root": worktree_root,
-        "protected_branches": protected_branches,
-        "codex_home": codex_home,
-        "include_branch_only": include_branch_only,
-        "selected_worktree": selected_worktree,
-    }
-    if not apply:
-        return plan_cleanup(repo_root, shipped_ref, **options)
     removed: list[dict[str, Any]] = []
+    retained: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
-    with release_write_context(repo_root, operation="shipped work cleanup", wait_seconds=60):
-        plan = plan_cleanup(repo_root, shipped_ref, **options)
+    with release_write_context(repo_root, operation="shipped work cleanup", wait_seconds=60) if apply else nullcontext():
+        # Fetch the actual default first, then obtain its current name and tip.
+        # A newer advertised tip must be available locally before any removal.
+        # Neither operation rewrites FETCH_HEAD.
+        _git(repo_root, "fetch", "--no-tags", "--no-write-fetch-head", "--", remote_name, "HEAD")
+        advertisement = _git(repo_root, "ls-remote", "--symref", "--", remote_name, "HEAD").splitlines()
+        refs = [line.removeprefix("ref: refs/heads/").removesuffix("\tHEAD") for line in advertisement
+                if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD")]
+        heads = [line.split("\t")[0] for line in advertisement if re.fullmatch(r"[0-9a-f]{40}\tHEAD", line)]
+        if len(refs) != 1 or len(heads) != 1:
+            raise CleanupError(f"Remote {remote_name} did not identify one default branch and commit.")
+        default, shipped = refs[0], heads[0]
+        if shipped_ref and shipped_ref not in {default, f"{remote_name}/{default}", f"refs/remotes/{remote_name}/{default}"}:
+            selected_tip = _git(repo_root, "rev-parse", "--verify", "--end-of-options", f"{shipped_ref}^{{commit}}")
+            if not _contained(repo_root, selected_tip, shipped):
+                raise CleanupError("Selected revision is outside the freshly fetched default branch.")
+            shipped = selected_tip
+        protected_branches = (*protected_branches, default)
+        directory_ids: dict[pathlib.Path, tuple[int, int]] = {}
+        options: dict[str, Any] = {
+            "directory_ids": directory_ids,
+            "worktree_root": worktree_root,
+            "protected_branches": protected_branches,
+            "codex_home": codex_home,
+            "include_branch_only": include_branch_only,
+            "selected_worktree": selected_worktree,
+        }
+        plan = plan_cleanup(repo_root, shipped, **options)
+        if not apply:
+            return plan
         repo = pathlib.Path(plan["repo_root"])
         selected = _selected_worktree_path(pathlib.Path(plan["worktree_root"]), selected_worktree)
         owner = _paths["_common_git_dir"](repo) / "ceratops" / "repository-lifecycle"
@@ -662,12 +643,13 @@ def retire_shipped_work(
         # Finish recorded work before discovering another use of its path.
         for record_path in sorted(directory.glob("*.json")):
             try:
+                attributes = record_path.lstat()
+                if _paths["_is_reparse"](record_path, attributes) or not record_path.is_file() or attributes.st_nlink != 1:
+                    raise CleanupError("Cleanup record is not a regular file.")
                 record = json.loads(record_path.read_text(encoding="utf-8"))
                 if not _record_selects_worktree(record, selected):
                     continue
-                if record_path.is_symlink() or not record_path.is_file():
-                    raise CleanupError("Cleanup record is not a regular file.")
-                _finish_record(
+                reason = _finish_record(
                     repo,
                     record_path,
                     record,
@@ -677,29 +659,32 @@ def retire_shipped_work(
                     include_branch_only,
                     selected_worktree=selected,
                 )
-                removed.append(record["candidate"])
+                if reason:
+                    retained.append({**record["candidate"], "eligible": False, "reason": reason})
+                else:
+                    removed.append(record["candidate"])
             except (OSError, ValueError, CleanupError) as exc:
                 errors.append({"record": str(record_path), "reason": str(exc)})
         if not errors:
-            plan = plan_cleanup(repo, shipped_ref, **options)
+            finished = {_record_path(directory, item) for item in [*retained, *removed]}
             for item in plan["candidates"]:
-                if not item["eligible"]:
+                if not item["eligible"] or _record_path(directory, item) in finished:
                     continue
                 record_path = _record_path(directory, item)
                 path = pathlib.Path(item["path"]) if item["path"] else None
-                attributes = path.stat() if path else None
+                device, inode = directory_ids[path] if path is not None else (None, None)
                 record = {
                     "version": 1,
                     "repo_root": str(repo),
                     "worktree_root": plan["worktree_root"],
                     "shipped_commit": plan["shipped_commit"],
                     "candidate": item,
-                    "device": attributes.st_dev if attributes else None,
-                    "inode": attributes.st_ino if attributes else None,
+                    "device": device,
+                    "inode": inode,
                 }
                 try:
                     _save_record(record_path, record)
-                    _finish_record(
+                    reason = _finish_record(
                         repo,
                         record_path,
                         record,
@@ -709,7 +694,10 @@ def retire_shipped_work(
                         include_branch_only,
                         selected_worktree=selected,
                     )
-                    removed.append(item)
+                    if reason:
+                        retained.append({**item, "eligible": False, "reason": reason})
+                    else:
+                        removed.append(item)
                 except (OSError, ValueError, CleanupError) as exc:
                     errors.append({"record": str(record_path), "reason": str(exc)})
                     break
@@ -720,62 +708,11 @@ def retire_shipped_work(
         **plan,
         "status": "blocked" if errors else "completed",
         "removed": removed,
+        "retained_result_stores": [entry for entry in plan["retained_result_stores"]
+                                   if _paths["_lstat"](pathlib.Path(entry["directory"])) is not None],
+        "retained": [*retained, *(item for item in plan["candidates"] if not item["eligible"])],
         "errors": errors,
     }
-
-
-def finalize_shipping(
-    repo_root: pathlib.Path,
-    scope: pathlib.Path | None,
-    *,
-    target_branch: str,
-    target_commit: str,
-    current_branch: str,
-    current_commit: str,
-) -> dict[str, Any]:
-    """Remove only the worktrees and branches named by the shipped promotion."""
-    if scope is None or not scope.exists():
-        retire_checkout_failures(repo_root)
-        return {"status": "finalized", "removed": [], "pending_work_scope": ""}
-    repo = _primary(repo_root)
-    if (
-        _git(repo, "branch", "--show-current") != current_branch
-        or _git(repo, "rev-parse", "HEAD") != current_commit
-    ):
-        raise CleanupError(
-            "Primary checkout is outside the synchronized shipped state."
-        )
-    if _git(repo, "status", "--porcelain=v1", "--untracked-files=all"):
-        raise CleanupError("Primary checkout is dirty after synchronization.")
-    manager = _scope_manager()
-    root = (repo.parent / "worktrees" / repo.name).absolute()
-    if root != root.resolve():
-        raise CleanupError("Worktree cleanup root contains a link or redirected path.")
-    def retention_reason(branch: str, worktree: pathlib.Path | None) -> str | None:
-        if branch in {"main", "master", "release/local", target_branch, current_branch}:
-            return "protected_checkout_or_branch"
-        if worktree is not None and any(
-            _path_key(record["worktree"]) == _path_key(str(worktree))
-            and "locked" in record
-            for record in _worktrees(repo)
-        ):
-            return "locked_worktree"
-        if (
-            worktree is not None
-            and worktree.parent != (repo.parent / "worktrees" / repo.name).resolve()
-        ):
-            return "outside_repository_worktree_root"
-        return None
-
-    if not _contained(repo, target_commit, current_commit):
-        raise CleanupError("The synchronized branch does not contain the selected promotion.")
-    result = manager["remove_completed_task_work"](
-        repo, scope, target_branch=target_branch, target_commit=target_commit,
-        current_branch=current_branch, current_commit=current_commit,
-        retention_reason=retention_reason, remove_branch=_remove_branch,
-    )
-    retire_checkout_failures(repo)
-    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -785,7 +722,8 @@ def main(argv: list[str] | None = None) -> int:
     cleanup = commands.add_parser(
         "cleanup", help="Preview or apply shipped work retirement."
     )
-    cleanup.add_argument("--shipped-ref", required=True)
+    cleanup.add_argument("--shipped-ref", help="Optional narrower revision within the published history.")
+    cleanup.add_argument("--remote-name", default="origin")
     cleanup.add_argument("--worktree-root", type=pathlib.Path)
     cleanup.add_argument("--protected-branch", action="append", default=[])
     cleanup.add_argument("--worktrees-only", action="store_true")
@@ -798,50 +736,23 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     cleanup.add_argument("--apply", action="store_true")
-    finalize = commands.add_parser(
-        "finalize", help="Remove eligible work named by the shipped promotion."
-    )
-    finalize.add_argument("--scope", type=pathlib.Path)
-    for name in ("target-branch", "target-commit", "current-branch", "current-commit"):
-        finalize.add_argument(f"--{name}", required=True)
     cleanup.add_argument("--codex-home", type=pathlib.Path)
-    for command in (cleanup, finalize):
-        command.add_argument("--report", type=pathlib.Path)
+    cleanup.add_argument("--report", type=pathlib.Path)
     args = parser.parse_args(argv)
     try:
-        if args.command == "finalize":
-            result = finalize_shipping(
-                args.repo_root,
-                args.scope,
-                target_branch=args.target_branch,
-                target_commit=args.target_commit,
-                current_branch=args.current_branch,
-                current_commit=args.current_commit,
-            )
-        else:
-            result = retire_shipped_work(
-                args.repo_root,
-                args.shipped_ref,
-                apply=args.apply,
-                worktree_root=args.worktree_root,
-                protected_branches=tuple(args.protected_branch),
-                codex_home=args.codex_home,
-                include_branch_only=not args.worktrees_only,
-                selected_worktree=args.worktree,
-            )
+        result = retire_shipped_work(
+            args.repo_root, args.shipped_ref, remote_name=args.remote_name, apply=args.apply,
+            worktree_root=args.worktree_root, protected_branches=tuple(args.protected_branch),
+            codex_home=args.codex_home, include_branch_only=not args.worktrees_only,
+            selected_worktree=args.worktree,
+        )
         if args.report:
             args.report.write_text(
                 json.dumps(result, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
         print(json.dumps(result, separators=(",", ":")))
-        return (
-            2
-            if result["status"] == "pending_work"
-            else 1
-            if result["status"] in {"error", "blocked"}
-            else 0
-        )
+        return 1 if result["status"] in {"error", "blocked"} else 0
     except (OSError, ValueError, RuntimeError) as exc:
         print(
             json.dumps({"schema": SCHEMA, "status": "error", "message": str(exc)}),

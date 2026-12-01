@@ -34,10 +34,8 @@ from github_pr_workflow.command import (
     report_phase,
     require_output,
     require_success,
-    run_command_for_json,
     write_operation_report,
 )
-from github_pr_workflow.preserve_check_references import write_scope
 from repository_operation import (
     OperationError,
     OperationRequest,
@@ -46,13 +44,12 @@ from repository_operation import (
     operation_category,
     parse_parameters,
     prepare_operations,
-    remove_operation_failures,
     require_clean_commit,
 )
-from sdlc_results import commit_check_summary
+from retain_check_results import canonical
+from sdlc_results import REPOSITORY_CHECK_SUMMARY_PATH, create_result_commit
 
 SCRIPT_ROOT = pathlib.Path(__file__).resolve().parent
-PENDING_MANAGER = SCRIPT_ROOT / "manage-pending-work.py"
 RELEASE_BRANCH = "release/local"
 DEFAULT_SDLC_CONTRACT = pathlib.Path(".ceratops/sdlc/sdlc.yml")
 
@@ -218,13 +215,12 @@ def _promotion_inputs(args: argparse.Namespace) -> tuple[pathlib.Path, list[str]
 def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None) -> dict[str, object]:
     """Merge and check the task first; advance release only after success."""
     started = time.monotonic()
-    accepted_record: dict[str, Any] = {}
     inputs = _promotion_inputs(args)
     timings = {} if timings is None else timings
     with release_write_context(
         args.repo_root, operation="promotion", wait_seconds=60,
         confirm_stopped=getattr(args, "confirm_previous_commands_stopped", False),
-    ), _timed_phase(timings, "total", accepted_record=accepted_record, started=started), capture_failure_report(
+    ), _timed_phase(timings, "total", started=started), capture_failure_report(
         getattr(args, "report_directory", None), repo_root=args.repo_root, action="promote",
     ):
         requested_root, branches, ship_after_promotion, parameters = inputs
@@ -330,7 +326,7 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
                     # any local ref that moved since the report or last attempt.
                     permitted = [base, *reviewed_inputs]
                     git_branches.require_authorized_release_history(
-                        task_root, observed_release, permitted, reviewed_branch=args.release_branch,
+                        task_root, observed_release, permitted,
                     )
                     for state in source_states.values():
                         git_branches.require_authorized_release_history(task_root, state.head, [*permitted, observed_release])
@@ -392,8 +388,9 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
             ])
             target_commit = tested_commit
             if summary["checks"]:
-                target_commit = commit_check_summary(
-                    task_root, tested_commit, summary, message="Record promotion check results",
+                target_commit = create_result_commit(
+                    task_root, tested_commit, {REPOSITORY_CHECK_SUMMARY_PATH: canonical(summary)},
+                    message="Record promotion check results",
                 )
                 if target_commit != tested_commit:
                     git_branches.fast_forward_branch(task_root, target_commit, expected_old_commit=tested_commit)
@@ -419,29 +416,6 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
                 observed_release = current
                 previous_results = validation.get("results", ())
                 continue
-            merged = branches
-            record_command = [
-                sys.executable,
-                str(PENDING_MANAGER),
-                "--repo-root",
-                str(repo_root),
-                "record",
-                "--target-branch",
-                args.release_branch,
-                "--target-commit",
-                target_commit,
-                "--preserve-divergent-target",
-            ]
-            for branch in merged:
-                record_command.extend(("--source-branch", branch))
-            for commit in reviewed_inputs:
-                record_command.extend(("--reviewed-release-input", commit))
-            record_code, record = run_command_for_json(record_command, SCRIPT_ROOT)
-            if record_code == 2:
-                return record
-            if record_code:
-                raise PromotionError(str(record.get("message", "Scope recording failed.")))
-
             result: dict[str, object] = {
                 "status": "ready",
                 "release_branch": args.release_branch,
@@ -449,15 +423,13 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
                 "submitted_commits": {name: state.head for name, state in source_states.items()},
                 "tested_commit": tested_commit, "accepted_commit": target_commit,
                 "release_start": release_start,
-                "merged_branches": merged,
+                "merged_branches": branches,
                 "incoming_release_commits": list(dict.fromkeys(incoming)),
-                "pending_work_scope": record["pending_work_scope"],
                 "operations": None,
                 "checks": validation.get("checks", []),
             }
             remove_resolved_failures(result, report_directory=getattr(args, "report_directory", None),
                                      repo_root=args.repo_root, action="promote", action_finished=True)
-            accepted_record.update(path=pathlib.Path(record["pending_work_scope"]), commit=target_commit, outcome=result)
             try:
                 prepared_operations = prepare_operations(
                     repo_root, install_requests,
@@ -468,7 +440,7 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
             except (OperationError, OSError, ValueError) as exc:
                 raise PromotionError(str(exc), {
                     "status": "error", "phase": "deployment", "remote_mutation": False,
-                    "promotion": result, "pending_work_scope": record["pending_work_scope"],
+                    "promotion": result,
                     "operations": {"status": "error", "message": str(exc), "completed_operations": [],
                                    "pending_operations": list(args.run_operation or []), "results": []},
                 }) from exc
@@ -486,18 +458,14 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
                     observed_release = target_commit
                     previous_results = validation.get("results", ())
                     continue
-                accepted_record["outcome"] = shipped
                 if incoming:
                     shipped["incoming_release_commits"] = list(dict.fromkeys(incoming))
                 return shipped
-            if record.get("preserved_sources"):
-                result["preserved_sources"] = record["preserved_sources"]
             validation_handoffs = validation.get("deferred_handoffs", [])
             if validation_handoffs:
                 result["validation_handoffs"] = validation_handoffs
             if args.run_operation is not None:
                 result = _deploy_completed_promotion(args, CompletedPromotion(result, repo_root, prepared_operations, validation), timings=timings)
-                accepted_record["outcome"] = result
                 return result
             return result
 
@@ -532,7 +500,6 @@ def _deploy_completed_promotion(
                 **operations,
                 "phase": "deployment",
                 "remote_mutation": False,
-                "pending_work_scope": accepted.result["pending_work_scope"],
                 "promotion": dict(accepted.result),
                 "operations": operations,
             },
@@ -575,7 +542,7 @@ def _deploy_completed_promotion(
 
 @contextmanager
 def _timed_phase(timings: dict[str, float], phase: str, *, report_directory=None,
-                 accepted_record=None, started: float | None = None):
+                 started: float | None = None):
     """Record actual elapsed work even when a phase fails; never repeat it."""
     started = time.monotonic() if started is None else started
     if report_directory is not None:
@@ -584,18 +551,6 @@ def _timed_phase(timings: dict[str, float], phase: str, *, report_directory=None
         yield
     finally:
         timings[phase] = round(time.monotonic() - started, 6)
-        if accepted_record:
-            # Ship may already have retired this record. Source cleanup may also
-            # have updated it. Update only the still-active acceptance under the lock.
-            path = accepted_record["path"]
-            outcome = getattr(sys.exception(), "payload", None) or accepted_record["outcome"]
-            try:
-                if path.is_file():
-                    scope = json.loads(path.read_text(encoding="utf-8"))
-                    if scope["target_commit"] == accepted_record["commit"]:
-                        write_scope(path, {**scope, "timings_seconds": timings.copy()})
-            except (OSError, KeyError, TypeError, ValueError) as exc:
-                outcome["timing_record_error"] = str(exc)
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -1412,6 +1412,9 @@
         "preTestCommit": {
           "$ref": "#/$defs/gitCommit"
         },
+        "testedCommit": {
+          "$ref": "#/$defs/gitCommit"
+        },
         "acceptance": {
           "$ref": "#/$defs/acceptanceIdentity"
         },

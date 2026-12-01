@@ -636,6 +636,7 @@ def execute_build(
                 supplied_results.append({
                     "operation": reference + ".actions.build", "status": "completed",
                     "artifact_identity": supplier_receipt["identity"], "artifact_records": supplier_receipt["artifacts"],
+                    "build_result_commit": accepted.final_commit,
                     "artifacts": {reference: [str(path) for path in accepted.artifacts]},
                     "step_results": [{"step": "supplied-build", "result": supplier_receipt}],
                 })
@@ -744,7 +745,7 @@ def execute_build(
                             stale_choice = True
                             break
             comparisons = {}
-            accepted_members = {}
+            accepted_members: dict[tuple[str, str | None], dict[str, Any]] = {}
             needs_decision = set(incompatible_versions)
             rebuilt: set[str] = set()
             adjusted_batches = []
@@ -773,7 +774,8 @@ def execute_build(
                         item = remaining.pop(reference)
                         comparison = recorded_build(item.with_artifacts(available), {
                             ref: available[ref] for ref in item.artifact_references if ref in available},
-                            supplier_results=supplied_results)
+                            supplier_results=[*supplied_results, *(value for (_, built_target), value in accepted_members.items()
+                                               if built_target == item.build_target)])
                         comparison['compared_commit'] = current_commit
                         comparisons[(item.operation, item.build_target)] = comparison
                         accepted = comparison['result']

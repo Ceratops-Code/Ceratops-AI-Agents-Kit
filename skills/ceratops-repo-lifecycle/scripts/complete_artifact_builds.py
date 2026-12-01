@@ -353,6 +353,51 @@ def prepare_versioned_build_receipt(
         raise OperationError("Receipt preparation requires completed build outputs.")
     value = deepcopy(dict(receipt))
     summary = compose_check_summary(value, check_summaries, source_root=transaction.repo_root)
+    if prepared_operation is not None and command_result is not None and command_result.get("pending_acceptance"):
+        tested = command_result.get("commit")
+        if tested != transaction.pre_test_commit:
+            if not sdlc_results._is_git_commit(tested) or tested != prepared_operation.commit:
+                raise RecoveryRequired("Pending build lost the revision selected for its checks.")
+            # A descendant may qualify the original package only through a real
+            # passing check for that revision and the selected package bytes.
+            reference = prepared_operation.operation.split(".actions.", 1)[0]
+            if command_result.get("artifact_identity") != value["identity"]:
+                raise RecoveryRequired("The tested package belongs to a different build attempt.")
+            expected = {
+                reference: {(str((transaction.target_output(target) / record["path"]).resolve()), record["sha256"])
+                            for record in value["artifacts"]}
+            }
+            for supplier, files in command_result.get("artifact_inputs", {}).items():
+                identity = command_result.get("supplier_identities", {}).get(supplier)
+                current = next((row.get("artifact_identity") for row in completed_results
+                                if row.get("operation") == supplier + ".actions.build"), None)
+                if not identity or identity != current:
+                    raise RecoveryRequired(f"The tested build used a different dependency identity for {supplier}.")
+                expected[supplier] = {(record["path"], record["sha256"]) for record in files}
+            required_checks = set(prepared_operation.build_check_groups)
+            required_checks.update(row["operation"] for row in completed_results
+                                   if row.get("status") == "completed" and ".post-build-checks." in row.get("operation", ""))
+            covered: set[str] = set()
+            tested_paths: set[str] = set()
+            for check in summary["checks"]:
+                group = summary["inputGroups"].get(check.get("inputGroup"), {})
+                if (check["id"] not in required_checks or check["status"] != "passed"
+                        or not check.get("result_id") or group.get("workVersion") != tested):
+                    continue
+                selected = group.get("scope", {}).get("artifacts", {})
+                for supplier in expected.keys() & selected.keys():
+                    if {(f["path"], f["sha256"]) for f in selected[supplier]} != expected[supplier]:
+                        raise RecoveryRequired(f"Passing check names different package files for {supplier}.")
+                    covered.add(supplier)
+                if expected.keys() & selected.keys():
+                    for field in ("productInputs", "checkInputs", "dependencies"):
+                        tested_paths.update(group.get(field, {}))
+            if expected.keys() - covered:
+                raise RecoveryRequired("Passing checks do not identify the tested revision and packages: "
+                                       + ", ".join(sorted(expected.keys() - covered)))
+            if not _inputs_match_commit(transaction.repo_root, tested, tuple(tested_paths)):
+                raise RecoveryRequired("Passing check inputs differ from their tested revision.")
+            value["testedCommit"] = tested
     summary_raw = (json.dumps(summary, sort_keys=True, separators=(",", ":"),
                               ensure_ascii=True, allow_nan=False) + "\n").encode()
     summary_path = str(pathlib.PurePosixPath(transaction.receipt_path(target)).with_name("check_summary.json"))
@@ -667,7 +712,7 @@ def _literal_pathspecs(paths: Sequence[str]) -> list[str]:
 def _require_unchanged_inputs(
     transaction: ArtifactVersionTransaction,
     prepared: Mapping[str, tuple[PreparedBuildReceipt, Mapping[str, Any]]],
-    result_paths: set[str],
+    result_paths: set[str], tested_parent: str,
 ) -> None:
     records = _unique_records(
         [
@@ -679,21 +724,36 @@ def _require_unchanged_inputs(
     )
     input_paths = set(records) | set(transaction.declared_input_paths)
     for _item, receipt in prepared.values():
+        source = receipt["preTestCommit"]
+        declared = _receipt_git_inputs(receipt)
+        try:
+            for record in declared:
+                sdlc_results._read_git_record(transaction.repo_root, source, record)
+        except StepResultError as exc:
+            raise RecoveryRequired("Declared inputs changed after the original build.") from exc
+        paths = {record["path"] for record in declared} | set(transaction.declared_input_paths)
         if "sourceDefinition" in receipt:
-            input_paths.update(deliverable_source_files(transaction.repo_root, receipt["sourceDefinition"],
-                                                        commit=transaction.pre_test_commit))
-            input_paths.add(receipt["sourceDefinition"]["sdlcPath"])
+            definition = receipt["sourceDefinition"]
+            original = set(deliverable_source_files(transaction.repo_root, definition, commit=source))
+            if source != tested_parent and original != set(deliverable_source_files(
+                transaction.repo_root, definition, commit=tested_parent,
+            )):
+                raise RecoveryRequired("Declared build source files changed before the tested revision.")
+            paths.update(original)
+            paths.add(definition["sdlcPath"])
+        if source != tested_parent:
+            if _git_bytes(transaction.repo_root, ["merge-base", source, tested_parent],
+                          label="compare tested revision").decode().strip() != source:
+                raise RecoveryRequired("The tested revision does not descend from the original build.")
+            changed = _git_diff_paths(transaction.repo_root, source, tested_parent)
+            if any(str(ancestor) in paths for name in changed
+                   for path in (pathlib.PurePosixPath(name),) for ancestor in (path, *path.parents)):
+                raise RecoveryRequired("Declared inputs changed before the tested revision.")
+        input_paths.update(paths)
     overlap = input_paths & result_paths
     if overlap:
         raise OperationError(f"Declared input is also a result path: {min(overlap)}")
-    try:
-        for record in records.values():
-            sdlc_results._read_git_record(
-                transaction.repo_root, transaction.pre_test_commit, record
-            )
-    except StepResultError as exc:
-        raise RecoveryRequired("Declared inputs changed after checkpoint B.") from exc
-    if not _inputs_match_commit(transaction.repo_root, transaction.pre_test_commit, tuple(input_paths)):
+    if not _inputs_match_commit(transaction.repo_root, tested_parent, tuple(input_paths)):
         raise RecoveryRequired("Declared inputs changed after checkpoint B.")
 
 
@@ -713,7 +773,7 @@ def _git_diff_paths(
 ) -> set[str]:
     raw = _git_bytes(
         repo_root,
-        ["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", parent, commit],
+        ["diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", parent, commit],
         label="compare the result commit",
     )
     if raw and not raw.endswith(b"\0"):
@@ -756,16 +816,14 @@ def _commit_has_attempt(
 def _verify_result_commit(
     transaction: ArtifactVersionTransaction,
     commit: str,
-    records: Mapping[str, Mapping[str, Any]],
+    records: Mapping[str, Mapping[str, Any]], tested_parent: str,
 ) -> None:
-    if _commit_parents(transaction.repo_root, commit) != (
-        transaction.pre_test_commit,
-    ):
-        raise RecoveryRequired("Result commit does not have checkpoint B as parent.")
+    if _commit_parents(transaction.repo_root, commit) != (tested_parent,):
+        raise RecoveryRequired("Result commit does not have the tested revision as its parent.")
     if not _commit_has_attempt(transaction, commit):
         raise RecoveryRequired("Result commit lacks the recorded attempt trailer.")
     if _git_diff_paths(
-        transaction.repo_root, transaction.pre_test_commit, commit
+        transaction.repo_root, tested_parent, commit
     ) != set(records):
         raise RecoveryRequired("B-to-C changes are not the exact result-only paths.")
     for record in records.values():
@@ -777,7 +835,7 @@ def _verify_result_commit(
 
 def _matching_result_commits(
     transaction: ArtifactVersionTransaction,
-    records: Mapping[str, Mapping[str, Any]],
+    records: Mapping[str, Mapping[str, Any]], tested_parent: str,
 ) -> tuple[str, ...]:
     ref = f"refs/heads/{transaction.branch}"
     branch_commit = _git_text(
@@ -785,7 +843,7 @@ def _matching_result_commits(
         ["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
         label="recorded branch",
     )
-    if branch_commit == transaction.pre_test_commit:
+    if branch_commit == tested_parent:
         descendants: tuple[str, ...] = ()
     else:
         raw = _git_bytes(
@@ -793,7 +851,7 @@ def _matching_result_commits(
             [
                 "rev-list",
                 "--ancestry-path",
-                f"{transaction.pre_test_commit}..{ref}",
+                f"{tested_parent}..{ref}",
             ],
             label="inspect result-commit recovery candidates",
         )
@@ -803,14 +861,12 @@ def _matching_result_commits(
     matching: list[str] = []
     conflicting_attempt = False
     for commit in descendants:
-        if _commit_parents(transaction.repo_root, commit) != (
-            transaction.pre_test_commit,
-        ):
+        if _commit_parents(transaction.repo_root, commit) != (tested_parent,):
             continue
         if not _commit_has_attempt(transaction, commit):
             continue
         try:
-            _verify_result_commit(transaction, commit, records)
+            _verify_result_commit(transaction, commit, records, tested_parent)
         except RecoveryRequired:
             conflicting_attempt = True
         else:
@@ -819,12 +875,14 @@ def _matching_result_commits(
         raise RecoveryRequired("Attempt trailer identifies a conflicting result commit.")
     if len(matching) > 1:
         raise RecoveryRequired("More than one result commit matches this attempt.")
+    if matching and matching[0] != branch_commit:
+        raise RecoveryRequired("Recorded branch advanced past the tested result before completion.")
     return tuple(matching)
 
 
 def _create_result_commit(
     transaction: ArtifactVersionTransaction,
-    records: Mapping[str, Mapping[str, Any]],
+    records: Mapping[str, Mapping[str, Any]], tested_parent: str,
 ) -> str:
     if _git_text(
         transaction.repo_root, ["symbolic-ref", "--quiet", "--short", "HEAD"],
@@ -833,52 +891,32 @@ def _create_result_commit(
         raise RecoveryRequired("Worktree is no longer on the recorded branch.")
     if _git_text(
         transaction.repo_root, ["rev-parse", "HEAD"], label="worktree HEAD"
-    ) != transaction.pre_test_commit:
-        raise RecoveryRequired("Recorded branch moved before result commit creation.")
+    ) != tested_parent:
+        raise RecoveryRequired("Recorded branch moved beyond its tested tip before result commit creation.")
     message = (
         f"Record {transaction.release_bundle} {transaction.version} build receipts\n\n"
         f"Ceratops-Attempt: {transaction.attempt_id}"
     )
-    added = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(transaction.repo_root),
-            "add",
-            "--",
-            *_literal_pathspecs(sorted(records)),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    root = transaction.repo_root
+    raw_files: dict[str, bytes] = {}
+    for path, record in records.items():
+        raw = (root / path).read_bytes()
+        if len(raw) != record["size"] or hashlib.sha256(raw).hexdigest() != record["sha256"]:
+            raise RecoveryRequired(f"Prepared result changed before the guarded commit: {path}")
+        raw_files[path] = raw
+    commit = sdlc_results.create_result_commit(root, tested_parent, raw_files, message=message)
+    if commit == tested_parent:
+        raise RecoveryRequired("Tested parent already contains the proposed receipts without this attempt's commit.")
+    # The constructed tree already contains the exact receipt bytes. Copy those
+    # entries to the index without staging other changes or rereading working files.
+    _git_bytes(root, ["reset", "-q", commit, "--", *_literal_pathspecs(sorted(records))], label="stage build receipts")
+    update = subprocess.run(
+        ["git", "-C", str(root), "update-ref", "-m", "ceratops: accept tested build",
+         f"refs/heads/{transaction.branch}", commit, tested_parent], capture_output=True, check=False,
     )
-    if added.returncode:
-        suffix = f": {added.stderr.strip()}" if added.stderr.strip() else ""
-        raise OperationError(f"Git could not stage exact result paths{suffix}"[:1024])
-    completed = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(transaction.repo_root),
-            "commit",
-            "--only",
-            "--no-gpg-sign",
-            "-m",
-            message,
-            "--",
-            *_literal_pathspecs(sorted(records)),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if completed.returncode:
-        suffix = f": {completed.stderr.strip()}" if completed.stderr.strip() else ""
-        raise OperationError(f"Git could not create result commit{suffix}"[:1024])
-    commit = _git_text(
-        transaction.repo_root, ["rev-parse", "HEAD"], label="result commit"
-    )
-    _verify_result_commit(transaction, commit, records)
+    if update.returncode:
+        raise RecoveryRequired("Recorded branch moved or could not accept the tested result: "
+                               + update.stderr.decode("utf-8", errors="replace").strip())
     return commit
 
 
@@ -887,16 +925,16 @@ def _resolve_result_commit(
     prepared: Mapping[str, tuple[PreparedBuildReceipt, Mapping[str, Any]]],
     records: Mapping[str, Mapping[str, Any]],
 ) -> str:
-    _require_unchanged_inputs(transaction, prepared, set(records))
+    parents = {receipt["testedCommit"] for _, receipt in prepared.values() if "testedCommit" in receipt}
+    if len(parents) > 1:
+        raise RecoveryRequired("The prepared packages identify different tested revisions.")
+    tested_parent = next(iter(parents), transaction.pre_test_commit)
+    _require_unchanged_inputs(transaction, prepared, set(records), tested_parent)
     _verify_result_worktree(transaction, records)
-    matching = _matching_result_commits(transaction, records)
+    matching = _matching_result_commits(transaction, records, tested_parent)
     if matching:
         return matching[0]
-    commit = _create_result_commit(transaction, records)
-    matching = _matching_result_commits(transaction, records)
-    if matching != (commit,):
-        raise RecoveryRequired("Created result commit could not be identified uniquely.")
-    return commit
+    return _create_result_commit(transaction, records, tested_parent)
 
 
 def _artifact_receipt_bytes(

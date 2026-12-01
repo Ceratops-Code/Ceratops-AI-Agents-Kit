@@ -1117,51 +1117,45 @@ def _result_git(
     raise ValueError(details)
 
 
-def commit_check_summary(
-    root: pathlib.Path, source_commit: str, summary: Mapping[str, Any], *, message: str,
+def create_result_commit(
+    root: pathlib.Path, source_commit: str, files: Mapping[str, bytes], *, message: str,
 ) -> str:
-    """Create a results-only child of the accepted source, leaving refs to the caller.
-
-    Git writes the new trees from the returned blob ID and the unchanged entries
-    in the source tree. An interrupted write leaves the checkout untouched.
-    """
-    from retain_check_results import canonical
-
-    raw = canonical(summary)
-    if len(raw) > CHECK_SUMMARY_BYTES:
-        raise ValueError("Repository check summary exceeds its 16 MiB size limit.")
-    blob = _result_git(root, "hash-object", "-w", "--stdin", stdin=raw).strip()
-    entry = b"100644 blob " + blob
+    """Create a results-only child from exact bytes. The caller moves its ref conditionally."""
     tree = source_commit
-    parents: list[tuple[bytes, list[bytes]]] = []
-    parts = REPOSITORY_CHECK_SUMMARY_PATH.encode().split(b"/")
-    for depth, name in enumerate(parts):
-        listing = _result_git(root, "ls-tree", "-z", tree) if tree else b""
-        siblings = []
-        tree = ""
-        for row in listing.split(b"\0")[:-1]:
-            metadata, _, filename = row.partition(b"\t")
-            if filename != name:
-                siblings.append(row)
-                continue
-            mode, _, oid = metadata.split()
-            if depth == len(parts) - 1:
-                if mode not in {b"100644", b"100755"}:
-                    raise ValueError("The committed check summary path must be a regular file.")
-                if metadata == entry:
-                    return source_commit
-            elif mode == b"040000":
-                tree = oid.decode("ascii")
-            else:
-                raise ValueError("The committed check summary parent must be a directory.")
-        parents.append((name, siblings))
-    for name, siblings in reversed(parents):
-        contents = b"\0".join([*siblings, entry + b"\t" + name, b""])
-        oid = _result_git(root, "mktree", "-z", stdin=contents).strip()
-        entry = b"040000 tree " + oid
-    return _result_git(
-        root, "commit-tree", "--no-gpg-sign", oid.decode("ascii"), "-p", source_commit, "-m", message,
-    ).decode("ascii").strip()
+    for path, raw in sorted(files.items()):
+        parts = _bundle_relative_path(path, label="Git result").as_posix().encode().split(b"/")
+        if parts[-1] == b"check_summary.json" and len(raw) > CHECK_SUMMARY_BYTES:
+            raise ValueError("Check summary exceeds the size limit.")
+        blob = _result_git(root, "hash-object", "-w", "--stdin", stdin=raw).strip()
+        entry = b"100644 blob " + blob
+        subtree = tree
+        parents: list[tuple[bytes, list[bytes]]] = []
+        for depth, name in enumerate(parts):
+            listing = _result_git(root, "ls-tree", "-z", subtree) if subtree else b""
+            siblings = []
+            subtree = ""
+            for row in listing.split(b"\0")[:-1]:
+                metadata, _, filename = row.partition(b"\t")
+                if filename != name:
+                    siblings.append(row)
+                    continue
+                mode, _, oid = metadata.split()
+                if depth == len(parts) - 1:
+                    if mode not in {b"100644", b"100755"}:
+                        raise ValueError("The committed result path must be a regular file.")
+                elif mode == b"040000":
+                    subtree = oid.decode("ascii")
+                else:
+                    raise ValueError("The committed result parent must be a directory.")
+            parents.append((name, siblings))
+        for name, siblings in reversed(parents):
+            contents = b"\0".join([*siblings, entry + b"\t" + name, b""])
+            oid = _result_git(root, "mktree", "-z", stdin=contents).strip()
+            entry = b"040000 tree " + oid
+        tree = oid.decode("ascii")
+    if not files or tree == _result_git(root, "rev-parse", source_commit + "^{tree}").decode("ascii").strip():
+        return source_commit
+    return _result_git(root, "commit-tree", "--no-gpg-sign", tree, "-p", source_commit, "-m", message).decode("ascii").strip()
 
 
 def _build_blob(root: pathlib.Path, commit: str, path: str, limit: int, *, missing: bool = False) -> bytes:

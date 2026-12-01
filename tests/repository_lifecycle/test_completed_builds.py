@@ -462,22 +462,29 @@ def test_release_build_consumes_existing_tagged_receipt_without_starting_builder
                               "check-inputs": [check_input]},
             "steps": [{"run": [sys.executable, "-c", "import pathlib, sys\n"
                 "with open('.git/review-count', 'a') as count: print(sys.argv[1], file=count)\n"
-                "assert pathlib.Path(sys.argv[2]).read_bytes()",
-                group, check_input]}],
+                "assert pathlib.Path(sys.argv[2]).read_bytes()\n"
+                "import json, zipfile\n"
+                "archive, = json.loads(sys.argv[3])[sys.argv[4]]\n"
+                "assert zipfile.ZipFile(archive).read('claims.py')",
+                group, check_input, "{artifacts}", reference]}],
         }
     contract_path.write_text(json.dumps(contract))
     assert run_git(repository, "add", ".").returncode == 0
     assert run_git(repository, "commit", "-m", "single-member unit").returncode == 0
     failed = runner.execute_build(repository, **options)
     assert failed["status"] in runner.FAILED_STATUSES, failed
-    pending, = runner.reuse_operation_checks.CheckResultStore(repository).current.records("pending-build")
+    waiting = runner.reuse_operation_checks.CheckResultStore(repository).current.records("pending-build")
+    assert len(waiting) == 1, failed.get("message", failed)
+    pending, = waiting
     assert "completed_checks" not in pending
     original_zip = pathlib.Path(pending["result"]["artifacts"][reference][0]).read_bytes()
     original_identity = pending["result"]["artifact_identity"]
     (repository / harness).write_bytes(b"export const value = 1;\n")
+    assert run_git(repository, "commit", "--only", "-m", "repair test harness", "--", harness).returncode == 0
     saved = []
     with monkeypatch.context() as interrupted:
-        interrupted.setattr(completion, "prepare_versioned_build_receipt", Mock(side_effect=KeyboardInterrupt))
+        at_receipt = Mock(side_effect=KeyboardInterrupt)
+        interrupted.setattr(completion, "prepare_versioned_build_receipt", at_receipt)
         for attempt in range(2):
             with pytest.raises(KeyboardInterrupt):
                 runner.execute_build(repository, **options)
@@ -489,16 +496,53 @@ def test_release_build_consumes_existing_tagged_receipt_without_starting_builder
             assert pending["result"]["artifact_identity"] == original_identity
             if attempt == 0:
                 (repository / harness).write_bytes(b"export const value = 2;\n")
+                assert run_git(repository, "commit", "--only", "-m", "finish harness fix", "--", harness).returncode == 0
     assert saved[0]["contents"] == saved[1]["contents"]
     assert saved[0]["harness"] != saved[1]["harness"]
+    tested = run_git(repository, "rev-parse", "HEAD").stdout.strip()
+    args, options_at_receipt = at_receipt.call_args
+    # A stale check, a different package attempt or a replaced dependency must
+    # never qualify even an identical set of output bytes.
+    command = options_at_receipt["command_result"]
+    for changes, expected_error in (
+        ({"artifact_identity": {**original_identity, "attemptId": "replacement"}}, "different build attempt"),
+        ({"artifact_inputs": {"deliverables.packages.installer": []},
+          "supplier_identities": {"deliverables.packages.installer": original_identity}}, "dependency identity"),
+    ):
+        with pytest.raises(storage.RecoveryRequired, match=expected_error):
+            completion.prepare_versioned_build_receipt(*args, **{**options_at_receipt, "command_result": {**command, **changes}})
+    obsolete = [json.loads(json.dumps(summary)) for summary in options_at_receipt["check_summaries"]]
+    for summary in obsolete:
+        for group_inputs in summary["inputGroups"].values():
+            if group_inputs.get("workVersion") == tested:
+                group_inputs["workVersion"] = pending["source_commit"]
+    with pytest.raises((storage.OperationError, results.StepResultError, ValueError)):
+        completion.prepare_versioned_build_receipt(*args, **{**options_at_receipt, "check_summaries": obsolete})
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(completion, "_write_version_artifact_receipts", Mock(side_effect=KeyboardInterrupt))
+        with pytest.raises(KeyboardInterrupt):
+            runner.execute_build(repository, **options)
+    receipts_commit = run_git(repository, "rev-parse", "HEAD").stdout.strip()
+    assert run_git(repository, "rev-parse", "HEAD^").stdout.strip() == tested
     first = runner.execute_build(repository, **options)
     assert first["status"] == "completed", first
+    assert first["final_commit"] == receipts_commit
+    assert run_git(repository, "rev-parse", first["tag"] + "^{commit}").stdout.strip() == receipts_commit
     receipt = json.loads(pathlib.Path(first["build_receipts"][0]).read_bytes())
+    assert receipt["preTestCommit"] == pending["source_commit"] and receipt["testedCommit"] == tested
     assert receipt["identity"] == original_identity
     assert receipt["artifacts"][0]["sha256"] == hashlib.sha256(original_zip).hexdigest()
     summary = json.loads((repository / receipt["checkSummary"]["path"]).read_bytes())
     assert {row["id"].rsplit(".", 1)[-1]: row["result_id"] for row in summary["checks"]
             if row["id"].startswith(reference + ".")} == saved[1]
+    harness_check = next(row for row in summary["checks"] if row["id"].endswith(".harness"))
+    observed = summary["inputGroups"][harness_check["inputGroup"]]
+    assert observed["workVersion"] == tested
+    assert observed["scope"]["artifacts"][reference] == [{"path": str(archive), "sha256": receipt["artifacts"][0]["sha256"]}]
+    installed = results.read_artifact_receipt_chain(repository, tag=first["tag"], expected=original_identity)
+    final_zip, = installed.artifacts
+    assert installed.final_commit == receipts_commit
+    assert final_zip.name == archive.name and final_zip.read_bytes() == original_zip
     # Once tagged, a test-only edit keeps the original package acceptance.
     (repository / harness).write_bytes(b"export const value = 3;\n")
     request = runner.OperationRequest(reference + ".actions.build", {
@@ -1342,8 +1386,8 @@ def test_versioned_completion_resumes_effects_without_duplicate_commit(
                for (target, relative), raw in tested_bytes.items())
 
 
-@pytest.mark.parametrize("change", ["unstaged", "staged-only", "new-file"])
-def test_versioned_completion_rejects_changed_declared_inputs(tmp_path, change) -> None:
+@pytest.mark.parametrize("change", ["unstaged", "staged-only", "new-file", "advance-before-commit", "advance-after-commit"])
+def test_versioned_completion_rejects_changed_declared_inputs(tmp_path, monkeypatch, change) -> None:
     declared = ["generated/new-input.json"] if change == "new-file" else []
     repository, checkpoint, transaction, prepared, _receipts = (
         _prepared_versioned_completion(
@@ -1353,6 +1397,19 @@ def test_versioned_completion_rejects_changed_declared_inputs(tmp_path, change) 
             declared_input_paths=declared,
         )
     )
+    if change.startswith("advance-"):
+        if change == "advance-after-commit":
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(completion, "_write_version_artifact_receipts", Mock(side_effect=KeyboardInterrupt))
+                with pytest.raises(KeyboardInterrupt):
+                    completion.complete_versioned_artifacts(transaction, prepared)
+        assert run_git(repository, "commit", "--allow-empty", "-m", "another task advanced").returncode == 0
+        advanced = run_git(repository, "rev-parse", "HEAD").stdout.strip()
+        with pytest.raises(storage.RecoveryRequired, match="moved beyond|advanced past"):
+            completion.complete_versioned_artifacts(transaction, prepared)
+        assert run_git(repository, "rev-parse", "HEAD").stdout.strip() == advanced
+        assert not storage._artifact_tag_exists(repository, transaction.release_bundle, transaction.version)
+        return
     source = repository / "src" / "claims.py"
     if change == "unstaged":
         source.write_bytes(b"print('changed')\n")
@@ -1417,7 +1474,7 @@ def test_receipt_identities_require_release_bundle_without_an_old_name_alias(
 @pytest.mark.parametrize("target,implicit_engine,second_target", [
     ("native", False, None), ("android-arm64", True, None), ("linux", True, "windows"),
 ])
-def test_build_recipe_and_independent_member_versions(tmp_path, capsys, target, implicit_engine, second_target):
+def test_build_recipe_and_independent_member_versions(tmp_path, capsys, monkeypatch, target, implicit_engine, second_target):
     repository, _ = _worktree_build_case(tmp_path, linked=target == 'native')
     path = repository / runner.DEFAULT_CONTRACT
     contract = json.loads(path.read_text())
@@ -1534,15 +1591,37 @@ def test_build_recipe_and_independent_member_versions(tmp_path, capsys, target, 
     # original identity and acceptance still belong in the consumer's receipt.
     reference = "deliverables.packages.engine"
     tool["actions"]["build"]["uses-artifacts"] = [reference]
+    tool["actions"]["post-build-checks"]["check-groups"]["packages"] = {
+        "requires": {"tools": []}, "uses-artifacts": [reference],
+        "check-results": {"result-owner": "operation", "product-inputs": ["src/claims.py"], "check-inputs": ["unrelated.txt"]},
+        "steps": [{"run": [sys.executable, "-c", "import json,pathlib,sys; packages=json.loads(sys.argv[1]); "
+                            "assert len(packages)==2 and all(pathlib.Path(p).read_bytes() for paths in packages.values() for p in paths)",
+                            "{artifacts}"]}],
+    }
     path.write_text(json.dumps(contract))
     assert run_git(repository, "add", ".ceratops/sdlc/sdlc.yml").returncode == 0
     assert run_git(repository, "commit", "--only", "-m", "consume engine", "--", ".ceratops/sdlc/sdlc.yml").returncode == 0
     files = {reference: first["artifacts"][reference]}
     request = runner.OperationRequest(requests[0].operation, {"version": "1.4.2", "target": target})
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(completion, "prepare_versioned_build_receipt", Mock(side_effect=KeyboardInterrupt))
+        with pytest.raises(KeyboardInterrupt):
+            runner.execute_build(repository, [request], artifacts=files, qualification_level="final")
+    current = runner.reuse_operation_checks.CheckResultStore(repository).current
+    waiting, = [record for record in current.records("pending-build") if record["operation"] == request.operation]
+    assert waiting["result"]["supplier_identities"] == {reference: json.loads(original_engine)["identity"]}
+    # A pending result written before supplier IDs were logged still contains exact
+    # paths and bytes. The engine's tagged receipt was already in this build's history.
+    del waiting["result"]["supplier_identities"]
+    current.put("pending-build", request.operation, {"target": target}, waiting)
+    (repository / "unrelated.txt").write_text("updated package check")
+    assert run_git(repository, "commit", "--only", "-m", "adjust package check", "--", "unrelated.txt").returncode == 0
+    tested = run_git(repository, "rev-parse", "HEAD").stdout.strip()
     supplied = runner.execute_build(repository, [request], artifacts=files, qualification_level="final")
-    assert supplied["status"] == "completed", supplied
+    assert supplied["status"] == "completed", supplied.get("message", supplied)
     assert reference + ".actions.build" not in supplied["completed_operations"]
     receipt = json.loads(pathlib.Path(supplied["build_receipts"][0]).read_text())
+    assert receipt["preTestCommit"] == waiting["source_commit"] and receipt["testedCommit"] == tested
     dependency = receipt["dependencies"][0]
     original = json.loads(original_engine)
     assert dependency["version"] == "3.2.0"

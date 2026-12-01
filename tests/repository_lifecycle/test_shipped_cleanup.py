@@ -76,6 +76,10 @@ def repository(tmp_path: pathlib.Path) -> pathlib.Path:
     (repo / "README.md").write_text("shipped\n", encoding="utf-8")
     git(repo, "add", "README.md")
     git(repo, "commit", "-m", "shipped base")
+    remote = tmp_path / "upstream.git"
+    git(repo, "init", "--bare", "-b", "main", str(remote))
+    git(repo, "remote", "add", "origin", str(remote))
+    git(repo, "push", "origin", "main")
     return repo
 
 
@@ -221,7 +225,7 @@ def test_detached_worktree_and_unchecked_task_branch(
     assert detached.exists()
     assert not (repository / ".git" / "codex").exists()
     result = cleanup.retire_shipped_work(repository, "main", apply=True)
-    assert len(result["removed"]) == 2
+    assert len(result["removed"]) == 3
     assert not detached.exists()
     assert (
         run_git(
@@ -239,9 +243,7 @@ def test_detached_worktree_and_unchecked_task_branch(
         ).returncode
         == 1
     )
-    assert git(repository, "rev-parse", "permanent-bookmark") == git(
-        repository, "rev-parse", "main"
-    )
+    assert run_git(repository, "show-ref", "--verify", "--quiet", "refs/heads/permanent-bookmark").returncode == 1
 
 
 @pytest.mark.parametrize("detached", [False, True])
@@ -351,7 +353,6 @@ def test_selected_worktree_preserves_unrelated_unfinished_removal(
     "effect",
     [
         "record",
-        "promotion-state",
         "worktree",
         "check-results",
         "check-results-pending",
@@ -359,18 +360,22 @@ def test_selected_worktree_preserves_unrelated_unfinished_removal(
         "task-temp",
         "ref",
         "branch-config",
-        "promotion-retirement",
         "record-retirement",
+        "orphan-record",
+        "orphan-check-results",
+        "orphan-check-results-pending",
+        "orphan-check-results-directory",
+        "orphan-record-retirement",
     ],
 )
-@pytest.mark.parametrize("archived", [0, 1])
+@pytest.mark.parametrize("entrypoint", ["standalone", "ship"])
 def test_selected_cleanup_converges_after_each_effect_interruption(
     cleanup: ModuleType,
     repository: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     effect: str,
     when: str,
-    archived: int,
+    entrypoint: str,
 ) -> None:
     selected = task(repository, "selected")
     other = task(repository, "other")
@@ -380,21 +385,18 @@ def test_selected_cleanup_converges_after_each_effect_interruption(
     preserved_results = {path: path.read_bytes() for path in (
         current_results(repository), current_results(other),
     )}
-    threads(cleanup, monkeypatch, [(THREAD, str(selected), archived, "codex/selected", "Selected")])
+    threads(cleanup, monkeypatch, [(THREAD, str(selected), 0, "codex/selected", "Selected")])
     git(repository, "branch", "codex/no-checkout")
     git(repository, "config", "branch.codex/selected.description", "completed task")
     temp = repository.parent / "tmp" / repository.name / selected.name
     temp.mkdir(parents=True)
     (temp / "scratch.txt").write_text("owned scratch", encoding="utf-8")
     git(repository, "branch", "release/local")
-    manager = cleanup._scope_manager()
-    recorded = manager["record_scope"](
-        repository,
-        target_branch="release/local",
-        target_commit=git(repository, "rev-parse", "main"),
-        source_branches=["codex/selected"],
-    )
-    scope = pathlib.Path(recorded["pending_work_scope"])
+    orphan = effect.startswith("orphan-")
+    if orphan:
+        git(repository, "worktree", "remove", str(selected))
+        git(repository, "branch", "-d", "codex/selected")
+        effect = effect.removeprefix("orphan-")
     fired = False
     native_effects: list[str] = []
     original_git = cleanup._git
@@ -442,8 +444,6 @@ def test_selected_cleanup_converges_after_each_effect_interruption(
         monkeypatch.setattr(pathlib.Path, method, result_effect)
     functions = {
         "record": (cleanup, "_save_record"),
-        "promotion-state": (cleanup, "_prepare_promotion_source_retirement"),
-        "promotion-retirement": (cleanup, "_retire_promotion_source"),
     }
     if effect in functions:
         owner, name = functions[effect]
@@ -463,20 +463,37 @@ def test_selected_cleanup_converges_after_each_effect_interruption(
             name,
             lambda *args, **kwargs: at_boundary(original, *args, **kwargs),
         )
-    options: dict[str, Any] = {"apply": True, "selected_worktree": selected}
-    first = cleanup.retire_shipped_work(repository, "main", **options)
-    assert fired and first["status"] == "blocked"
-    # Every retry uses the same public operation and current target state.
-    second = cleanup.retire_shipped_work(repository, "main", **options)
-    assert second["status"] == "completed"
-    third = cleanup.retire_shipped_work(repository, "main", **options)
+    if entrypoint == "ship":
+        # Unrelated unpublished work must survive the repository-wide cleanup.
+        git(other, "commit", "--allow-empty", "-m", "still working")
+        git(repository, "branch", "-f", "codex/no-checkout", "codex/other")
+        kept = current_results(other)
+        preserved_results[kept] = kept.read_bytes()
+        wrapper = shipping_cases._load_ship()
+        github = wrapper["github_ship"]
+        monkeypatch.setattr(github, "_find_merged_pull_request", lambda *args: None)
+        monkeypatch.setattr(github.wait_pr_checks, "resolve_repository_name", lambda *args: "test/repo")
+        monkeypatch.setattr(github.merge, "merge_verified_pr", pytest.fail)
+        ship = wrapper["ship_repository"]
+        monkeypatch.setitem(ship.__globals__, "retire_shipped_work", cleanup.retire_shipped_work)
+        request = wrapper["ShipOptions"](repo_root=repository, head_branch="release/local")
+        with pytest.raises(wrapper["RepositoryShipError"]) as failure:
+            ship(request)
+        assert fired and failure.value.payload["phase"] == "finalization"
+        assert ship(request)["finalization"]["status"] == "completed"
+        third = ship(request)["finalization"]
+    else:
+        options: dict[str, Any] = {"apply": True, "selected_worktree": selected}
+        first = cleanup.retire_shipped_work(repository, "main", **options)
+        assert fired and first["status"] == "blocked"
+        assert cleanup.retire_shipped_work(repository, "main", **options)["status"] == "completed"
+        third = cleanup.retire_shipped_work(repository, "main", **options)
     assert third["status"] == "completed" and third["removed"] == []
-    assert not selected.exists() and not temp.exists() and not scope.exists()
+    assert not selected.exists()
+    assert temp.exists() == orphan  # A result store alone cannot authorize task-directory deletion.
     assert not results.parent.exists()
     assert all(path.read_bytes() == original for path, original in preserved_results.items())
-    assert native_effects.count("worktree") == 1
-    assert native_effects.count("ref") == 1
-    assert native_effects.count("branch-config") == 1
+    assert native_effects == ([] if orphan else ["worktree", "ref", "branch-config"])
     assert other.is_dir()
     assert git(repository, "rev-parse", "codex/other")
     assert git(repository, "rev-parse", "codex/no-checkout")
@@ -494,7 +511,7 @@ def test_current_result_cleanup_preserves_live_owners_and_unknown_files(
     selected = task(repository, "selected")
     results = current_results(selected)
     original = results.read_bytes()
-    remove = cleanup._paths["_remove_retired_worktree_check_results"]
+    remove = cleanup._paths["_retire_worktree_check_results"]
     with pytest.raises(cleanup.CleanupError, match="live owner"):
         remove(repository, selected)
     assert results.read_bytes() == original
@@ -637,7 +654,10 @@ def test_changed_git_state_blocks_cleanup_but_unarchiving_does_not(
     monkeypatch.setattr(cleanup, "_save_record", save_then_change)
     result = cleanup.retire_shipped_work(repository, "main", apply=True)
     removed = change == "active"
-    assert result["status"] == ("completed" if removed else "blocked")
+    assert result["status"] == "completed"
+    if not removed:
+        assert any(item["reason"] == ("branch_advanced" if change == "advanced" else "dirty_worktree")
+                   for item in result["retained"])
     assert worktree.exists() is not removed
     assert (
         run_git(
@@ -769,10 +789,12 @@ def test_cleanup_waits_for_release_and_repeated_removal_succeeds(
     assert cleanup.retire_shipped_work(repository, "main", apply=True)["removed"] == []
 
 
+@pytest.mark.parametrize("race", ["remote-default", "local-branch"])
 def test_atomic_branch_deletion_preserves_a_concurrently_advanced_ref(
     cleanup: ModuleType,
     repository: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    race: str,
 ) -> None:
     git(repository, "branch", "codex/no-checkout")
     (repository / "README.md").write_text("new shipped commit\n", encoding="utf-8")
@@ -781,13 +803,27 @@ def test_atomic_branch_deletion_preserves_a_concurrently_advanced_ref(
     original = cleanup._git
 
     def advance(repo: pathlib.Path, *args: str, **kwargs: Any) -> str:
-        if args[:2] == ("update-ref", "-d"):
+        if args[0] == "ls-remote" and race == "remote-default":
+            remote = repo.parent / "upstream.git"
+            later = git(remote, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "concurrent publication")
+            git(remote, "update-ref", "refs/heads/main", later)
+        if args[:2] == ("update-ref", "-d") and race == "local-branch":
             git(repo, "branch", "-f", "codex/no-checkout", "main")
         return original(repo, *args, **kwargs)
 
     monkeypatch.setattr(cleanup, "_git", advance)
+    if race == "remote-default":
+        with pytest.raises(cleanup.CleanupError, match="unavailable after fetch"):
+            cleanup.retire_shipped_work(repository, "main", apply=True)
+        assert git(repository, "rev-parse", "codex/no-checkout")
+        monkeypatch.setattr(cleanup, "_git", original)
+        assert cleanup.retire_shipped_work(repository, "main", apply=True)["status"] == "completed"
+        assert run_git(repository, "show-ref", "--verify", "--quiet", "refs/heads/codex/no-checkout").returncode == 1
+        return
     result = cleanup.retire_shipped_work(repository, "main", apply=True)
-    assert result["status"] == "blocked"
+    assert result["status"] == "completed"
+    assert any(item["reason"] == "branch_advanced" for item in result["retained"])
     assert git(repository, "rev-parse", "codex/no-checkout") == git(
         repository, "rev-parse", "main"
     )
@@ -879,280 +915,67 @@ def test_startup_removes_only_an_owned_orphan_atomic_sibling(
     assert not records.exists()
 
 
-@pytest.mark.parametrize(
-    "condition", ["complete", "unrelated-source", "interrupted", "changed-head"]
-)
-def test_repository_cleanup_retires_only_its_exact_promotion_source(
-    cleanup: ModuleType,
-    repository: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    condition: str,
+@pytest.mark.parametrize("entrypoint", ["standalone", "ship"])
+def test_cleanup_respects_published_history_and_live_owners(
+    cleanup: ModuleType, repository: pathlib.Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str,
 ) -> None:
-    worktree = task(repository)
-    rows: list[tuple[Any, ...]] = []
-    sources = ["codex/candidate"]
-    other = None
-    if condition == "unrelated-source":
-        other = task(repository, "live-other")
-        sources.append("codex/live-other")
-        rows.append((THREAD, str(other), 0, "codex/live-other", "Live other"))
-    threads(cleanup, monkeypatch, rows)
-    manager = cleanup._scope_manager()
+    earlier = task(repository, "earlier")
+    git(earlier, "branch", "-m", "maintenance/earlier")
+    git(repository, "branch", "topic/earlier")
     git(repository, "branch", "release/local")
-    original_head = git(repository, "rev-parse", "HEAD")
-    recorded = manager["record_scope"](
-        repository,
-        target_branch="release/local",
-        target_commit=original_head,
-        source_branches=sources,
-    )
-    scope = pathlib.Path(recorded["pending_work_scope"])
-    before = json.loads(scope.read_text(encoding="utf-8"))
-    if other is not None:
-        # Unshipped work, rather than an unarchived chat, retains this source.
-        (other / "README.md").write_text("unfinished work\n", encoding="utf-8")
-    if condition == "changed-head":
-        (repository / "README.md").write_text(
-            "later shipped commit\n", encoding="utf-8"
-        )
-        git(repository, "commit", "-am", "later shipped commit")
-        git(worktree, "merge", "--ff-only", "main")
-    retire = cleanup._retire_promotion_source
-    if condition == "interrupted":
-
-        def interrupt(*args: Any) -> None:
-            raise cleanup.CleanupError("interrupted after ref deletion")
-
-        monkeypatch.setattr(cleanup, "_retire_promotion_source", interrupt)
-    result = cleanup.retire_shipped_work(repository, "main", apply=True)
-    if condition == "changed-head":
-        assert result["status"] == "blocked"
-        assert worktree.exists()
-        assert json.loads(scope.read_text(encoding="utf-8")) == before
-        return
-    assert not worktree.exists()
-    if condition == "interrupted":
-        assert result["status"] == "blocked"
-        assert (
-            json.loads(scope.read_text(encoding="utf-8"))["sources"][0]["state"]
-            == "deleting"
-        )
-        # The existing preflight owner can retire our proven completed deletion.
-        checked = manager["check_scope"](
-            repository,
-            scope,
-            target_branch="release/local",
-            target_commit=original_head,
-        )
-        assert checked["status"] == "ready"
-        assert checked["pending_work_scope"] == str(scope)
-        assert json.loads(scope.read_text(encoding="utf-8")) == {**before, "sources": []}
-        monkeypatch.setattr(cleanup, "_retire_promotion_source", retire)
-        resumed = cleanup.retire_shipped_work(repository, "main", apply=True)
-        assert resumed["status"] == "completed"
+    git(repository, "switch", "-c", "trunk")
+    git(repository, "commit", "--allow-empty", "-m", "current shipment")
+    git(repository, "push", "origin", "trunk")
+    git(repository.parent / "upstream.git", "symbolic-ref", "HEAD", "refs/heads/trunk")
+    latest = task(repository, "latest")
+    git(latest, "merge", "--ff-only", "trunk")
+    unrelated = task(repository, "not-shipped")
+    git(unrelated, "commit", "--allow-empty", "-m", "mine")
+    dirty = task(repository, "dirty")
+    (dirty / "mine").write_text("keep", encoding="utf-8")
+    locked = task(repository, "locked")
+    git(repository, "worktree", "lock", str(locked))
+    in_use = task(repository, "in-use")
+    offline = task(repository, "offline")
+    offline_results = current_results(offline)
+    offline.rename(offline.with_name("disconnected"))
+    vanished = task(repository, "orphaned-results")
+    orphan_results = current_results(vanished)
+    git(repository, "worktree", "remove", str(vanished))
+    live_folder = task(repository, "now-an-ordinary-folder")
+    live_results = current_results(live_folder)
+    git(repository, "worktree", "remove", str(live_folder))
+    live_folder.mkdir()
+    mismatched = task(repository, "mismatched-owner")
+    mismatched_results = current_results(mismatched)
+    git(repository, "worktree", "remove", str(mismatched))
+    mixed_records = mismatched_results.read_bytes() + offline_results.read_bytes()
+    mismatched_results.write_bytes(mixed_records)
+    old_results = current_results(earlier)
+    kept = current_results(unrelated)
+    head = git(repository, "rev-parse", "trunk")
+    monkeypatch.chdir(in_use)
+    if entrypoint == "standalone":
+        assert cleanup.main(["--repo-root", str(repository), "cleanup"]) == 0
+        assert earlier.exists() and latest.exists() and orphan_results.is_file()
+        assert cleanup.main(["--repo-root", str(repository), "cleanup", "--apply"]) == 0
     else:
-        assert result["status"] == "completed"
-    if other:
-        assert other.exists()
-        after = json.loads(scope.read_text(encoding="utf-8"))
-        assert after["sources"] == [
-            value
-            for value in before["sources"]
-            if value["branch"] == "codex/live-other"
-        ]
-    elif condition == "interrupted":
-        assert json.loads(scope.read_text(encoding="utf-8")) == {**before, "sources": []}
-    else:
-        assert not scope.exists()
-
-
-@pytest.mark.parametrize(
-    "with_scope,condition",
-    [
-        (False, "archived"),
-        (True, "archived"),
-        (False, "active"),
-        (True, "active"),
-        (False, "unavailable"),
-        (True, "unavailable"),
-        (True, "locked"),
-        (True, "stale-upstream"),
-    ],
-)
-def test_ship_finalization_removes_only_eligible_recorded_worktrees(
-    cleanup: ModuleType,
-    repository: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    with_scope: bool,
-    condition: str,
-) -> None:
-    selected = task(repository, "selected")
-    older = task(repository, "older")
-    selected_results = current_results(selected)
-    older_results = current_results(older)
-    primary_results = current_results(repository)
-    primary_original = primary_results.read_bytes()
-    rows = [
-        (
-            THREAD,
-            str(selected),
-            int(condition != "active"),
-            "codex/selected",
-            "Selected",
-        )
-    ]
-    threads(cleanup, monkeypatch, rows)
-    if condition == "unavailable":
-        def unavailable(*args: Any, **kwargs: Any) -> Any:
-            raise cleanup.CleanupError("thread catalog unavailable")
-        monkeypatch.setattr(cleanup, "ThreadCatalog", unavailable)
-    temp = repository.parent / "tmp" / repository.name / selected.name
-    temp.mkdir(parents=True)
-    (temp / "accepted-package.exe").write_bytes(b"accepted installer")
-    if condition == "locked":
-        git(repository, "worktree", "lock", str(selected))
-    if condition == "stale-upstream":
-        git(repository, "branch", "upstream-old")
-        (repository / "README.md").write_text(
-            "later shipped commit\n", encoding="utf-8"
-        )
-        git(repository, "commit", "-am", "later shipped commit")
-        git(selected, "merge", "--ff-only", "main")
-        git(repository, "config", "branch.codex/selected.remote", ".")
-        git(
-            repository,
-            "config",
-            "branch.codex/selected.merge",
-            "refs/heads/upstream-old",
-        )
-    git(repository, "branch", "release/local")
-    head = git(repository, "rev-parse", "main")
-    scope = None
-    if with_scope:
-        manager = runpy.run_path(str(SCRIPTS / "manage-pending-work.py"))
-        recorded = manager["record_scope"](
-            repository,
-            target_branch="release/local",
-            target_commit=head,
-            source_branches=["codex/selected"],
-        )
-        scope = pathlib.Path(recorded["pending_work_scope"])
-    from github_pr_workflow.command import write_failure_report
-    orphan = task(repository, "vanished")
-    orphan_report = write_failure_report(None, repo_root=orphan, action="promote", failures={"old": "failed"})
-    git(repository, "worktree", "remove", str(orphan))
-    selected_report = write_failure_report(None, repo_root=selected, action="deploy", failures={"other": "failed"})
-    primary_report = write_failure_report(None, repo_root=repository, action="promote", failures={"primary": "failed"})
-    result = cleanup.finalize_shipping(
-        repository,
-        scope,
-        target_branch="release/local",
-        target_commit=head,
-        current_branch="main",
-        current_commit=head,
-    )
-    assert result["status"] == "finalized"
-    assert not orphan_report.parent.parent.exists()
-    assert primary_report.exists() and selected_report.exists() == selected.exists()
-    assert older.exists()
-    assert selected.exists() is (not with_scope or condition == "locked")
-    assert selected_results.exists() is selected.exists()
-    assert older_results.exists()
-    assert primary_results.read_bytes() == primary_original
-    assert temp.exists() is selected.exists()
-    assert scope is None or not scope.exists()
-    assert git(repository, "rev-parse", "release/local") == head
-
-
-@pytest.mark.parametrize(
-    ("state", "interruption"),
-    [("retained", "before"), ("deleting", "after"), ("deleting", "residual")],
-)
-def test_ship_finalization_uses_live_head_after_selected_source_moves(
-    cleanup: ModuleType,
-    repository: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    state: str,
-    interruption: str,
-) -> None:
-    branch = "codex/advanced-source"
-    git(repository, "branch", branch)
-    git(repository, "commit", "--allow-empty", "-m", "later shipped commit")
-    git(repository, "branch", "release/local")
-    head = git(repository, "rev-parse", "main")
-    manager = cleanup._scope_manager()
-    recorded = manager["record_scope"](
-        repository, target_branch="release/local", target_commit=head, source_branches=[branch],
-    )
-    scope = pathlib.Path(recorded["pending_work_scope"])
-    if state == "deleting":
-        manager["_set_source_state"](scope, manager["_read_scope"](scope), branch, state)
-    git(repository, "branch", "-f", branch, head)
-    threads(cleanup, monkeypatch, [])
-
-    def finalize() -> dict[str, Any]:
-        return cleanup.finalize_shipping(
-            repository, scope, target_branch="release/local", target_commit=head,
-            current_branch="main", current_commit=head,
-        )
-
-    if interruption == "residual":
-        residual = manager["_residual_cleanup_record_path"](scope, branch)
-        residual.parent.mkdir(parents=True, exist_ok=True)
-        residual.write_text("unfinished cleanup", encoding="utf-8")
-        with pytest.raises(manager["PendingWorkError"], match="unfinished worktree cleanup"):
-            finalize()
-        assert scope.exists()
-        assert residual.read_text(encoding="utf-8") == "unfinished cleanup"
-        assert git(repository, "rev-parse", branch) == head
-        return
-
-    retire = manager["_remove_source_record"]
-
-    def interrupt_scope_retirement(*args: Any) -> None:
-        if interruption == "after":
-            retire(*args)
-        raise KeyboardInterrupt
-
-    with monkeypatch.context() as fault:
-        fault.setattr(cleanup, "_scope_manager", lambda: manager)
-        fault.setitem(
-            manager["remove_completed_task_work"].__globals__, "_remove_source_record", interrupt_scope_retirement,
-        )
-        with pytest.raises(KeyboardInterrupt):
-            finalize()
-    assert scope.exists() is (interruption == "before")
-    assert git(repository, "rev-parse", branch) == head
-
-    completed = finalize()
-    assert completed["status"] == "finalized"
-    assert completed["removed"] == []
-    assert git(repository, "rev-parse", branch) == head
-    assert not scope.exists()
-    assert finalize()["removed"] == []
-
-
-def test_ship_finalization_without_scope_leaves_worktrees_in_place(
-    cleanup: ModuleType,
-    repository: pathlib.Path,
-) -> None:
-    wrapper = shipping_cases._load_ship()
-    head = git(repository, "rev-parse", "HEAD")
-    command = wrapper["_finalize_cleanup_command"](
-        repo_root=repository,
-        scope=None,
-        target_branch="release/local",
-        target_commit=head,
-        current_branch="main",
-        current_commit=head,
-    )
-    assert pathlib.Path(command[1]).name == "retire_shipped_work.py"
-    assert "--scope" not in command
-    result = subprocess.run(
-        command, cwd=repository, capture_output=True, text=True, check=False
-    )
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)["status"] == "finalized"
+        wrapper = shipping_cases._load_ship()
+        ship = wrapper["ship_repository"]
+        args = wrapper["ShipOptions"](repo_root=repository, head_branch="release/local", base_branch="trunk")
+        monkeypatch.setitem(ship.__globals__, "_call_github_ship", lambda *args: {
+            "status": "already_shipped", "commit": head, "synchronized_head": head})
+        assert ship(args)["finalization"]["status"] == "completed"
+    assert not earlier.exists() and not latest.exists() and not old_results.exists()
+    assert not orphan_results.parent.exists()
+    assert offline_results.is_file() and live_results.is_file()
+    assert mismatched_results.read_bytes() == mixed_records
+    for name in ("topic/earlier", "maintenance/earlier"):
+        assert run_git(repository, "show-ref", "--verify", "--quiet", "refs/heads/" + name).returncode == 1
+    for name in ("trunk", "main", "release/local", "codex/not-shipped", "codex/locked",
+                 "codex/dirty", "codex/in-use", "codex/offline"):
+        assert git(repository, "rev-parse", name)
+    assert dirty.is_dir() and locked.is_dir() and in_use.is_dir() and kept.is_file()
 
 
 @pytest.mark.parametrize("when", ["before", "after"])
@@ -1190,7 +1013,7 @@ def test_cleanup_finishes_interrupted_removal_without_caller_exemptions(
         assert run_git(repository, "show-ref", "--verify", "refs/heads/codex/selected").returncode != 0
 
 
-@pytest.mark.parametrize("entrypoint", ["ship", "promote", "cleanup", "finalize"])
+@pytest.mark.parametrize("entrypoint", ["ship", "promote", "cleanup"])
 def test_cli_rejects_removed_worktree_retention_option_before_effects(
     repository: pathlib.Path, entrypoint: str,
 ) -> None:
@@ -1198,10 +1021,6 @@ def test_cli_rejects_removed_worktree_retention_option_before_effects(
         "ship": (SHIP_REPOSITORY, ["--head-branch", "release/local"]),
         "promote": (PROMOTE_REPOSITORY, ["--source-branch", "codex/selected", "--ship-after-promotion"]),
         "cleanup": (SCRIPTS / "retire_shipped_work.py", ["cleanup", "--shipped-ref", "main", "--apply"]),
-        "finalize": (SCRIPTS / "retire_shipped_work.py", [
-            "finalize", "--target-branch", "release/local", "--target-commit", git(repository, "rev-parse", "HEAD"),
-            "--current-branch", "main", "--current-commit", git(repository, "rev-parse", "HEAD"),
-        ]),
     }[entrypoint]
     before = git(repository, "worktree", "list", "--porcelain")
     for _ in range(2):
@@ -1216,35 +1035,19 @@ def test_cli_rejects_removed_worktree_retention_option_before_effects(
         assert not (repository / ".git" / "ceratops" / "repository-lifecycle").exists()
 
 
-def test_shipping_requires_caller_outside_selected_worktree(
-    cleanup: ModuleType, repository: pathlib.Path, tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_cleanup_preserves_the_callers_worktree(
+    cleanup: ModuleType, repository: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    selected = task(repository, "selected")
-    git(repository, "branch", "release/local")
-    head = git(repository, "rev-parse", "HEAD")
-    scope = pathlib.Path(cleanup._scope_manager()["record_scope"](
-        repository, target_branch="release/local", target_commit=head,
-        source_branches=["codex/selected"],
-    )["pending_work_scope"])
-    wrapper = shipping_cases._load_ship()
+    selected = task(repository)
     monkeypatch.chdir(selected)
-    for _ in range(2):
-        with pytest.raises(wrapper["RepositoryShipError"], match="outside selected worktree"):
-            wrapper["_require_cleanup_safe_caller"](repository, scope, [])
-    monkeypatch.chdir(tmp_path)
-    wrapper["_require_cleanup_safe_caller"](repository, scope, [])
-    command = wrapper["_finalize_cleanup_command"](
-        repo_root=repository, scope=scope, target_branch="release/local",
-        target_commit=head, current_branch="main", current_commit=head,
-    )
-    result = subprocess.run(command, cwd=repository, capture_output=True, text=True, check=False)
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)["status"] == "finalized"
+    report = cleanup.retire_shipped_work(repository, apply=True)
+    assert any(item["path"] == str(selected) and item["reason"] == "worktree_in_use" for item in report["retained"])
+    monkeypatch.chdir(repository)
+    assert cleanup.retire_shipped_work(repository, apply=True)["status"] == "completed"
     assert not selected.exists()
 
 
-@pytest.mark.parametrize("operation", ["request", "plan", "cleanup", "finalize"])
+@pytest.mark.parametrize("operation", ["request", "plan", "cleanup"])
 def test_callable_interfaces_reject_removed_worktree_retention_parameter(
     cleanup: ModuleType, repository: pathlib.Path, operation: str,
 ) -> None:
@@ -1260,19 +1063,12 @@ def test_callable_interfaces_reject_removed_worktree_retention_parameter(
                 cleanup.plan_cleanup(repository, "main", preserve_worktrees=(repository,))
             elif operation == "cleanup":
                 cleanup.retire_shipped_work(repository, "main", apply=True, preserve_worktrees=(repository,))
-            else:
-                cleanup.finalize_shipping(
-                    repository, None, target_branch="release/local", target_commit=head,
-                    current_branch="main", current_commit=head, preserve_worktrees=(repository,),
-                )
         assert git(repository, "rev-parse", "HEAD") == head
         assert not (repository / ".git" / "ceratops" / "repository-lifecycle").exists()
 
 
-@pytest.mark.parametrize("scope_present", [False, True])
 def test_repository_ship_missing_contract_blocks_remote_work(
     tmp_path: pathlib.Path,
-    scope_present: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo, loaded, args, log, state, _ = shipping_cases._setup(
@@ -1280,7 +1076,6 @@ def test_repository_ship_missing_contract_blocks_remote_work(
     )
     args.sdlc_contract = pathlib.Path(".ceratops/sdlc/missing.yml")
     args.deploy_operation = [shipping_cases.LOCAL]
-    state["scope"] = scope_present
     for _ in range(2):
         with pytest.raises(loaded["RepositoryShipError"], match="contract"):
             loaded["ship_repository"](args)
@@ -1338,23 +1133,15 @@ def test_composed_promotion_and_shipping_run_checks_only_in_promotion(
     promoting_task = active.parent / "promoter"
     assert run_git(repo, "worktree", "add", str(promoting_task), "approved").returncode == 0
     promotion = runpy.run_path(str(PROMOTE_REPOSITORY))
-    shipping = shipping_cases._load_ship()
-    original_shipping = shipping["run_command_for_json"]
-
-    def ship_json(command: list[str], **kwargs: Any) -> tuple[int, dict[str, Any]]:
-        assert pathlib.Path(command[1]) != OPERATION_RUNNER
-        return original_shipping(command, **kwargs)
-
     def github_ship(_args, repo_root, _commit):
         assert repo_root == repo
         assert log.read_text().splitlines() == ["checked"]
         assert run_git(repo, "switch", "main").returncode == 0
         assert run_git(repo, "merge", "--ff-only", head).returncode == 0
-        assert run_git(repo, "update-ref", "refs/remotes/origin/main", head).returncode == 0
+        assert run_git(repo, "push", "origin", f"{head}:refs/heads/main").returncode == 0
         return {"status": "shipped", "commit": head, "synchronized_head": head}
 
-    monkeypatch.setitem(shipping["ship_repository"].__globals__, "run_command_for_json", ship_json)
-    monkeypatch.setitem(shipping["ship_repository"].__globals__, "_call_github_ship", github_ship)
+    monkeypatch.setattr(promotion["repository_ship"], "_call_github_ship", github_ship)
     args = promotion["build_parser"]().parse_args(
         [
             "--repo-root",
@@ -1367,4 +1154,4 @@ def test_composed_promotion_and_shipping_run_checks_only_in_promotion(
     result = promotion["promote"](args)
     assert result["status"] == "shipped"
     assert log.read_text().splitlines() == ["checked"]
-    assert active.exists()  # Only the approved branch was submitted to Promote.
+    assert not active.exists()  # Earlier published work belongs to the same retirement pass.

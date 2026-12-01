@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
-import runpy
 import subprocess
 import sys
 from importlib import import_module
@@ -212,94 +211,6 @@ def test_dependency_finalization_preserves_rebase_gate_and_release_failure(
             "blocked" if mode == "release_blocked" else "published"
         )
     assert payload["outcome"]["blocked"] == (mode != "published")
-
-@pytest.mark.parametrize(
-    "mode", ["clean", "residual", "dirty", "changed_head", "other_scope", "interrupted", "unmerged"]
-)
-def test_dependency_selected_cleanup_reuses_manager_and_preserves_unapproved_work(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mode: str,
-) -> None:
-    finalization = load_pr_workflow_module(monkeypatch, "dependency_finalization")
-    repo = tmp_path / "Repository"
-    repo.mkdir()
-    for arguments in (
-        ("init", "-b", "main"),
-        ("config", "user.email", "test@example.invalid"),
-        ("config", "user.name", "Test Agent"),
-    ):
-        assert run_git(repo, *arguments).returncode == 0
-    (repo / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
-    (repo / "file.txt").write_text("base\n", encoding="utf-8")
-    assert run_git(repo, "add", ".").returncode == 0
-    assert run_git(repo, "commit", "-m", "base").returncode == 0
-    worktree = tmp_path / "worktrees" / repo.name / "selected"
-    assert run_git(repo, "worktree", "add", "-b", "selected", str(worktree)).returncode == 0
-    (worktree / "file.txt").write_text("change\n", encoding="utf-8")
-    assert run_git(worktree, "commit", "-am", "change").returncode == 0
-    head = run_git(worktree, "rev-parse", "HEAD").stdout.strip()
-    assert finalization.selected_worktree_cleanup({"path": str(worktree)}, head, "main") == (None, None)
-    assert finalization.selected_worktree_cleanup(
-        {"explicit": True, "path": str(repo)}, head, "main"
-    ) == (None, None)
-    plan, error = finalization.selected_worktree_cleanup(
-        {"explicit": True, "path": str(worktree)}, head, "main"
-    )
-    assert error is None and plan is not None
-    if mode != "unmerged":
-        assert run_git(repo, "merge", "--ff-only", "selected").returncode == 0
-    target = run_git(repo, "rev-parse", "HEAD").stdout.strip()
-    assert run_git(repo, "update-ref", "refs/remotes/origin/main", target).returncode == 0
-
-    manager = runpy.run_path(str(PR_WORKFLOW_SCRIPTS / "manage-pending-work.py"))
-    monkeypatch.setattr(finalization.runpy, "run_path", lambda _: manager)
-    scope = manager["_scope_path"](repo, "main")
-    original_scope = None
-    if mode == "other_scope":
-        assert run_git(repo, "branch", "unrelated").returncode == 0
-        assert manager["record_scope"](
-            repo, target_branch="main", target_commit=target, source_branches=["unrelated"]
-        )["status"] == "ready"
-        original_scope = scope.read_bytes()
-    if mode in {"dirty", "changed_head"}:
-        (worktree / "file.txt").write_text("later work\n", encoding="utf-8")
-        if mode == "changed_head":
-            assert run_git(worktree, "commit", "-am", "later work").returncode == 0
-    if mode in {"residual", "interrupted"}:
-        namespace = manager["_remove_selected_worktree"].__globals__
-        original_run = namespace["run_command"]
-
-        def leave_residue(command: list[str], **kwargs: Any):
-            completed = original_run(command, **kwargs)
-            if command[-3:] == ["worktree", "remove", str(worktree.resolve())]:
-                assert completed.returncode == 0
-                folder = worktree / "node_modules" / "leftover"
-                folder.mkdir(parents=True)
-                (folder / "index.js").write_text("generated", encoding="utf-8")
-            return completed
-
-        monkeypatch.setitem(namespace, "run_command", leave_residue)
-        if mode == "interrupted":
-            def interrupt(*_: Any):
-                raise manager["PendingWorkError"]("simulated cleanup interruption")
-            monkeypatch.setitem(namespace, "_finish_recorded_residual_cleanup", interrupt)
-
-    result, error = finalization.finalize_worktree_cleanup(plan)
-    if mode in {"clean", "residual"}:
-        assert error is None, result
-        assert result["status"] == "cleaned"
-        assert not worktree.exists()
-        assert run_git(repo, "show-ref", "--verify", "--quiet", "refs/heads/selected").returncode == 1
-        assert not scope.exists()
-    else:
-        assert error and result["status"] == "blocked"
-        assert worktree.exists()
-        assert run_git(repo, "show-ref", "--verify", "--quiet", "refs/heads/selected").returncode == 0
-        if mode == "other_scope":
-            assert scope.read_bytes() == original_scope
-        if mode == "interrupted":
-            assert scope.exists()
-            assert result["record"]["pending_work_scope"] == str(scope)
-
 
 @pytest.mark.parametrize("initial", [True, False])
 @pytest.mark.parametrize("merge_fails", [False, True])

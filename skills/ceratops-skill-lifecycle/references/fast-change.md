@@ -76,8 +76,7 @@ Infer these inputs from the exact approved change before asking.
 7. If classification returns `decision_required`, preserve the request as the
    `update` change specification and report the exact reason, files, skills,
    and required checks.
-8. Later promotion or shipping remains repository lifecycle work; fast-change
-   creates no pending-work scope.
+8. The repository lifecycle skill handles subsequent promotion and shipping.
 
 ## Done When
 

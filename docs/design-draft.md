@@ -1130,10 +1130,15 @@ a version, artifact receipt, tag or empty receipt-only commit.
    bytes and the check summary directly at the declared final worktree paths and
    create C. If correct construction is not possible, write no receipt. Do not
    add a separate post-write receipt-validation phase.
-   Targets share prepared source checkpoint B and final receipt commit C, with
-   separate artifact inventories, toolchain identities and test outcomes.
-5. Compare B and C. Only the producer's receipt and check-summary paths may differ;
-   test code, validator code, source, build configuration and locks are inputs.
+   Targets share final receipt commit C, with separate artifact inventories,
+   toolchain identities and test outcomes. If a pending package passes on a
+   descendant of build commit B, its receipt keeps B and records the tested
+   parent of C in `testedCommit`. The original build inputs and supplier
+   identities must still match, and a passing check must identify that tested
+   revision and the exact packages. The branch can advance to C only from that
+   parent.
+5. Only the receipt and check summary may differ between the tested parent and
+   C. Test code, check code, source, build configuration and locks are inputs.
    Account for changed inputs in the index and working folder, including new
    input files, so unstaged edits cannot escape closure. Read each receipt from
    C and compare its bytes with the retained expected hash. These are integrity
@@ -1275,7 +1280,7 @@ repository paths; neither calls `main()`, builds internal command lines, loads
 scripts by filename or captures printed JSON. Script payload packaging includes
 the new module automatically; the shared lock helper keeps its existing mapping.
 
-External programs, including pending-work management and the SDLC operation
+External programs, including the SDLC operation
 runner, use `command.py::run_command_for_json()`. It always starts the supplied
 program through the existing launcher, preserves its working directory,
 environment and retry policy, and decodes one JSON object with its exit code.
@@ -1985,22 +1990,20 @@ or whole-system recovery.
 
 ### Shipped task work and planned abandoned-work cleanup
 
-After the merge, `retire_shipped_work.py finalize` removes only the eligible
-task branches recorded by a promotion in the shipped history. A missing record
-selects none. An older record in that history can identify eligible branches
-even after a direct release commit. An unrelated record remains untouched.
-Worktree removal requires clean Git state, including untracked files, and its
-current head must still equal its recorded tip. Standalone `cleanup` can
-discover other shipped branches and worktrees across the repository.
+After merge and local synchronization, Ship calls the standalone cleanup.
+A local branch can be removed when its exact tip is in the freshly fetched
+default branch, even if it has no worktree. Cleanup preserves dirty, locked,
+in-use, unavailable or changed worktrees. A retry uses the merged Git history.
 The existing thread catalog is read-only and identifies exact task-temp owners.
 The primary checkout, main/master, reusable `release/local` and locked worktrees
 remain protected. Current state is checked before removal, and expected-head Git
 transactions protect branch deletion.
 
 The helper owns one unfinished path/ref-bound record per target under
-`<common-git-dir>/ceratops/repository-lifecycle/shipped-cleanup/` and one reusable
-native lock beside that directory. Startup resumes unfinished removals before
-discovering new candidates and removes orphaned owned atomic-write siblings.
+`<common-git-dir>/ceratops/repository-lifecycle/shipped-cleanup/` and shares
+Ship’s release lock. Recovery uses the fetched default branch and completes
+unfinished removals before applying new ones. Cleanup removes orphaned result
+stores only when the recorded checkout is absent from disk and from Git.
 Success removes the exact record and sibling, then the empty record directory;
 no completed history is retained. Directory identity prevents recovery from
 deleting a replacement path. This cleanup leaves remote refs, accepted artifacts
@@ -2014,10 +2017,6 @@ UUID groups under `<repo-parent>/tmp/<repo-name>`, using the existing scoped
 temp owner. Redirected roots and matching links stop removal. A temp-removal
 failure retains the same unfinished record, so recovery can finish scratch
 cleanup after the worktree is gone without touching other tasks' data.
-Exact matching promotion sources enter `deleting` before Git removal and are
-retired through the existing scope owner after ref deletion. Other entries remain
-untouched. This handoff lets preflight consume a completed interrupted deletion
-without treating the missing branch as unresolved work.
 
 4A implements own-request-only completion without checkpoint locks. Step 20C
 connects the dedicated cleanup script to exact removed/absent worktree records.
@@ -2155,11 +2154,7 @@ removed names, destination, source commit, transaction ID and runtime-cleanup de
 The MCP installer follows the same separation and also returns the manager's
 complete `maintenance` object (`removed`, `deferred`, `errors`).
 
-Promote keeps its elapsed seconds in the existing branch record at
-`<git-common-dir>/ceratops/repository-lifecycle/promotions/sha256-<branch-hash>.json`.
-Only a live record for the accepted commit receives timings. Ship and source
-cleanup use the branch, commit and sources even when timings are absent.
-The public command returns the outcome directly.
+Promote returns the accepted commit, check outcomes and elapsed times to its caller.
 
 Repository Install dispatches the skill or MCP installer named by the SDLC
 declaration. A failed installation returns its cause and the command for the
@@ -2460,14 +2455,6 @@ replacement schema. Shared unchanged-input reuse and the scoped Docs-and-Claims
 runner adoption implement plan 6A; affected-check planning, broader history
 assembly and release/receipt adoption remain later work.
 
-Promotion scope files contain source branches selected for later cleanup, not
-references that keep old local test executions. The explicit one-time
-`manage-pending-work.py --repo-root <worktree> discard-check-references
---target-branch <branch>`
-command removes the former `check_results` field under the existing release lock.
-It preserves source branch records and deletes a scope containing no source work.
-Ordinary scope reads do not perform conversion. Repeating the command after an
-interruption finishes the edit without touching test results or source branches.
 Local results use the worktree's current file; completed builds use their Git summary.
 
 `read_check_environment.py` observes the declared locked child interpreter,

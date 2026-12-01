@@ -6,7 +6,6 @@ import argparse
 import hashlib
 import json
 import pathlib
-import runpy
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -34,7 +33,6 @@ from .dependency_common import (
     write_json,
 )
 from .dependency_evidence import fetch_pr_batch
-from .preserve_check_references import parse_promotion_scope, scope_path
 
 
 def review_pr_index(review_result: dict[str, Any]) -> dict[tuple[str, int], dict[str, Any]]:
@@ -399,26 +397,17 @@ def publish_dependency_batch(
         invocation = []
         if already_published:
             result["publication"] = {"status": "already_published"}
-            # A previous Ship may have merged and exited before local cleanup.
-            # Only its matching, already-published acceptance can resume Ship.
-            path = scope_path(primary, RELEASE_BRANCH)
-            if path.is_file():
-                record = load_json(path)
-                target = record.get("target_commit")
-                if isinstance(target, str) and dependency_ancestor(primary, target, base):
-                    scope = parse_promotion_scope(record, primary, RELEASE_BRANCH, target)
-                    branch = (dependency_command(worktree, "git", "branch", "--show-current")
-                              if (worktree / ".git").is_file() else f"codex/{task}")
-                    if (any(source["branch"] == branch for source in scope["sources"])
-                            and all(dependency_ancestor(primary, head, target) for head in reviewed_heads)):
-                        invocation = [
-                            sys.executable, str(merge_helper_directory() / "ship-repository.py"),
-                            "--repo-root", str(primary), "--head-branch", RELEASE_BRANCH,
-                            "--base-branch", base_ref, "--commit", target, "--reusable-head",
-                            "--report-directory", str(report_directory),
-                        ]
+            # A retry can finish a merged release locally. Never send a newer,
+            # unpublished release tip through Ship on this already-published path.
+            if git_branches._local_branch_head(primary, RELEASE_BRANCH) and dependency_ancestor(primary, release, base):
+                invocation = [
+                    sys.executable, str(merge_helper_directory() / "ship-repository.py"),
+                    "--repo-root", str(primary), "--head-branch", RELEASE_BRANCH,
+                    "--base-branch", base_ref, "--commit", release, "--reusable-head",
+                    "--report-directory", str(report_directory),
+                ]
         else:
-            git_branches.require_authorized_release_history(primary, release, allowed, reviewed_branch=RELEASE_BRANCH)
+            git_branches.require_authorized_release_history(primary, release, allowed)
             branch = f"codex/{task}"
             if worktree.exists():
                 actual_root = pathlib.Path(dependency_command(
@@ -533,123 +522,6 @@ def fresh_live(repo: str, number: int) -> tuple[dict[str, Any] | None, dict[str,
     if value is None:
         return None, {"repo": repo, "pr": number, "check": "pr_query", "message": "PR not returned"}
     return value, None
-
-
-def _git_value(root: pathlib.Path, *arguments: str) -> str:
-    completed = run_command(["git", *arguments], cwd=root)
-    if completed.returncode:
-        raise WorkflowError(compact_error(completed))
-    return completed.stdout.strip()
-
-
-def selected_worktree_cleanup(
-    checkout: dict[str, Any], approved_head: str, base_ref: str
-) -> tuple[dict[str, str] | None, str | None]:
-    """Pin cleanup to an explicit checkout at the approved PR commit.
-
-    Primary checkouts are never cleanup candidates. The existing pending-work
-    manager owns deletion after merge and sync; this function only records the
-    selected branch and canonical task-worktree identity before the merge.
-    """
-
-    if not checkout.get("explicit"):
-        return None, None
-    try:
-        worktree = pathlib.Path(str(checkout["path"])).resolve()
-        common = pathlib.Path(_git_value(
-            worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"
-        )).resolve()
-        primary = common.parent
-        if worktree == primary:
-            return None, None
-        expected_parent = primary.parent / "worktrees" / primary.name
-        if common.name != ".git" or worktree.parent != expected_parent:
-            raise WorkflowError("selected checkout is outside the managed task-worktree root")
-        branch = _git_value(worktree, "branch", "--show-current")
-        if not branch or not base_ref or branch == base_ref:
-            raise WorkflowError("cleanup requires a selected source branch and a distinct base")
-        if _git_value(worktree, "rev-parse", "HEAD") != approved_head:
-            raise WorkflowError("selected worktree is not at the review-approved PR head")
-        registered = _git_value(
-            primary, "for-each-ref", "--format=%(worktreepath)", f"refs/heads/{branch}"
-        )
-        if not registered or pathlib.Path(registered).resolve() != worktree:
-            raise WorkflowError("selected source branch is registered in another worktree")
-        if _git_value(worktree, "status", "--porcelain"):
-            raise WorkflowError("selected worktree contains uncommitted work")
-        return {
-            "repo_root": str(primary), "worktree": str(worktree),
-            "branch": branch, "head": approved_head, "base_ref": base_ref,
-        }, None
-    except (OSError, WorkflowError) as exc:
-        return None, str(exc)
-
-
-def finalize_worktree_cleanup(
-    plan: dict[str, str],
-) -> tuple[dict[str, Any], str | None]:
-    """Delegate removal and residual-folder verification to the cleanup owner.
-
-    A scope containing another task's source is preserved. On failure the
-    manager's checkpoint and exact selected identity remain in the result for
-    recovery; no alternate recursive-delete implementation is used here.
-    """
-
-    result: dict[str, Any] = {"plan": plan}
-    try:
-        primary = pathlib.Path(plan["repo_root"])
-        worktree = pathlib.Path(plan["worktree"])
-        current_plan, error = selected_worktree_cleanup(
-            {"explicit": True, "path": str(worktree)}, plan["head"], plan["base_ref"]
-        )
-        if error or current_plan != plan:
-            raise WorkflowError(error or "selected worktree identity changed after merge")
-        base = plan["base_ref"]
-        if _git_value(primary, "branch", "--show-current") != base:
-            raise WorkflowError("primary checkout is not on the synchronized PR base")
-        target = _git_value(primary, "rev-parse", "HEAD")
-        if target != _git_value(primary, "rev-parse", f"refs/remotes/origin/{base}"):
-            raise WorkflowError("primary checkout is not synchronized with origin")
-        if _git_value(primary, "status", "--porcelain"):
-            raise WorkflowError("primary checkout contains uncommitted work")
-        manager = runpy.run_path(str(merge_helper_directory() / "manage-pending-work.py"))
-        scope = manager["_scope_path"](primary, base)
-        if scope.exists():
-            sources = load_json(scope).get("sources")
-            if not isinstance(sources, list) or not sources or any(
-                not isinstance(source, dict)
-                or source.get("branch") != plan["branch"]
-                or source.get("commit") != plan["head"]
-                for source in sources
-            ):
-                raise WorkflowError("pending-work scope contains another task; cleanup preserved")
-        recorded = manager["record_scope"](
-            primary, target_branch=base, target_commit=target,
-            source_branches=[plan["branch"]],
-        )
-        result["record"] = recorded
-        if recorded.get("status") != "ready":
-            raise WorkflowError("selected worktree is not ready for cleanup; see recorded findings")
-        if recorded.get("source_branches") != [plan["branch"]]:
-            raise WorkflowError("pending-work selection changed during recording; cleanup preserved")
-        finalized = manager["remove_completed_task_work"](
-            primary, scope, target_branch=base, target_commit=target,
-            current_branch=base, current_commit=target,
-        )
-        result["result"] = finalized
-        if (
-            finalized.get("status") != "finalized"
-            or finalized.get("preserved")
-            or finalized.get("preserved_worktrees")
-            or worktree.exists()
-        ):
-            raise WorkflowError("selected worktree cleanup is incomplete; see retained state")
-        result["status"] = "cleaned"
-        return result, None
-    except (OSError, RuntimeError, ValueError) as exc:
-        result["status"] = "blocked"
-        result["message"] = str(exc)
-        return result, str(exc)
 
 
 def finalize(args: argparse.Namespace) -> int:

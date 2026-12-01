@@ -7,7 +7,6 @@ The caller-specific error classes preserve each workflow's failure contract.
 
 from __future__ import annotations
 
-import json
 import pathlib
 import re
 import subprocess
@@ -15,7 +14,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from github_pr_workflow.command import (
-    CommandError,
     require_output,
     require_success,
     run_command,
@@ -502,21 +500,9 @@ def remote_branch_head(
 
 
 def require_authorized_release_history(
-    root: pathlib.Path, tip: str, allowed: list[str], *, reviewed_branch: str | None = None,
+    root: pathlib.Path, tip: str, allowed: list[str],
 ) -> None:
-    """Admit reviewed ancestry, an acceptance for those inputs, and content-neutral merges."""
-    if reviewed_branch:
-        from github_pr_workflow.preserve_check_references import parse_promotion_scope, scope_path
-
-        path = scope_path(root, reviewed_branch)
-        if path.is_file():
-            record = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(record, dict) and record.get("reviewed_release_inputs"):
-                acceptance = parse_promotion_scope(record, root, reviewed_branch, record.get("target_commit", ""))
-                # Build may have committed versions and a check summary. Only
-                # acceptance for currently authorized inputs admits that work.
-                if set(acceptance["reviewed_release_inputs"]).issubset(allowed):
-                    allowed = [*allowed, acceptance["target_commit"]]
+    """Admit explicitly authorized Git ancestry and content-neutral merges."""
     extra = require_output(_git(root, "rev-list", tip, "--not", *allowed), cwd=root).splitlines()
     unapproved = []
     for commit in extra:

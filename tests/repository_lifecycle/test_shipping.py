@@ -5,20 +5,16 @@ import importlib
 import json
 import pathlib
 import runpy
-import subprocess
 import sys
 from functools import partial
 from typing import Any
-from unittest.mock import Mock
 
 import pytest
 
 from tests.repository_lifecycle.support import (
-    MANAGE_PENDING_WORK,
     PROMOTE_REPOSITORY,
     SHIP_REPOSITORY,
     load_pr_workflow_module,
-    run_pending_work,
 )
 from tests.support.repositories import run_git, write_sdlc_contract
 
@@ -26,9 +22,9 @@ LOCAL = "deliverables.apps.fixture.actions.install"
 
 
 def _load_ship() -> dict[str, Any]:
-    """Load the callable implementation; keep parser tests at the real CLI."""
-    module = importlib.reload(importlib.import_module("github_pr_workflow.ship_repository"))
-    return {**runpy.run_path(str(SHIP_REPOSITORY)), **vars(module)}
+    """Keep each simulated shipment's callbacks private to its fixture."""
+    implementation = SHIP_REPOSITORY.parent / "github_pr_workflow/ship_repository.py"
+    return {**runpy.run_path(str(SHIP_REPOSITORY)), **runpy.run_path(str(implementation))}
 
 
 def _commit(repo: pathlib.Path) -> str:
@@ -106,17 +102,15 @@ def _setup(
         )
     _commit(repo)
     loaded = _load_ship()
-    original = loaded["run_command_for_json"]
+    original = loaded["retire_shipped_work"]
     commands: list[list[str]] = []
-    scope = tmp_path / "scope.json"
     state: dict[str, Any] = {
-        "scope": True,
+        "real_cleanup": False,
         "late_block": None,
         "remote_error": None,
         "calls": 0,
         "break_after_remote": False,
         "external_failure": external_failure,
-        "target_commit_override": None,
     }
 
     def call_github_ship(_args, repo_root, candidate_commit):
@@ -148,38 +142,19 @@ def _setup(
             "url": "https://example.invalid/pull/24",
         }
 
-    def run_json(command: list[str], **kwargs: Any) -> tuple[int, dict[str, Any]]:
-        assert kwargs.get("cwd") == repo
-        commands.append(command)
-        if state["scope"] == "real" and ("prepare" in command or state.get("synchronize_main")):
-            return original(command, **kwargs)
-        head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
-        prepared = {
-            "status": "ready",
-            "source_branches": ["selected"] if state["scope"] else [],
-            "pending_work_scope": str(scope) if state["scope"] else "",
-            "target_commit": state["target_commit_override"] or head,
-        }
-        if "prepare" in command:
-            assert state["calls"] > 0
-            if state["late_block"] == "select_cleanup":
-                return 2, {"status": "pending_work", "findings": ["unfinished removal"]}
-            return 0, prepared
-        if "finalize" in command:
-            if state["late_block"] == "post_finalize":
-                return 2, {"status": "pending_work", "findings": ["advanced source"]}
-            with log.open("a") as out:
-                out.write("finalize\n")
-            return 0, {"status": "finalized"}
-        raise AssertionError(command)
+    def retire(root: pathlib.Path, **options: Any) -> dict[str, Any]:
+        assert root == repo and options["apply"]
+        commands.append(["cleanup", "--apply"])
+        if state["real_cleanup"]:
+            return original(root, **options)
+        if state["late_block"]:
+            return {"status": "blocked", "errors": [{"reason": "interrupted removal"}]}
+        with log.open("a") as out:
+            out.write("finalize\n")
+        return {"status": "completed", "removed": []}
 
-    loaded["ship_repository"].__globals__["run_command_for_json"] = run_json
+    loaded["ship_repository"].__globals__["retire_shipped_work"] = retire
     loaded["ship_repository"].__globals__["_call_github_ship"] = call_github_ship
-    loaded["ship_repository"].__globals__["_branch_worktree"] = lambda *args: None
-    # Cleanup path eligibility itself has separate real-path coverage below.
-    loaded["ship_repository"].__globals__["_require_cleanup_safe_caller"] = (
-        lambda *args: None
-    )
     args = loaded["build_parser"]().parse_args(
         [
             "--repo-root",
@@ -282,61 +257,31 @@ def test_repository_ship_rejects_noncanonical_legacy_promotion_branch(
         loaded["ship_repository"](args)
 
 
-@pytest.mark.parametrize("record", ["none", "matching", "older", "divergent", "damaged"])
-def test_repository_ship_uses_release_tip_and_cleans_only_shipped_promotions(tmp_path, record):
-    repo, loaded, args, log, state, commands = _setup(tmp_path, contract=False)
+def test_repository_ship_retires_shipped_tips_after_synchronization(tmp_path):
+    repo, loaded, args, _, state, commands = _setup(tmp_path, contract=False)
     args.deploy_operation = None
     base = run_git(repo, "rev-parse", "HEAD").stdout.strip()
-    assert run_git(repo, "branch", "main", base).returncode == 0
-    recorded = base
-    if record == "divergent":
-        recorded = run_git(repo, "commit-tree", "HEAD^{tree}", "-m", "separate history").stdout.strip()
-    for branch in ("codex/selected", "codex/changed", "codex/dirty", "codex/unrelated"):
-        assert run_git(repo, "branch", branch, recorded).returncode == 0
-    manager = runpy.run_path(str(MANAGE_PENDING_WORK))
-    path = manager["_scope_path"](repo, "release/local")
-    if record != "none":
-        if record == "divergent":
-            assert run_git(repo, "update-ref", "refs/heads/release/local", recorded, base).returncode == 0
-        manager["record_scope"](repo, target_branch="release/local", target_commit=recorded,
-                                source_branches=["codex/selected", "codex/changed", "codex/dirty"])
-        if record == "divergent":
-            assert run_git(repo, "update-ref", "refs/heads/release/local", base, recorded).returncode == 0
+    remote = tmp_path / "origin.git"
+    assert run_git(repo, "init", "--bare", "-b", "main", str(remote)).returncode == 0
+    assert run_git(repo, "remote", "add", "origin", str(remote)).returncode == 0
+    for branch in ("main", "selected", "topic/older", "codex/dirty"):
+        assert run_git(repo, "branch", branch, base).returncode == 0
     dirty = tmp_path / "worktrees" / repo.name / "dirty"
     assert run_git(repo, "worktree", "add", str(dirty), "codex/dirty").returncode == 0
     (dirty / "unfinished.txt").write_text("keep my work", encoding="utf-8")
-    later = run_git(repo, "commit-tree", "HEAD^{tree}", "-p", recorded, "-m", "new work").stdout.strip()
-    assert run_git(repo, "update-ref", "refs/heads/codex/changed", later, recorded).returncode == 0
-    if record != "matching":
-        (repo / "README.md").write_text("direct release edit", encoding="utf-8")
-        _commit(repo)
-    if record == "damaged":
-        path.write_text("{", encoding="utf-8")
-    target = run_git(repo, "rev-parse", "HEAD").stdout.strip()
-    original = path.read_bytes() if path.exists() else None
-    state.update(scope="real", synchronize_main=True)
+    (repo / "README.md").write_text("direct release edit", encoding="utf-8")
+    target = _commit(repo)
+    assert run_git(repo, "push", "origin", f"{target}:refs/heads/main").returncode == 0
+    state.update(real_cleanup=True, synchronize_main=True)
     for _ in range(2):
-        if record == "damaged":
-            with pytest.raises(loaded["RepositoryShipError"]) as failure:
-                loaded["ship_repository"](args)
-            assert failure.value.payload["remote_mutation"] and failure.value.payload["phase"] == "finalization"
-        else:
-            result = loaded["ship_repository"](args)
-            assert result["commit"] == target and result["status"] in {"shipped", "already_shipped"}
-        assert state["github_request"][1] == target
+        args.commit = target
+        result = loaded["ship_repository"](args)
+        assert result["commit"] == target and result["finalization"]["status"] == "completed"
         assert run_git(repo, "rev-parse", "main").stdout.strip() == target
-        args.commit = target  # Exact post-merge retry from the synchronized checkout.
-    assert log.read_text().splitlines() == ["remote", "remote"]
-    assert commands and all("check" not in command for command in commands)
-    included = record in {"older", "matching"}
-    assert (run_git(repo, "show-ref", "--verify", "--quiet", "refs/heads/codex/selected").returncode == 0) != included
-    assert run_git(repo, "rev-parse", "codex/changed").stdout.strip() == later
-    assert run_git(repo, "rev-parse", "codex/unrelated").stdout.strip() == recorded
+    for branch in ("selected", "topic/older"):
+        assert run_git(repo, "show-ref", "--verify", "--quiet", "refs/heads/" + branch).returncode == 1
     assert (dirty / "unfinished.txt").read_text() == "keep my work"
-    if record in {"divergent", "damaged"}:
-        assert path.read_bytes() == original
-    else:
-        assert not path.exists()
+    assert all("cleanup" in cmd and "--apply" in cmd for cmd in commands)
 
 
 def test_repository_ship_deploy_failure_preserves_merge_and_cleanup_scope(
@@ -383,16 +328,15 @@ def test_synchronized_dirty_state_preserves_remote_recovery(
     assert log.read_text().splitlines() == ["remote"]
 
 
-@pytest.mark.parametrize("late_phase", ["select_cleanup", "post_finalize"])
 def test_repository_ship_late_pending_work_reports_remote_mutation(
     tmp_path: pathlib.Path,
-    late_phase: str,
 ) -> None:
     repo, loaded, args, log, state, _ = _setup(tmp_path)
-    state["scope"] = True
-    state["late_block"] = late_phase
-    result = loaded["ship_repository"](args)
-    assert result["status"] == "pending_work"
+    state["late_block"] = True
+    with pytest.raises(loaded["RepositoryShipError"]) as failure:
+        loaded["ship_repository"](args)
+    result = failure.value.payload
+    assert result["status"] == "blocked"
     assert result["remote_mutation"] is True
     assert result["remaining"] == "finalization"
     assert result["resume_action"]["argv"][:2] == [sys.executable, str(SHIP_REPOSITORY)]
@@ -484,144 +428,6 @@ def test_remote_gate_failure_remains_a_terminal_external_blocker(
         loaded["ship_repository"](args)
     assert failure.value.payload == blocker
     assert not log.exists()
-
-
-def test_repository_ship_finalization_runs_outside_selected_worktree(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    loaded = _load_ship()
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    command = ["python", "manage-pending-work.py", "finalize"]
-    events: list[tuple[str, object]] = []
-    original_directory = pathlib.Path.cwd().resolve()
-
-    def change_directory(path: pathlib.Path) -> None:
-        events.append(("chdir", path))
-
-    def run_json(
-        child_command: list[str], *, cwd: pathlib.Path
-    ) -> tuple[int, dict[str, Any]]:
-        events.append(("run", (child_command, cwd)))
-        return 0, {"status": "finalized"}
-
-    monkeypatch.setattr(loaded["os"], "chdir", change_directory)
-    loaded["_run_finalization"].__globals__["run_command_for_json"] = run_json
-
-    result = loaded["_run_finalization"](command, repo_root=repo)
-
-    assert result == (0, {"status": "finalized"})
-    assert events == [
-        ("chdir", repo),
-        ("run", (command, repo)),
-        ("chdir", original_directory),
-    ]
-
-
-def test_repository_ship_reports_pinned_cleanup_after_remote_merge(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    loaded = _load_ship()
-    repo = tmp_path / "repo"
-    selected = tmp_path / "worktrees" / "repo" / "thread"
-    selected.mkdir(parents=True)
-    repo.mkdir()
-    assert run_git(repo, "init").returncode == 0
-    scope = tmp_path / "scope.json"
-    scope.write_text(
-        json.dumps(
-            {
-                "version": 2,
-                "target_branch": "release/local",
-                "target_commit": "a" * 40,
-                "sources": [
-                    {
-                        "branch": "selected",
-                        "commit": "a" * 40,
-                        "state": "retained",
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-        newline="\n",
-    )
-    child_calls: list[list[str]] = []
-    selected_path = {"value": selected}
-
-    def branch_worktree(repo_root: pathlib.Path, branch: str) -> pathlib.Path:
-        assert repo_root == repo
-        assert branch == "selected"
-        return selected_path["value"]
-
-    def run_json(
-        command: list[str], *, cwd: pathlib.Path
-    ) -> tuple[int, dict[str, Any]]:
-        assert cwd == repo
-        child_calls.append(command)
-        return 0, {
-            "status": "ready",
-            "source_branches": ["selected"],
-            "pending_work_scope": str(scope),
-        }
-
-    ship_repository = loaded["ship_repository"]
-    ship_repository.__globals__["_branch_worktree"] = branch_worktree
-    ship_repository.__globals__["run_command_for_json"] = run_json
-    ship_repository.__globals__["_local_branch_exists"] = lambda *_args: False
-    ship_repository.__globals__["_prepare_operation_batch"] = lambda *args, **kwargs: (
-        None
-    )
-    monkeypatch.chdir(selected)
-    remote = Mock(return_value={"status": "shipped", "commit": "a" * 40, "synchronized_head": "a" * 40})
-    ship_repository.__globals__["_call_github_ship"] = remote
-
-    with pytest.raises(
-        loaded["RepositoryShipError"],
-        match="outside selected worktree",
-    ):
-        ship_repository(
-            argparse.Namespace(
-                repo_root=repo,
-                repo="example/repository",
-                head_branch="release/local",
-                base_branch="main",
-                remote_name="origin",
-                commit="a" * 40,
-                title=None,
-                body=None,
-                merge_method="merge",
-                delete_branch=False,
-                reusable_head=True,
-                sdlc_contract=pathlib.Path(".ceratops/sdlc/sdlc.yml"),
-                deploy_operation=None,
-                ci_wait_seconds=1,
-                review_wait_seconds=1,
-                interval_seconds=1,
-            )
-        )
-
-    assert remote.call_count == 1
-    assert len(child_calls) == 1
-    assert "prepare" in child_calls[0]
-
-    preserved = tmp_path / "custom" / "repo" / "thread"
-    preserved.mkdir(parents=True)
-    selected_path["value"] = preserved
-    monkeypatch.chdir(preserved)
-    loaded["_require_cleanup_safe_caller"](
-        repo,
-        scope,
-        [
-            {
-                "branch": "selected",
-                "path": str(preserved.resolve()),
-                "reason": "resolved parent chain has no 'worktrees' directory",
-            }
-        ],
-    )
 
 
 @pytest.mark.parametrize("caller_suffix", ["", "scripts", "scripts/nested"])
@@ -1138,18 +944,16 @@ def test_publish_pr_preparation_flags_are_opt_in(
 
 
 def test_repository_ship_preserves_the_promoted_summary(tmp_path: pathlib.Path) -> None:
-    from sdlc_results import REPOSITORY_CHECK_SUMMARY_PATH, commit_check_summary
+    from retain_check_results import canonical
+    from sdlc_results import REPOSITORY_CHECK_SUMMARY_PATH, create_result_commit
 
     repo, loaded, args, log, state, _ = _setup(tmp_path)
     source = run_git(repo, "rev-parse", "HEAD").stdout.strip()
     summary = {"schema": "ceratops-check-summary.v1", "checks": [], "inputGroups": {}, "checkGroups": {}}
-    target = commit_check_summary(repo, source, summary, message="Record promotion check results")
+    target = create_result_commit(repo, source, {REPOSITORY_CHECK_SUMMARY_PATH: canonical(summary)},
+                                  message="Record promotion check results")
     assert run_git(repo, "merge", "--ff-only", target).returncode == 0
     assert run_git(repo, "branch", "selected", target).returncode == 0
-    recorded = run_pending_work(repo, "record", "--target-branch", "release/local",
-                                "--target-commit", target, "--source-branch", "selected")
-    assert recorded.returncode == 0, recorded.stderr
-    state["scope"] = "real"
     for _ in range(2):
         assert loaded["ship_repository"](args)["commit"] == target
         assert json.loads((repo / REPOSITORY_CHECK_SUMMARY_PATH).read_bytes()) == summary

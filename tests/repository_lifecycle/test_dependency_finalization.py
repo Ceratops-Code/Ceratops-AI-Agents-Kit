@@ -5,6 +5,7 @@ import contextlib
 import importlib
 import json
 import pathlib
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -415,10 +416,9 @@ class DependencyPublicationTests(unittest.TestCase):
             def publish(arguments, cwd):
                 def ship():
                     if pathlib.Path(arguments[1]) == GH_SCRIPTS / "ship-repository.py":
-                        self.assertTrue(interrupted_cleanup)
                         self.assertEqual(cwd, primary)
                         self.assertEqual(arguments[arguments.index("--commit") + 1], publications[0])
-                        cli = flow.runpy.run_path(arguments[1])
+                        cli = runpy.run_path(arguments[1])
                         with (
                             mock.patch.object(ship_repository.github_ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"),
                             mock.patch.object(ship_repository.github_ship, "_find_merged_pull_request", return_value=None),
@@ -439,15 +439,11 @@ class DependencyPublicationTests(unittest.TestCase):
                         self.assertFalse(flow.dependency_ancestor(task, heads[1], "HEAD"))
                         self.assertNotIn("--include-unpublished-release", arguments)
                         self.git(task, "merge", "--no-edit", "origin/release/local")
-                    self.git(cwd, "push", "origin", f"{source}:main")
+                    self.git(cwd, "push", "--atomic", "origin", f"{source}:main", f"{source}:release/local")
                     tip = self.git(cwd, "rev-parse", source)
                     self.git(primary, "update-ref", "refs/heads/release/local", tip)
                     publications.append(tip)
                     if interrupted_cleanup:
-                        manager = flow.runpy.run_path(str(GH_SCRIPTS / "manage-pending-work.py"))
-                        record = manager["record_scope"](primary, target_branch="release/local", target_commit=tip,
-                                                         source_branches=[source], reviewed_release_inputs=list(heads.values()))
-                        self.assertEqual(record["status"], "ready")
                         for n in heads:
                             self.git(primary, "push", "origin", f":refs/pull/{n}/head")
                         raise SimulatedInterruption("after remote merge, before local cleanup")
@@ -478,15 +474,14 @@ class DependencyPublicationTests(unittest.TestCase):
                 self.assertEqual(sorted(closures), [2] if staged_pr else [1, 2])
                 remote_tip = self.git(primary, "rev-parse", "origin/main")
                 worktree = pathlib.Path(result["worktree"])
-                if interrupted_cleanup:
+                if result["publication"]["status"] == "already_shipped":
                     self.assertFalse(worktree.exists())
-                    self.assertFalse(flow.scope_path(primary, "release/local").exists())
                 else:
                     self.assertEqual(self.git(worktree, "status", "--porcelain"), "")
                 self.assertTrue(all(flow.dependency_ancestor(primary, head, "origin/main") for head in heads.values()))
                 again, error = flow.publish_dependency_batch("owner/repo", items, primary, options)
                 self.assertIsNone(error, again)
-                self.assertEqual(again["publication"]["status"], "already_published")
+                self.assertIn(again["publication"]["status"], {"already_shipped", "already_published"})
                 self.assertEqual(len(publications), 1)
                 self.assertEqual(self.git(primary, "rev-parse", "origin/main"), remote_tip)
                 self.assertEqual(sorted(closures), [2] if staged_pr else [1, 2])

@@ -32,7 +32,6 @@ from .command import (
     report_phase,
     require_output,
     require_success,
-    run_command,
 )
 
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -105,114 +104,6 @@ def _resolve_commit(args: argparse.Namespace, repo_root: pathlib.Path) -> str:
         raise ShipError("--commit must be a full 40-character Git commit SHA.")
     ref = args.commit or f"refs/heads/{args.head_branch}"
     return require_output(_git(repo_root, "rev-parse", "--verify", f"{ref}^{{commit}}"), cwd=repo_root).strip()
-
-
-def _pending_work_findings(
-    repo_root: pathlib.Path,
-    scope: dict[str, Any],
-) -> list[dict[str, str]]:
-    """Check only cleanup-selected branches in one normalized scope."""
-
-    target_commit = str(scope["target_commit"])
-    findings: list[dict[str, str]] = []
-    for source in scope["sources"]:
-        branch = str(source["branch"])
-        source_state = str(source["state"])
-        if source_state == "preserved":
-            continue
-        branch_ref = f"refs/heads/{branch}"
-        exists = run_command(
-            [
-                "git",
-                "-C",
-                str(repo_root),
-                "show-ref",
-                "--verify",
-                "--quiet",
-                branch_ref,
-            ],
-            cwd=repo_root,
-        )
-        if exists.returncode == 1:
-            # The record owner removes obsolete branch entries. Their absence
-            # cannot make unrelated live branches unready or authorize cleanup.
-            continue
-        if exists.returncode:
-            raise CommandError(
-                f"Could not read pending-work branch {branch!r}.",
-                completed=exists,
-            )
-
-        worktree = require_output(
-            _git(
-                repo_root,
-                "for-each-ref",
-                "--format=%(worktreepath)",
-                branch_ref,
-            ),
-            cwd=repo_root,
-        ).strip()
-        if worktree:
-            status = run_command(
-                _git(pathlib.Path(worktree), "status", "--porcelain"),
-                cwd=repo_root,
-            )
-            if status.returncode:
-                findings.append(
-                    {
-                        "kind": "worktree_unavailable",
-                        "subject": branch,
-                        "detail": "registered worktree could not be inspected",
-                    }
-                )
-            else:
-                dirty_count = sum(
-                    1 for line in status.stdout.splitlines() if line.strip()
-                )
-                if dirty_count:
-                    findings.append(
-                        {
-                            "kind": "dirty_worktree",
-                            "subject": branch,
-                            "detail": f"{dirty_count} status entr"
-                            + ("y" if dirty_count == 1 else "ies"),
-                        }
-                    )
-
-        ancestor = run_command(
-            _git(
-                repo_root,
-                "merge-base",
-                "--is-ancestor",
-                branch_ref,
-                target_commit,
-            ),
-            cwd=repo_root,
-        )
-        if ancestor.returncode == 1:
-            ahead = require_output(
-                _git(
-                    repo_root,
-                    "rev-list",
-                    "--count",
-                    f"{target_commit}..{branch_ref}",
-                ),
-                cwd=repo_root,
-            ).strip()
-            findings.append(
-                {
-                    "kind": "unmerged_branch_commits",
-                    "subject": branch,
-                    "detail": f"{int(ahead)} commit"
-                    + ("" if int(ahead) == 1 else "s")
-                    + " not in target commit",
-                }
-            )
-        elif ancestor.returncode:
-            raise ShipError(
-                f"Could not compare pending-work branch {branch!r}."
-            )
-    return findings
 
 
 def _find_merged_pull_request(

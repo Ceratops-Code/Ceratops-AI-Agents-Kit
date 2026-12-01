@@ -63,9 +63,8 @@ result. Owner information never permits recovery or bypasses the unfinished flag
 
 The current helper calls `github_pr_workflow.ship_repository.ship_repository()`
 directly for composed shipping, passing `ShipOptions` and the repository path.
-The standalone Ship CLI uses that same implementation. External pending-work
-commands use `command.py::run_command_for_json()`, which
-always launches a program; no filename selects a different calling mechanism.
+The standalone Ship CLI uses that same implementation. Ship calls the shared
+Git-based cleanup directly while holding the release lock.
 The outer release lock covers the automatic attempt, including composed Ship's
 CI wait. Once local commands are known to have stopped, it unlocks before a
 failure or decision reaches the model. Corrections therefore run unlocked; the
@@ -205,32 +204,15 @@ output and supplies the task folder for other requested operations.
    v4/v5 tests require declared commands, handoffs, or reasoned no-ops.
 4. For composed shipping, use `--ship-after-promotion` and optional repeated
    `--deploy-operation LOCATION` for requested installation after merge.
-   Promote passes the commit it just accepted to Ship. Ship uses the saved list
-   of promoted branches only for local cleanup after GitHub merges that commit.
+   Promote passes its accepted commit directly to Ship. After merge and synchronization,
+   Ship retires local work whose current tip is in the GitHub default branch.
    Use the Release action for version publication from GitHub main.
 5. Let the SDLC engine execute registered deterministic skill actions for
    v4/v5 structured handoffs. Resolve any returned judgment-required route
    within the selected skill action; dependent mutation remains blocked. SDLC
    v1-v3 contracts are rejected before this workflow executes.
-6. Atomically normalize an exact version-1 pending-work scope to version 2
-   before reuse. Retire a missing legacy source, keep a clean source contained
-   in the legacy target as `retained`, and mark a dirty, unavailable, or
-   advanced source `preserved` so stale cleanup cannot block the new promotion
-   or delete evolved work. Treat the normalized version-2 scope as the only
-   source scope later passed to ship. Persist each selected source's exact tip
-   and helper-owned state. When a recorded target diverges from the new target,
-   preserve every prior unselected source without cleanup authority and begin
-   the new scope; a same-name source explicitly selected at the new target may
-   replace its old record after the normal containment checks. The
-   pending-work manager removes saved entries for absent branches
-   automatically, without warnings or filesystem cleanup. Existing changed or
-   dirty branches retain their current checks.
-   A Git lookup failure leaves the record unchanged
-   and remains an error.
-7. On a shipping blocker, retain the scope, branches, worktrees, and checkpoints
-   for resume. Terminal shipping owns finalization and selected-work cleanup;
-   it leaves a worktree and branch untouched when the worktree's parent chain
-   has no `worktrees` directory component and reports the exact preserved path.
+6. A shipping blocker leaves the task branches and worktrees available. After merge,
+   Ship and standalone cleanup use the same Git branch and worktree rules.
 
 Local-only Promote uses an existing release batch without fetching main.
 If release is absent, it fetches current remote main, advances main through the
@@ -246,8 +228,7 @@ is bound to the accepted commit and the remote staging tip used in preparation.
 A changed candidate returns to Promote before publication continues.
 Dependency finalization supplies each selected GitHub head as
 `--reviewed-pr-commit COMMIT`. Promote checks the selection under the release
-lock and records its input commits with the accepted release. A retry can
-therefore include the versions and check summary that Promote itself committed.
+lock. Unpublished release commits outside the selection require explicit authority.
 
 Every submitted branch is merged into the task worktree before checks start.
 The returned result distinguishes submitted commits, the tested commit and the
@@ -257,10 +238,8 @@ evidence identifies that branch. Combined failures and merge conflicts remain
 with the promoting chat. A fresh call incorporates corrections and current
 release. Installation uses repository-declared operations, never a guessed script.
 
-Promote returns the outcome to its caller. Its existing branch record at
-`<git-common-dir>/ceratops/repository-lifecycle/promotions/sha256-<branch-hash>.json`
-keeps the elapsed seconds for checks and builds, deployment when requested, and
-the total. Older records work with any or all of those measurements absent.
+Promote returns the accepted commit, check outcomes and elapsed times to its caller.
+Build receipts and saved check results retain their existing identities.
 
 For a skill or MCP installation declared with `handoff`, Promote calls the
 installer and receives its result directly. If the installer fails or cannot
@@ -279,14 +258,12 @@ returns its result to its own caller.
 - Every selected branch is contained in the reported release commit.
 - Original task commits remain intact. Failed checks or integration do not move
   release; a completed release update is not undone by installation failure.
-- The final assembled commit passed applicable validation and tests before continuation;
-  deployment ran during promotion only when requested. In composed mode,
-  shipping repeated both gates and ran only the selected post-merge work.
+- The assembled commit passed its required checks and tests. In composed mode,
+  Ship published that commit after its GitHub gates passed and ran the
+  requested post-merge operations.
   Advisory routing alone was never reported as completed domain work.
-- The exact pending-work scope is retained for standalone promotion or a
-  shipping blocker; successful composed shipping finalizes it, removes eligible
-  shipped task work throughout the repository, and reports retained work with
-  reasons.
+- Ship reports the branches and worktrees it removed and explains which ones
+  it kept.
 
 ### Output Contract
 
@@ -300,5 +277,4 @@ Report only:
 - local promotion branch, submitted commits, tested/accepted commit and
   promoted branches
 - ordered operation outcomes and advisory handoffs when selected
-- pending-work scope
 - blockers or intentionally retained state

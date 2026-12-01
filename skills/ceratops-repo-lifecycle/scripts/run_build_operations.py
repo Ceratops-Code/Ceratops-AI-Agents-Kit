@@ -573,6 +573,8 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
                             reasons.append(f"Changed {provider} {key}.{field}")
         decision["build_needed"] = bool(reasons)
         return decision
+    suppliers = {value["operation"].rsplit(".actions.", 1)[0]: value for value in _successful_builds(supplier_results)}
+    supplied = {ref: value.get("artifact_identity") for ref, value in suppliers.items()}
     current_results = reuse_operation_checks.CheckResultStore(item.repo_root).current
     waiting = next((record for record in current_results.records("pending-build", target={"target": target})
                     if record["operation"] == item.operation), None)
@@ -584,6 +586,17 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
         owner = reference.split(".")
         product = contract["deliverables"][owner[1]][owner[2]]
         paths = tuple(deliverable_source_files(item.repo_root, product, include_deleted=True))
+        dependency_ids = dict(waiting["result"].get("supplier_identities", {}))
+        if item.commit != waiting["source_commit"]:
+            # A tagged supplier already in the original build's Git history binds
+            # the same immutable package even when the pending log names only its files.
+            for supplier_ref in inputs:
+                supplier_commit = suppliers.get(supplier_ref, {}).get("build_result_commit")
+                if supplier_ref not in dependency_ids and supplied.get(supplier_ref) and supplier_commit and subprocess.run(
+                    ["git", "-C", str(item.repo_root), "merge-base", "--is-ancestor", supplier_commit, waiting["source_commit"]],
+                    capture_output=True, check=False,
+                ).returncode == 0:
+                    dependency_ids[supplier_ref] = supplied[supplier_ref]
         try:
             old_contract = load_contract(item.repo_root / waiting["source_definition"]["sdlcPath"],
                                          repo_root=item.repo_root, commit=waiting["source_commit"])
@@ -595,6 +608,11 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
                 and ('alpha', 'beta', 'rc', 'final').index(sdlc_results.build_qualification(waiting['version']))
                     >= ('alpha', 'beta', 'rc', 'final').index(item.qualification_level)
                 and store_artifacts._inputs_match_commit(item.repo_root, waiting["source_commit"], paths)
+                and (item.commit == waiting["source_commit"] or (
+                    set(inputs or {}) == set(dependency_ids)
+                    and all(supplied.get(ref) and supplied[ref] == dependency_ids[ref]
+                            for ref in inputs)
+                ))
                 and collect_build_details(item) == waiting["inputs"]
                 and reuse_operation_checks.artifact_inputs(item.repo_root, inputs) == waiting["dependencies"]
                 and reuse_operation_checks.artifact_inputs(item.repo_root, waiting["result"]["artifacts"]) == waiting["files"]
@@ -603,7 +621,7 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
             matches = False
         if matches:
             decision["build_details"] = waiting["inputs"]
-            decision["result"] = {**waiting["result"], "pending_acceptance": True,
+            decision["result"] = {**waiting["result"], "pending_acceptance": True, "supplier_identities": dependency_ids,
                                   "source_commit": waiting["source_commit"],
                                   "source_definition": waiting["source_definition"],
                                   "build_decision": "awaiting_check", "commit": item.commit}
@@ -674,8 +692,6 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
     files = reuse_operation_checks.artifact_inputs(item.repo_root, dict(inputs or {}))
     recorded = {}
     units = contract["repository"].get("release-bundles", {})
-    supplied = {value["operation"].rsplit(".actions.", 1)[0]: value.get("artifact_identity")
-                for value in _successful_builds(supplier_results)}
     ref: str | None
     for dependency in receipt["dependencies"]:
         key = sdlc_results.receipt_storage_key(dependency)
@@ -1115,6 +1131,12 @@ def execute_sdlc_operations(
                             and not result.get("build_tag") and not result.get("prepared_receipt")
                             and not result.get("pending_acceptance")):
                         transaction = build_context["transactions"][key]
+                        result["supplier_identities"] = {
+                            ref: value["artifact_identity"]
+                            for value in _successful_builds([*results, *build_context.get("supplied_results", [])])
+                            if (ref := value["operation"].rsplit(".actions.", 1)[0]) in inputs
+                            and value.get("artifact_identity")
+                        }
                         reuse_operation_checks.CheckResultStore(item.repo_root).current.put(
                             "pending-build", item.operation, {"target": key[1]}, {
                                 "operation": item.operation, "version": transaction.version,

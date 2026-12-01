@@ -18,7 +18,6 @@ sys.path.insert(0, str(GH_SCRIPTS))
 from github_pr_workflow import (
     ensure_pr,
     merge,
-    preserve_check_references,
     ship,
     ship_pull_request,
     sync,
@@ -542,147 +541,6 @@ class ShipTests(unittest.TestCase):
             interval_seconds=0,
         )
 
-    def selected_worktree_repository(
-        self,
-        temporary_directory: str,
-    ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, str]:
-        root = pathlib.Path(temporary_directory)
-        repo_root = root / "project"
-        repo_root.mkdir()
-        self.git(repo_root, "init")
-        self.git(repo_root, "config", "user.email", "test@example.invalid")
-        self.git(repo_root, "config", "user.name", "Test Agent")
-        (repo_root / "tracked.txt").write_text(
-            "base\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        self.git(repo_root, "add", "tracked.txt")
-        self.git(repo_root, "commit", "-m", "base")
-        self.git(repo_root, "branch", "-M", "main")
-        self.git(repo_root, "branch", "selected")
-        self.git(repo_root, "branch", "unrelated")
-
-        selected_worktree = root / "selected"
-        unrelated_worktree = root / "unrelated"
-        self.git(
-            repo_root,
-            "worktree",
-            "add",
-            str(selected_worktree),
-            "selected",
-        )
-        self.git(
-            repo_root,
-            "worktree",
-            "add",
-            str(unrelated_worktree),
-            "unrelated",
-        )
-        (selected_worktree / "tracked.txt").write_text(
-            "base\nselected\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        self.git(selected_worktree, "add", "tracked.txt")
-        self.git(selected_worktree, "commit", "-m", "selected")
-        target_commit = self.git(selected_worktree, "rev-parse", "HEAD")
-        self.git(repo_root, "branch", "release/local", target_commit)
-        return (
-            repo_root,
-            selected_worktree,
-            unrelated_worktree,
-            target_commit,
-        )
-
-
-    def pending_scope(self, target_commit: str) -> dict[str, object]:
-        return {
-            "version": preserve_check_references.PENDING_WORK_SCOPE_VERSION,
-            "target_branch": "release/local",
-            "target_commit": target_commit,
-            "sources": [
-                {
-                    "branch": "selected",
-                    "commit": target_commit,
-                    "state": "retained",
-                }
-            ],
-        }
-
-    def test_pending_work_finds_dirty_selected_worktree(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            (
-                repo_root,
-                selected_worktree,
-                _,
-                target_commit,
-            ) = self.selected_worktree_repository(temporary_directory)
-            (selected_worktree / "tracked.txt").write_text(
-                "base\nselected\ndirty\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-
-            findings = ship._pending_work_findings(
-                repo_root,
-                self.pending_scope(target_commit),
-            )
-
-        self.assertEqual(
-            [finding["kind"] for finding in findings],
-            ["dirty_worktree"],
-        )
-        self.assertEqual(findings[0]["subject"], "selected")
-
-    def test_pending_work_finds_unmerged_selected_commits(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            (
-                repo_root,
-                selected_worktree,
-                _,
-                target_commit,
-            ) = self.selected_worktree_repository(temporary_directory)
-            (selected_worktree / "tracked.txt").write_text(
-                "base\nselected\nlater\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            self.git(selected_worktree, "add", "tracked.txt")
-            self.git(selected_worktree, "commit", "-m", "later")
-
-            findings = ship._pending_work_findings(
-                repo_root,
-                self.pending_scope(target_commit),
-            )
-
-        self.assertEqual(
-            [finding["kind"] for finding in findings],
-            ["unmerged_branch_commits"],
-        )
-        self.assertEqual(findings[0]["detail"], "1 commit not in target commit")
-
-    def test_pending_work_ignores_unrelated_dirty_worktree(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            (
-                repo_root,
-                _,
-                unrelated_worktree,
-                target_commit,
-            ) = self.selected_worktree_repository(temporary_directory)
-            (unrelated_worktree / "tracked.txt").write_text(
-                "base\nunrelated dirty\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-
-            findings = ship._pending_work_findings(
-                repo_root,
-                self.pending_scope(target_commit),
-            )
-
-        self.assertEqual(findings, [])
-
     def test_pr_creation_runs_without_promotion_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             repo = pathlib.Path(temporary_directory)
@@ -700,53 +558,6 @@ class ShipTests(unittest.TestCase):
     def test_ship_cli_accepts_the_release_branch_alone(self) -> None:
         self.assertEqual(ship_pull_request.build_parser().parse_args(
             ["--head-branch", "release/local"]).head_branch, "release/local")
-
-    def test_promotion_scope_returns_recorded_branch_tips(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root = pathlib.Path(temporary_directory)
-            scope_path = repo_root / "scope.json"
-            scope_path.write_text(
-                json.dumps(
-                    {
-                        "version": preserve_check_references.PENDING_WORK_SCOPE_VERSION,
-                        "target_branch": "release/local",
-                        "target_commit": self.commit,
-                        "sources": [
-                            {
-                                "branch": "zeta",
-                                "commit": "B" * 40,
-                                "state": "retained",
-                            },
-                            {
-                                "branch": "alpha",
-                                "commit": "C" * 40,
-                                "state": "deleting",
-                            },
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
-            scope = preserve_check_references.parse_promotion_scope(
-                json.loads(scope_path.read_text()), repo_root, "release/local", self.commit, ship.ShipError,
-            )
-
-        self.assertEqual(
-            scope["sources"],
-            [
-                {
-                    "branch": "alpha",
-                    "commit": "c" * 40,
-                    "state": "deleting",
-                },
-                {
-                    "branch": "zeta",
-                    "commit": "b" * 40,
-                    "state": "retained",
-                },
-            ],
-        )
-
 
     def test_ship_cli_reports_the_merged_commit(self) -> None:
         merged = {"status": "shipped", "commit": self.commit}

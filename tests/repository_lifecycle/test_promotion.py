@@ -195,7 +195,7 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
         0 <= value <= result["timings_seconds"]["total"]
         for value in result["timings_seconds"].values()
     )
-    assert json.loads(pathlib.Path(result["pending_work_scope"]).read_bytes())["timings_seconds"] == result["timings_seconds"]
+    assert "pending_work_scope" not in result
     assert result["operations"]["completed_operations"] == [
         "deliverables.apps.promotion-check.actions.install",
         "deliverables.apps.custom-deploy.actions.install",
@@ -246,7 +246,7 @@ def test_promote_repository_metadata_requires_composed_shipping_before_mutation(
         pytest.fail("metadata misuse must block before repository commands")
 
     promote = loaded["promote"]
-    for name in ("require_output", "require_success", "run_command_for_json"):
+    for name in ("require_output", "require_success"):
         promote.__globals__[name] = unexpected
     with pytest.raises(
         loaded["PromotionError"], match="PR metadata requires --ship-after-promotion"
@@ -414,12 +414,7 @@ def test_promote_repository_prepare_only_mode_remains_unchanged(
     loaded = runpy.run_path(str(PROMOTE_REPOSITORY))
     promote = loaded["promote"]
 
-    def unexpected_run_command_for_json(
-        command: list[str], cwd: pathlib.Path
-    ) -> tuple[int, dict[str, Any]]:
-        pytest.fail(f"prepare-only invoked lifecycle child: {command}")
-
-    promote.__globals__["run_command_for_json"] = unexpected_run_command_for_json
+    promote.__globals__["execute_build"] = Mock(side_effect=AssertionError("prepare-only ran a build"))
     result = promote(
         loaded["build_parser"]().parse_args(
             [
@@ -548,7 +543,7 @@ def test_promote_preserves_structured_operation_failure_evidence(
         0 <= value <= result["timings_seconds"]["total"]
         for value in result["timings_seconds"].values()
     )
-    assert json.loads(pathlib.Path(result["pending_work_scope"]).read_bytes())["timings_seconds"] == result["timings_seconds"]
+    assert "pending_work_scope" not in result
     assert result["status"] == "operation_failed"
     assert result["operation"] == "deliverables.apps.sample.actions.install"
     assert result["commit"] == target_commit

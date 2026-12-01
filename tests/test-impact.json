@@ -119,6 +119,7 @@
       "packages": [
         "mcp",
         "packaging",
+        "psutil",
         "pyyaml",
         "jsonschema",
         "tomlkit"
@@ -169,6 +170,7 @@
       "packages": [
         "mcp",
         "packaging",
+        "psutil",
         "pyyaml",
         "jsonschema",
         "tomlkit"
@@ -191,7 +193,6 @@
     },
     "check-result-reuse": {
       "pytest": [
-        "tests/repository_lifecycle/test_check_references.py",
         "tests/repository_lifecycle/test_operation_reuse.py",
         "tests/repository_lifecycle/test_reusable_checks.py"
       ],
@@ -199,6 +200,7 @@
       "packages": [
         "mcp",
         "packaging",
+        "psutil",
         "pyyaml",
         "jsonschema",
         "tomlkit"
@@ -228,6 +230,7 @@
       "packages": [
         "mcp",
         "packaging",
+        "psutil",
         "pyyaml",
         "jsonschema",
         "tomlkit"
@@ -423,7 +426,6 @@
     },
     "pending-work": {
       "pytest": [
-        "tests/repository_lifecycle/test_pending_work.py",
         "tests/repository_lifecycle/test_shipped_cleanup.py"
       ],
       "depends_on": [],
@@ -1308,8 +1310,7 @@
       "paths": [
         "skills/ceratops-repo-lifecycle/scripts/reuse_operation_checks.py",
         "skills/ceratops-repo-lifecycle/scripts/retain_check_results.py",
-        "skills/ceratops-repo-lifecycle/scripts/read_check_environment.py",
-        "skills/ceratops-repo-lifecycle/scripts/github_pr_workflow/preserve_check_references.py"
+        "skills/ceratops-repo-lifecycle/scripts/read_check_environment.py"
       ],
       "suites": [
         "artifact-storage",
@@ -1370,7 +1371,6 @@
     {
       "id": "pending-work-source",
       "paths": [
-        "skills/ceratops-repo-lifecycle/scripts/manage-pending-work.py",
         "skills/ceratops-repo-lifecycle/scripts/pending-work-cleanup.py",
         "skills/ceratops-repo-lifecycle/scripts/retire_shipped_work.py"
       ],
