@@ -25,6 +25,7 @@ from ceratops_repo_compatibility_engine.sdlc_contract_validation import (
     deliverable_source_files,
 )
 from sdlc_results import StepResultError
+from retain_check_results import CurrentCheckResults
 from store_artifacts import (
     ArtifactVersionTransaction,
     OperationError,
@@ -43,6 +44,10 @@ from store_artifacts import (
 )
 
 
+class NoPreparedBuildReceipt(FileNotFoundError):
+    """The allocated build has no qualified receipt yet."""
+
+
 @dataclass(frozen=True)
 class PreparedBuildReceipt:
     """Exact qualified receipt bytes handed to commit completion."""
@@ -51,6 +56,7 @@ class PreparedBuildReceipt:
     receipt_path: str
     worktree_path: pathlib.Path
     raw: bytes
+    summary_raw: bytes | None
     sha256: str
     store_files: tuple[Mapping[str, Any], ...]
     git_files: tuple[Mapping[str, Any], ...]
@@ -185,6 +191,7 @@ def _prepared_result(
     transaction: ArtifactVersionTransaction,
     target: str,
     raw: bytes,
+    summary_raw: bytes | None,
 ) -> PreparedBuildReceipt:
     receipt = _validate_prepared_receipt(transaction, target, raw)
     store_files = tuple(
@@ -199,6 +206,9 @@ def _prepared_result(
         )
     )
     git_files = tuple(_receipt_git_results(receipt))
+    if git_files and (summary_raw is None or len(summary_raw) != git_files[0]["size"]
+                      or hashlib.sha256(summary_raw).hexdigest() != git_files[0]["sha256"]):
+        raise RecoveryRequired("Prepared check summary does not match its build receipt.")
     relative = sdlc_results._bundle_relative_path(
         receipt["receiptPath"], label="Prepared build receipt"
     )
@@ -207,6 +217,7 @@ def _prepared_result(
         receipt_path=receipt["receiptPath"],
         worktree_path=transaction.repo_root.joinpath(*relative.parts),
         raw=raw,
+        summary_raw=summary_raw,
         sha256=hashlib.sha256(raw).hexdigest(),
         store_files=store_files,
         git_files=git_files,
@@ -221,12 +232,7 @@ def prepare_versioned_build_receipt(
     prepared_operation=None, command_result=None, completed_results=(),
     check_summaries: Sequence[Mapping[str, Any]] = (),
 ) -> PreparedBuildReceipt:
-    """Record successful checks and package files at their exact Git path.
-
-    Artifacts already occupy their final version directory. Repeated calls
-    validate and reuse exact files; malformed interrupted receipt bytes are
-    rewritten directly without a helper-owned temporary copy.
-    """
+    """Save the exact files for the result commit in the checkout's shared pending-build entry."""
 
     _require_transaction_target(transaction, target)
     if prepared_operation is not None:
@@ -243,11 +249,10 @@ def prepare_versioned_build_receipt(
             # Incomplete receipt writes still use the normal writer below.
             sdlc_results._plain_path(saved_path, label="Prepared build receipt")
             try:
-                saved = sdlc_results.read_committed_build_receipt(saved_path)
+                prepared, = load_prepared_versioned_receipts(transaction, target=target)
             except StepResultError:
                 pass
             else:
-                prepared = _prepared_result(transaction, target, saved.raw)
                 _prepared_receipt_set(transaction, [prepared], allow_partial=True)
                 return prepared
         records = [{key: value for key, value in record.items() if key != "deliverable"}
@@ -427,17 +432,18 @@ def prepare_versioned_build_receipt(
     _verify_output_inventory(
         transaction.target_output(target), _receipt_store_records(validated)
     )
-    _persist_exact_bytes(
-        transaction.repo_root / summary_path, summary_raw,
-        label="check summary", parser=sdlc_results.parse_check_summary,
-    )
-    prepared = _prepared_result(transaction, target, raw)
-    _persist_exact_bytes(
-        prepared.worktree_path,
-        raw,
-        label="prepared build receipt",
-        parser=sdlc_results.parse_committed_build_receipt,
-    )
+    prepared = _prepared_result(transaction, target, raw, summary_raw)
+    scope = {"target": target}
+    operation = value["acceptance"]["operation"]
+    current = CurrentCheckResults(transaction.repo_root)
+    waiting = next((record for record in current.records("pending-build", target=scope)
+                    if record["operation"] == operation), {"operation": operation})
+    # Git publishes these two files together. A process exit before publication
+    # leaves both exact byte strings available without making the checkout dirty.
+    files = {"path": prepared.receipt_path, "attempt": transaction.attempt_id,
+             "receipt": raw.decode("utf-8"), "summary": summary_raw.decode("utf-8")}
+    if waiting.get("commit_files") != files:
+        current.put("pending-build", operation, scope, {**waiting, "commit_files": files})
     return prepared
 
 
@@ -589,21 +595,39 @@ def write_versioned_failure_diagnostic(
 def load_prepared_versioned_receipts(
     transaction: ArtifactVersionTransaction, *, target: str | None = None,
 ) -> tuple[PreparedBuildReceipt, ...]:
-    """Reconstruct prepared identities from direct final worktree paths."""
+    """Recover exact pending or committed bytes, independent of Git checkout filters."""
 
     prepared: list[PreparedBuildReceipt] = []
+    current = CurrentCheckResults(transaction.repo_root)
     for receipt_target in ((target,) if target is not None else transaction.required_targets):
         _require_transaction_target(transaction, receipt_target)
         relative = sdlc_results._bundle_relative_path(
             transaction.receipt_path(receipt_target), label="Prepared build receipt"
         )
-        path, info = sdlc_results._plain_path(
-            transaction.repo_root.joinpath(*relative.parts),
-            label="Prepared build receipt",
-        )
-        if info.st_size > sdlc_results.NEW_RECEIPT_BYTES:
-            raise RecoveryRequired("Prepared build receipt is oversized.")
-        prepared.append(_prepared_result(transaction, receipt_target, path.read_bytes()))
+        path = transaction.repo_root.joinpath(*relative.parts)
+        waiting = current.records("pending-build", target={"target": receipt_target})
+        files = next((entry["commit_files"] for entry in waiting
+                      if entry.get("commit_files", {}).get("path") == relative.as_posix()
+                      and entry["commit_files"].get("attempt") == transaction.attempt_id), None)
+        if files is not None:
+            prepared.append(_prepared_result(transaction, receipt_target, files["receipt"].encode("utf-8"),
+                                             files["summary"].encode("utf-8")))
+            continue
+        raw = sdlc_results._build_blob(transaction.repo_root, "HEAD", relative.as_posix(),
+                                       sdlc_results.NEW_RECEIPT_BYTES, missing=True)
+        if raw:
+            summary = sdlc_results.parse_committed_build_receipt(raw).value.get("checkSummary")
+            summary_raw = (sdlc_results._build_blob(transaction.repo_root, "HEAD", summary["path"],
+                                                    sdlc_results.CHECK_SUMMARY_BYTES) if summary else None)
+        elif path.exists() or path.is_symlink():
+            # Older interrupted builds may still have their passing files here.
+            saved = sdlc_results.read_committed_build_receipt(path)
+            raw = saved.raw
+            summary = saved.value.get("checkSummary")
+            summary_raw = _verify_worktree_record(transaction.repo_root, summary).read_bytes() if summary else None
+        else:
+            raise NoPreparedBuildReceipt(f"No prepared build receipt for {relative}.")
+        prepared.append(_prepared_result(transaction, receipt_target, raw, summary_raw))
     return tuple(prepared)
 
 
@@ -622,14 +646,9 @@ def _prepared_receipt_set(
             raise OperationError("Prepared receipts must use their recorded identities.")
         if prepared.target in by_target:
             raise OperationError("Prepared receipts repeat a target.")
-        expected = _prepared_result(transaction, prepared.target, prepared.raw)
+        expected = _prepared_result(transaction, prepared.target, prepared.raw, prepared.summary_raw)
         if prepared != expected:
             raise RecoveryRequired("Prepared receipt identity changed before completion.")
-        checked, _info = sdlc_results._plain_path(
-            prepared.worktree_path, label="Prepared build receipt"
-        )
-        if checked.read_bytes() != prepared.raw:
-            raise RecoveryRequired("Prepared build receipt changed before completion.")
         receipt = _validate_prepared_receipt(
             transaction, prepared.target, prepared.raw
         )
@@ -638,8 +657,6 @@ def _prepared_receipt_set(
                 transaction.target_output(prepared.target),
                 _receipt_store_records(receipt),
             )
-            for record in _receipt_git_results(receipt):
-                _verify_worktree_record(transaction.repo_root, record)
         except StepResultError as exc:
             raise RecoveryRequired(
                 "Prepared result bytes changed before completion."
@@ -705,10 +722,6 @@ def _git_bytes(
     return completed.stdout
 
 
-def _literal_pathspecs(paths: Sequence[str]) -> list[str]:
-    return [f":(literal){path}" for path in paths]
-
-
 def _require_unchanged_inputs(
     transaction: ArtifactVersionTransaction,
     prepared: Mapping[str, tuple[PreparedBuildReceipt, Mapping[str, Any]]],
@@ -763,7 +776,9 @@ def _verify_result_worktree(
 ) -> None:
     try:
         for record in records.values():
-            _verify_worktree_record(transaction.repo_root, record)
+            path = transaction.repo_root / record["path"]
+            if path.exists() or path.is_symlink():
+                _verify_worktree_record(transaction.repo_root, record)
     except StepResultError as exc:
         raise RecoveryRequired("Prepared result bytes changed before completion.") from exc
 
@@ -882,7 +897,7 @@ def _matching_result_commits(
 
 def _create_result_commit(
     transaction: ArtifactVersionTransaction,
-    records: Mapping[str, Mapping[str, Any]], tested_parent: str,
+    raw_files: Mapping[str, bytes], tested_parent: str,
 ) -> str:
     if _git_text(
         transaction.repo_root, ["symbolic-ref", "--quiet", "--short", "HEAD"],
@@ -898,25 +913,18 @@ def _create_result_commit(
         f"Ceratops-Attempt: {transaction.attempt_id}"
     )
     root = transaction.repo_root
-    raw_files: dict[str, bytes] = {}
-    for path, record in records.items():
-        raw = (root / path).read_bytes()
-        if len(raw) != record["size"] or hashlib.sha256(raw).hexdigest() != record["sha256"]:
-            raise RecoveryRequired(f"Prepared result changed before the guarded commit: {path}")
-        raw_files[path] = raw
     commit = sdlc_results.create_result_commit(root, tested_parent, raw_files, message=message)
     if commit == tested_parent:
         raise RecoveryRequired("Tested parent already contains the proposed receipts without this attempt's commit.")
-    # The constructed tree already contains the exact receipt bytes. Copy those
-    # entries to the index without staging other changes or rereading working files.
-    _git_bytes(root, ["reset", "-q", commit, "--", *_literal_pathspecs(sorted(records))], label="stage build receipts")
-    update = subprocess.run(
-        ["git", "-C", str(root), "update-ref", "-m", "ceratops: accept tested build",
-         f"refs/heads/{transaction.branch}", commit, tested_parent], capture_output=True, check=False,
-    )
-    if update.returncode:
-        raise RecoveryRequired("Recorded branch moved or could not accept the tested result: "
-                               + update.stderr.decode("utf-8", errors="replace").strip())
+    # One Git fast-forward installs the committed files into the index and
+    # checkout. Interruption on either side leaves an ordinary clean commit.
+    if (_git_text(root, ["rev-parse", "HEAD"], label="tested worktree") != tested_parent
+            or _git_text(root, ["symbolic-ref", "--short", "HEAD"], label="tested branch") != transaction.branch):
+        raise RecoveryRequired("Recorded branch moved before it could accept the tested result.")
+    _git_bytes(root, ["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "--no-edit", commit],
+               label="publish tested build receipts")
+    if _git_text(root, ["rev-parse", "HEAD"], label="result commit") != commit:
+        raise RecoveryRequired("Recorded branch advanced past the tested result before completion.")
     return commit
 
 
@@ -930,11 +938,16 @@ def _resolve_result_commit(
         raise RecoveryRequired("The prepared packages identify different tested revisions.")
     tested_parent = next(iter(parents), transaction.pre_test_commit)
     _require_unchanged_inputs(transaction, prepared, set(records), tested_parent)
-    _verify_result_worktree(transaction, records)
     matching = _matching_result_commits(transaction, records, tested_parent)
     if matching:
         return matching[0]
-    return _create_result_commit(transaction, records, tested_parent)
+    _verify_result_worktree(transaction, records)
+    raw_files: dict[str, bytes] = {}
+    for item, receipt in prepared.values():
+        raw_files[item.receipt_path] = item.raw
+        if item.summary_raw is not None:
+            raw_files[receipt["checkSummary"]["path"]] = item.summary_raw
+    return _create_result_commit(transaction, raw_files, tested_parent)
 
 
 def _artifact_receipt_bytes(
@@ -1057,6 +1070,18 @@ def _remove_completed_build_temp(transaction: ArtifactVersionTransaction) -> Non
     parent = _artifact_store_path(transaction.repo_root, temporary=True) / transaction.release_bundle
     from packaging.version import Version
     from store_artifacts import FULL_VERSION_RE
+    current = CurrentCheckResults(transaction.repo_root)
+    for target in transaction.required_targets:
+        scope = {"target": target}
+        receipt_path = transaction.receipt_path(target)
+        identity = sdlc_results.artifact_identity(transaction.repository, transaction.release_bundle,
+                                                  transaction.version, target, transaction.attempt_id)
+        ids = {entry["operation"] for entry in current.records("pending-build", target=scope)
+               if (entry.get("commit_files", {}).get("path") == receipt_path
+                   and entry["commit_files"].get("attempt") == transaction.attempt_id)
+               or entry.get("result", {}).get("artifact_identity") == identity}
+        if ids:
+            current.remove_deleted("pending-build", ids, scope)
     if not parent.exists():
         return
     # A success supersedes older failed attempts in this same deliverable folder.
@@ -1143,6 +1168,7 @@ def read_artifact_build(
     directory = _artifact_store_path(root, temporary=True) / unit / version
     branch = _git_text(root, ["symbolic-ref", "--quiet", "--short", "HEAD"], label="branch")
     first_target_receipt = None
+    saved_targets = []
     if build_result is not None:
         # The caller already read these output hashes from the check-result
         # store and compared them with the files. No saved request is needed.
@@ -1153,11 +1179,24 @@ def read_artifact_build(
         receipt = {"identity": identity, "preTestCommit": build_result["source_commit"],
                    "sourceDefinition": build_result["source_definition"], "artifactInputs": [], "checkInputs": []}
     elif directory.is_dir() and not _artifact_tag_exists(root, unit, version):
-        relative = pathlib.Path(".ceratops/build") / unit / version
-        if len(targets) > 1:
-            relative /= next((target for target in targets
-                              if (root / relative / target / "build_receipt.json").is_file()), targets[0])
-        receipt = sdlc_results.read_committed_build_receipt(root / relative / "build_receipt.json").value
+        directory_in_git = pathlib.PurePosixPath(".ceratops/build") / unit / version
+        current = CurrentCheckResults(root)
+        for target in targets:
+            path = (directory_in_git if len(targets) == 1 else directory_in_git / target) / "build_receipt.json"
+            files = next((entry["commit_files"] for entry in current.records("pending-build", target={"target": target})
+                          if entry.get("commit_files", {}).get("path") == path.as_posix()), None)
+            if files is not None:
+                saved = sdlc_results.parse_committed_build_receipt(files["receipt"].encode())
+            elif (root / path).is_file():
+                raw = sdlc_results._build_blob(root, "HEAD", path.as_posix(), sdlc_results.NEW_RECEIPT_BYTES, missing=True)
+                saved = (sdlc_results.parse_committed_build_receipt(raw) if raw else
+                         sdlc_results.read_committed_build_receipt(root / path))
+            else:
+                continue
+            saved_targets.append((target, saved.value))
+        if not saved_targets:
+            raise NoPreparedBuildReceipt(f"No prepared build receipts for {unit}/{version}.")
+        receipt = saved_targets[0][1]
     else:
         first_target_receipt = sdlc_results.read_artifact_receipt_chain(
             root, tag=f"{unit}/{version}", expected=sdlc_results.artifact_identity(repository, unit, version, targets[0]),
@@ -1189,7 +1228,7 @@ def read_artifact_build(
         legacy_request = directory / "build_request.json"
         if "sourceDefinition" not in receipt and legacy_request.exists():
             sdlc_results._plain_path(legacy_request, label="Obsolete build request")[0].unlink()
-        prepared = [item for target in targets if (root / transaction.receipt_path(target)).is_file()
+        prepared = [item for target, _ in saved_targets
                     for item in load_prepared_versioned_receipts(transaction, target=target)] if allow_partial else None
         _prepared_receipt_set(transaction, prepared, allow_partial=allow_partial)
     return transaction

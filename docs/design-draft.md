@@ -1060,14 +1060,13 @@ member identities, receipt hashes, tags, outputs and dependencies. An unchanged
 member remains at its original version when another member changes. Repeating an
 unchanged combination reuses its bundle receipt without writing another version.
 
-The existing allocator creates the final directory exclusively before source
-version preparation. Common Build commits its declared source changes, then runs
-pre-build checks, the builder and post-build checks. Failed phases prevent that
-package's successful receipt/tag. Finished individual test results remain in the
-worktree's combined result file for correction attempts.
+Build allocates a temporary package directory for each selected version, commits
+its declared source changes, then runs the pre-build checks, builders and any
+post-build checks. A failed phase leaves the packages and completed checks in
+shared Git storage for a retry.
 
-The completion owner writes receipts and summaries directly, creates one
-result-only Git commit, writes artifact receipts and creates immutable tags.
+Once the entire Build passes, completion commits the receipts and summaries
+together, retains the tested packages, and creates their immutable tags.
 Only after every required tag exists does it remove owned requests/diagnostics.
 A repeated ordinary call reads current receipts, files and Git state and
 performs missing effects only. Source/output changes retain their mismatch
@@ -1125,11 +1124,12 @@ a version, artifact receipt, tag or empty receipt-only commit.
    Use repository-owned dependency information to run affected checks and retain
    applicable results. Do not discard an earlier artifact's acceptance or rerun
    its tests merely because a check definition or commit identifier changed.
-4. After every required target succeeds, construct each receipt from the complete
-   successful results and serialize it once. Retain its SHA-256, write its exact
-   bytes and the check summary directly at the declared final worktree paths and
-   create C. If correct construction is not possible, write no receipt. Do not
-   add a separate post-write receipt-validation phase.
+4. After every selected package, target and required check succeeds, construct
+   each package's receipt and check summary from its own results. This also applies
+   when there are no post-build checks. Save the bytes in the existing shared
+   pending-build records and publish all final paths in one Git commit, C.
+   A failed downstream check leaves the worktree clean. Dependent builders use
+   the staged packages, and a retry can reuse them and their matching checks.
    Targets share final receipt commit C, with separate artifact inventories,
    toolchain identities and test outcomes. If a pending package passes on a
    descendant of build commit B, its receipt keeps B and records the tested
@@ -1787,21 +1787,19 @@ Deletion depends on that directory boundary, not saved ownership or usage
 information. A failed deletion stops this build before allocation. Other items,
 other checkouts and accepted versions remain untouched. A crash leaves this
 temporary output for the next build of the same item; success removes it.
-Uncommitted receipts belonging to discarded attempts are removed before their
-temporary bytes. Committed receipt history remains in Git and its version is
-not reassigned to a new attempt. Passing receipts need not already be committed:
-their original checks and packages can finish missing commit/copy/tag effects.
-Completed check outcomes also remain in the existing per-checkout result store
-until receipt completion, so an interrupted receipt write does not discard the
-checked package. The pending-build entry is removed after completion or
-abandonment. A historical completed attempt may still have an obsolete request
-file; reopening its passing receipt removes that file from its own temporary
-directory without using its contents.
+The checkout's shared pending-build entry keeps the builder outcome and completed
+checks. After the whole operation passes it also holds the exact bytes for the
+receipt commit. A fresh Build can finish that commit, retain the tested packages
+and create their tags after an interruption. Completion removes the pending
+entries. A new build replaces an abandoned entry for the same package and target.
+Committed receipts keep their original version. Reopening a historical passing
+receipt removes any obsolete request file from that attempt's temporary
+directory.
 
-Prepared receipts remain at
+Committed receipts appear at
 `.ceratops/build/<unit>/<version>/build_receipt.json`, with
 a target subdirectory for separately qualified targets. Artifacts are produced
-inside that checkout's temporary directory. After their required checks pass,
+inside that checkout's temporary directory. After the whole operation passes,
 completion copies them to `worktrees/<checkout>/<unit>/<version>/<target>/`
 for a task checkout or `beta-stable/<unit>/<version>/<target>/` for
 `release/local`, and writes the artifact receipt last. It removes temporary output
@@ -1811,8 +1809,9 @@ checks and identity. Each version/target's bounded latest failure report is
 producer-owned diagnostics as artifact payload.
 There is no temporary publication tree.
 
-Before creating C, completion checks the exact B inputs and prepared result
-bytes, preserving unrelated staged work. It recognizes an existing C by its
+Completion creates C from the prepared bytes and fast-forwards the checked-out
+branch to C. Git installs the receipt files together and preserves unrelated
+staged work. Completion recognizes an existing C by its
 parent B, declared result-only diff, `Ceratops-Attempt` trailer and committed
 hashes. It writes target artifact receipts, then creates the immutable tag.
 Existing identical receipts/tags complete their effects; a malformed partial
@@ -2072,7 +2071,7 @@ they do not rename old files, alter tags or rerun accepted builds/tests.
 | `<destination>/locks/install` | Planned in steps 17–19; use the same helper and unfinished-run flag across source worktrees, through generation production, activation and cleanup. Retain the file; no mandatory OS process groups. |
 | Committed build receipt and check summary | Producer; current record plus at most two predecessors per unit/check group in the checkout; Git commit history supplies historical retrieval without an extra record database |
 | `ceratops/artifacts/<unit>/<version>/` with optional target subdirectory | Artifact store; immutable artifacts, dependencies and artifact receipt. The 4F retention functions keep each unpromoted worktree's latest approved build and the separate shared/destination selections described above. Unconnected callers retain the existing current-plus-two policy per repository/unit/target and version class until their planned adoption. |
-| `.ceratops/build/<unit>/<version>/build_receipt.json` with optional target directory | Operation runner; directly written final result, validated and reused by exact bytes, committed at C with its check summary and retained historically by Git |
+| `.ceratops/build/<unit>/<version>/build_receipt.json` with optional target directory | Build completion publishes all selected receipts and their check summaries in result commit C. Git retains those exact bytes. |
 | `artifacts/worktrees/<checkout>/_in-test/<unit>/<version>/` with optional target directory | Temporary build/test output; one build runs per worktree. Passing target receipts and saved check outcomes preserve checked work until storage/tag completion. Exclusive directory creation allocates the version. Cleanup removes unfinished output only within that checkout/item. |
 | `artifacts/<unit>/<version>/.diagnostics/<target>.json` | Completion owner; one bounded directly replaced report per version/target, removed after that build completes. Separate from accepted evidence. |
 

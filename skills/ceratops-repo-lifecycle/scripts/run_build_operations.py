@@ -956,8 +956,9 @@ def execute_sdlc_operations(
                     if ({key: receipt[key] for key in ("commandsAndSettings", "platformAndTools")}
                             == collect_build_details(refreshed)):
                         produced_paths = [str(allocation.target_output(target) / record["path"]) for record in receipt["artifacts"]]
-                        summary = sdlc_results.parse_check_summary(
-                            (item.repo_root / receipt["checkSummary"]["path"]).read_bytes())
+                        if saved.summary_raw is None:
+                            raise operations.OperationError("The prepared package is missing its check summary.")
+                        summary = sdlc_results.parse_check_summary(saved.summary_raw)
                         comparison["result"] = {
                             "operation": item.operation, "status": "completed", "steps": [],
                             "commit": refreshed.commit, "qualification_level": sdlc_results.build_qualification(allocation.version),
