@@ -2,18 +2,14 @@
 
 from __future__ import annotations
 
-import concurrent.futures
-import csv
 import importlib.util
 import json
 import os
 import pathlib
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from unittest import mock
 
@@ -550,6 +546,36 @@ class RepositoryAuditPreflightTests(unittest.TestCase):
         payload = json.loads(lines[0])
         self.assertEqual(payload["error"]["code"], "python_not_discoverable")
         self.assertTrue(payload["workspace_dependency_loader_required"])
+
+
+    @unittest.skipUnless(os.name == "nt", "Windows bootstrap behavior")
+    def test_bootstrap_preserves_python_failure_exit_code(self) -> None:
+        command = os.environ.get("COMSPEC") or str(pathlib.Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe")
+        environment = {**os.environ, "PATH": str(pathlib.Path(sys.executable).parent)}
+        arguments = ["--repo", str(REPO_ROOT), "--task-id", "invalid/task"]
+        helper = subprocess.run(
+            [sys.executable, str(PREFLIGHT_PATH), *arguments], env=environment, capture_output=True,
+        )
+        self.assertNotEqual(helper.returncode, 0)
+        self.assertEqual(json.loads(helper.stdout)["error"]["code"], "unsafe_task_id")
+        bootstrap = subprocess.run(
+            [command, "/d", "/c", BOOTSTRAP_PATH.name, *arguments],
+            cwd=BOOTSTRAP_PATH.parent, env=environment, capture_output=True,
+        )
+        self.assertEqual(bootstrap.stdout, helper.stdout)
+        self.assertEqual(bootstrap.stderr, helper.stderr)
+        self.assertEqual(bootstrap.returncode, helper.returncode)
+
+        with tempfile.TemporaryDirectory(prefix="audit runtime ") as shim_directory:
+            shim = pathlib.Path(shim_directory) / "python3.cmd"
+            shim.write_text('@echo off\nif "%~1"=="-c" exit /b 0\necho {"status":"failed"}\nexit /b 37\n')
+            shim_run = subprocess.run(
+                [command, "/d", "/c", BOOTSTRAP_PATH.name, *arguments], cwd=BOOTSTRAP_PATH.parent,
+                env={**os.environ, "PATH": shim_directory, "ERRORLEVEL": "0"}, capture_output=True,
+            )
+        self.assertEqual(shim_run.returncode, 37)
+        self.assertEqual(json.loads(shim_run.stdout), {"status": "failed"})
+        self.assertEqual(shim_run.stderr, b"")
 
 
     @unittest.skipUnless(os.name == "nt", "Windows bootstrap behavior")
