@@ -466,7 +466,31 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
                 result["validation_handoffs"] = validation_handoffs
             if args.run_operation is not None:
                 result = _deploy_completed_promotion(args, CompletedPromotion(result, repo_root, prepared_operations, validation), timings=timings)
-                return result
+
+            # Only this attempt knows which passes were reused. A suite with
+            # children is a container, and a no-op has no passing result.
+            passed = reused = 0
+            builds = []
+            for batch in validation.get("target_results", [validation]):
+                checked_operations = {group["operation"] for group in batch.get("checks", ())}
+                for item in batch.get("results", ()):
+                    if item.get("operation") not in checked_operations or item["status"] != "completed":
+                        continue
+                    group_reused = item.get("check_decision") == "reused"
+                    outcomes = item.get("check_summary", {}).get("checks")
+                    if not outcomes:
+                        outcomes = [item.get("check_outcome", {"status": "passed"})]
+                    for outcome in outcomes:
+                        if outcome["status"] == "passed" and not outcome.get("children"):
+                            passed += 1
+                            reused += bool(group_reused or outcome.get("reused"))
+                no_ops = {item["operation"] for item in batch.get("results", ()) if item.get("status") == "no_op"}
+                for build in batch.get("builds", ()):
+                    operation = build["deliverable"] + ".actions.build"
+                    builds.append({"deliverable": build["deliverable"], "target": build["target"],
+                                   "decision": "no_op" if operation in no_ops else build["decision"]})
+            result.update(check_totals={"passed": passed, "reused": reused}, builds=builds,
+                          check_summary_path=REPOSITORY_CHECK_SUMMARY_PATH if summary["checks"] else None)
             return result
 
 
@@ -639,6 +663,31 @@ def main(argv: list[str] | None = None) -> int:
     failed = False
     try:
         result = promote(args, timings=timings)
+        if result.get("status") == "ready":
+            # Keep full operation records available to Python callers and on
+            # failure. The terminal success message carries the outcomes only.
+            result = {key: value for key, value in result.items() if key != "checks"}
+            operations = result.get("operations")
+            if isinstance(operations, dict):
+                installations = []
+                for item in operations["results"]:
+                    installation = {key: item[key] for key in
+                                    ("operation", "status", "no_op", "handoff", "handoff_completed") if key in item}
+                    step_results = []
+                    for step in item.get("step_results", ()):
+                        receipt = step.get("result")
+                        if isinstance(receipt, dict):
+                            outcome = {key: receipt[key] for key in ("schema", "status") if key in receipt}
+                            step_results.append({"step": step["step"], "result": outcome})
+                    if step_results:
+                        installation["step_results"] = step_results
+                    installations.append(installation)
+                result["operations"] = {
+                    **{key: operations[key] for key in (
+                        "status", "completed_operations", "pending_operations", "report_cleanup_error", "report_cleanup_errors"
+                    ) if key in operations},
+                    "results": installations,
+                }
         if result.get("status") == "version_decision_required":
             answer: Any = result["answer_schema"]
             result["next_command"] = [sys.executable, str(pathlib.Path(__file__).resolve()),

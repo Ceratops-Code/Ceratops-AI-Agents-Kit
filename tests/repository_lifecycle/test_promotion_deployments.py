@@ -279,17 +279,9 @@ def test_promote_repository_requires_an_explicit_deployment_choice(
             "status": "completed",
             "completed_operations": [expected_operation["operation"]],
             "pending_operations": [],
-            "results": [
-                {
-                    **expected_operation,
-                    "commit": approved_head,
-                    "qualification_level": "beta",
-                    "parameters": {},
-                }
-            ],
+            "results": [{"operation": expected_operation["operation"], "status": expected_operation["status"]}],
         }
-        assert all(item["status"] in {"completed", "no_op"}
-                   for item in operations.get("build_results", []))
+        assert "build_results" not in operations
     assert "managed_skills" not in result
     expected_handoffs = []
     if expected_handoff is not None and declared_handoff is None:

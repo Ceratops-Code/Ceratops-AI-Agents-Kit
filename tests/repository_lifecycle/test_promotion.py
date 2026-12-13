@@ -186,6 +186,10 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
         return
     assert promoted.returncode == 0, promoted.stderr
     result = json.loads(promoted.stdout.splitlines()[-1])
+    assert "checks" not in result
+    assert result["check_totals"] == {"passed": len(checks), "reused": 0}
+    assert result["check_summary_path"] is None
+    assert result["builds"] == []
     if validation_mode == "checks-only":
         assert result["status"] == "ready" and result["operations"] is None
         assert log.read_text(encoding="utf-8").splitlines() == checks
@@ -208,11 +212,8 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
     assert result["operations"]["status"] == "completed"
     assert "validation_handoffs" not in result
     assert "validation_handoffs" not in result["operations"]
-    for operation_result, name in zip(
-        result["operations"]["results"],
-        ("promotion-check", "custom-deploy"),
-        strict=True,
-    ):
+    assert "build_results" not in result["operations"]
+    for operation_result in result["operations"]["results"]:
         assert operation_result["status"] == "completed"
         assert operation_result["step_results"] == [
             {
@@ -220,7 +221,6 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
                 "result": {
                     "schema": "test.deploy-receipt.v1",
                     "status": "OK",
-                    "name": name,
                 },
             }
         ]
@@ -256,6 +256,7 @@ def test_promote_repository_metadata_requires_composed_shipping_before_mutation(
 
 def test_promote_repository_routes_linked_repo_root_without_branch_drift(
     tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     repo, _approved_head, _log, environment = prepare_repository_lifecycle_repo(
         tmp_path
@@ -307,6 +308,38 @@ def test_promote_repository_routes_linked_repo_root_without_branch_drift(
     assert run_git(repo, "branch", "--show-current").stdout.strip() == "release/local"
     assert run_git(repo, "rev-parse", "HEAD").stdout.strip() == task_head
     assert run_git(repo, "merge-base", "--is-ancestor", release_head, "HEAD").returncode == 0
+
+    # A saved suite advances both refs to its result commit. The CLI reports
+    # the totals and location, even for thousands of individual results.
+    group = "repository.actions.pre-build-checks.check-groups.tests"
+    rows = [
+        {"kind": "pytest", "id": f"test_example[{i}]", "status": "passed", "reused": i % 2 == 0,
+         "result_id": f"{i:032x}", "completed_ns": i + 1, "inputs_digest": "inputs",
+         "check_version": "v1", "inputGroup": "inputs", "checkGroup": "tests", "phases": {"call": "passed"}}
+        for i in range(4000)
+    ]
+    suite = {"schema": "ceratops-check-summary.v1", "inputGroups": {"inputs": {}}, "checkGroups": {"tests": {}},
+             "checks": [*rows, {"kind": "repository-check", "id": group, "status": "passed",
+                                "children": [{"kind": "pytest", "id": row["id"]} for row in rows]}]}
+    loaded = runpy.run_path(str(PROMOTE_REPOSITORY))
+    loaded["promote"].__globals__["execute_build"] = Mock(return_value={
+        "status": "completed", "accepted_commit": task_head,
+        "checks": [{"operation": group, "status": "completed", "outcomes": rows}],
+        "results": [{"operation": group, "status": "completed", "check_summary": suite},
+                    {"operation": "deliverables.apps.sample.actions.build", "status": "no_op"}],
+        "builds": [{"deliverable": "deliverables.apps.sample", "target": "native", "decision": "built"}],
+    })
+    assert loaded["main"](["--repo-root", str(task_worktree), "--source-branch", "task-runner", "--no-run-operation"]) == 0
+    output = capsys.readouterr().out
+    accepted = json.loads(output)
+    assert accepted["check_totals"] == {"passed": 4000, "reused": 2000}
+    assert accepted["builds"] == [{"deliverable": "deliverables.apps.sample", "target": "native", "decision": "no_op"}]
+    assert "test_example" not in output and "checks" not in accepted
+    assert len(output.encode("utf-8")) < 2048
+    assert accepted["check_summary_path"] == ".ceratops/check_summary.json"
+    assert accepted["accepted_commit"] == run_git(task_worktree, "rev-parse", "HEAD").stdout.strip()
+    saved = run_git(repo, "show", f'{accepted["accepted_commit"]}:{accepted["check_summary_path"]}')
+    assert {check["id"] for check in json.loads(saved.stdout)["checks"]} == {row["id"] for row in rows}
 
 
 def test_release_preparation_failure_restores_original_checkout_and_refs(
@@ -949,7 +982,9 @@ def test_checks_finish_before_release_moves(tmp_path, case, monkeypatch):
     if optional_builder is not None:
         contract["deliverables"] = {"apps": {"sample": optional_builder}}
     if case == 'alpha-package':
-        from tests.repository_lifecycle.test_completed_builds import _worktree_build_case
+        from tests.repository_lifecycle.test_completed_builds import (
+            _worktree_build_case,
+        )
         (tmp_path / 'package-fixture').mkdir()
         fixture, _ = _worktree_build_case(tmp_path / 'package-fixture')
         contract['deliverables'] = json.loads((fixture / '.ceratops/sdlc/sdlc.yml').read_text())['deliverables']
@@ -980,13 +1015,9 @@ def test_checks_finish_before_release_moves(tmp_path, case, monkeypatch):
             ["--run-operation", "deliverables.apps.sample.actions.install"]
             if case == "install-required" else ["--no-run-operation"])])
     if case == "unreadable-contract":
-        from unittest.mock import Mock
-        import repository_operation
-        monkeypatch.setattr(repository_operation, "load_contract", Mock(side_effect=PermissionError("contract cannot be read")))
+        monkeypatch.setattr("repository_operation.load_contract", Mock(side_effect=PermissionError("contract cannot be read")))
     if case == "lost-check":
-        from unittest.mock import Mock
-        import repository_operation
-        monkeypatch.setattr(repository_operation, "prepare_operations", Mock(return_value=[]))
+        monkeypatch.setattr("repository_operation.prepare_operations", Mock(return_value=[]))
     if case in {"missing-contract", "invalid-contract", "unreadable-contract", "missing-result", "lost-check"}:
         for _ in range(2):
             with pytest.raises(module["PromotionError"]) as error:
@@ -1020,6 +1051,7 @@ def test_checks_finish_before_release_moves(tmp_path, case, monkeypatch):
     if case == 'alpha-package':
         assert (task / '.build-count').read_text() == 'x'
         assert '1.2.20b1' in (repo / 'pyproject.toml').read_text()
+        assert any(build["decision"] == "built" for build in result["builds"])
     if case != "empty-scope":
         check = next(value for value in result["checks"] if value["operation"].startswith("repository."))
         assert check["check_outcome"]["status"] == "passed"
@@ -1042,10 +1074,14 @@ def test_checks_finish_before_release_moves(tmp_path, case, monkeypatch):
     assert again["status"] == "ready" and again["head"] == head
     if case == "empty-scope":
         assert not log.exists()
+        assert again["check_totals"] == {"passed": 0, "reused": 0}
     else:
         assert log.read_text() == ("xx" if case == "outside-writer" else "x")
         reused = next(value for value in again["checks"] if value["operation"].startswith("repository."))
         assert reused["check_outcome"] == check["check_outcome"]
+        if case == "success":
+            assert result["check_totals"] == {"passed": 1, "reused": 0}
+            assert again["check_totals"] == {"passed": 1, "reused": 1}
     assert run_git(repo, "status", "--porcelain").stdout == ""
     if case == "interrupted-checkout":
         assert (repo / "extra.txt").read_text() == "next source file"

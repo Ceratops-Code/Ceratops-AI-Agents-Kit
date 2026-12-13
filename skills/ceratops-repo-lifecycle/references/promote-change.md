@@ -267,10 +267,13 @@ returns its result to its own caller.
 
 ### Output Contract
 
-The promotion result carries checks from the existing runner: each check
-names its operation, status and original saved result reference. Reused local
-results retain their original result identity and execution date. A ready
-promotion-only result confirms the release update; it does not claim installation.
+On local success the CLI prints a final `ready` JSON object with the accepted
+revision, elapsed time, build decisions, and installation outcomes when requested.
+`check_totals.passed` counts individual passing checks and `check_totals.reused`
+counts how many of those passes came from earlier runs. A group with individual
+results contributes its children. A completed check without children counts
+once. `check_summary_path` locates the portable results at `accepted_commit`
+when this promotion saved them. Otherwise the field is null.
 
 Report only:
 

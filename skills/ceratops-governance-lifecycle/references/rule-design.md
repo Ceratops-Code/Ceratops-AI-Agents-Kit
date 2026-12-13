@@ -69,10 +69,10 @@ These relations are directional from the declaring rule to the target. Detect
 every directed cycle. An `overrides` cycle is structurally invalid; `limits`
 and mixed cycles require focused semantic review.
 
-Treat `overlaps` and `conflicts` as symmetric review edges declared once. They
-remain unresolved findings until semantic review selects a coherent outcome;
-do not change involved behavior without resolving the edge or recording the
-manual decision to retain it.
+Treat `overlaps` and `conflicts` as symmetric review edges declared once.
+Record them as open review items until reading the rules establishes their
+effect. A confirmed defect belongs in the findings. Before changing either
+rule's behavior, resolve the edge or record the manual decision to retain it.
 
 Merge coextensive guidance into one rule. Keep independently reusable behavior
 separate and express only the directional relationship needed to interpret it.
