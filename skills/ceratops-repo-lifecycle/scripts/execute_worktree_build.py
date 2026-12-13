@@ -903,6 +903,10 @@ def execute_build(
                 explicit_versions={item.operation.rsplit('.actions.', 1)[0] for _, batch in batches
                                    for item in batch if item.version_explicit} | set(version_choices))
             build_context['allocations'] = allocations
+            # Native version preparation can commit source metadata. Bind all
+            # command categories to that source; the executor still rejects
+            # any later HEAD change before running an effect.
+            prepared_commit = operations.repository_commit(root) if allocations else None
             for reference, allocation in allocations.items():
                 if reference.startswith('repository.release-bundles.'):
                     name = reference.removeprefix('repository.release-bundles.')
@@ -911,7 +915,8 @@ def execute_build(
             # Keep each package's own results until every target can be finalized.
             receipt_inputs: dict[tuple[str, str], dict[str, Any]] = {}
             for target, prepared in batches:
-                prepared = [replace(item, build_target=target or dict(item.parameters).get("target", "native"),
+                prepared = [replace(item, commit=prepared_commit or item.commit,
+                                    build_target=target or dict(item.parameters).get("target", "native"),
                                     check_answers=check_answers,
                                     test_context=test_context if item.check_phase or item.category == "build" else item.test_context)
                             for item in prepared]

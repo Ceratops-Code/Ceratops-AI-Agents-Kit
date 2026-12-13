@@ -287,6 +287,7 @@ def _worktree_build_case(tmp_path, *, linked=False):
     _write_fixture_bytes(repository, ".gitignore", b".build-count\n.fail-build\n")
     check = {"requires": {"tools": []}, "steps": [{"run": [sys.executable, "-c", "print('OK')"]}]}
     contract: dict[str, Any] = {"version": 5, "kind": "ceratops-sdlc", "repository": {"tools": {}, "actions": {
+        "bootstrap": check,
         "pre-build-checks": {"check-groups": {"source": check}}}},
         "deliverables": {"packages": {"claims": {
             "root-dir": "src", "additional-source-files": ["pyproject.toml", "scripts/build.py"],

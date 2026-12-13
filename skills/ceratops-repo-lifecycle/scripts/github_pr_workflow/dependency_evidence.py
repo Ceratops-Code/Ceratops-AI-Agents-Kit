@@ -21,6 +21,7 @@ import yaml
 from github_contract_engine.format_report import sanitize_for_output
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
+from sdlc_results import parse_check_summary
 
 from .dependency_common import (
     FAILED_CHECK_RESULTS,
@@ -364,6 +365,11 @@ def read_file_declarations(reader: _DependencyFileReader, relative: str) -> set[
     """Read the dependency declarations in one Git blob without executing project code."""
     path = reader.path(relative)
     if not reader.is_file(path):
+        return set()
+    if relative == ".ceratops/check_summary.json":
+        # Promotion carries these check facts with dependency updates. Read
+        # their canonical format without treating them as package declarations.
+        parse_check_summary(reader.read_text(path).encode("utf-8"))
         return set()
     name = path.name.lower()
     if name == "package.json":

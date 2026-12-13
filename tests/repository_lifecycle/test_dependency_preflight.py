@@ -446,7 +446,8 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
         assert not unavailable["outcome"]["blocked"]
 
 
-@pytest.mark.parametrize("case", ["runtime", "npm", "lock_only", "action", "gradle", "unsupported", "malformed"])
+@pytest.mark.parametrize("case", ["runtime", "npm", "lock_only", "action", "gradle", "check_summary",
+                                  "malformed_summary", "unsupported", "malformed"])
 def test_dependency_changes_follow_pr_commits(tmp_path, monkeypatch, case):
     evidence = load_pr_workflow_module(monkeypatch, "dependency_evidence")
     checkout = tmp_path / "checkout"
@@ -484,6 +485,11 @@ def test_dependency_changes_follow_pr_commits(tmp_path, monkeypatch, case):
             files["package.json"] = '{"devDependencies":{"demo":"1.0.' + ("1" if after else "0") + '"}}'
             if case == "unsupported":
                 files["future.lock"] = "changed" if after else "original"
+            elif case in {"check_summary", "malformed_summary"}:
+                summary = {"schema": "ceratops-check-summary.v1", "inputGroups": {}, "checkGroups": {}, "checks": []}
+                if case == "malformed_summary" and after:
+                    summary["schema"] = "unsupported-summary"
+                files[".ceratops/check_summary.json"] = json.dumps(summary, indent=2 if after else None)
             elif after:
                 files["package.json"] = "{broken"
 
@@ -504,10 +510,12 @@ def test_dependency_changes_follow_pr_commits(tmp_path, monkeypatch, case):
         assert (result["base"], result["merge_base"], result["head"]) == (tip, base, head)
         assert "base-only.lock" not in result["files"]
         updates = result["updates"]
-        if case in {"malformed", "unsupported"}:
+        if case in {"malformed", "malformed_summary", "unsupported"}:
             assert len(result["errors"]) == 1
-            assert result["errors"][0]["file"] == ("future.lock" if case == "unsupported" else "package.json")
-            assert [row["package"] for row in updates] == (["demo"] if case == "unsupported" else [])
+            assert result["errors"][0]["file"] == (
+                "future.lock" if case == "unsupported" else ".ceratops/check_summary.json"
+                if case == "malformed_summary" else "package.json")
+            assert [row["package"] for row in updates] == ([] if case == "malformed" else ["demo"])
             continue
         assert result["errors"] == []
         if case == "runtime":
@@ -525,10 +533,12 @@ def test_dependency_changes_follow_pr_commits(tmp_path, monkeypatch, case):
             for update in updates:
                 assert update["dependency_kind"] == "package"
                 assert {source["file"] for source in update["sources"]} == set(result["files"])
+        elif case == "check_summary":
+            assert [(row["package"], row["update_type"]) for row in updates] == [("demo", "patch")]
         else:
             assert [(row["package"], row["update_type"]) for row in updates] == (
                 [("actions/checkout", "major")] if case == "action" else [("gradle-wrapper", "patch")])
-    if case not in {"malformed", "unsupported"}:
+    if case not in {"malformed", "malformed_summary", "unsupported"}:
         # These are real changes in Git. Only the GitHub PR, CI and queue
         # transport are fixtures. Any extra release lookup fails the review.
         queue = load_pr_workflow_module(monkeypatch, "dependency_queue")

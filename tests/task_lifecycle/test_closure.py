@@ -254,11 +254,13 @@ def write_worktree_status_inputs(
     return request, evidence, output
 
 
-def collect_worktree_status(paths: tuple[pathlib.Path, pathlib.Path, pathlib.Path]) -> subprocess.CompletedProcess[str]:
+def collect_worktree_status(
+    paths: tuple[pathlib.Path, pathlib.Path, pathlib.Path], *options: str,
+) -> subprocess.CompletedProcess[str]:
     request, evidence, output = paths
     return subprocess.run([
         sys.executable, str(COLLECT_WORKTREE_STATUS), "--request", str(request),
-        "--task-evidence", str(evidence), "--output", str(output),
+        "--task-evidence", str(evidence), "--output", str(output), *options,
     ], capture_output=True, text=True, check=False)
 
 
@@ -321,8 +323,12 @@ def test_worktree_status_enumerates_and_binds_fresh_shipping_state(
     assert run_git(feature, "add", "feature.txt").returncode == 0
     assert run_git(feature, "commit", "-m", "implement feature").returncode == 0
     feature_commit = run_git(feature, "rev-parse", "HEAD").stdout.strip()
-    assert run_git(repo, "branch", "dependabot/uv/dependency", feature_commit).returncode == 0
-    assert run_git(repo, "update-ref", "refs/remotes/upstream/dependabot/uv/dependency", feature_commit).returncode == 0
+    bot_branches = ("dependabot/uv/dependency", "renovate/python-3.x")
+    for branch in bot_branches:
+        assert run_git(repo, "branch", branch, feature_commit).returncode == 0
+        assert run_git(repo, "update-ref", f"refs/remotes/upstream/{branch}", feature_commit).returncode == 0
+        assert run_git(repo, "push", "origin", f"{feature_commit}:refs/heads/{branch}").returncode == 0
+    assert run_git(repo, "push", "origin", f"{feature_commit}:refs/heads/renovate-lookalike").returncode == 0
     assert run_git(repo, "update-ref", "refs/remotes/upstream/release/local", feature_commit).returncode == 0
 
     paths = write_worktree_status_inputs(tmp_path, [worktree_status_selection(repo)], {
@@ -356,6 +362,11 @@ def test_worktree_status_enumerates_and_binds_fresh_shipping_state(
     assert ("release/local", "-") not in keys
     assert ("origin/main", "-") not in keys
     assert ("upstream/release/local", "-") not in keys
+    for branch in bot_branches:
+        assert (branch, "-") in keys
+        assert (f"upstream/{branch}", "-") in keys
+        assert (f"origin/{branch}", "-") not in keys
+    assert ("origin/renovate-lookalike", "-") in keys
     feature_record = next(
         record for record in records if record["branch"] == "codex/status-feature"
     )
@@ -378,6 +389,16 @@ def test_worktree_status_enumerates_and_binds_fresh_shipping_state(
             assert record["worth_promoting"]["eligible"] is False
             assert record["release_evidence"]["status"] == "not_applicable"
             assert cells[-2:] == ["-", "-"]
+
+    full = collect_worktree_status(paths, "--include-origin-bot-branches")
+    assert full.returncode == 0, full.stderr
+    full_report = json.loads(paths[2].read_text(encoding="utf-8"))
+    full_rows = full_report["repositories"][0]["table_rows"]
+    origin_bots = {f"origin/{branch}" for branch in bot_branches}
+    assert {row[0] for row in full_rows} == {branch for branch, _ in keys} | origin_bots
+    assert [row for row in full_rows if row[0] not in origin_bots] == packet["repositories"][0]["table_rows"]
+    for branch in origin_bots:
+        assert branch in full_report["markdown"]
 
 
 def test_worktree_status_batches_failures_duplicates_and_dirty_state(tmp_path: pathlib.Path) -> None:
@@ -660,14 +681,19 @@ def test_worktree_status_stops_before_unrelated_output_or_invalid_scope(tmp_path
 
 @pytest.mark.parametrize("effect", ["pending_cleanup", "pending_open", "pending_write", "pending_fsync", "report_replace", "fetch"])
 @pytest.mark.parametrize("timing", ["before", "after"])
-def test_worktree_status_repeats_after_process_interruption(tmp_path: pathlib.Path, effect: str, timing: str) -> None:
+@pytest.mark.parametrize("include_origin_bot_branches", [False, True], ids=["default", "include-origin-bots"])
+def test_worktree_status_repeats_after_process_interruption(
+    tmp_path: pathlib.Path, effect: str, timing: str, include_origin_bot_branches: bool,
+) -> None:
     repo = create_worktree_status_repo(tmp_path / "repo")
     remote = tmp_path / "remote.git"
     assert run_git(tmp_path, "init", "--bare", str(remote)).returncode == 0
     assert run_git(repo, "remote", "add", "origin", str(remote)).returncode == 0
     assert run_git(repo, "push", "-u", "origin", "main").returncode == 0
+    assert run_git(repo, "push", "origin", "main:refs/heads/renovate/fixture").returncode == 0
+    options = ("--include-origin-bot-branches",) if include_origin_bot_branches else ()
     paths = write_worktree_status_inputs(tmp_path, [worktree_status_selection(repo, fetch=True)])
-    assert collect_worktree_status(paths).returncode == 0
+    assert collect_worktree_status(paths, *options).returncode == 0
     old_report = json.loads(paths[2].read_text(encoding="utf-8"))
     (repo / "new.txt").write_text("fresh state", encoding="utf-8")
     assert run_git(repo, "add", "new.txt").returncode == 0
@@ -682,7 +708,7 @@ import importlib.util, os, pathlib, sys
 spec = importlib.util.spec_from_file_location("status_child", sys.argv[1])
 helper = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helper)
-effect, timing, request, tasks, output = sys.argv[2:]
+effect, timing, request, tasks, output, *options = sys.argv[2:]
 pending = pathlib.Path(output + ".pending")
 def stop(phase):
     if phase == timing:
@@ -736,20 +762,22 @@ pathlib.Path.unlink = unlink_file
 os.fsync = fsync_file
 os.replace = replace_file
 helper.run_git = run_git
-raise SystemExit(helper.main(["--request", request, "--task-evidence", tasks, "--output", output]))
+raise SystemExit(helper.main(["--request", request, "--task-evidence", tasks, "--output", output, *options]))
 '''
     interrupted = subprocess.run([
         sys.executable, "-c", child, str(COLLECT_WORKTREE_STATUS), effect, timing,
-        *(str(path) for path in paths),
+        *(str(path) for path in paths), *options,
     ], capture_output=True, text=True, check=False)
     assert interrupted.returncode == 71, interrupted.stderr
     current = json.loads(paths[2].read_text(encoding="utf-8"))
     if effect != "report_replace" or timing != "after":
         assert current == old_report
-    result = collect_worktree_status(paths)
+    result = collect_worktree_status(paths, *options)
     assert result.returncode == 0, result.stderr
     fresh = json.loads(paths[2].read_text(encoding="utf-8"))
-    assert next(row for row in fresh["repositories"][0]["records"] if row["branch"] == "codex/status-fixture")["subject"] == "new current state"
+    records = {row["branch"]: row for row in fresh["repositories"][0]["records"]}
+    assert records["codex/status-fixture"]["subject"] == "new current state"
+    assert ("origin/renovate/fixture" in records) is include_origin_bot_branches
     assert not pending.exists()
     retained = {path.name for path in tmp_path.glob("report.json*")}
     assert "report.json" in retained

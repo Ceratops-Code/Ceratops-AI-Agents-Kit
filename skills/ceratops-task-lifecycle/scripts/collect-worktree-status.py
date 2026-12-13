@@ -352,8 +352,10 @@ def row(
     return record
 
 
-def snapshot(selection: dict[str, Any], repo: pathlib.Path) -> dict[str, Any]:
-    """Capture one repository using only the caller-selected refs and fetch gate."""
+def snapshot(
+    selection: dict[str, Any], repo: pathlib.Path, *, include_origin_bot_branches: bool = False,
+) -> dict[str, Any]:
+    """Capture the selected branch view and compare it to the requested refs."""
 
     release_ref = validate_name(selection["release_ref"], "release ref")
     remote_ref = validate_name(selection["remote_base_ref"], "remote base ref")
@@ -434,6 +436,10 @@ def snapshot(selection: dict[str, Any], repo: pathlib.Path) -> dict[str, Any]:
         )
     for ref, commit, symbolic in refs(repo, "refs/remotes"):
         if symbolic or integration_ref(ref, release_ref, remote_ref):
+            continue
+        if not include_origin_bot_branches and ref.startswith(
+            ("refs/remotes/origin/dependabot/", "refs/remotes/origin/renovate/")
+        ):
             continue
         records.append(
             row(
@@ -797,7 +803,9 @@ def render_report(repositories: list[dict[str, Any]], evidence: dict[str, Any]) 
     return "\n".join(lines)
 
 
-def collect_report(selections: list[Any], evidence: dict[str, Any]) -> dict[str, Any]:
+def collect_report(
+    selections: list[Any], evidence: dict[str, Any], *, include_origin_bot_branches: bool = False,
+) -> dict[str, Any]:
     """Collect each Git common directory once, retaining every failed selection."""
 
     repositories = []
@@ -824,7 +832,7 @@ def collect_report(selections: list[Any], evidence: dict[str, Any]) -> dict[str,
                 })
                 continue
             seen[key] = str(repo)
-            packet = snapshot(selection, repo)
+            packet = snapshot(selection, repo, include_origin_bot_branches=include_origin_bot_branches)
             packet["table_rows"] = [table_row(record, evidence) for record in packet["records"]]
             uncertain = [record for record in packet["records"] if record["active_task"]["status"] == "Unverified"]
             if uncertain:
@@ -888,6 +896,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--task-evidence", type=pathlib.Path,
                         help="Optional captured unarchived Codex API pages; otherwise collect live")
     parser.add_argument("--output", required=True, type=pathlib.Path)
+    parser.add_argument(
+        "--include-origin-bot-branches", action="store_true",
+        help="Include origin/dependabot/* and origin/renovate/* branches in the report",
+    )
     return parser
 
 
@@ -906,7 +918,10 @@ def main(argv: list[str] | None = None) -> int:
             pending.unlink(missing_ok=True)
             try:
                 evidence = task_evidence(args.task_evidence)
-                write_report(target, collect_report(selections, evidence))
+                report = collect_report(
+                    selections, evidence, include_origin_bot_branches=args.include_origin_bot_branches,
+                )
+                write_report(target, report)
             finally:
                 regular_path(pending)
                 pending.unlink(missing_ok=True)

@@ -26,6 +26,9 @@ implementation evidence.
 - (D) Run `uv run --no-project --python <python_runtime> python
   <skill_root>/scripts/collect-worktree-status.py --request <request_file>
   --output <report_file>`.
+- By default the helper omits `origin/dependabot/*` and
+  `origin/renovate/*`. Append `--include-origin-bot-branches` only when
+  the user explicitly requests the full list.
 - Read `python_runtime` from this skill's `.runtime-manifest.json`;
   `skill_root` is this installed skill directory. Choose both file paths inside
   the current task temp root; keep the output distinct from the request.
@@ -55,8 +58,8 @@ Use these compact headers and column order:
 The helper emits `ceratops-worktree-status-report.v1`, including per-repository
 records, coverage gaps, table-ready cells, and rendered Markdown. It omits
 `main`, `release/local`, configured integration branches, and their remote
-counterparts, including worktrees on those branches. Every other registered
-worktree and remaining local or remote branch appears once. Detached or absent
+counterparts, including worktrees on those branches. Every other worktree and
+branch in the selected view appears once. Detached or absent
 worktrees use `-`; shipping remains `Unavailable` if the fetch fails or the
 remote base ref cannot be resolved. Ignored files do not make a worktree dirty.
 
@@ -77,7 +80,8 @@ worktrees and tasks.
 
 ## Done When
 
-- Every non-integration worktree and branch appears exactly once.
+- Every non-integration worktree and branch in the selected view appears
+  exactly once.
 - Every status and recommendation has current evidence or is explicitly marked
   unavailable or unverified, with all coverage gaps retained.
 - The response contains the fixed tables as rendered Markdown.
