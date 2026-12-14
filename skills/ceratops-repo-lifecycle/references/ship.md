@@ -33,7 +33,11 @@ Synchronize local main and perform requested installation and task cleanup.
 - In composed shipping, Promote supplies the tested commit and the remote
   staging tip used to prepare it. A concurrent staging update or new main
   content returns to preparation in the task worktree. A standalone Ship
-  reports when its candidate needs that preparation.
+  reports when its candidate needs that preparation. When the default branch
+  diverges, the response includes the observed base, the candidate and their
+  last shared commit (`common_ancestor`, or `null` for unrelated histories).
+  If GitHub merges the PR but the reply is lost, an ordinary Ship retry finds
+  the merged PR and finishes local synchronization and cleanup.
 - After the merge, local synchronization and any requested installation, Ship
   uses the remote default branch to find local work eligible for retirement.
   The same cleanup is available independently in preview or apply mode.

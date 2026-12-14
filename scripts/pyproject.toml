@@ -3,19 +3,19 @@ name = "ceratops-ai-agents-kit-tooling"
 version = "0.0.0"
 requires-python = "==3.14.10"
 dependencies = [
-  "filelock==4.2.9",
+  "filelock==4.3.1",
   "PyYAML==6.0.3",
   "jsonschema==4.26.0",
-  "markdown-it-py==4.2.0",
-  "packaging==26.3",
+  "markdown-it-py==4.3.0",
+  "packaging==26.4",
   "tzdata==2026.6",
-  "tomlkit==0.15.2",
+  "tomlkit==0.15.3",
   "psutil==7.2.2",
   "semantic-version==2.10.0",
 ]
 
 [dependency-groups]
-dev = ["mcp==2.3.0", "mypy==2.4.1", "pytest==9.2.0", "ruff==0.17.3", "yamllint==1.38.0"]
+dev = ["mcp==2.3.0", "mypy==2.4.1", "pytest==9.2.0", "ruff==0.17.7", "yamllint==1.38.0"]
 
 [tool.uv]
 package = false
