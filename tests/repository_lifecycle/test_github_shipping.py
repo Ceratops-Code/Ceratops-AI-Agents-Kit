@@ -12,6 +12,7 @@ import pytest
 
 from tests.repository_lifecycle.support import (
     load_pr_workflow_module,
+    prepare_repository_lifecycle_repo,
 )
 from tests.support.repositories import run_git
 
@@ -375,15 +376,32 @@ def test_failed_log_excerpt_retains_decisive_lines_before_long_tail(
             assert expected in excerpt
 
 
+@pytest.mark.parametrize("merge_outcome", ["merged", "main-moved", "unrelated-main", "reply-lost"])
 def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    merge_outcome: str,
 ) -> None:
-    ship = load_pr_workflow_module(monkeypatch, "ship")
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    assert run_git(repo, "init").returncode == 0
-    head = "a" * 40
+    workflow = load_pr_workflow_module(monkeypatch, "ship_repository")
+    ship = workflow.github_ship
+    repo, head, _, _ = prepare_repository_lifecycle_repo(tmp_path)
+    remote = tmp_path / "remote.git"
+    base = run_git(repo, "rev-parse", "main").stdout.strip()
+    assert run_git(repo, "switch", "-c", "release/local").returncode == 0
+    assert run_git(repo, "push", "origin", "release/local").returncode == 0
+    worktree = tmp_path / "worktrees" / repo.name / "approved"
+    assert run_git(repo, "worktree", "add", str(worktree), "approved").returncode == 0
+    remote_commit = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit-tree")
+    merged = run_git(remote, *remote_commit, "release/local^{tree}", "-p", base, "-p", head, "-m", "merge release")
+    assert merged.returncode == 0, merged.stderr
+    merge_commit = merged.stdout.strip()
+    main_moved = merge_outcome in {"main-moved", "unrelated-main"}
+    other_main = None
+    if main_moved:
+        parents = ["-p", base] if merge_outcome == "main-moved" else []
+        other = run_git(remote, *remote_commit, "main^{tree}", *parents, "-m", "independent release")
+        assert other.returncode == 0, other.stderr
+        other_main = other.stdout.strip()
     events: list[str] = []
     state = {
         "phase": "gates_passed",
@@ -404,10 +422,6 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
         lambda: None,
     )
     monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", lambda *args: "example/repository")
-    monkeypatch.setattr(ship, "_resolve_commit", lambda *args: head)
-    monkeypatch.setattr(ship, "_fresh_remote_base_head", lambda *args: "b"*40)
-    monkeypatch.setattr(ship.git_branches, "_is_ancestor", lambda *args: False)
-    monkeypatch.setattr(ship, "require_output", lambda argv, **kwargs: "release/local" if "--show-current" in argv else head)
     monkeypatch.setattr(
         ship,
         "_live_pr",
@@ -422,7 +436,9 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
             "codex": {"active_threads": 0, "unresolved_threads": 0},
         },
     )
-    monkeypatch.setattr(ship.sync, "sync_main", lambda args: {"head": "b" * 40})
+    monkeypatch.setattr(ship, "_find_merged_pull_request", Mock(return_value={
+        "number": 24, "url": state["url"], "headRefOid": head, "mergeCommit": {"oid": merge_commit},
+    }))
 
     def delegated(
         args: argparse.Namespace,
@@ -435,35 +451,48 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
         assert args.auto is False
         assert expected_head == head
         assert readiness_summary is ci
+        # GitHub's protected merge can refuse an outdated base after Ship's last fetch.
+        if other_main is not None:
+            assert run_git(remote, "update-ref", "refs/heads/main", other_main, base).returncode == 0
+        applied = run_git(remote, "update-ref", "refs/heads/main", merge_commit, base)
+        if applied.returncode:
+            raise ship.CommandError("The protected branch changed before merge.")
+        if merge_outcome == "reply-lost":
+            raise ship.CommandError("The merge reply was lost.")
         return {
             "status": "merged",
             "merged_at": "2026-08-01T00:00:00Z",
-            "merge_commit": "c" * 40,
+            "merge_commit": merge_commit,
         }
 
     monkeypatch.setattr(ship.ensure_pr, "ensure_pr", lambda *args: {"pr": 24, "url": state["url"]})
     monkeypatch.setattr(ship.merge, "merge_verified_pr", delegated)
-    result = ship.ship(
-        argparse.Namespace(
-            repo_root=repo,
-            repo="example/repository",
-            commit=head,
-            head_branch="release/local",
-            base_branch="main",
-            remote_name="origin",
-            title=None,
-            body=None,
-            merge_method="merge",
-            delete_branch=False,
-            reusable_head=False,
-            ci_wait_seconds=0,
-            review_wait_seconds=0,
-            interval_seconds=0,
-        )
+    request = workflow.ShipOptions(
+        repo_root=repo, repo="example/repository", commit=head, head_branch="release/local",
+        reusable_head=True, ci_wait_seconds=0, review_wait_seconds=0, interval_seconds=0,
+        prepared_remote_heads={"main": base, "release/local": head},
     )
-
-    assert result["status"] == "shipped"
+    if merge_outcome == "reply-lost":
+        with pytest.raises(workflow.RepositoryShipError, match="merge reply was lost"):
+            workflow.ship_repository(request)
+        assert run_git(remote, "rev-parse", "main").stdout.strip() == merge_commit
+        assert run_git(repo, "rev-parse", "main").stdout.strip() == base
+        assert worktree.exists()
+    result = workflow.ship_repository(request)
     assert events == ["merge"]
+    if main_moved:
+        assert result == {
+            "status": "release_preparation_required", "branch": "main", "observed": other_main,
+            "commit": head, "common_ancestor": base if merge_outcome == "main-moved" else None,
+        }
+        assert run_git(remote, "rev-parse", "main").stdout.strip() == other_main
+        assert worktree.exists()
+        return
+    assert result["status"] == ("already_shipped" if merge_outcome == "reply-lost" else "shipped")
+    assert run_git(repo, "rev-parse", "main").stdout.strip() == merge_commit
+    assert not worktree.exists()
+    if merge_outcome == "reply-lost":
+        return
 
     review_task_root = tmp_path / "tmp" / repo.name / "review-fix"
     review_task_root.mkdir(parents=True)

@@ -36,6 +36,7 @@ from github_pr_workflow.command import (
     release_write_context,
     remove_resolved_failures,
     report_phase,
+    run_command,
     write_operation_report,
 )
 
@@ -435,7 +436,14 @@ def _call_github_ship(
     request.commit = target_commit
     request.require_base_in_source = True
     try:
-        return github_ship.ship(request)
+        result = github_ship.ship(request)
+        if result.get("status") == "release_preparation_required" and result["branch"] == args.base_branch:
+            # Use the two commits observed by Ship even if the branches have moved again.
+            ancestor = run_command(["git", "merge-base", result["observed"], result["commit"]], cwd=repo_root)
+            if ancestor.returncode not in {0, 1}:
+                raise CommandError("Git could not read the shared history of the release and its base.", completed=ancestor)
+            result["common_ancestor"] = ancestor.stdout.strip() if ancestor.returncode == 0 else None
+        return result
     except github_ship.wait_pr_checks.ShipBlocked as exc:
         raise RepositoryShipError(str(exc), describe_command_failure(exc)) from exc
     except (

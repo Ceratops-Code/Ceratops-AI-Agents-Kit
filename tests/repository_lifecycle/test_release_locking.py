@@ -1080,6 +1080,8 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
                 assert run_git(repo, "push", "origin", f"{late_commit}:refs/heads/{remote_change}").returncode == 0
                 outcome = original_ship(request)
                 assert outcome["status"] == "release_preparation_required"
+                if remote_change == "main":
+                    assert outcome["common_ancestor"] == run_git(repo, "rev-parse", f"{late_commit}^").stdout.strip()
                 assert run_git(repo, "ls-remote", "origin", "refs/heads/" + remote_change).stdout.split()[0] == late_commit
                 return outcome
             assert len(ship_requests) == 2

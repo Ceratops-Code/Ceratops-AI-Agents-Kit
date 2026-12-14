@@ -634,6 +634,7 @@ def ship(args: argparse.Namespace) -> dict[str, Any]:
                         if not git_branches._is_ancestor(repo_root, latest_base, commit):
                             return {"status": "release_preparation_required", "branch": args.base_branch,
                                     "observed": latest_base, "commit": commit}
+                    publish.publication_phase = "merging"
                     outcome = merge.merge_verified_pr(argparse.Namespace(
                         pr=pr, repo_root=repo_root, repo=repository, merge_method=args.merge_method,
                         admin=True, auto=False, delete_branch=args.delete_branch, wait_seconds=0,
@@ -670,14 +671,17 @@ def ship(args: argparse.Namespace) -> dict[str, Any]:
             # preparation. Keep the original failure when its inputs still match.
             expected = getattr(publish, "prepared_remote_heads", None)
             phase = getattr(publish, "publication_phase", None)
-            if expected is None or phase not in {"pushing", "pushed", "pr_ready"}:
+            if expected is None or phase not in {"pushing", "pushed", "pr_ready", "merging"}:
+                raise
+            latest_base = _fresh_remote_base_head(repo_root, args.remote_name, args.base_branch)
+            if phase == "merging" and git_branches._is_ancestor(repo_root, commit, latest_base):
+                # GitHub accepted the change. A normal retry can now finish local cleanup.
                 raise
             expected_tip = expected[args.head_branch] if phase == "pushing" else commit
             remote_head = git_branches.remote_branch_head(repo_root, args.remote_name, args.head_branch)
             if remote_head != expected_tip:
                 return {"status": "release_preparation_required", "branch": args.head_branch,
                         "expected": expected_tip, "observed": remote_head, "commit": commit}
-            latest_base = _fresh_remote_base_head(repo_root, args.remote_name, args.base_branch)
             if latest_base != expected[args.base_branch] and not git_branches._is_ancestor(repo_root, latest_base, commit):
                 return {"status": "release_preparation_required", "branch": args.base_branch,
                         "observed": latest_base, "commit": commit}
