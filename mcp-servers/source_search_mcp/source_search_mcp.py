@@ -41,7 +41,7 @@ from mcp.types import (
 # uses the repository copy; there is no second editable search implementation.
 HELPER_PATH = Path(__file__).resolve().with_name("source_search_mcp_support") / "bounded-source-search.py"
 if not HELPER_PATH.is_file():
-    HELPER_PATH = Path(__file__).resolve().parents[1] / "hooks" / "bounded-source-search.py"
+    HELPER_PATH = Path(__file__).resolve().parents[2] / "hooks" / "bounded-source-search.py"
 SPEC = importlib.util.spec_from_file_location("source_search_helper", HELPER_PATH)
 assert SPEC is not None and SPEC.loader is not None
 HELPER = importlib.util.module_from_spec(SPEC)

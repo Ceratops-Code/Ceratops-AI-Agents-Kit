@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from github_pr_workflow.command import (
-    CommandError,
     require_output,
     require_success,
     run_command,
@@ -482,6 +481,45 @@ def fast_forward_branch(worktree: pathlib.Path, revision: str, *, expected_old_c
     _clean(worktree, "after fast-forward")
 
 
+def remote_branch_head(
+    repo_root: pathlib.Path, remote_name: str, branch: str
+) -> str | None:
+    output = require_output(
+        _git(
+            repo_root,
+            "ls-remote",
+            "--heads",
+            remote_name,
+            f"refs/heads/{branch}",
+        ),
+        cwd=repo_root,
+    )
+    if not output:
+        return None
+    return output.split()[0]
+
+
+def require_authorized_release_history(
+    root: pathlib.Path, tip: str, allowed: list[str],
+) -> None:
+    """Admit explicitly authorized Git ancestry and content-neutral merges."""
+    extra = require_output(_git(root, "rev-list", tip, "--not", *allowed), cwd=root).splitlines()
+    unapproved = []
+    for commit in extra:
+        parents = require_output(_git(root, "show", "-s", "--format=%P", commit), cwd=root).split()
+        if len(parents) == 2:
+            merged = run_command(_git(root, "merge-tree", "--write-tree", *parents), cwd=root)
+            if not merged.returncode and merged.stdout.splitlines()[0] == require_output(
+                _git(root, "show", "-s", "--format=%T", commit), cwd=root
+            ).strip():
+                continue
+        unapproved.append(commit)
+    if unapproved:
+        message = f"Unapproved unpublished commits in {tip}: {', '.join(unapproved)}"
+        raise PromotionError(message, {"status": "release_authority_required", "message": message,
+                             "release_tip": tip, "unapproved_commits": unapproved})
+
+
 def merge_release_into_task(worktree: pathlib.Path, release_commit: str) -> str:
     """Merge one exact commit into the task, preserving both histories."""
     _clean(worktree, "before merging required history")
@@ -510,7 +548,9 @@ def align_branch(
     worktree: pathlib.Path | None,
 ) -> None:
     """Align an explicitly selected ref, updating its checkout when it has one."""
+    if _local_branch_head(repo_root, branch) == revision:
+        return
     if worktree is None:
         require_success(_git(repo_root, "branch", "-f", branch, revision), cwd=repo_root)
     else:
-        require_success(_git(worktree, "switch", "-C", branch, revision), cwd=worktree)
+        require_success(_git(worktree, "switch", "--no-overwrite-ignore", "-C", branch, revision), cwd=worktree)

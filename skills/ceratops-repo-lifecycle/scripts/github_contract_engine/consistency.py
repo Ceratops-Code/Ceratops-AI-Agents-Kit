@@ -609,6 +609,14 @@ def _validate_nd_contract(
         return [*errors, f"{rel(path)}: checks must be a non-empty list"], set()
 
     check_ids: list[str] = []
+    linked_ids: set[str] = set()
+    deterministic_file = contract.get("deterministic_contract")
+    if isinstance(deterministic_file, str) and (path.parent / deterministic_file).is_file():
+        linked_ids = {
+            str(check.get("id"))
+            for check in load_json(path.parent / deterministic_file).get("checks", [])
+            if isinstance(check, dict)
+        }
     for index, check in enumerate(checks):
         if not isinstance(check, dict):
             errors.append(f"{rel(path)}: checks[{index}] must be an object")
@@ -618,6 +626,11 @@ def _validate_nd_contract(
             errors.append(f"{rel(path)}: checks[{index}] has invalid ND check ID")
             continue
         check_ids.append(check_id)
+        machine_checks = check.get("deterministic_check_ids", [])
+        if (not isinstance(machine_checks, list)
+                or not all(isinstance(item, str) and item in linked_ids for item in machine_checks)
+                or len(set(machine_checks)) != len(machine_checks)):
+            errors.append(f"{rel(path)}: {check_id} has invalid deterministic_check_ids")
         for field in ("applies_when", "review_required"):
             if not isinstance(check.get(field), str) or not check[field].strip():
                 errors.append(f"{rel(path)}: {check_id} requires non-empty {field}")

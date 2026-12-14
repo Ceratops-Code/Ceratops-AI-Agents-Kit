@@ -325,9 +325,19 @@ def build_report(
             .get("community_profile", {})
             .get("health_percentage")
         )
+        repo = observed_states.get("repo", {})
+        applicable = not repo.get("fork", False) and not repo.get("archived", False)
+        # An unsupported fork endpoint is accepted unavailability, never a
+        # fabricated score or a failure of the non-fork community requirement.
+        reason = None if type(score) is int else (
+            "fork" if repo.get("fork") else
+            "archived" if repo.get("archived") else "api_unavailable"
+        )
         result["community_profile"] = {
             "health_percentage": score if type(score) is int else None,
             "target_percentage": target if type(target) is int else None,
+            "applicable": applicable,
+            "unavailable_reason": reason,
         }
     return result
 
@@ -377,11 +387,11 @@ def print_human(report: dict[str, Any], levels: list[str]) -> None:
     )
     profile = summary.get("community_profile")
     if isinstance(profile, dict):
-        print(
-            "Community profile: "
-            f"{profile.get('health_percentage')}% "
-            f"(target {profile.get('target_percentage')}%)"
-        )
+        score = profile.get("health_percentage")
+        display = "unavailable" if score is None else f"{score}%"
+        reason = profile.get("unavailable_reason")
+        suffix = f"; {reason}, accepted" if not profile.get("applicable", True) and reason else ""
+        print(f"Community profile: {display} (target {profile.get('target_percentage')}%){suffix}")
     if report["applied"]:
         print("Applied:")
         for item in report["applied"]:

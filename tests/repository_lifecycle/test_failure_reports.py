@@ -986,12 +986,9 @@ def test_terminal_workflow_cleans_only_its_matching_failure(report_repo, monkeyp
         args = ship_repository.ShipOptions(repo_root=repo, head_branch="release/local",
             report_directory=path.parents[2], diagnostic_owner=(repo, "ship"))
         monkeypatch.setattr(ship_repository, "_prepare_operation_batch", Mock())
-        monkeypatch.setattr(ship_repository, "run_command_for_json", Mock(return_value=(0, {
-            "status": "ready", "pending_work_scope": "", "source_branches": []})))
-        monkeypatch.setattr(ship_repository, "_require_cleanup_safe_caller", Mock())
         monkeypatch.setattr(ship_repository, "_call_github_ship", Mock(return_value={
             "status": status, "commit": head, "synchronized_head": head}))
-        monkeypatch.setattr(ship_repository, "_run_finalization", Mock(return_value=(0, {"status": "finalized"})))
+        monkeypatch.setattr(ship_repository, "retire_shipped_work", Mock(return_value={"status": "completed"}))
     else:
         public, failure_id, status = ship.ship, "github_ship", "already_shipped"
         args = argparse.Namespace(repo_root=repo, head_branch="release/local", repo="example/repository", base_branch="main", remote_name="origin", reusable_head=False,
@@ -1026,17 +1023,14 @@ def test_ship_report_cleanup_after_worktree_removal(report_repo, monkeypatch, re
             assert run_git(primary, "worktree", "remove", str(repo)).returncode == 0
         if report_state == "removed" and path.parent.exists():
             shutil.rmtree(path.parent)
-        return 0, {"status": "finalized"}
+        return {"status": "completed"}
 
     monkeypatch.setattr(ship_repository, "release_write_context", lambda *_args, **_kwargs: nullcontext())
     head = run_git(primary, "rev-parse", "HEAD").stdout.strip()
     monkeypatch.setattr(ship_repository, "_prepare_operation_batch", Mock())
-    monkeypatch.setattr(ship_repository, "run_command_for_json", Mock(return_value=(0, {
-        "status": "ready", "pending_work_scope": "", "source_branches": []})))
-    monkeypatch.setattr(ship_repository, "_require_cleanup_safe_caller", Mock())
     monkeypatch.setattr(ship_repository, "_call_github_ship", Mock(return_value={
         "status": "shipped", "commit": head, "synchronized_head": head}))
-    monkeypatch.setattr(ship_repository, "_run_finalization", finalize)
+    monkeypatch.setattr(ship_repository, "retire_shipped_work", finalize)
     args = ship_repository.ShipOptions(repo_root=primary, head_branch="release/local", report_directory=path.parents[2])
     for _ in range(2):
         result = ship_repository.ship_repository(args)

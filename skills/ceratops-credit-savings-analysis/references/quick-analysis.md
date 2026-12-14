@@ -39,8 +39,9 @@ Sol analysis children.
   --thread THREAD_ID --turn TURN_ID --first-call FIRST --call-count COUNT`.
   Take thread and turn IDs from the batch, FIRST from the next unread call
   index, and COUNT from 1–50. Follow `next_call` when more evidence is needed.
-  For step 4, supply explicit judgments in caller-owned DECISIONS using
-  `ceratops-credit-quick-decisions.v1`: each thread has `thread_id` and
+  For Ledger Review steps 4 and 5, supply explicit
+  judgments in caller-owned DECISIONS using
+  `ceratops-credit-quick-decisions.v2`: each thread has `thread_id` and
   collector-shaped `runs`. Run `python scripts/credit-analysis-workflow.py
   build-quick-classifications --batch BATCH --decisions DECISIONS --output
   CLASSIFICATIONS`, then `python scripts/credit-analysis-workflow.py
@@ -76,14 +77,28 @@ Sol analysis children.
    earliest prevention point, and the producer or workflow choice that caused
    it. Check whether an existing instruction, helper, or control already
    covers the issue before proposing a new one.
+   Retain unresolved signals with exact call references and missing evidence.
 4. Classify every selected model call once as `necessary`,
    `avoidable_implemented`, or `avoidable_unimplemented`. Map each avoidable
    call only to the control that directly prevents it; do not infer necessity
-   from an uninspected call. The collector's ordinary summary supplies the
+   from an uninspected call. For recent batches, put these judgments in
+   DECISIONS before step 5. For exact-source reviews, use the collector's
    classification file shape. Write that caller-owned file and run `python
    scripts/credit_analysis/session_evidence_collector.py --session SESSION
    [--last-runs N] --classifications CLASSIFICATIONS`. The collector must
    accept the exact source and window before reporting that thread as complete.
+5. For recent batches, supply helper-shaped `follow_up` judgments in DECISIONS
+   and run `build-quick-classifications` from Source And Window. Follow its
+   selected leads and remaining-call budget; record each additional parent
+   model call. Read the input shape in README.md section 6.4; tool calls are
+   not model calls. Inspect each selected lead with `python
+   scripts/credit-analysis-workflow.py inspect-quick-calls --batch BATCH
+   --decisions DECISIONS --lead LEAD_ID --evidence-offset OFFSET`: take LEAD_ID
+   from the helper, start OFFSET at zero, and follow `next_offset` through the
+   complete original request/result records. Inspect its responsible producer
+   or contract. Update call judgments with each assessment before returning
+   DECISIONS to the same helper. When its budget ends, retain unresolved leads
+   and exact missing evidence without counting them as savings.
 
 ## Judgments And Recommendations
 

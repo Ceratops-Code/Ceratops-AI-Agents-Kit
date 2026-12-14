@@ -17,8 +17,9 @@ import tempfile
 import threading
 import time
 import unittest
+from typing import Any
 from unittest import mock
-
+from urllib.error import HTTPError
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 HEALTH_TARGETS_PATH = REPO_ROOT / 'skills/ceratops-repo-lifecycle/scripts/audit_repository_health.py'
@@ -78,9 +79,15 @@ class RepositoryHealthTests(unittest.TestCase):
     def test_health_reports_active_repository_branch_and_workflow_policies(self) -> None:
         scripts = HEALTH_TARGETS_PATH.parent
         with mock.patch.object(sys, "path", [str(scripts), *sys.path]):
-            from github_contract_engine.collectors.repository import assess_workflow_triggers, collect_repository
+            from github_contract_engine.collectors.repository import (
+                assess_workflow_triggers,
+                collect_repository,
+            )
             from github_contract_engine.compare_states import compare_states
-            from github_contract_engine.compose_desired_state import compose_desired_state, repo_subset_ids
+            from github_contract_engine.compose_desired_state import (
+                compose_desired_state,
+                repo_subset_ids,
+            )
             from github_contract_engine.github_api import ApiResult
 
         contract_path = scripts.parent / "references" / "contracts" / "github-repo-deterministic-contract.json"
@@ -112,6 +119,50 @@ class RepositoryHealthTests(unittest.TestCase):
                     if finding["path"] == "/repository/repo/delete_branch_on_merge"
                 ]
                 self.assertEqual(levels, ["WARN"] if warns else [])
+
+        from github_contract_engine.collectors.local_repository import (
+            collect_local_repository,
+        )
+        code_path = scripts.parent / "references/contracts/code-repo-deterministic-contract.json"
+        code_contract = json.loads(code_path.read_text(encoding="utf-8"))
+        rule = next(item for item in code_contract["checks"] if item["id"] == "content.repository_validation")
+        for repository, marker, declared, workflow, configuration_only in (
+            ("Ceratops-Code/renovate-config", True, False, True, True),
+            ("RomanOstr/renovate-config", True, False, True, True),
+            ("example/renovate-config", True, False, True, False),
+            ("RomanOstr/application", True, False, True, False),
+            ("RomanOstr/renovate-config", False, False, True, False),
+            ("RomanOstr/renovate-config", True, True, True, False),
+            ("RomanOstr/renovate-config", True, False, False, True),
+        ):
+            with self.subTest(repository=repository, marker=marker, declared=declared, workflow=workflow), tempfile.TemporaryDirectory() as temporary:
+                root = pathlib.Path(temporary)
+                if marker:
+                    (root / "org-inherited-config.json").write_text("{}", encoding="utf-8")
+                if workflow:
+                    path = root / ".github/workflows/validate.yml"
+                    path.parent.mkdir(parents=True)
+                    path.write_text("jobs: {checks: {steps: [{run: 'npm --prefix scripts run check'}]}}", encoding="utf-8")
+                if declared:
+                    path = root / ".ceratops/sdlc/sdlc.yml"
+                    path.parent.mkdir(parents=True)
+                    path.write_text("invalid: declaration", encoding="utf-8")
+                for _ in range(2):
+                    local = collect_local_repository(str(root), [rule], repository=repository)
+                    self.assertEqual(local["compatibility"]["applicable"], not configuration_only)
+                    facts = local["repository_validation"]
+                    self.assertEqual(facts.get("sdlc_required", True), not configuration_only)
+                    self.assertEqual(facts["valid"], configuration_only and workflow)
+                    compared = compare_states(
+                        {"local": local, "local_repo_path": str(root)},
+                        compose_desired_state(
+                            {"code": str(code_path)},
+                            {"owner": repository.split("/")[0], "repo": repository.split("/")[1], "local_repo_path": str(root)},
+                            {"code": {rule["id"]}},
+                        ),
+                    )
+                    errors = [item for item in compared["findings"] if item["level"] == "ERROR"]
+                    self.assertEqual(bool(errors), not (configuration_only and workflow))
 
         filename = ".github/workflows/test.yml"
         authors = ("dependabot", "dependabot[bot]", "renovate", "renovate[bot]")
@@ -367,11 +418,15 @@ class RepositoryHealthTests(unittest.TestCase):
             return {
                 "repo": repo["repo"], "local_path": repo["local_path"],
                 "status": "completed", "exit_code": 0, "failure": None,
-                "summary": {"community_profile": {"health_percentage": 87, "target_percentage": 100}},
+                "summary": {"community_profile": profile},
             }
 
-        for selection in (["--all-configured"], ["--repo", "Ceratops-Code/example"]):
-            with self.subTest(selection=selection), tempfile.TemporaryDirectory() as raw:
+        profiles = (
+            {"health_percentage": 87, "target_percentage": 100},
+            {"health_percentage": None, "target_percentage": 100, "applicable": False, "unavailable_reason": "fork"},
+        )
+        for selection, profile in ((selection, profile) for selection in (["--all-configured"], ["--repo", "Ceratops-Code/example"]) for profile in profiles):
+            with self.subTest(selection=selection, profile=profile), tempfile.TemporaryDirectory() as raw:
                 arguments = ["audit_repository_health.py", "--run-health-contracts", "--config", str(target_config), "--scope-config", str(scopes), "--projects-root", raw, "--task-id", "cli-audit", *selection]
                 with mock.patch.object(repository_scopes, "gh_api_paginate", return_value=[entry]), \
                      mock.patch.object(repository_scopes, "require_json", return_value=entry), \
@@ -380,7 +435,7 @@ class RepositoryHealthTests(unittest.TestCase):
                     self.assertEqual(health_targets.main(), 0)
                 payload = json.loads(output.call_args.args[0])
                 self.assertEqual(run.call_count, 1)
-                self.assertEqual(payload["results"][0]["community_profile"], {"health_percentage": 87, "target_percentage": 100})
+                self.assertEqual(payload["results"][0]["community_profile"], profile)
                 self.assertTrue(payload["results"][0]["code_consistency_blocked"])
                 cleanup = ["audit_repository_health.py", "--cleanup-task", "--projects-root", raw, "--task-id", "cli-audit"]
                 with mock.patch.object(sys, "argv", cleanup), mock.patch("builtins.print") as output:
@@ -426,7 +481,7 @@ class RepositoryHealthTests(unittest.TestCase):
                 target = pathlib.Path(raw) / "evidence.json"
                 state = {"interrupted": False, "effects": 0}
 
-                def replace(path, destination):
+                def replace(path, destination, state=state, after_effect=after_effect):
                     if not state["interrupted"] and not after_effect:
                         state["interrupted"] = True
                         raise OSError("before replace")
@@ -466,7 +521,7 @@ class RepositoryHealthTests(unittest.TestCase):
                     original = getattr(pathlib.Path, method)
                     interrupted = False
 
-                    def effect(path, *args, **kwargs):
+                    def effect(path, *args, target=target, after_effect=after_effect, original=original, **kwargs):
                         nonlocal interrupted
                         chosen = path == target and not interrupted
                         if chosen and not after_effect:
@@ -488,7 +543,13 @@ class RepositoryHealthTests(unittest.TestCase):
                     self.assertEqual(retained.read_text(encoding="utf-8"), "keep")
 
 
-    def test_health_command_passes_configured_repository_contracts(self) -> None:
+    def test_health_checks_configured_registry_packages(self) -> None:
+        with mock.patch.object(sys, "path", [str(HEALTH_TARGETS_PATH.parent), *sys.path]):
+            from github_contract_engine import repository_validator
+            from github_contract_engine.collectors import registries
+
+            observations = importlib.import_module("github_contract_engine.collect_observed_states")
+
         config = self.health_config()
         config["artifact_contracts"] = {
             "Ceratops-Code/example": [
@@ -527,7 +588,155 @@ class RepositoryHealthTests(unittest.TestCase):
             pathlib.Path(command[command.index("--evidence-file") + 1]),
             validation_evidence,
         )
+        # Use the normal health arguments and restrict the report to the
+        # related checks. Only the source of the external observations is fake.
+        args = command[command.index("repo") + 1:]
+        args[args.index("--levels") + 1] = "PASS,ERROR,SKIP"
+        registry_check = "common.live_registry_verification"
+        release_checks = (
+            "common.local_build_package_consume",
+            "pypi.live_version_install_smoke",
+            "common.publish_guard",
+        )
+        for check_id in (registry_check, "common.audit_only_no_publish", *release_checks):
+            args.extend(("--check-id", check_id))
+        url = "https://pypi.org/pypi/example/json"
+        local = {
+            "files": ["pyproject.toml", "package.json"],
+            "texts": {
+                "pyproject.toml": '[project]\nname = "local-tool"\nversion = "1.0"\n',
+                "package.json": '{"name":"docs-tools","version":"1.0.0"}',
+            },
+            "manifests": {"pypi": {"name_present": True}, "npm": {"name": "docs-tools"}},
+        }
+        chart = {
+            **selected[0],
+            "artifact_type": "helm_chart",
+            "registry": "charts.example.invalid",
+            "package_or_image_name": "example-chart",
+        }
+        for status, include_chart in ((200, False), (404, False), (503, False), (200, True), (200, False)):
+            case_args = list(args)
+            if include_chart:
+                case_args.extend(("--param", "artifact_contracts=" + json.dumps([*selected, chart])))
+            all_resolved = status == 200 and not include_chart
+            npm = mock.Mock(return_value={"ok": False, "status": 503, "error": "unavailable"})
+            with (
+                self.subTest(status=status, include_chart=include_chart),
+                mock.patch.object(observations, "_fetch_all", return_value={}),
+                mock.patch.object(observations, "collect_local_repository", return_value=local),
+                mock.patch.dict(registries.FETCHERS, {"npm_package": ("npm", npm)}),
+                mock.patch.object(registries, "http_json") as get_package,
+                mock.patch.object(repository_validator, "apply_remediations") as apply,
+                mock.patch.object(repository_validator, "write_json") as report,
+            ):
+                if status == 200:
+                    get_package.return_value = {"info": {"name": "example", "version": "1.0"}, "urls": []}
+                else:
+                    reason = "missing" if status == 404 else "unavailable"
+                    get_package.side_effect = HTTPError(url, status, reason, mock.Mock(), None)
+                self.assertEqual(repository_validator.main(case_args), 0 if all_resolved else 2)
+                get_package.assert_called_once_with(url)
+                npm.assert_called_once_with("docs-tools")
+                apply.assert_not_called()
+                summary = report.call_args.args[0]
+                self.assertEqual(summary["approved_drift"], [])
+                findings = {finding["check_id"]: finding for finding in summary["findings"]}
+                self.assertEqual(findings["common.audit_only_no_publish"]["level"], "PASS")
+                self.assertTrue(all(findings[check_id]["level"] == "SKIP" for check_id in release_checks))
+                finding = findings[registry_check]
+                self.assertEqual(finding["level"], "PASS" if all_resolved else "ERROR")
+                if status == 404:
+                    self.assertIs(finding["actual"], False)
+                    self.assertNotIn("kind", finding)
+                elif status == 503:
+                    self.assertEqual(finding["kind"], "collection_error")
+                    source = finding["source_error"]["sample"][0]
+                    self.assertEqual((source["identity"], source["status"]), ("example", 503))
+                elif include_chart:
+                    self.assertEqual(finding["kind"], "collection_error")
+                    source = finding["source_error"]["sample"][0]
+                    self.assertEqual(source["identity"], "example-chart")
+                    self.assertIn("charts.example.invalid", source["error"])
 
+        binary = {**selected[0], "artifact_type": "github_release_binary", "registry": "github.com"}
+        for declarations in ([], [binary]):
+            with (
+                self.subTest(declarations=declarations),
+                mock.patch.object(observations, "_fetch_all", return_value={}),
+                mock.patch.object(observations, "collect_local_repository", return_value={"files": [], "texts": {}}),
+                mock.patch.object(registries, "http_json") as get_package,
+                mock.patch.object(repository_validator, "write_json") as report,
+            ):
+                case_args = [*args, "--param", "artifact_contracts=" + json.dumps(declarations)]
+                self.assertEqual(repository_validator.main(case_args), 0)
+                findings = {finding["check_id"]: finding for finding in report.call_args.args[0]["findings"]}
+                self.assertEqual(findings[registry_check]["level"], "SKIP")
+                get_package.assert_not_called()
+
+        # Use GitHub's current default branch even when an older release or the
+        # local checkout tells a different story. No per-tag requests are needed.
+        from github_contract_engine.github_api import ApiResult
+        release_script = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        path = ".github/workflows/release.yml"
+        repo_url = "/repos/Ceratops-Code/example"
+        tree_url = repo_url + "/git/trees/main?recursive=1"
+        inventory_url = repo_url + "/releases?per_page=100"
+        summary_check = "github_release_assets.check_summaries"
+        missing = "jobs:\n  publish:\n    steps:\n      - run: gh release create v1 --title check_summary.json\n"
+        strict = {"uses": "softprops/action-gh-release@v2", "with": {
+            "files": ".ceratops/check_summary.json", "fail_on_unmatched_files": True}}
+        direct = {"jobs": {"publish": {"steps": [strict]}}}
+        create = {"run": "gh release create v2"}
+        handoff = {"uses": "actions/upload-artifact@v4", "with": {"path": "check_summary.json"}}
+        conditional = {"run": 'if ready; then\n  gh release upload v2 check_summary.json\nfi\ngh release edit v2 --draft=false'}
+        old = [{"tag_name": "v1.0.0", "assets": []}]
+        cases: tuple[tuple[str | None, list[dict[str, Any]], bool, bool], ...] = (
+            (None, old, False, False), (release_script, old, False, False),
+            (release_script, [], False, False), (missing, [], True, False),
+            (json.dumps(direct), [], False, False),
+            (json.dumps({"jobs": {"publish": {"steps": [{"run": "python scripts/publish_release.py"}]}}}), [], False, True),
+            (json.dumps({"jobs": {"publish": {"steps": [{"run": "gh release create v1 \"$ASSET\""}]}}}), [], False, True),
+            (json.dumps({"jobs": {"publish": {"steps": [{"run": "gh release upload v2 check_summary.json"},
+                {"run": "gh release edit v2 --draft=false"}]}}}), [], False, False),
+            (json.dumps({"jobs": {"publish": {"uses": "example/shared/.github/workflows/publish.yml@v1"}}}), [], False, True),
+            (json.dumps({"jobs": {"publish": {"steps": [{"run": "gh release create v1 && echo check_summary.json"}]}}}), [], True, False),
+            (json.dumps({"jobs": {"publish": {"steps": [{"uses": "ncipollo/release-action@v1",
+                "with": {"artifacts": "check_summary.json", "artifactErrorsFailBuild": True}}]}}}), [], True, False),
+            (json.dumps({"jobs": {"publish": {"steps": [strict, create]}}}), old, True, False),
+            (json.dumps({"jobs": {"publish": {"steps": [handoff, create]}}}), [], True, False),
+            (json.dumps({"jobs": {"publish": {"steps": [conditional]}}}), [], True, False),
+            ("invalid: [", old, False, True), ("unreadable", old, False, True),
+        )
+        for source, inventory, expect_missing, expect_unknown in cases:
+            entries = [] if source is None else [{"path": path, "sha": "current", "type": "blob", "mode": "100644"}]
+            fetched = {
+                ("GET", repo_url): ApiResult(True, "GET", repo_url, {"archived": False, "default_branch": "main"}),
+                ("GET", tree_url): ApiResult(True, "GET", tree_url, {"tree": entries}),
+                ("GET", inventory_url): ApiResult(True, "GET", inventory_url, inventory),
+            }
+            blob_url = repo_url + "/git/blobs/current"
+            blob = ApiResult(source != "unreadable", "GET", blob_url, {"encoding": "base64",
+                "content": base64.b64encode((source or "").encode()).decode()}, message="unreadable")
+            with (
+                self.subTest(source=(source or "")[:60], old_release=bool(inventory)),
+                mock.patch.object(observations, "_fetch_all", return_value=fetched),
+                mock.patch.object(observations, "collect_local_repository", return_value={
+                    "files": [path], "texts": {path: release_script if expect_missing else missing}}),
+                mock.patch("github_contract_engine.collectors.repository.run_gh_api", return_value=blob) as query,
+                mock.patch.object(repository_validator, "write_json") as report,
+            ):
+                case_args = command[command.index("repo") + 1:]
+                case_args[case_args.index("--levels") + 1] = "ERROR,WARN,NEEDS_AI_AGENT_REVIEW"
+                case_args.extend(("--param", "artifact_contracts=[]", "--check-id", summary_check))
+                repository_validator.main(case_args)
+                findings = report.call_args.args[0]["findings"]
+                self.assertEqual(any(item["path"].endswith("/workflows_missing_summary") for item in findings), expect_missing, findings)
+                self.assertEqual(any(item["path"].endswith("/unknown_summary_policy") for item in findings), expect_unknown, findings)
+                if source is None:
+                    query.assert_not_called()
+                else:
+                    query.assert_called_once_with("GET", blob_url)
 
     def test_health_command_resolves_local_path_before_runner_changes_cwd(self) -> None:
         relative_repo = pathlib.Path(os.path.relpath(REPO_ROOT, pathlib.Path.cwd()))
@@ -774,6 +983,55 @@ class RepositoryHealthTests(unittest.TestCase):
     def test_health_contract_timeout_stops_descendants_and_preserves_evidence(self) -> None:
         """Exercise the native tree stop, including inherited output handles."""
 
+        if sys.platform == "win32":
+            # Completed kills may race with process exit; unavailable ownership
+            # or surviving members must still retain the contract's evidence.
+            for fault in ("none", "child_gone", "root_gone", "child_denied",
+                          "enumeration_denied", "wait_denied", "survivor",
+                          "child_interrupt", "root_interrupt", "wait_interrupt"):
+                for attempt in range(2):
+                    with self.subTest(fault=fault, attempt=attempt):
+                        process = mock.Mock(pid=101)
+                        parent_process = mock.Mock(pid=101)
+                        child_process = mock.Mock(pid=202)
+                        parent_process.children.return_value = [child_process]
+                        with mock.patch.object(health_targets.psutil, "Process", return_value=parent_process), \
+                             mock.patch.object(health_targets.psutil, "wait_procs", return_value=([], [])) as wait:
+                            if fault == "child_gone":
+                                child_process.kill.side_effect = health_targets.psutil.NoSuchProcess(202)
+                            elif fault == "root_gone":
+                                parent_process.kill.side_effect = health_targets.psutil.NoSuchProcess(101)
+                            elif fault == "child_denied":
+                                child_process.kill.side_effect = health_targets.psutil.AccessDenied(202)
+                            elif fault == "enumeration_denied":
+                                parent_process.children.side_effect = health_targets.psutil.AccessDenied(101)
+                            elif fault == "wait_denied":
+                                wait.side_effect = health_targets.psutil.AccessDenied(101)
+                            elif fault == "survivor":
+                                wait.return_value = ([], [child_process])
+                            elif fault == "child_interrupt":
+                                child_process.kill.side_effect = KeyboardInterrupt
+                            elif fault == "root_interrupt":
+                                parent_process.kill.side_effect = KeyboardInterrupt
+                            elif fault == "wait_interrupt":
+                                wait.side_effect = KeyboardInterrupt
+                            if fault.endswith("interrupt"):
+                                with self.assertRaises(KeyboardInterrupt):
+                                    health_targets.stop_health_process_tree(process)
+                                child_process.kill.side_effect = None
+                                parent_process.kill.side_effect = None
+                                wait.side_effect = None
+                                self.assertIsNone(health_targets.stop_health_process_tree(process))
+                            else:
+                                error = health_targets.stop_health_process_tree(process)
+                                if fault in {"child_denied", "enumeration_denied", "wait_denied", "survivor"}:
+                                    self.assertIn("process-tree cleanup failed", error)
+                                    process.kill.assert_called_once()
+                                else:
+                                    self.assertIsNone(error)
+                                    parent_process.children.assert_called_once_with(recursive=True)
+                                    process.wait.assert_called_once_with(timeout=health_targets.HEALTH_CLEANUP_SECONDS)
+
         def running(pid: int) -> bool:
             if os.name == "nt":
                 result = subprocess.run(
@@ -962,21 +1220,18 @@ class RepositoryHealthTests(unittest.TestCase):
 
     def test_health_tree_stop_reports_windows_failure_and_bounds_root_reap(self) -> None:
         for failure in (
-            subprocess.CompletedProcess(["taskkill.exe"], 1, "", "access denied"),
-            subprocess.TimeoutExpired(["taskkill.exe"], 10),
-            OSError("taskkill unavailable"),
+            health_targets.psutil.AccessDenied(123),
+            health_targets.psutil.NoSuchProcess(123),
+            OSError("process state unavailable"),
         ):
             with self.subTest(failure=failure):
                 process = mock.Mock(pid=123)
-                kwargs = {"side_effect": failure} if isinstance(failure, Exception) else {"return_value": failure}
                 with mock.patch.object(health_targets.sys, "platform", "win32"), \
-                     mock.patch.object(health_targets.subprocess, "CREATE_NO_WINDOW", 0, create=True), \
-                     mock.patch.object(health_targets.subprocess, "run", **kwargs) as stop:
+                     mock.patch.object(health_targets.psutil, "Process", side_effect=failure):
                     error = health_targets.stop_health_process_tree(process)
                 self.assertIn("process-tree cleanup failed for PID 123", error)
                 process.kill.assert_called_once_with()
                 process.wait.assert_called_once_with(timeout=health_targets.HEALTH_CLEANUP_SECONDS)
-                self.assertEqual(stop.call_args.kwargs["timeout"], health_targets.HEALTH_CLEANUP_SECONDS)
 
 
     def test_health_tree_stop_bounds_failed_reap_after_successful_stop(self) -> None:

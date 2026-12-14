@@ -210,7 +210,7 @@ def run_gh_api(
             and all(isinstance(page, dict) for page in payload)
         ):
             merged = dict(payload[0])
-            for key in ("items", "alerts", "repositories", "workflow_runs", "workflows"):
+            for key in ("items", "alerts", "repositories", "workflow_runs", "workflows", "policies"):
                 if all(isinstance(page.get(key), list) for page in payload):
                     merged[key] = [item for page in payload for item in page[key]]
             payload = merged

@@ -401,9 +401,9 @@ The implemented search boundary has two callers and one search owner:
 | Surface | Responsibility |
 | --- | --- |
 | `hooks/bounded-source-search.py` | Own ripgrep discovery, counts, context extraction, path validation, byte budgeting, in-memory inventories, and direct/pre/post hook interfaces. |
-| `tools/source_search_mcp.py` | Adapt that helper to one read-only STDIO MCP tool, validate the closed input schema, serialize SDK results, and report canonical deployment readiness. |
+| `mcp-servers/source_search_mcp/source_search_mcp.py` | Adapt that helper to one read-only STDIO MCP tool, validate the closed input schema, serialize SDK results, and report canonical deployment readiness. |
 | `scripts/deploy-hooks.py` | Install hook files and merge registrations atomically, placing the search guard before Windows command wrapping. |
-| `tools/pyproject.toml`, `mcp-server.json`, and `pylock.toml` | Declare the managed MCP release, readiness module, package contents, and locked dependencies. |
+| `mcp-servers/source_search_mcp/pyproject.toml`, its `mcp-server.json`, and `scripts/uv.lock` | Declare the managed MCP release, readiness module, package contents, and locked dependencies. |
 
 The MCP adapter uses the repository's pinned MCP SDK. Its wheel carries the
 owning search helper as package data rather than maintaining another search
@@ -770,20 +770,18 @@ acceptance intact; directly requested checks still use normal result reuse.
 The test runner owns
 `.test-diagnostics/pytest-failure.json`. Its shared
 support module stores current failure IDs and deduplicated full, redacted command
-details. Newer local passes remove their failures. Following a successful pytest
-session, the same owner removes cases absent from completely collected,
-unchanged test files, including deleted parameter cases. It removes those cases
-from the current target's saved results and managed diagnostic together. Filters,
-collection errors/skips, interrupts and failed sessions leave missing cases alone.
-Other files and targets remain untouched. Cleanup also reads failure IDs from
-the report so interruption after removing a saved result cannot strand its
-diagnostic. Repeated calls reuse applicable passes. Report replacement uses a
+details. After any successful test run, the runner removes the checkout's
+managed reports, including reports written for other tests. A run satisfied by
+saved passes finishes the same cleanup. Listing tests or running a compatibility
+probe leaves reports available. Individual failure records remain in the result
+store. A successful pytest session retires deleted cases only within completely
+collected, unchanged test files or removed files in the requested scope. Filters,
+collection errors, skips, interrupts and failed sessions cannot establish that a
+case disappeared. Report replacement uses a
 fixed `.in_process.json` sibling, flushed before replacement and removed on
 completion or next startup, including a write interrupted before the first report
-exists. The report disappears when no failure
-still needs attention. Startup finishes report cleanup from newer saved passes
-without tests. A lifecycle caller retires its separate operation report;
-caller-retained external reports and completed builds' Git summaries are preserved.
+exists. A lifecycle caller retires its separate operation report. Callers retain
+external reports, and completed builds keep their Git summaries.
 The writer removes its own partial-write file even beside an external report.
 
 `execute_worktree_build.execute_build()` is the common public Build callable.
@@ -1062,14 +1060,13 @@ member identities, receipt hashes, tags, outputs and dependencies. An unchanged
 member remains at its original version when another member changes. Repeating an
 unchanged combination reuses its bundle receipt without writing another version.
 
-The existing allocator creates the final directory exclusively before source
-version preparation. Common Build commits its declared source changes, then runs
-pre-build checks, the builder and post-build checks. Failed phases prevent that
-package's successful receipt/tag. Finished individual test results remain in the
-worktree's combined result file for correction attempts.
+Build allocates a temporary package directory for each selected version, commits
+its declared source changes, then runs the pre-build checks, builders and any
+post-build checks. A failed phase leaves the packages and completed checks in
+shared Git storage for a retry.
 
-The completion owner writes receipts and summaries directly, creates one
-result-only Git commit, writes artifact receipts and creates immutable tags.
+Once the entire Build passes, completion commits the receipts and summaries
+together, retains the tested packages, and creates their immutable tags.
 Only after every required tag exists does it remove owned requests/diagnostics.
 A repeated ordinary call reads current receipts, files and Git state and
 performs missing effects only. Source/output changes retain their mismatch
@@ -1127,15 +1124,21 @@ a version, artifact receipt, tag or empty receipt-only commit.
    Use repository-owned dependency information to run affected checks and retain
    applicable results. Do not discard an earlier artifact's acceptance or rerun
    its tests merely because a check definition or commit identifier changed.
-4. After every required target succeeds, construct each receipt from the complete
-   successful results and serialize it once. Retain its SHA-256, write its exact
-   bytes and the check summary directly at the declared final worktree paths and
-   create C. If correct construction is not possible, write no receipt. Do not
-   add a separate post-write receipt-validation phase.
-   Targets share prepared source checkpoint B and final receipt commit C, with
-   separate artifact inventories, toolchain identities and test outcomes.
-5. Compare B and C. Only the producer's receipt and check-summary paths may differ;
-   test code, validator code, source, build configuration and locks are inputs.
+4. After every selected package, target and required check succeeds, construct
+   each package's receipt and check summary from its own results. This also applies
+   when there are no post-build checks. Save the bytes in the existing shared
+   pending-build records and publish all final paths in one Git commit, C.
+   A failed downstream check leaves the worktree clean. Dependent builders use
+   the staged packages, and a retry can reuse them and their matching checks.
+   Targets share final receipt commit C, with separate artifact inventories,
+   toolchain identities and test outcomes. If a pending package passes on a
+   descendant of build commit B, its receipt keeps B and records the tested
+   parent of C in `testedCommit`. The original build inputs and supplier
+   identities must still match, and a passing check must identify that tested
+   revision and the exact packages. The branch can advance to C only from that
+   parent.
+5. Only the receipt and check summary may differ between the tested parent and
+   C. Test code, check code, source, build configuration and locks are inputs.
    Account for changed inputs in the index and working folder, including new
    input files, so unstaged edits cannot escape closure. Read each receipt from
    C and compare its bytes with the retained expected hash. These are integrity
@@ -1277,7 +1280,7 @@ repository paths; neither calls `main()`, builds internal command lines, loads
 scripts by filename or captures printed JSON. Script payload packaging includes
 the new module automatically; the shared lock helper keeps its existing mapping.
 
-External programs, including pending-work management and the SDLC operation
+External programs, including the SDLC operation
 runner, use `command.py::run_command_for_json()`. It always starts the supplied
 program through the existing launcher, preserves its working directory,
 environment and retry policy, and decodes one JSON object with its exit code.
@@ -1784,21 +1787,19 @@ Deletion depends on that directory boundary, not saved ownership or usage
 information. A failed deletion stops this build before allocation. Other items,
 other checkouts and accepted versions remain untouched. A crash leaves this
 temporary output for the next build of the same item; success removes it.
-Uncommitted receipts belonging to discarded attempts are removed before their
-temporary bytes. Committed receipt history remains in Git and its version is
-not reassigned to a new attempt. Passing receipts need not already be committed:
-their original checks and packages can finish missing commit/copy/tag effects.
-Completed check outcomes also remain in the existing per-checkout result store
-until receipt completion, so an interrupted receipt write does not discard the
-checked package. The pending-build entry is removed after completion or
-abandonment. A historical completed attempt may still have an obsolete request
-file; reopening its passing receipt removes that file from its own temporary
-directory without using its contents.
+The checkout's shared pending-build entry keeps the builder outcome and completed
+checks. After the whole operation passes it also holds the exact bytes for the
+receipt commit. A fresh Build can finish that commit, retain the tested packages
+and create their tags after an interruption. Completion removes the pending
+entries. A new build replaces an abandoned entry for the same package and target.
+Committed receipts keep their original version. Reopening a historical passing
+receipt removes any obsolete request file from that attempt's temporary
+directory.
 
-Prepared receipts remain at
+Committed receipts appear at
 `.ceratops/build/<unit>/<version>/build_receipt.json`, with
 a target subdirectory for separately qualified targets. Artifacts are produced
-inside that checkout's temporary directory. After their required checks pass,
+inside that checkout's temporary directory. After the whole operation passes,
 completion copies them to `worktrees/<checkout>/<unit>/<version>/<target>/`
 for a task checkout or `beta-stable/<unit>/<version>/<target>/` for
 `release/local`, and writes the artifact receipt last. It removes temporary output
@@ -1808,8 +1809,9 @@ checks and identity. Each version/target's bounded latest failure report is
 producer-owned diagnostics as artifact payload.
 There is no temporary publication tree.
 
-Before creating C, completion checks the exact B inputs and prepared result
-bytes, preserving unrelated staged work. It recognizes an existing C by its
+Completion creates C from the prepared bytes and fast-forwards the checked-out
+branch to C. Git installs the receipt files together and preserves unrelated
+staged work. Completion recognizes an existing C by its
 parent B, declared result-only diff, `Ceratops-Attempt` trailer and committed
 hashes. It writes target artifact receipts, then creates the immutable tag.
 Existing identical receipts/tags complete their effects; a malformed partial
@@ -1987,22 +1989,20 @@ or whole-system recovery.
 
 ### Shipped task work and planned abandoned-work cleanup
 
-After the merge, `retire_shipped_work.py finalize` removes only the eligible
-task branches recorded by a promotion in the shipped history. A missing record
-selects none. An older record in that history can identify eligible branches
-even after a direct release commit. An unrelated record remains untouched.
-Worktree removal requires clean Git state, including untracked files, and its
-current head must still equal its recorded tip. Standalone `cleanup` can
-discover other shipped branches and worktrees across the repository.
+After merge and local synchronization, Ship calls the standalone cleanup.
+A local branch can be removed when its exact tip is in the freshly fetched
+default branch, even if it has no worktree. Cleanup preserves dirty, locked,
+in-use, unavailable or changed worktrees. A retry uses the merged Git history.
 The existing thread catalog is read-only and identifies exact task-temp owners.
 The primary checkout, main/master, reusable `release/local` and locked worktrees
 remain protected. Current state is checked before removal, and expected-head Git
 transactions protect branch deletion.
 
 The helper owns one unfinished path/ref-bound record per target under
-`<common-git-dir>/ceratops/repository-lifecycle/shipped-cleanup/` and one reusable
-native lock beside that directory. Startup resumes unfinished removals before
-discovering new candidates and removes orphaned owned atomic-write siblings.
+`<common-git-dir>/ceratops/repository-lifecycle/shipped-cleanup/` and shares
+Ship’s release lock. Recovery uses the fetched default branch and completes
+unfinished removals before applying new ones. Cleanup removes orphaned result
+stores only when the recorded checkout is absent from disk and from Git.
 Success removes the exact record and sibling, then the empty record directory;
 no completed history is retained. Directory identity prevents recovery from
 deleting a replacement path. This cleanup leaves remote refs, accepted artifacts
@@ -2016,10 +2016,6 @@ UUID groups under `<repo-parent>/tmp/<repo-name>`, using the existing scoped
 temp owner. Redirected roots and matching links stop removal. A temp-removal
 failure retains the same unfinished record, so recovery can finish scratch
 cleanup after the worktree is gone without touching other tasks' data.
-Exact matching promotion sources enter `deleting` before Git removal and are
-retired through the existing scope owner after ref deletion. Other entries remain
-untouched. This handoff lets preflight consume a completed interrupted deletion
-without treating the missing branch as unresolved work.
 
 4A implements own-request-only completion without checkpoint locks. Step 20C
 connects the dedicated cleanup script to exact removed/absent worktree records.
@@ -2075,7 +2071,7 @@ they do not rename old files, alter tags or rerun accepted builds/tests.
 | `<destination>/locks/install` | Planned in steps 17–19; use the same helper and unfinished-run flag across source worktrees, through generation production, activation and cleanup. Retain the file; no mandatory OS process groups. |
 | Committed build receipt and check summary | Producer; current record plus at most two predecessors per unit/check group in the checkout; Git commit history supplies historical retrieval without an extra record database |
 | `ceratops/artifacts/<unit>/<version>/` with optional target subdirectory | Artifact store; immutable artifacts, dependencies and artifact receipt. The 4F retention functions keep each unpromoted worktree's latest approved build and the separate shared/destination selections described above. Unconnected callers retain the existing current-plus-two policy per repository/unit/target and version class until their planned adoption. |
-| `.ceratops/build/<unit>/<version>/build_receipt.json` with optional target directory | Operation runner; directly written final result, validated and reused by exact bytes, committed at C with its check summary and retained historically by Git |
+| `.ceratops/build/<unit>/<version>/build_receipt.json` with optional target directory | Build completion publishes all selected receipts and their check summaries in result commit C. Git retains those exact bytes. |
 | `artifacts/worktrees/<checkout>/_in-test/<unit>/<version>/` with optional target directory | Temporary build/test output; one build runs per worktree. Passing target receipts and saved check outcomes preserve checked work until storage/tag completion. Exclusive directory creation allocates the version. Cleanup removes unfinished output only within that checkout/item. |
 | `artifacts/<unit>/<version>/.diagnostics/<target>.json` | Completion owner; one bounded directly replaced report per version/target, removed after that build completes. Separate from accepted evidence. |
 
@@ -2157,11 +2153,7 @@ removed names, destination, source commit, transaction ID and runtime-cleanup de
 The MCP installer follows the same separation and also returns the manager's
 complete `maintenance` object (`removed`, `deferred`, `errors`).
 
-Promote keeps its elapsed seconds in the existing branch record at
-`<git-common-dir>/ceratops/repository-lifecycle/promotions/sha256-<branch-hash>.json`.
-Only a live record for the accepted commit receives timings. Ship and source
-cleanup use the branch, commit and sources even when timings are absent.
-The public command returns the outcome directly.
+Promote returns the accepted commit, check outcomes and elapsed times to its caller.
 
 Repository Install dispatches the skill or MCP installer named by the SDLC
 declaration. A failed installation returns its cause and the command for the
@@ -2462,14 +2454,6 @@ replacement schema. Shared unchanged-input reuse and the scoped Docs-and-Claims
 runner adoption implement plan 6A; affected-check planning, broader history
 assembly and release/receipt adoption remain later work.
 
-Promotion scope files contain source branches selected for later cleanup, not
-references that keep old local test executions. The explicit one-time
-`manage-pending-work.py --repo-root <worktree> discard-check-references
---target-branch <branch>`
-command removes the former `check_results` field under the existing release lock.
-It preserves source branch records and deletes a scope containing no source work.
-Ordinary scope reads do not perform conversion. Repeating the command after an
-interruption finishes the edit without touching test results or source branches.
 Local results use the worktree's current file; completed builds use their Git summary.
 
 `read_check_environment.py` observes the declared locked child interpreter,
@@ -2491,14 +2475,14 @@ writers compare the same inputs before and after their actual callback.
 the `dependency-review` command. It extends the caller's existing repository
 scope with Renovate PRs and dashboard problems, alongside Dependabot PRs and
 alerts. Both providers use the existing PR evidence and approval handling.
-GitHub activity does not establish a successful hosted Renovate job. Repository
-health's existing local collector invokes the pinned Renovate CLI to read JSON,
-JSONC or JSON5 and apply shared presets. It returns the resulting settings,
-detected dependency files, and native errors. It does not implement another
-preset or package-version resolver, and it does not read hosted job logs.
+RepoHealth and the weekly review share `collect_dependency_coverage()`. It
+reads the files Renovate lists in its GitHub Dependency Dashboard and matches
+them against the default branch’s Dependabot settings. It reads workspace
+declarations from GitHub on the branch Renovate scans, including members
+beside the workspace directory. Dashboard omissions do not establish a
+coverage gap. Repository setup can still use the pinned Renovate CLI on its
+own checkout.
 
-`collect_dependency_coverage()` extends the previous Dependabot collection. Setup,
-health and dependency review honor the repository’s effective dependency scope.
 The compatibility contract limits updates to the files maintained locally in
 AuTopsy and the two imported Codex application repositories. A narrower Renovate
 scope narrows coverage further.
@@ -2509,15 +2493,13 @@ an entry when it would also update upstream-owned files. New entries cover the
 actual manifest/workspace directories and group minor/patch updates while
 preserving existing schedules and custom groups. Shared defaults and the native
 Renovate version live in the compatibility contract. For the configured GitHub owners,
-Ceratops reads `renovate-config/org-inherited-config.json`. When `requireConfig`
-is
-`ignored`, the owner’s policy controls extraction, including `.python-version`.
-Setup omits the local preset file and its CI steps. A checkout that still contains
-an ignored local config reports incomplete coverage because the pinned CLI would
-read it. The shared preset repository
-keeps the CI checks for the policy it publishes. Other installations can still
-use a repository config. The GitHub alert and Dependabot settings keep their own
-scope.
+Ceratops reads `renovate-config/org-inherited-config.json`. When
+`requireConfig` is `ignored`, the owner’s policy controls extraction, including
+`.python-version`. Setup omits the local preset file and its CI steps. The
+weekly review lists an ignored local configuration as an informational finding.
+The shared preset repository keeps the CI checks for the policy it publishes.
+Other installations can still use a repository config. GitHub alerts and
+Dependabot settings keep their own scope.
 
 The compatibility command's `--dependency-policy-only` mode calls that same
 dependency collection and policy writer without preparing skills, SDLC,

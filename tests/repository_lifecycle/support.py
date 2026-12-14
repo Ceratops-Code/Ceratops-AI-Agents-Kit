@@ -28,7 +28,6 @@ SECTION_MANIFEST_TEMPLATE = (
 )
 OPERATION_RUNNER = REPOSITORY_LIFECYCLE_SCRIPTS / "repository_operation.py"
 PROMOTE_REPOSITORY = REPOSITORY_LIFECYCLE_SOURCE / "scripts" / "promote-repository.py"
-MANAGE_PENDING_WORK = REPOSITORY_LIFECYCLE_SOURCE / "scripts" / "manage-pending-work.py"
 SHIP_REPOSITORY = REPOSITORY_LIFECYCLE_SOURCE / "scripts" / "ship-repository.py"
 PR_WORKFLOW_SCRIPTS = REPOSITORY_LIFECYCLE_SOURCE / "scripts"
 PR_WORKFLOW_ENTRYPOINT = PR_WORKFLOW_SCRIPTS / "github_pr_workflow" / "__main__.py"
@@ -127,7 +126,7 @@ def prepare_repository_lifecycle_repo(
     remote = tmp_path / "remote.git"
     repo = tmp_path / "repo"
     log = tmp_path / "deploy.log"
-    assert run_git(tmp_path, "init", "--bare", str(remote)).returncode == 0
+    assert run_git(tmp_path, "init", "--bare", "-b", "main", str(remote)).returncode == 0
     repo.mkdir()
     assert run_git(repo, "init", "-b", "main").returncode == 0
     assert run_git(repo, "config", "user.email", "test@example.invalid").returncode == 0
@@ -265,28 +264,6 @@ def prepare_divergent_promotion_repo(
     assert run_git(repo, "commit", "-m", "release change").returncode == 0
     release_head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
     return repo, source_worktree, source_head, release_head, environment
-
-
-def run_pending_work(
-    repo: pathlib.Path,
-    command: str,
-    *arguments: str,
-) -> subprocess.CompletedProcess[str]:
-    """Run one generic pending-work operation."""
-
-    return subprocess.run(
-        [
-            sys.executable,
-            str(MANAGE_PENDING_WORK),
-            "--repo-root",
-            str(repo),
-            command,
-            *arguments,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
 
 
 def fixture_with_tools(document):

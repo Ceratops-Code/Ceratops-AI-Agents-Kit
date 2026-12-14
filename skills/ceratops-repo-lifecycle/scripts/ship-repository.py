@@ -99,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     print(json.dumps(result, separators=(",", ":")))
-    return 2 if result.get("status") in {"pending_work", "decision_required"} else 0
+    return 2 if result.get("status") in {"pending_work", "decision_required", "release_preparation_required"} else 0
 
 
 if __name__ == "__main__":

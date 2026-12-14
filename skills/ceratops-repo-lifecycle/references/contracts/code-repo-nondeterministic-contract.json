@@ -23,6 +23,7 @@
       "id": "ND.code.public-content-quality",
       "applies_when": "Public or internal content files are expected.",
       "review_required": "Confirm README, license, security policy, contribution guide, code of conduct, examples, installation documentation, issue forms, pull-request templates, and support documentation are repository-specific rather than placeholders.",
+      "deterministic_check_ids": ["content.required_files_presence"],
       "evidence_keys": ["local.files", "local.texts"]
     },
     {
@@ -34,13 +35,15 @@
     {
       "id": "ND.code.workflow-intent-and-pin-verification",
       "applies_when": "The repository has workflow files.",
-      "review_required": "Confirm each workflow has a valid purpose, release workflows match artifact surfaces, full-SHA comments identify the intended release, and reusable-workflow tags are deliberate.",
+      "review_required": "Assess workflow purpose, release intent, release-comment meaning, and any deliberately permitted reusable-workflow tags after consuming deterministic reference-pinning results.",
+      "deterministic_check_ids": ["actions.workflow_sha_pinning"],
       "evidence_keys": ["local.workflows"]
     },
     {
       "id": "ND.code.dependabot-policy-fit",
       "applies_when": "Package manifests or .github/dependabot.yml are present.",
-      "review_required": "Confirm ecosystems, grouping, open-pull-request limits, private registries, labels, and update cadence fit the repository instead of only being syntactically valid.",
+      "review_required": "Assess whether grouping, pull-request limits, registry access, labels, and update cadence fit the intended maintenance policy; consume deterministic ecosystem, directory, configuration, and schedule results.",
+      "deterministic_check_ids": ["security.dependabot_config_file", "security.dependency_maintenance_policy"],
       "evidence_keys": ["local.dependabot", "repository.content.dependabot"]
     },
     {

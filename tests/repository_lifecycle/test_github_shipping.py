@@ -12,7 +12,6 @@ import pytest
 
 from tests.repository_lifecycle.support import (
     load_pr_workflow_module,
-    run_pending_work,
 )
 from tests.support.repositories import run_git
 
@@ -250,6 +249,9 @@ def test_ensure_pr_metadata_preserves_overrides_and_existing_fields(
     ).returncode == 0
     head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
     pr = {"number": 66, "headRefOid": head, "state": "OPEN"}
+    accepted_push = title is None and body is None
+    if accepted_push and existing:
+        assert run_git(repo, "push", "origin", f"{local_base}:refs/heads/release/local").returncode == 0
     responses = iter([pr if existing else None, pr])
     monkeypatch.setattr(ensure_pr, "_open_pr", lambda args: next(responses))
     original_output = ensure_pr.require_output
@@ -266,10 +268,15 @@ def test_ensure_pr_metadata_preserves_overrides_and_existing_fields(
     def publish(command: list[str], *, cwd: pathlib.Path) -> None:
         assert cwd == repo
         if command[0] == "git":
-            if command[3] == "fetch":
+            if command[3] in {"fetch", "branch"}:
                 original_success(command, cwd=cwd)
                 return
-            assert command[3:] == ["push", "-u", "origin", "release/local:release/local"]
+            if accepted_push:
+                assert f"--force-with-lease=refs/heads/release/local:{local_base if existing else ''}" in command
+                assert command[-1] == f"{head}:refs/heads/release/local"
+                original_success(command, cwd=cwd)
+            else:
+                assert command[3:] == ["push", "-u", "origin", "release/local:release/local"]
             pushes.append(command)
             return
         captured_body = None
@@ -285,7 +292,14 @@ def test_ensure_pr_metadata_preserves_overrides_and_existing_fields(
         ["--repo-root", str(repo), "--head-branch", "release/local", "--base-branch", "staging"]
     )
     arguments.title, arguments.body = title, body
+    if accepted_push:
+        arguments.accepted_commit = head
+        arguments.require_base_in_source = True
+        arguments.prepared_remote_heads = {"staging": remote_base, "release/local": local_base if existing else None}
     assert ensure_pr.ensure_pr(arguments)["status"] == "pr_ready"
+    if accepted_push:
+        assert run_git(repo, "ls-remote", "origin", "refs/heads/release/local").stdout.split()[0] == head
+        assert run_git(repo, "rev-parse", "--abbrev-ref", "release/local@{upstream}").stdout.strip() == "origin/release/local"
     assert run_git(repo, "rev-parse", "staging").stdout.strip() == local_base
     assert run_git(repo, "rev-parse", "origin/staging").stdout.strip() == remote_base
     assert len(pushes) == 1
@@ -1010,16 +1024,19 @@ def test_ship_reconciles_merged_pr_before_actions_outage(
     for git_args in (("init", "-b", "main"), ("config", "user.name", "Test"),
                      ("config", "user.email", "test@example.invalid"),
                      ("commit", "--allow-empty", "-m", "base"), ("remote", "add", "origin", str(remote)),
-                     ("switch", "-c", "release/local"), ("commit", "--allow-empty", "-m", "approved change")):
+                     ("switch", "-c", "release/local")):
         completed = run_git(repo, *git_args)
         assert completed.returncode == 0, completed.stderr
+    (repo / ".gitignore").write_bytes(b"/.test-diagnostics/\n")
+    assert run_git(repo, "add", ".gitignore").returncode == 0
+    assert run_git(repo, "commit", "-m", "ignore local test reports").returncode == 0
+    diagnostic = repo / ".test-diagnostics" / "pytest-failure.json"
+    diagnostic.parent.mkdir()
+    diagnostic.write_bytes(b'{"test": "previous failure"}\n')
     head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
     worktree = tmp_path / "worktrees" / repo.name / "accepted"
     branch = "codex/accepted"
     assert run_git(repo, "worktree", "add", "-b", branch, str(worktree), head).returncode == 0
-    recorded = run_pending_work(repo, "record", "--target-branch", "release/local",
-                                "--target-commit", head, "--source-branch", branch)
-    assert recorded.returncode == 0, recorded.stderr
     # Model a completed GitHub merge while the local main and remote release branches still lag.
     merged = run_git(repo, "commit-tree", "HEAD^{tree}", "-p", "main", "-p", head, "-m", "merge release")
     assert merged.returncode == 0, merged.stderr
@@ -1050,90 +1067,22 @@ def test_ship_reconciles_merged_pr_before_actions_outage(
         assert run_git(repo, "rev-parse", "main").stdout.strip() == merge_commit
         assert run_git(repo, "rev-parse", "release/local").stdout.strip() == merge_commit
         assert run_git(remote, "rev-parse", "release/local").stdout.strip() == merge_commit
+        assert diagnostic.read_bytes() == b'{"test": "previous failure"}\n'
         assert not worktree.exists()
         assert run_git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 1
         assert lookup.call_args.args[1] == {"owner": "example", "name": "repository", "commit": selected, "cursor": None}
     assert lookup.call_count == 2
 
 
-@pytest.mark.parametrize(
-    "prefix",
-    ["build(deps): ", "build(deps-dev): ", "chore(deps): ", "chore(deps-dev): "],
-)
-def test_dependabot_bump_title_accepts_configured_prefixes(
-    monkeypatch: pytest.MonkeyPatch,
-    prefix: str,
+@pytest.mark.parametrize(("constraint", "expected"), [
+    ("<7,>=6.14.2", "6.14.2"), (">=6.16.1,<7", "6.16.1"), (">=6.16.1,>=6.17.0,<7", None),
+    ("^8.4.0", "8.4.0"), ("==2.0.4", "2.0.4"), ("3.15", "3.15"), ("*", None),
+])
+def test_dependency_declaration_selects_unambiguous_version(
+    monkeypatch: pytest.MonkeyPatch, constraint: str, expected: str | None,
 ) -> None:
     dependency = load_pr_workflow_module(monkeypatch, "dependency_evidence")
-
-    update = dependency.parse_update(
-        f"{prefix}bump ruff from 0.16.8 to 0.16.9 in /scripts",
-        [{"path": "scripts/uv.lock"}],
-        [],
-    )
-
-    assert update == {
-        "package": "ruff",
-        "current_version": "0.16.8",
-        "target_version": "0.16.9",
-        "path_hint": "/scripts",
-        "ecosystem": "pip",
-        "update_type": "patch",
-    }
-
-
-def test_dependabot_bump_title_rejects_unconfigured_prefix(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dependency = load_pr_workflow_module(monkeypatch, "dependency_evidence")
-
-    update = dependency.parse_update(
-        "ci(deps): bump ruff from 0.16.8 to 0.16.9 in /scripts",
-        [{"path": "scripts/uv.lock"}],
-        [],
-    )
-
-    assert update["package"] is None
-    assert update["current_version"] is None
-    assert update["target_version"] is None
-
-
-def test_dependabot_requirement_range_title_projects_concrete_minimum(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dependency = load_pr_workflow_module(monkeypatch, "dependency_evidence")
-
-    update = dependency.parse_update(
-        "Update pypdf requirement from <7,>=6.14.2 to >=6.16.1,<7",
-        [{"path": "requirements-dev.txt"}],
-        [],
-    )
-
-    assert update == {
-        "package": "pypdf",
-        "current_version": "6.14.2",
-        "target_version": "6.16.1",
-        "path_hint": None,
-        "ecosystem": "pip",
-        "update_type": "minor",
-    }
-
-
-def test_dependabot_requirement_range_title_rejects_ambiguous_minimum(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dependency = load_pr_workflow_module(monkeypatch, "dependency_evidence")
-
-    update = dependency.parse_update(
-        "Update pypdf requirement from >=6.14.2,<7 to >=6.16.1,>=6.17.0,<7",
-        [{"path": "requirements-dev.txt"}],
-        [],
-    )
-
-    assert update["package"] == "pypdf"
-    assert update["current_version"] == "6.14.2"
-    assert update["target_version"] is None
-    assert update["update_type"] == "unknown"
+    assert dependency.declared_version(constraint, "package") == expected
 
 
 @pytest.mark.parametrize(

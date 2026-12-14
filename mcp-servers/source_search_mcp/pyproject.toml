@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "source_search_mcp"
-version = "1.0.3"
+version = "1.0.4"
 description = "Read-only local bounded source search with complete paginated inventories"
 requires-python = ">=3.14,<3.15"
 dependencies = ["mcp==2.3.0", "anyio==4.16.0", "jsonschema==4.26.0", "ripgrep-bin==15.2.0"]
@@ -13,7 +13,7 @@ dependencies = ["mcp==2.3.0", "anyio==4.16.0", "jsonschema==4.26.0", "ripgrep-bi
 include = ["/source_search_mcp.py"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"../hooks/bounded-source-search.py" = "source_search_mcp_support/bounded-source-search.py"
+"../../hooks/bounded-source-search.py" = "source_search_mcp_support/bounded-source-search.py"
 
 [tool.ceratops]
-dependency-project = "../scripts"
+dependency-project = "../../scripts"

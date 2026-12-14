@@ -53,17 +53,12 @@ and publication.
 
 ### Skill-Specific Rules
 
-- Keep local promotion, GitHub publication, guarded merge, synchronization,
-  deployment routing, repository compatibility, and shipped-task cleanup in
-  this skill.
 - Execute named SDLC entries through `scripts/repository_operation.py` with
   `--repo-root PATH --sdlc-contract PATH --operation LOCATION`; repeat the last
   flag in order. Locations use `repository.actions.ACTION` or
   `deliverables.KIND.NAME.actions.ACTION`.
-- `--prepare-only` reports tool capabilities, build order, and file requirements.
-  The operation runner completes or reuses required builds for the requested
-  action. A structured `steps.handoff` is pending work for the named lifecycle,
-  not evidence that validation, installation, or publication completed.
+- Treat `--prepare-only` as preparation only. Follow pending handoffs through
+  the named lifecycle before reporting the requested domain action complete.
 - When Build or Promote returns `version_decision_required`, recommend
   each requested deliverable or bundle version from its current version and
   returned Git diff, stating the resulting version and reason. Ask the user only
@@ -72,36 +67,20 @@ and publication.
   `--version-source-commit` and pass choices through `--version-choices`.
   Let the command write version files.
   This status requests a model decision; report command failures separately.
-- Reject SDLC v1 through v3 in the shared loader and require the repository to
-  upgrade its contract before any operation executes. Installer release-number
-  differences alone do not establish incompatibility.
-- Apply new compatibility declarations as SDLC v4 with separate validation and
-  tests. Compatibility checks and application must accept existing v5
-  declarations, preserve their v5-only data, and never rewrite them to v4.
-- Read declared tool requirements before setup. Run only explicitly requested
+- Installer release-number differences alone do not establish incompatibility.
+- Use returned prerequisites for setup. Run only explicitly requested
   bootstrap, installation, or publication actions.
-- For SDLC v4 or v5, run skill-owned deterministic action bindings through the
-  SDLC engine. Return unresolved routes as blockers before dependent mutation.
-  CI defers every skill handoff without claiming its action completed.
+- Run skill-owned action bindings through the SDLC engine; resolve returned
+  handoffs before dependent work.
 - Run promotion, shipping, publication, and deployment through their lifecycle
   helpers; accept their gate decisions and do not independently rerun completed
   gates.
-- Treat `completed` as command completion; validate retained
-  `step_results[].result` independently against the producer's schema and
-  status.
-  Preserve those values and reuse saved results; never replay completed
-  deployment
-  or publication solely to recover missing output.
-- Keep ordinary repository-check failures, including `validation_failed` and `tests_failed`,
-  inside the active action: diagnose and repair in the selected task worktree,
-  commit, then repeat promotion for the new commit. Do not
-  perform later deployment or remote mutation before successful validation and tests.
-  Stop only when safe authorized repair cannot proceed, naming the exact cause.
-- Use `references/merge-pr.md` for standalone PR finalization. Integrated ship
-  must preserve every readiness, CI, Codex-review, and exact-head gate before
-  its final admin merge.
-- Limit promotion checks to the selected task branches. After the PR merges,
-  Ship can remove eligible worktrees named by a promotion in the shipped history.
+- Treat `completed` as command completion; determine domain outcomes from the
+  producer's status under its declared contract. Reuse returned results; never
+  replay a completed effect solely to recover missing output.
+- On repository-check failure, make safe authorized repairs in the selected
+  task worktree, commit, and retry the selected lifecycle operation. Report
+  the cause when repair cannot proceed within scope.
 
 ### Boundaries
 

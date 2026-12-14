@@ -16,10 +16,8 @@ GH_SCRIPTS = ROOT / "skills" / "ceratops-repo-lifecycle" / "scripts"
 sys.path.insert(0, str(GH_SCRIPTS))
 
 from github_pr_workflow import (
-    dependency_finalization,
     ensure_pr,
     merge,
-    preserve_check_references,
     ship,
     ship_pull_request,
     sync,
@@ -151,7 +149,7 @@ class SyncTests(unittest.TestCase):
             def status_output(command: list[str], *, cwd: pathlib.Path) -> str:
                 if command[-2:] == ["branch", "--show-current"]:
                     return "task"
-                self.assertEqual(command[-2:], ["status", "--porcelain"])
+                self.assertEqual(command[-3:], ["status", "--porcelain", "--untracked-files=no"])
                 return "dirty" if cwd == dirty_worktree else ""
 
             with (
@@ -171,7 +169,7 @@ class SyncTests(unittest.TestCase):
                 mock.patch.object(sync, "require_success") as run,
                 mock.patch.object(sync.git_branches, "_selected_worktree", return_value=None),
                 mock.patch.object(sync, "release_write_context", return_value=nullcontext()),
-                self.assertRaisesRegex(sync.SyncError, "worktree is dirty"),
+                self.assertRaisesRegex(sync.SyncError, "changes to tracked files"),
             ):
                 sync.sync_main(
                     argparse.Namespace(
@@ -256,68 +254,142 @@ class SyncTests(unittest.TestCase):
             self.git(root, "clone", str(remote), str(publisher))
             self.git(publisher, "config", "user.email", "test@example.invalid")
             self.git(publisher, "config", "user.name", "Sync Test")
-            self.git(publisher, "commit", "--allow-empty", "-m", "merged")
+            (publisher / "incoming.txt").write_bytes(b"published\n")
+            (publisher / "visible.txt").write_bytes(b"published too\n")
+            (publisher / ".gitignore").write_bytes(b"/.test-diagnostics/\n")
+            self.git(publisher, "add", ".")
+            self.git(publisher, "commit", "-m", "merged")
             self.git(publisher, "push", "origin", "main")
             expected_head = self.git(publisher, "rev-parse", "HEAD")
 
-            result = sync.sync_main(
-                argparse.Namespace(
-                    repo_root=ship_worktree,
-                    main_branch="main",
-                    remote_name="origin",
-                    align_branch=["ship"],
-                )
+            args = argparse.Namespace(
+                repo_root=ship_worktree, main_branch="main", remote_name="origin",
+                align_branch=["ship"], confirm_previous_commands_stopped=True,
             )
+            diagnostic = main_worktree / ".test-diagnostics" / "pytest-failure.json"
+            diagnostic.parent.mkdir()
+            diagnostic.write_bytes(b"last test failure\n")
+            (main_worktree / ".git" / "info" / "exclude").write_bytes(b"/incoming.txt\n")
+            for checkout in (main_worktree, ship_worktree):
+                (checkout / "incoming.txt").write_bytes(b"local copy\n")
+            (main_worktree / "visible.txt").write_bytes(b"untracked copy\n")
+            old_main = self.git(main_worktree, "rev-parse", "HEAD")
+            old_ship = self.git(ship_worktree, "rev-parse", "HEAD")
+            # Main takes both published files. The separate integration checkout
+            # still refuses an overwrite, after main has finished updating.
+            with self.assertRaisesRegex(sync.CommandError, "incoming.txt"):
+                sync.sync_main(args)
+            self.assertEqual(self.git(main_worktree, "rev-parse", "HEAD"), expected_head)
+            self.assertEqual((main_worktree / "incoming.txt").read_bytes(), b"published\n")
+            self.assertEqual((main_worktree / "visible.txt").read_bytes(), b"published too\n")
+            self.assertEqual(self.git(ship_worktree, "rev-parse", "HEAD"), old_ship)
+            self.assertEqual((ship_worktree / "incoming.txt").read_bytes(), b"local copy\n")
+            (ship_worktree / "incoming.txt").rename(ship_worktree / "saved-local-copy.txt")
 
-            self.assertEqual(result["head"], expected_head)
-            self.assertEqual(result["aligned_branches"], ["ship"])
-            self.assertEqual(self.git(main_worktree, "rev-parse", "main"), expected_head)
-            self.assertEqual(self.git(ship_worktree, "rev-parse", "ship"), expected_head)
-            self.assertEqual(
-                self.git(ship_worktree, "branch", "--show-current"),
-                "ship",
-            )
+            for _ in range(2):
+                result = sync.sync_main(args)
+                self.assertEqual(result["head"], expected_head)
+                self.assertEqual(result["aligned_branches"], ["ship"])
+                self.assertEqual(diagnostic.read_bytes(), b"last test failure\n")
+                self.assertEqual((ship_worktree / "saved-local-copy.txt").read_bytes(), b"local copy\n")
+                for checkout, branch in ((main_worktree, "main"), (ship_worktree, "ship")):
+                    self.assertEqual(self.git(checkout, "branch", "--show-current"), branch)
+                    self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), expected_head)
+                    self.assertEqual((checkout / "incoming.txt").read_bytes(), b"published\n")
 
-    def test_sync_preserves_switch_path_when_main_is_not_checked_out(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root = pathlib.Path(temporary_directory)
             with (
-                mock.patch.object(
-                    sync.git_branches,
-                    "_branch_worktrees",
-                    return_value={"ship": repo_root},
-                ),
-                mock.patch.object(sync, "_assert_clean"),
-                mock.patch.object(sync, "require_success") as run,
-                mock.patch.object(sync.git_branches, "require_success", new=run),
-                mock.patch.object(sync, "require_output", return_value="a" * 40),
-                mock.patch.object(sync.git_branches, "_selected_worktree", return_value=None),
-                mock.patch.object(sync.git_branches, "_branch_head", return_value="a" * 40),
-                mock.patch.object(sync.git_branches, "fast_forward_branch") as fast_forward,
-                mock.patch.object(sync, "release_write_context", return_value=nullcontext()),
+                mock.patch.object(sync.git_branches, "_branch_head", side_effect=[expected_head, old_main]),
+                mock.patch.object(sync.git_branches, "align_branch") as align,
+                self.assertRaisesRegex(sync.SyncError, "moved during synchronization"),
             ):
-                sync.sync_main(
-                    argparse.Namespace(
-                        repo_root=repo_root,
-                        main_branch="main",
-                        remote_name="origin",
-                        align_branch=["ship"],
-                    )
-                )
+                sync.sync_main(args)
+            align.assert_not_called()
+            (main_worktree / "incoming.txt").write_bytes(b"my edit\n")
+            for staged in (False, True):
+                if staged:
+                    self.git(main_worktree, "add", "incoming.txt")
+                with self.assertRaisesRegex(sync.SyncError, "changes to tracked files"):
+                    sync.sync_main(args)
+                self.assertEqual((main_worktree / "incoming.txt").read_bytes(), b"my edit\n")
+            self.git(main_worktree, "commit", "-m", "local only")
+            local_head = self.git(main_worktree, "rev-parse", "HEAD")
+            with self.assertRaisesRegex(sync.SyncError, "Cannot fast-forward"):
+                sync.sync_main(args)
+            self.assertEqual(self.git(main_worktree, "rev-parse", "HEAD"), local_head)
 
-        fast_forward.assert_called_once_with(
-            repo_root, "origin/main", expected_old_commit="a" * 40,
-        )
-        commands = [call.args[0] for call in run.call_args_list]
-        self.assertIn(sync._git(repo_root, "switch", "main"), commands)
-        self.assertIn(
-            sync._git(repo_root, "branch", "-f", "ship", "main"),
-            commands,
-        )
-        self.assertNotIn(
-            sync._git(repo_root, "switch", "-C", "ship", "main"),
-            commands,
-        )
+    def test_sync_advances_unused_main_before_switching(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = pathlib.Path(temporary_directory)
+            repo, remote = root / "repo", root / "remote.git"
+            self.git(root, "init", "--bare", "-b", "main", str(remote))
+            self.git(root, "init", "-b", "main", str(repo))
+            self.git(repo, "config", "user.email", "test@example.invalid")
+            self.git(repo, "config", "user.name", "Sync Test")
+            self.git(repo, "commit", "--allow-empty", "-m", "base")
+            self.git(repo, "remote", "add", "origin", str(remote))
+            self.git(repo, "branch", "ship")
+            self.git(repo, "switch", "-c", "publisher")
+            incoming = repo / "incoming.txt"
+            incoming.write_bytes(b"published\n")
+            ignored = repo / "incoming[1].txt"
+            ignored.write_bytes(b"published settings\n")
+            nested = repo / "folder" / "nested.txt"
+            nested.parent.mkdir()
+            nested.write_bytes(b"published nested file\n")
+            self.git(repo, "add", ".")
+            self.git(repo, "commit", "-m", "published change")
+            self.git(repo, "push", "origin", "HEAD:main")
+            target = self.git(repo, "rev-parse", "HEAD")
+            self.git(repo, "switch", "ship")
+            incoming.write_bytes(b"untracked local copy\n")
+            nested.parent.write_bytes(b"local file in the way\n")
+            (repo / ".git" / "info" / "exclude").write_bytes(b"/incoming*.txt\n!/incoming.txt\n")
+            ignored.write_bytes(b"ignored local copy\n")
+            unrelated = repo / "incoming1.txt"
+            unrelated.write_bytes(b"keep me\n")
+
+            args = argparse.Namespace(
+                repo_root=repo, main_branch="main", remote_name="origin",
+                align_branch=["ship"], confirm_previous_commands_stopped=True,
+            )
+            old_ship = self.git(repo, "rev-parse", "ship")
+            # Git cannot switch while the index is locked. Retry after the
+            # interruption must use the already advanced main and finish normally.
+            index_lock = repo / ".git" / "index.lock"
+            index_lock.touch()
+            with self.assertRaisesRegex(sync.CommandError, "index.lock"):
+                sync.sync_main(args)
+            self.assertEqual(self.git(repo, "branch", "--show-current"), "ship")
+            self.assertEqual(self.git(repo, "rev-parse", "main"), target)
+            self.assertEqual(unrelated.read_bytes(), b"keep me\n")
+            index_lock.unlink()
+            with (
+                mock.patch.object(sync.git_branches, "align_branch", side_effect=InterruptedError("after switch")),
+                self.assertRaises(InterruptedError),
+            ):
+                sync.sync_main(args)
+            self.assertEqual(self.git(repo, "branch", "--show-current"), "main")
+            self.assertEqual(self.git(repo, "rev-parse", "ship"), old_ship)
+            self.assertEqual(incoming.read_bytes(), b"published\n")
+            self.assertEqual(ignored.read_bytes(), b"published settings\n")
+            self.assertEqual(nested.read_bytes(), b"published nested file\n")
+            for _ in range(2):
+                self.assertEqual(sync.sync_main(args)["head"], target)
+                self.assertEqual(self.git(repo, "branch", "--show-current"), "main")
+                self.assertEqual(self.git(repo, "rev-parse", "ship"), target)
+                self.assertEqual(incoming.read_bytes(), b"published\n")
+                self.assertEqual(unrelated.read_bytes(), b"keep me\n")
+
+            self.git(repo, "commit", "--allow-empty", "-m", "local only")
+            local_head = self.git(repo, "rev-parse", "HEAD")
+            self.git(repo, "switch", "ship")
+            with self.assertRaisesRegex(sync.CommandError, "rejected"):
+                sync.sync_main(args)
+            self.assertEqual(self.git(repo, "rev-parse", "main"), local_head)
+            self.assertEqual(self.git(repo, "branch", "--show-current"), "ship")
+            self.git(repo, "branch", "-m", "main", "saved-local-main")
+            self.assertEqual(sync.sync_main(args)["head"], target)
+            self.assertEqual(self.git(repo, "rev-parse", "--abbrev-ref", "main@{upstream}"), "origin/main")
 
     def test_dirty_separate_main_worktree_blocks_before_fetch(self) -> None:
         self.assert_dirty_worktree_blocks(
@@ -371,10 +443,8 @@ class SyncTests(unittest.TestCase):
                     return "main"
                 if command[-4:] == ["worktree", "list", "--porcelain", "-z"]:
                     return porcelain
-                if command[-2:] == ["status", "--porcelain"]:
+                if command[-3:] == ["status", "--porcelain", "--untracked-files=no"]:
                     return ""
-                if command[-2:] == ["rev-parse", "main"]:
-                    return head
                 raise AssertionError(command)
 
             with (
@@ -388,7 +458,7 @@ class SyncTests(unittest.TestCase):
                 mock.patch.object(sync.git_branches, "require_success", new=run),
                 mock.patch.object(sync.git_branches, "_selected_worktree", return_value=None),
                 mock.patch.object(sync.git_branches, "_branch_head", return_value=head),
-                mock.patch.object(sync.git_branches, "fast_forward_branch") as fast_forward,
+                mock.patch.object(sync.git_branches, "_local_branch_head", return_value=head),
                 mock.patch.object(sync, "release_write_context", return_value=nullcontext()),
             ):
                 result = sync.sync_main(
@@ -403,9 +473,6 @@ class SyncTests(unittest.TestCase):
             self.assertEqual(result["head"], head)
             run.assert_called_once_with(
                 sync._git(main_worktree, "fetch", "--prune", "origin"), cwd=main_worktree,
-            )
-            fast_forward.assert_called_once_with(
-                main_worktree, "origin/main", expected_old_commit=head,
             )
 
     def test_stale_selected_main_worktree_blocks_before_fetch(self) -> None:
@@ -474,147 +541,6 @@ class ShipTests(unittest.TestCase):
             interval_seconds=0,
         )
 
-    def selected_worktree_repository(
-        self,
-        temporary_directory: str,
-    ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, str]:
-        root = pathlib.Path(temporary_directory)
-        repo_root = root / "project"
-        repo_root.mkdir()
-        self.git(repo_root, "init")
-        self.git(repo_root, "config", "user.email", "test@example.invalid")
-        self.git(repo_root, "config", "user.name", "Test Agent")
-        (repo_root / "tracked.txt").write_text(
-            "base\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        self.git(repo_root, "add", "tracked.txt")
-        self.git(repo_root, "commit", "-m", "base")
-        self.git(repo_root, "branch", "-M", "main")
-        self.git(repo_root, "branch", "selected")
-        self.git(repo_root, "branch", "unrelated")
-
-        selected_worktree = root / "selected"
-        unrelated_worktree = root / "unrelated"
-        self.git(
-            repo_root,
-            "worktree",
-            "add",
-            str(selected_worktree),
-            "selected",
-        )
-        self.git(
-            repo_root,
-            "worktree",
-            "add",
-            str(unrelated_worktree),
-            "unrelated",
-        )
-        (selected_worktree / "tracked.txt").write_text(
-            "base\nselected\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        self.git(selected_worktree, "add", "tracked.txt")
-        self.git(selected_worktree, "commit", "-m", "selected")
-        target_commit = self.git(selected_worktree, "rev-parse", "HEAD")
-        self.git(repo_root, "branch", "release/local", target_commit)
-        return (
-            repo_root,
-            selected_worktree,
-            unrelated_worktree,
-            target_commit,
-        )
-
-
-    def pending_scope(self, target_commit: str) -> dict[str, object]:
-        return {
-            "version": preserve_check_references.PENDING_WORK_SCOPE_VERSION,
-            "target_branch": "release/local",
-            "target_commit": target_commit,
-            "sources": [
-                {
-                    "branch": "selected",
-                    "commit": target_commit,
-                    "state": "retained",
-                }
-            ],
-        }
-
-    def test_pending_work_finds_dirty_selected_worktree(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            (
-                repo_root,
-                selected_worktree,
-                _,
-                target_commit,
-            ) = self.selected_worktree_repository(temporary_directory)
-            (selected_worktree / "tracked.txt").write_text(
-                "base\nselected\ndirty\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-
-            findings = ship._pending_work_findings(
-                repo_root,
-                self.pending_scope(target_commit),
-            )
-
-        self.assertEqual(
-            [finding["kind"] for finding in findings],
-            ["dirty_worktree"],
-        )
-        self.assertEqual(findings[0]["subject"], "selected")
-
-    def test_pending_work_finds_unmerged_selected_commits(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            (
-                repo_root,
-                selected_worktree,
-                _,
-                target_commit,
-            ) = self.selected_worktree_repository(temporary_directory)
-            (selected_worktree / "tracked.txt").write_text(
-                "base\nselected\nlater\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            self.git(selected_worktree, "add", "tracked.txt")
-            self.git(selected_worktree, "commit", "-m", "later")
-
-            findings = ship._pending_work_findings(
-                repo_root,
-                self.pending_scope(target_commit),
-            )
-
-        self.assertEqual(
-            [finding["kind"] for finding in findings],
-            ["unmerged_branch_commits"],
-        )
-        self.assertEqual(findings[0]["detail"], "1 commit not in target commit")
-
-    def test_pending_work_ignores_unrelated_dirty_worktree(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            (
-                repo_root,
-                _,
-                unrelated_worktree,
-                target_commit,
-            ) = self.selected_worktree_repository(temporary_directory)
-            (unrelated_worktree / "tracked.txt").write_text(
-                "base\nunrelated dirty\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-
-            findings = ship._pending_work_findings(
-                repo_root,
-                self.pending_scope(target_commit),
-            )
-
-        self.assertEqual(findings, [])
-
     def test_pr_creation_runs_without_promotion_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             repo = pathlib.Path(temporary_directory)
@@ -632,53 +558,6 @@ class ShipTests(unittest.TestCase):
     def test_ship_cli_accepts_the_release_branch_alone(self) -> None:
         self.assertEqual(ship_pull_request.build_parser().parse_args(
             ["--head-branch", "release/local"]).head_branch, "release/local")
-
-    def test_promotion_scope_returns_recorded_branch_tips(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            repo_root = pathlib.Path(temporary_directory)
-            scope_path = repo_root / "scope.json"
-            scope_path.write_text(
-                json.dumps(
-                    {
-                        "version": preserve_check_references.PENDING_WORK_SCOPE_VERSION,
-                        "target_branch": "release/local",
-                        "target_commit": self.commit,
-                        "sources": [
-                            {
-                                "branch": "zeta",
-                                "commit": "B" * 40,
-                                "state": "retained",
-                            },
-                            {
-                                "branch": "alpha",
-                                "commit": "C" * 40,
-                                "state": "deleting",
-                            },
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
-            scope = preserve_check_references.parse_promotion_scope(
-                json.loads(scope_path.read_text()), repo_root, "release/local", self.commit, ship.ShipError,
-            )
-
-        self.assertEqual(
-            scope["sources"],
-            [
-                {
-                    "branch": "alpha",
-                    "commit": "c" * 40,
-                    "state": "deleting",
-                },
-                {
-                    "branch": "zeta",
-                    "commit": "b" * 40,
-                    "state": "retained",
-                },
-            ],
-        )
-
 
     def test_ship_cli_reports_the_merged_commit(self) -> None:
         merged = {"status": "shipped", "commit": self.commit}
@@ -1125,12 +1004,17 @@ class ShipTests(unittest.TestCase):
                 mock.patch.object(ship.git_branches, "_is_ancestor", return_value=False),
                 mock.patch.object(ship.ensure_pr, "ensure_pr", return_value={"pr": 17, "url": "https://example.test/pr/17"}),
                 mock.patch.object(ship, "_live_pr", return_value={"state": "OPEN", "headRefOid": head}),
-                mock.patch.object(ship, "run_parallel_gates", side_effect=[answered, ship.ShipError("failed check")]),
+                mock.patch.object(ship, "run_parallel_gates", side_effect=[answered, ship.ShipError("failed check")]) as gates,
                 mock.patch.object(ship.merge, "merge_verified_pr", return_value={"status": "merged", "merge_commit": head}) as merge_pr,
                 mock.patch.object(ship.sync, "sync_main", return_value={"head": head}) as sync_main,
             ):
                 with self.assertRaisesRegex(ship.ShipError, "failed check"):
                     ship.ship(args)
+                args.prepared_remote_heads = {args.head_branch: head, args.base_branch: head}
+                gates.side_effect = [answered, ship.ShipError("review head changed")]
+                with mock.patch.object(ship.git_branches, "remote_branch_head", return_value="c" * 40):
+                    moved = ship.ship(args)
+                self.assertEqual((moved["status"], moved["branch"]), ("release_preparation_required", args.head_branch))
                 merge_pr.assert_not_called()
                 sync_main.assert_not_called()
 
@@ -1198,7 +1082,7 @@ class ShipTests(unittest.TestCase):
     def test_reusable_branch_restoration_preserves_new_work(self) -> None:
         with (
             mock.patch.object(ship, "require_output", return_value="b" * 40),
-            mock.patch.object(ship, "_remote_head", return_value=None),
+            mock.patch.object(ship.git_branches, "remote_branch_head", return_value=None),
             mock.patch.object(ship, "require_success") as push,
         ):
             result = ship.restore_reusable_branch(
@@ -1214,7 +1098,7 @@ class ShipTests(unittest.TestCase):
 
         with (
             mock.patch.object(ship, "require_output", return_value="b" * 40),
-            mock.patch.object(ship, "_remote_head", return_value="c" * 40),
+            mock.patch.object(ship.git_branches, "remote_branch_head", return_value="c" * 40),
             mock.patch.object(ship, "require_success") as push,
             self.assertRaisesRegex(ship.ShipError, "refusing to overwrite"),
         ):

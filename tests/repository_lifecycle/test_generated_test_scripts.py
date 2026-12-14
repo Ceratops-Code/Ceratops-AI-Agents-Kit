@@ -420,7 +420,7 @@ def test_generated_script_tests_only_the_selected_built_files(tmp_path):
     assert missing.returncode == 2 and "Selected artifact" in missing.stderr
 
 
-def test_generated_report_survives_partial_fixes_and_preserves_user_copy(tmp_path):
+def test_generated_passing_run_clears_checkout_report_and_keeps_saved_failures(tmp_path):
     root, script = _mapped_generated_runner(tmp_path)
     report = root / ".test-diagnostics/pytest-failure.json"
     retained = tmp_path / "retained-report.json"
@@ -434,15 +434,21 @@ def test_generated_report_survives_partial_fixes_and_preserves_user_copy(tmp_pat
     assert original["cwd"] == str(root)
     retained.write_bytes(report.read_bytes())
     (root / "a.data").write_text("good")
-    passed = _run_result_runner(root, script, ["tests/test_a.py"])
+    mixed = _run_result_runner(root, script, ["tests"])
+    assert mixed.returncode == 1 and report.is_file()
+    b_failure = _current_test_records(root, script)["tests/test_b.py::test_value"]
+    assert b_failure["outcome"] == "failed"
+    collected = _run_result_runner(root, script, ["tests/test_a.py", "--pytest-arg=--collect-only"])
+    assert collected.returncode == 0 and report.is_file()
+    passed = _run_result_runner(root, script, ["tests/test_a.py", "--diagnostic-output", str(retained)])
     assert passed.returncode == 0, passed.stdout + passed.stderr
-    assert report.exists()  # B's failure still needs attention.
+    assert not report.parent.exists()
+    assert _current_test_records(root, script)["tests/test_b.py::test_value"] == b_failure
     (root / "b.data").write_text("good")
     passed = _run_result_runner(root, script, ["tests/test_b.py", "--diagnostic-output", str(retained)])
     assert passed.returncode == 0, passed.stdout + passed.stderr
     assert retained.exists()  # Naming a user copy does not authorize deletion.
-    # Both passes already exist. The next normal call removes the interrupted
-    # managed report and reuses the passes without executing either test again.
+    # Clearing the diagnostic leaves both reusable passes available.
     counts = [(tmp_path / (name + "-calls")).read_bytes() for name in ("a", "b")]
     for _ in range(2):
         described = _run_result_runner(root, script, ["tests"])
@@ -502,7 +508,7 @@ def test_generated_failure_report_keeps_redacted_streams(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("filename", ["pytest-failure.json", "selected-checks.json"])
-def test_generated_runner_retires_removed_parameter_cases_and_only_their_diagnostics(tmp_path, filename):
+def test_generated_runner_retires_deleted_cases_and_clears_its_previous_report(tmp_path, filename):
     root, script = _mapped_generated_runner(tmp_path)
     test = root / "tests/test_a.py"
     test.write_text("import pytest\n@pytest.mark.parametrize('value', ['old', 'gone'])\ndef test_value(value):\n    assert False\n")
@@ -515,19 +521,22 @@ def test_generated_runner_retires_removed_parameter_cases_and_only_their_diagnos
     user_copy = tmp_path / "retained-report.json"
     user_copy.write_bytes(report.read_bytes())
     retained = user_copy.read_bytes()
+    unrelated_file = report.parent / "notes.json"
+    unrelated_file.write_text('{"note": "keep"}')
     test.write_text("import pytest\n@pytest.mark.parametrize('value', ['new'])\ndef test_value(value):\n    assert value == 'new'\n")
     for _ in range(2):
-        passed = _run_result_runner(root, script, ["tests/test_a.py", *options])
+        passed = _run_result_runner(root, script, ["tests/test_a.py"])
         assert passed.returncode == 0, passed.stdout + passed.stderr
         current = _current_test_records(root, script)
         assert set(current) == {"tests/test_a.py::test_value[new]", "tests/test_b.py::test_value"}
         assert current["tests/test_b.py::test_value"] == original["tests/test_b.py::test_value"]
-        assert set(json.loads(report.read_text())["saved_failures"]) == {"tests/test_b.py::test_value"}
+        assert not report.exists()
     assert "1 checks reused recorded passes" in passed.stdout
     (root / "b.data").write_text("good")
     passed = _run_result_runner(root, script, ["tests", *options])
     assert passed.returncode == 0, passed.stdout + passed.stderr
     assert not report.exists() and user_copy.read_bytes() == retained
+    assert unrelated_file.read_text() == '{"note": "keep"}'
 
 
 @pytest.mark.parametrize("external", [False, True])

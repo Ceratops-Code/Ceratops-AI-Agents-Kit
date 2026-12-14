@@ -22,7 +22,8 @@
     {
       "id": "ND.github.repo-public-contract-accuracy",
       "applies_when": "A non-archived repository, especially a public repository, is reviewed.",
-      "review_required": "Confirm description, topics, homepage, visibility, feature flags, support route, and visible GitHub surfaces are accurate and not misleading.",
+      "review_required": "Assess whether the description, homepage, support routes, and visible content accurately represent the intended repository; consume deterministic identity, visibility, topics, and feature-setting results.",
+      "deterministic_check_ids": ["repo.identity_public_contract", "repo.topics_required", "repo.unused_feature_flags", "content.community_profile_public"],
       "evidence_keys": ["repository.repo", "repository.topics", "repository.content.community_profile"]
     },
     {
@@ -34,19 +35,22 @@
     {
       "id": "ND.github.merge-branch-policy-fit",
       "applies_when": "The repository is neither archived nor a fork.",
-      "review_required": "Confirm required checks match real CI, review count is appropriate, bypass and administration exceptions are deliberate, and private-plan gaps are classified.",
+      "review_required": "Assess whether the declared review count, required CI, and bypass exceptions fit the operating model; consume deterministic branch protection and merge-policy results and resolve remaining plan or permission ambiguity.",
+      "deterministic_check_ids": ["repo.merge_settings", "process.branch_protection_or_ruleset_posture", "process.default_branch_merge_only_rulesets", "process.default_branch_merge_commit_classic_protection"],
       "evidence_keys": ["repository.protection", "repository.rulesets"]
     },
     {
       "id": "ND.github.actions-policy-fit",
       "applies_when": "Actions is enabled or workflows are present.",
-      "review_required": "Confirm Actions policy, workflow protections, token defaults, OIDC posture, SHA pinning, retention, fork approval, and recent default-branch runs fit the repository.",
+      "review_required": "Decide the intended Actions policy and any necessary exception where expectations are undeclared; consume deterministic event-policy, permissions, retention, pinning, fork, and workflow-run results. Missing policy access remains blocked.",
+      "deterministic_check_ids": ["actions.event_policies", "actions.permissions_policy", "actions.workflow_token_permissions", "actions.artifact_log_retention", "actions.fork_pr_contributor_approval", "actions.private_fork_pr_workflows", "actions.latest_default_branch_runs", "actions.pull_request_workflow_policy"],
       "evidence_keys": ["api.actions.oidc_subject_claim_posture", "repository.actions", "repository.rulesets", "local.workflows"]
     },
     {
       "id": "ND.github.security-reporting-and-paid-surface-fit",
       "applies_when": "Security settings, public repositories, or private repositories with paid-feature responses are reviewed.",
-      "review_required": "Confirm reporting, paid controls, alerts, configurations, and churn-prone settings are classified correctly and not enabled without explicit approval.",
+      "review_required": "Resolve ambiguous security intent, reporting suitability, or feature entitlement from official evidence after consuming deterministic settings and access results; controls still require authorization before enablement.",
+      "deterministic_check_ids": ["security.security_and_analysis_status", "security.vulnerability_alerts_enabled", "security.dependabot_security_updates_enabled", "security.private_vulnerability_reporting_public"],
       "evidence_keys": ["repository.security"]
     },
     {

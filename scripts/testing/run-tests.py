@@ -530,15 +530,6 @@ def diagnostic_request(args: object) -> dict[str, object]:
             if (value := getattr(args, name, None)) is not None}
 
 
-def cleanup_pytest_diagnostic(
-    path: pathlib.Path, *, prune_parent: bool, root: pathlib.Path,
-    request: Mapping[str, object], completed_commands: Sequence[Sequence[str]], reused_success: bool = False,
-) -> None:
-    """Use saved corrected passes; caller-selected reports outside managed storage stay."""
-    remove_test_diagnostic(path, root=root, current=current_check_results(root) if path.exists() else None,
-                           successful_request=request if completed_commands or reused_success else None)
-
-
 def node_identity(nodeid: str) -> str:
     """Return the path-independent pytest identity, including parameter IDs."""
 
@@ -791,11 +782,9 @@ def execute(
         return 0
     summary: dict[str, object] = {}
     outputs: list[dict[str, object]] = []
-    completed_commands: list[list[str]] = []
     diagnostic = resolve_data_path(root, args.diagnostic_output or DEFAULT_DIAGNOSTIC_PATH)
     try:
-        remove_test_diagnostic(diagnostic, root=root,
-                               current=current_check_results(root) if diagnostic.exists() else None)
+        remove_test_diagnostic(diagnostic, root=root)
     except (OSError, ValueError) as exc:
         emit({"status": "diagnostic-cleanup-failed", "path": str(diagnostic), "message": str(exc)})
         return CONFIGURATION_EXIT_CODE
@@ -803,8 +792,6 @@ def execute(
     def observe(command: Sequence[str], cwd: pathlib.Path) -> subprocess.CompletedProcess[str]:
         result = (run_text(command, cwd, temporary_root=args.temporary_root)
                   if text_runner is run_text else text_runner(command, cwd))
-        if result.returncode == 0 and "--collect-only" not in command:
-            completed_commands.append(list(command))
         observed.extend(getattr(result, "accepted_result_references", None) or [])
         observed.extend(getattr(result, "nonreusable_checks", None) or [])
         observed.extend(getattr(result, "skipped_checks", None) or [])
@@ -812,11 +799,7 @@ def execute(
         summary.update(getattr(result, "check_summary", None) or {})
         return result
 
-    request_executed = False
-
     def execute_request() -> int:
-        nonlocal request_executed
-        request_executed = True
         return execute_selected(argv, repo_root=repo_root, text_runner=observe,
                                 bytes_runner=bytes_runner, emit_result=outputs.append)
 
@@ -832,16 +815,16 @@ def execute(
         except (OSError, ValueError) as exc:
             emit({"status": "release-summary-write-failed", "path": str(path), "message": str(exc)})
             return CONFIGURATION_EXIT_CODE
-    # Finished outcomes are saved before disposable failure diagnostics are removed.
-    # A later call can finish deletion while reusing the already saved outcomes.
-    if request_error is None and not args.describe_test_results and not args.select_only:
+    # A reused whole-command pass has no fresh runner output. Only a test
+    # request can retire diagnostics; inspecting or selecting tests cannot.
+    reused_tests = (
+        not outputs and args.result_file is not None and request_error is None
+        and not (args.describe_test_results or args.select_only or args.probe_command)
+        and (args.targets or args.all or args.auto or args.worktree or args.base is not None)
+    )
+    if code == 0 and (reused_tests or (outputs and outputs[-1].get("status") == "passed")):
         try:
-            cleanup_pytest_diagnostic(
-                resolve_data_path(root, args.diagnostic_output or DEFAULT_DIAGNOSTIC_PATH),
-                prune_parent=args.diagnostic_output is None,
-                root=root, request=diagnostic_request(args), completed_commands=completed_commands if code == 0 else (),
-                reused_success=code == 0 and not request_executed and args.probe_command is None,
-            )
+            remove_test_diagnostic(diagnostic, root=root, test_run_passed=True)
         except OSError as exc:
             code = CONFIGURATION_EXIT_CODE
             if outputs:
@@ -1069,8 +1052,7 @@ def execute_selected(
         *selection.pytest_targets,
     ]
     token = BUILD_REUSE_LEVEL.set("final" if args.release_summary else "alpha" if args.build_history else None)
-    inputs_token = CHECK_REQUEST_INPUTS.set({"checkGroup": args.check_group, "artifacts": args.artifacts,
-                                            "diagnosticPath": str(diagnostic_path)})
+    inputs_token = CHECK_REQUEST_INPUTS.set({"checkGroup": args.check_group, "artifacts": args.artifacts})
     try:
         measure_selected_artifacts(root, args.artifacts)
         result = (run_text(pytest_command, root, temporary_root=args.temporary_root)

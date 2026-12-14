@@ -74,6 +74,10 @@ def test_domain_source_change_selects_only_mapped_suite(test_runner_module: Any)
 
 
 @pytest.mark.parametrize("source,affected,unaffected", [
+    pytest.param("codex-pet/Trixie/spritesheet.png", {"codex-pet-trixie"},
+                 {"skill-installation", "repository-promotion", "test-runner"}, id="trixie-art"),
+    pytest.param("codex-pet/Trixie/install.sh", {"codex-pet-trixie"},
+                 {"skill-installation", "repository-promotion", "test-runner"}, id="trixie-installer"),
     ("skills/ceratops-repo-lifecycle/scripts/sdlc_results.py",
      {"artifact-storage", "check-result-reuse", "repository-operations", "repository-promotion", "pytest-reuse"},
      {"github-contracts", "repository-compatibility", "repository-health", "skill-checkpoints"}),
@@ -140,7 +144,8 @@ def test_added_lifecycle_source_requires_an_explicit_owner(test_runner_module):
     (LIFECYCLE_SKILL + "references/contracts/skill-contract-source-docs.json", {"skill-source-contracts"}),
     (LIFECYCLE_SKILL + "references/contracts/skill-deterministic-contract.json", {"skill-source-contracts"}),
     (REPOSITORY_SKILL + "scripts/github_contract_engine/collectors/local_repository.py",
-     {"github-contracts", "repository-checks", "dependabot-coverage", "repository-operations"}),
+     {"github-contracts", "repository-checks", "dependabot-coverage", "github-dependencies",
+      "repository-compatibility", "repository-health", "repository-operations"}),
     (REPOSITORY_SKILL + "scripts/github_contract_engine/consistency.py", {"github-contracts"}),
     (REPOSITORY_SKILL + "scripts/github_contract_engine/source_documents.py", {"github-contracts"}),
     (REPOSITORY_SKILL + "scripts/github_contract_engine/compose_desired_state.py",

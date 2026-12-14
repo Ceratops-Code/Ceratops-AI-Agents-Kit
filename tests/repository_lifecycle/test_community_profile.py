@@ -5,6 +5,7 @@ import pathlib
 import sys
 import unittest
 from typing import Any, ClassVar
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "skills" / "ceratops-repo-lifecycle" / "scripts"
@@ -12,7 +13,11 @@ REFERENCES = SCRIPTS.parent / "references" / "contracts"
 sys.path.insert(0, str(SCRIPTS))
 
 from github_contract_engine.compare_states import compare_states  # noqa: E402
-from github_contract_engine.format_report import build_report, build_summary_report  # noqa: E402
+from github_contract_engine.format_report import (  # noqa: E402
+    build_report,
+    build_summary_report,
+    print_human,
+)
 from github_contract_engine.github_api import load_json  # noqa: E402
 
 
@@ -58,7 +63,7 @@ class CommunityProfileTests(unittest.TestCase):
         )
         self.assertEqual(
             summary["community_profile"],
-            {"health_percentage": 87, "target_percentage": 100},
+            {"health_percentage": 87, "target_percentage": 100, "applicable": True, "unavailable_reason": None},
         )
 
     def test_profile_applicability_and_health_failures(self):
@@ -105,6 +110,19 @@ class CommunityProfileTests(unittest.TestCase):
                     }
                 result = compare_states(observed, desired)
                 self.assertEqual([item["level"] for item in result["findings"]], expected)
+                report = build_report(
+                    {**desired, "contract_paths": {}, "selected_ids": {"repo": [rule["id"]]}},
+                    observed, result,
+                )
+                profile = build_summary_report(report, ["ERROR", "WARN"])["community_profile"]
+                self.assertEqual(profile["health_percentage"], score)
+                self.assertEqual(profile["applicable"], not fork and not archived)
+                self.assertEqual(profile["unavailable_reason"], None if score is not None else "fork" if fork else "archived" if archived else "api_unavailable")
+                with mock.patch("builtins.print") as output:
+                    print_human(report, ["ERROR", "WARN"])
+                rendered = next(call.args[0] for call in output.call_args_list if str(call.args[0]).startswith("Community profile:"))
+                self.assertIn("unavailable" if score is None else f"{score}%", rendered)
+                self.assertEqual("accepted" in rendered, score is None and (fork or archived))
 
 
 class OrganizationSecurityDefaultsTests(unittest.TestCase):

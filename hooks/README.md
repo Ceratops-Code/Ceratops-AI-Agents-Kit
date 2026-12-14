@@ -45,9 +45,10 @@ require review through Codex's [hook trust flow](https://learn.chatgpt.com/docs/
 
 ## Bounded Source Search
 
-`tools/source_search_mcp.py` exposes one local STDIO MCP tool, `source_search`,
-using the MCP SDK pinned in `scripts/pyproject.toml`. It reuses this directory's
-search implementation and has three modes:
+`mcp-servers/source_search_mcp/source_search_mcp.py` exposes the local STDIO
+tool `source_search`. The server uses the MCP SDK declared in its
+`pyproject.toml` and this directory's search implementation. It has three
+search modes.
 
 | Mode | Result |
 | --- | --- |
@@ -99,15 +100,16 @@ For example, discover all rename candidates, then inspect selected files:
 ### Managed installation and registration
 
 The `ceratops-mcp-server-lifecycle` skill owns release packaging and
-installation. `tools/pyproject.toml` declares `source_search_mcp`, its release
-version, the pinned MCP dependency and wheel backend. `tools/mcp-server.json`
-selects the readiness module. The common `scripts/uv.lock` locks the release's
-dependencies, including `ripgrep-bin`. The wheel contains the entry point
-and the existing search helper; an installed server uses its isolated ripgrep
-binary and does not depend on a retained source checkout or ambient PATH.
+installation. `mcp-servers/source_search_mcp/pyproject.toml` declares
+`source_search_mcp`, its version, the pinned MCP dependency and wheel backend.
+The adjacent `mcp-server.json` selects the readiness module. The shared
+`scripts/uv.lock` pins the release dependencies, including `ripgrep-bin`.
+The wheel contains the entry point and the search helper. The installed server
+uses ripgrep from its own environment.
 
-Use the skill's create action to lock, review, and package `tools/` through the
-installed manager, then its install action for that exact registered release.
+Use the skill's create action to lock, review, and package
+`mcp-servers/source_search_mcp/` through the installed manager. Use its install
+action for that registered release.
 The repository's `deliverables.mcp-servers.source_search_mcp.actions.install`
 entry routes local delivery through that same lifecycle action.
 MCP server identifiers keep the exact project name, including underscores;
@@ -133,8 +135,8 @@ codex mcp get source_search_mcp
 Registration changes live Codex configuration. Hook installation through
 `scripts/deploy-hooks.py` separately changes the selected profile and requires
 its own execution request. Review changed hooks through Codex's hook trust flow
-before use. Hook installation does not register the MCP server. Source execution
-still needs both `tools/` and `hooks/`; copying only the entry point is insufficient.
+before use. Hook installation does not register the MCP server. Running the
+server from source requires both `mcp-servers/source_search_mcp/` and `hooks/`.
 
 ### Direct and hook interfaces
 

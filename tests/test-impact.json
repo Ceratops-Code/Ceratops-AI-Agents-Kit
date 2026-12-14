@@ -1,6 +1,13 @@
 {
   "version": 1,
   "suites": {
+    "codex-pet-trixie": {
+      "pytest": ["tests/test_trixie.py"],
+      "depends_on": [],
+      "packages": [],
+      "tools": ["git", "bash", "powershell"],
+      "environment": ["PATH", "CI", "PYTEST_ADDOPTS"]
+    },
     "ceratops-design-document-lifecycle": {
       "pytest": [
         "tests/design_document_lifecycle"
@@ -119,6 +126,7 @@
       "packages": [
         "mcp",
         "packaging",
+        "psutil",
         "pyyaml",
         "jsonschema",
         "tomlkit"
@@ -169,6 +177,7 @@
       "packages": [
         "mcp",
         "packaging",
+        "psutil",
         "pyyaml",
         "jsonschema",
         "tomlkit"
@@ -191,7 +200,6 @@
     },
     "check-result-reuse": {
       "pytest": [
-        "tests/repository_lifecycle/test_check_references.py",
         "tests/repository_lifecycle/test_operation_reuse.py",
         "tests/repository_lifecycle/test_reusable_checks.py"
       ],
@@ -199,6 +207,7 @@
       "packages": [
         "mcp",
         "packaging",
+        "psutil",
         "pyyaml",
         "jsonschema",
         "tomlkit"
@@ -228,6 +237,7 @@
       "packages": [
         "mcp",
         "packaging",
+        "psutil",
         "pyyaml",
         "jsonschema",
         "tomlkit"
@@ -251,6 +261,7 @@
     "github-contracts": {
       "pytest": [
         "tests/repository_lifecycle/test_contract_engine.py",
+        "tests/repository_lifecycle/test_action_policies.py",
         "tests/repository_lifecycle/test_code_scanning.py"
       ],
       "depends_on": [],
@@ -422,7 +433,6 @@
     },
     "pending-work": {
       "pytest": [
-        "tests/repository_lifecycle/test_pending_work.py",
         "tests/repository_lifecycle/test_shipped_cleanup.py"
       ],
       "depends_on": [],
@@ -1092,6 +1102,17 @@
   },
   "rules": [
     {
+      "id": "trixie-package",
+      "paths": [
+        ".gitattributes",
+        "codex-pet/Trixie/pet.json",
+        "codex-pet/Trixie/*.png",
+        "codex-pet/Trixie/install.ps1",
+        "codex-pet/Trixie/install.sh"
+      ],
+      "suites": ["codex-pet-trixie"]
+    },
+    {
       "id": "ceratops-design-document-lifecycle-source",
       "paths": [
         "skills/ceratops-design-document-lifecycle/scripts/**",
@@ -1193,9 +1214,9 @@
       "id": "source-search-source",
       "paths": [
         "hooks/bounded-source-search.py",
-        "tools/source_search_mcp.py",
-        "tools/pyproject.toml",
-        "tools/mcp-server.json"
+        "mcp-servers/source_search_mcp/source_search_mcp.py",
+        "mcp-servers/source_search_mcp/pyproject.toml",
+        "mcp-servers/source_search_mcp/mcp-server.json"
       ],
       "suites": [
         "source-search"
@@ -1224,6 +1245,7 @@
         "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/collect_observed_states.py",
         "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/collectors/__init__.py",
         "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/collectors/organization.py",
+        "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/collectors/collect_actions_policies.py",
         "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/collectors/registries.py",
         "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/operations.py",
         "skills/ceratops-repo-lifecycle/scripts/github_contract_engine/organization_validator.py",
@@ -1306,8 +1328,7 @@
       "paths": [
         "skills/ceratops-repo-lifecycle/scripts/reuse_operation_checks.py",
         "skills/ceratops-repo-lifecycle/scripts/retain_check_results.py",
-        "skills/ceratops-repo-lifecycle/scripts/read_check_environment.py",
-        "skills/ceratops-repo-lifecycle/scripts/github_pr_workflow/preserve_check_references.py"
+        "skills/ceratops-repo-lifecycle/scripts/read_check_environment.py"
       ],
       "suites": [
         "artifact-storage",
@@ -1368,7 +1389,6 @@
     {
       "id": "pending-work-source",
       "paths": [
-        "skills/ceratops-repo-lifecycle/scripts/manage-pending-work.py",
         "skills/ceratops-repo-lifecycle/scripts/pending-work-cleanup.py",
         "skills/ceratops-repo-lifecycle/scripts/retire_shipped_work.py"
       ],
@@ -1977,6 +1997,9 @@
         "github-contracts",
         "repository-checks",
         "dependabot-coverage",
+        "github-dependencies",
+        "repository-compatibility",
+        "repository-health",
         "repository-operations"
       ]
     },
@@ -2158,6 +2181,8 @@
         "repository-health",
         "repository-checks",
         "dependabot-coverage",
+        "github-dependencies",
+        "repository-compatibility",
         "github-workflows"
       ]
     },
@@ -2264,6 +2289,7 @@
         "Ceratops-Logo/*.png",
         "Ceratops-Logo/resized/*.png",
         "CHANGELOG.md",
+        "codex-pet/Trixie/README.md",
         "CONTRIBUTING.md",
         "docs/design-draft.md",
         "LICENSE",

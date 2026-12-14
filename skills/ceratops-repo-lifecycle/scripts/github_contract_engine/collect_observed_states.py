@@ -24,6 +24,7 @@ PRODUCER_REGISTRY = {
         "/organization/avatar/bytes",
         "/organization/avatar/sha256",
         "/organization/avatar/error",
+        "/organization/event_policies/*",
     ),
     "repository": (
         "/repository/repo/*",
@@ -34,6 +35,7 @@ PRODUCER_REGISTRY = {
         "/repository/paths",
         "/repository/protection_facts/*",
         "/repository/release_branch/*",
+        "/repository/release_assets/*",
         "/repository/rulesets/*",
         "/repository/security/*",
         "/repository/stale/*",
@@ -81,6 +83,8 @@ RUNTIME_PARAMETER_NAMES = frozenset(
         "default_branch",
         "docker_build_push_action_default_provenance_applies",
         "expected_maintainer_bypass_actors",
+        "expected_actions_event_policies",
+        "required_actions_workflow_events",
         "final_answer_makes_artifact_claim",
         "final_answer_makes_no_artifact_claim",
         "linked_artifacts_claimed",
@@ -99,6 +103,7 @@ RUNTIME_PARAMETER_NAMES = frozenset(
 IMPLEMENTED_DEFAULT_FROM = {"repo.default_branch": "default_branch"}
 CONDITION_STATE_PATTERNS = (
     "api.dependabot.repository_access.ok",
+    "artifact.live_metadata.identity_count",
     "artifact_category",
     "artifact_type",
     "artifact_type_system",
@@ -111,8 +116,10 @@ CONDITION_STATE_PATTERNS = (
     "final_answer_makes_artifact_claim",
     "final_answer_makes_no_artifact_claim",
     "immutable_release_detected",
+    "published_release_present",
     "linked_artifacts_claimed",
     "local.compatibility.applicable",
+    "local.repository_validation.sdlc_required",
     "local.sdlc_contract.present",
     "local.workflows.unpinned_external_refs",
     "local_repo_path",
@@ -209,6 +216,14 @@ def _planned_requests(desired_state: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _fetch_all(desired_state: dict[str, Any]) -> dict[tuple[str, str], ApiResult]:
     parameters = desired_state["parameters"]
+    # Contract collection is observational even when a supplied contract is bad.
+    # Reject the whole request plan before the first service call.
+    requests = _planned_requests(desired_state)
+    for request in requests:
+        if str(request.get("method", "GET")).upper() != "GET":
+            raise ValueError(
+                f"contract collection forbids {request.get('method')} {request['endpoint']}"
+            )
     fetched: dict[tuple[str, str], ApiResult] = {}
     repository_seed: dict[str, Any] | None = None
     if parameters.get("owner") and parameters.get("repo"):
@@ -225,7 +240,7 @@ def _fetch_all(desired_state: dict[str, Any]) -> dict[tuple[str, str], ApiResult
         **parameters,
         "repo": repository_seed or {},
     }
-    for request in _planned_requests(desired_state):
+    for request in requests:
         # Request conditions may depend only on parameters and the repository seed,
         # which is fetched first so inapplicable paid or visibility-bound APIs are
         # never called. If the seed failed, keep collecting to preserve the error.
@@ -309,11 +324,9 @@ def _artifact_state(
         for release in releases
     )
     release_assets = [
-        asset
-        for release in releases
-        if isinstance(release, dict)
+        asset for release in releases if isinstance(release, dict) and not release.get("draft")
         for asset in release.get("assets", [])
-        if isinstance(asset, dict)
+        if isinstance(asset, dict) and asset.get("name") != "check_summary.json"
     ]
     registry_resolutions = [
         metadata
@@ -444,7 +457,17 @@ def collect_observed_states(desired_state: dict[str, Any]) -> dict[str, Any]:
         "no_artifact"
     }
     artifact_candidates = list(repository_types.get("artifact_candidates", []))
-    registry_lookup_types = sorted(initially_confirmed | set(artifact_candidates))
+    registry_types = {
+        artifact_type
+        for category in artifact_type_system.get("categories", [])
+        if category["id"] in {
+            "container_images", "language_packages", "github_packages", "iac_and_modules"
+        }
+        for artifact_type in category["artifact_types"]
+    }
+    registry_lookup_types = sorted(
+        registry_types.intersection(initially_confirmed | set(artifact_candidates))
+    )
     registries = (
         collect_registries(
             parameters, local, registry_lookup_types, rules, repository
@@ -484,6 +507,7 @@ def collect_observed_states(desired_state: dict[str, Any]) -> dict[str, Any]:
         ],
         "workflow_emits_attestation_or_provenance": artifact["attestation_detected"],
         "immutable_release_detected": artifact["immutable_release_detected"],
+        "published_release_present": repository.get("release_assets", {}).get("published", False),
         "workflow_contains_artifact_metadata_write": bool(
             local.get("workflows", {}).get("any_write", {}).get("artifact-metadata")
         ),

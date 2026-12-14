@@ -506,16 +506,22 @@ def allocate_artifact_version(
         # A passing receipt means testing finished. Its remaining commit, tags
         # or retained copy can still need completion after interruption; that is
         # completion of finished work, not another build of unfinished output.
-        result_directory = f".ceratops/build/{unit}/{version}"
-        receipt_paths = ({f"{result_directory}/build_receipt.json"} if len(targets) == 1 else
-                         {f"{result_directory}/{target}/build_receipt.json" for target in targets})
-        if any((root / path).is_file() for path in receipt_paths) and (temporary / unit / version).is_dir():
-            from complete_artifact_builds import read_artifact_build
-            finished = read_artifact_build(
-                root, repository=repository, release_bundle=unit, version=version,
-                required_targets=targets, allow_partial=True, declared_input_paths=paths,
-            )
-            if (finished.declared_input_paths == paths
+        result_directory = root / ".ceratops/build" / unit / version
+        # An existing tag can reserve a version without identifying this checkout's
+        # unfinished package. Only resume tagged work with its local receipt.
+        if (temporary / unit / version).is_dir() and (
+                not _artifact_tag_exists(root, unit, version)
+                or any((result_directory / (target if len(targets) > 1 else "") / "build_receipt.json").is_file()
+                       for target in targets)):
+            from complete_artifact_builds import NoPreparedBuildReceipt, read_artifact_build
+            try:
+                finished = read_artifact_build(
+                    root, repository=repository, release_bundle=unit, version=version,
+                    required_targets=targets, allow_partial=True, declared_input_paths=paths,
+                )
+            except NoPreparedBuildReceipt:
+                finished = None
+            if (finished is not None and finished.declared_input_paths == paths
                     and _inputs_match_commit(root, finished.pre_test_commit, paths)):
                 return finished
         for obsolete in (temporary / unit).iterdir():

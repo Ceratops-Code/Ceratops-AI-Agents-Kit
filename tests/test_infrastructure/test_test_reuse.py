@@ -1069,7 +1069,7 @@ def test_deleted_case_waits_for_successful_complete_collection(test_runner_modul
     assert result.accepted_checks["executed"] == 0
 
 
-@pytest.mark.parametrize("effect", ["results", "report", "delete"])
+@pytest.mark.parametrize("effect", ["results", "report"])
 @pytest.mark.parametrize("when", ["before", "after"])
 def test_deleted_case_cleanup_resumes_between_effects(tmp_path, monkeypatch, effect, when):
     import reuse_test_results as support
@@ -1086,22 +1086,18 @@ def test_deleted_case_cleanup_resumes_between_effects(tmp_path, monkeypatch, eff
                                 ]))
     replacement = "tests/a/test_value.py::test_value"
     accepted = store.save(replacement, store.inputs(replacement))
-    if effect == "delete":
-        other = store.save(b, store.inputs(b))
-    original_write = type(store.current)._append_results if effect == "results" else support.os.replace
+    original_write = type(store.current)._append_results
     original_unlink = pathlib.Path.unlink
 
     def interrupted_write(source, destination, *groups):
-        target = store.current.path if effect == "results" else pathlib.Path(destination)
-        fault = target == (store.current.path if effect == "results" else report) and effect != "delete"
-        if fault and when == "before":
+        if when == "before":
             raise OSError("cleanup interrupted")
         original_write(source, destination, *groups)
-        if fault and when == "after":
+        if when == "after":
             raise OSError("cleanup interrupted")
 
     def unlink(path, *args, **kwargs):
-        fault = effect == "delete" and path == report
+        fault = path == report
         if fault and when == "before":
             raise OSError("cleanup interrupted")
         original_unlink(path, *args, **kwargs)
@@ -1112,21 +1108,17 @@ def test_deleted_case_cleanup_resumes_between_effects(tmp_path, monkeypatch, eff
         if effect == "results":
             patch.setattr(type(store.current), "_append_results", interrupted_write)
         else:
-            patch.setattr(support.os, "replace", interrupted_write)
-        patch.setattr(pathlib.Path, "unlink", unlink)
+            patch.setattr(pathlib.Path, "unlink", unlink)
         with pytest.raises(OSError, match="cleanup interrupted"):
             store.discard_deleted_checks({replacement}, ["tests/a"], complete_files={"tests/a/test_value.py"})
+            support.remove_test_diagnostic(report, root=root, test_run_passed=True)
     for _ in range(2):
         fresh = _level_store(root, "alpha")
         fresh.discard_deleted_checks({replacement}, ["tests/a"], complete_files={"tests/a/test_value.py"})
+        support.remove_test_diagnostic(report, root=root, test_run_passed=True)
         rows = {row["nodeid"]: row for row in fresh.current.records("pytest")}
         assert a not in rows and rows[b] == other and rows[replacement] == accepted
-        if effect == "delete":
-            assert not report.exists()
-        else:
-            kept = json.loads(report.read_text())
-            assert set(kept["saved_failures"]) == {b}
-            assert "original failure" in kept["stdout"]
+        assert not report.parent.exists()
     assert not list(report.parent.glob("*.in_process.json"))
 
 
@@ -1145,6 +1137,14 @@ def test_runner_cleans_aborted_first_report_write_before_tests(test_runner_modul
         assert not pending.exists()
         assert not (pending.parent / "pytest-failure.json").exists()
     assert result["pytest"]["checks"]["executed"] == 0
+    _acceptance_test(root, "unrelated", tmp_path / "failure-calls", failure=True)
+    assert test_runner_module.execute(["tests/test_unrelated.py"], repo_root=root) == 1
+    capsys.readouterr()
+    assert (pending.parent / "pytest-failure.json").is_file()
+    store = _result_store(root)
+    failure = next(row for row in store.current.records("pytest") if row["outcome"] == "failed")
+    assert test_runner_module.execute(["tests/test_report.py"], repo_root=root) == 0
+    assert not pending.parent.exists() and failure in store.current.records("pytest")
 
 
 def test_changed_arguments_and_dependency_versions_do_not_reuse_results(

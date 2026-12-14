@@ -190,9 +190,9 @@ def runtime_files(
         _dependabot_ecosystems,
         _dependabot_project_links,
         _local_candidates,
-        collect_dependency_coverage,
         read_renovate_configuration,
     )
+    from github_contract_engine.collectors.repository import collect_dependency_coverage
 
     candidates, inventory_error = _local_candidates(root)
     if inventory_error and (root / ".git").exists():

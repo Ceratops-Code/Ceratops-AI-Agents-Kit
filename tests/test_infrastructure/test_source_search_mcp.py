@@ -9,15 +9,14 @@ import shutil
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
+from runpy import run_path
 
 import pytest
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
-from tools.source_search_mcp import TOOL_INPUT_SCHEMA
-
 ROOT = Path(__file__).resolve().parents[2]
-SERVER = ROOT / "tools" / "source_search_mcp.py"
+SERVER = ROOT / "mcp-servers" / "source_search_mcp" / "source_search_mcp.py"
 pytestmark = pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep is required")
 
 
@@ -65,7 +64,7 @@ def test_client_lists_one_read_only_tool_and_complete_deterministic_pages(tmp_pa
             assert tool.input_schema["properties"]["mode"]["enum"] == ["overview", "files", "inspect"]
             assert tool.input_schema["properties"]["paths"]["items"]["type"] == "string"
             assert tool.input_schema["additionalProperties"] is False
-            assert tool.input_schema == TOOL_INPUT_SCHEMA
+            assert tool.input_schema == run_path(str(SERVER))["TOOL_INPUT_SCHEMA"]
             seen: list[str] = []
             cursor, pages = None, 0
             while True:

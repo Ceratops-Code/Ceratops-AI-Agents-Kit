@@ -7,10 +7,11 @@ Repository installation selects an MCP server and reads its name and version fro
 makes no model/API calls and has no UI.
 
 In this repository, `scripts/uv.lock` is the canonical dependency lock for the
-manager and `tools/`. Each native pyproject names that workspace with
-`tool.ceratops.dependency-project`. Packaging exports only the selected product's
-dependencies to a temporary PEP 751 lock, then removes that export with its build
-scratch. Standalone projects may still provide their own uv or PEP 751 lock.
+manager and `mcp-servers/source_search_mcp/`. Each server declares the workspace
+in its pyproject under `tool.ceratops.dependency-project`. Packaging exports
+the selected product's dependencies to a temporary PEP 751 lock and removes
+that export with its build scratch. Standalone projects may supply their own
+uv or PEP 751 lock.
 The initial repository bootstrap uses checkout code; installed skills always
 use their installed code and pinned runtime.
 

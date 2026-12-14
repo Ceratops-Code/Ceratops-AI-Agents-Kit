@@ -11,6 +11,8 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any, cast
 
+from github_contract_engine.github_api import run_gh_api
+
 RELEASE_BRANCH = "release/local"
 PR_FIELDS = ",".join(
     [
@@ -43,13 +45,8 @@ REPO_FIELDS = ",".join(
         "viewerPermission",
     ]
 )
-BUMP_RE = re.compile(
-    r"^Bump (?P<package>.+?) from (?P<current>\S+) to (?P<target>\S+)"
-    r"(?: in (?P<path>.+))?$",
-    re.IGNORECASE,
-)
 PR_URL_RE = re.compile(
-    r"^https://github\.com/(?P<owner>[^/]+)/(?P<repo>[^/]+)/pull/(?P<number>\d+)/?$",
+    r"^https://github\.com/(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+)/pull/(?P<number>[1-9][0-9]*)/?$",
     re.IGNORECASE,
 )
 PR_ID_RE = re.compile(
@@ -72,6 +69,21 @@ BLOCKER_SCOPES = frozenset({"global", "repository", "pull_request", "alert"})
 
 class WorkflowError(RuntimeError):
     """Raised when the helper cannot produce its structured result."""
+
+
+def parse_pr_identifiers(values: Iterable[str], *, urls_only: bool = False) -> dict[tuple[str, int], str]:
+    """Deduplicate GitHub identities while retaining a URL for each diagnostic."""
+    identities: dict[tuple[str, int], str] = {}
+    for value in values:
+        match = PR_URL_RE.fullmatch(value.strip())
+        if not match and not urls_only:
+            match = PR_ID_RE.fullmatch(value.strip())
+        if not match or match["owner"] in {".", ".."} or match["repo"] in {".", ".."}:
+            raise WorkflowError(f"Invalid {'--pr URL' if urls_only else 'PR identifier'}: {value}")
+        repo = f"{match['owner']}/{match['repo']}"
+        number = int(match["number"])
+        identities.setdefault((repo.lower(), number), f"https://github.com/{repo}/pull/{number}")
+    return identities
 
 
 def utc_now() -> str:
@@ -280,9 +292,98 @@ def refresh_snapshot(
     org: str,
     exclusions: Iterable[str],
     output: pathlib.Path,
+    selection: dict[tuple[str, int], str] | None = None,
+    candidate_alerts: dict[str, list[dict[str, Any]]] | None = None,
+    *,
+    include_closed: bool = False,
+    reviewed_alert_prs: dict[tuple[str, int], set[int]] | None = None,
 ) -> tuple[dict[str, Any], subprocess.CompletedProcess[str]]:
+    """Use the adapter's repository scope and give checkout sync the same PR selection as review."""
     completed = run_command(snapshot_command(helper, org, exclusions, output))
     snapshot = load_json(output)
+    if not selection:
+        return snapshot, completed
+
+    selected_repos = {repo for repo, _ in selection}
+    repos = {row["full_name"].lower(): row for row in snapshot.get("repositories", [])
+             if row.get("full_name", "").lower() in selected_repos and not row.get("archived")}
+    indexed_prs = {(row["repo"].lower(), row["number"]): row for row in snapshot.get("open_dependabot_prs", [])
+                   if (str(row.get("repo", "")).lower(), row.get("number")) in selection}
+    scope_error = None
+    if completed.returncode or as_object(snapshot.get("outcome")).get("blocked"):
+        adapter_blockers = as_list(snapshot.get("blockers"))
+        relevant = [item for item in adapter_blockers
+                    if any(blocker_applies_to_pr(item, repo, number) for repo, number in selection)]
+        if completed.returncode or relevant or not adapter_blockers:
+            scope_error = (f"Cannot locate {', '.join(selection.values())}: "
+                           f"{snapshot_failure_message({**snapshot, 'blockers': relevant}, completed)}")
+    prs: list[dict[str, Any]] = []
+    for (repo, number), url in selection.items():
+        if scope_error:
+            break
+        if repo not in repos:
+            scope_error = f"Selected PR {url} was not found in the configured repository scope."
+            break
+        try:
+            response = run_gh_api("GET", f"repos/{repo}/issues/{number}")
+        except (OSError, subprocess.SubprocessError) as exc:
+            scope_error = f"Cannot read selected PR {url}: {exc}"
+            break
+        issue = as_object(response.data)
+        if not response.ok or "pull_request" not in issue or issue.get("number") != number:
+            scope_error = f"Cannot find selected PR {url}: {response.message or 'no matching pull request'}"
+            break
+        author = as_object(issue.get("user")).get("login")
+        if author not in {"dependabot[bot]", "renovate[bot]", "renovate"}:
+            scope_error = f"Selected PR {url} is outside the dependency queue (author: {author})."
+            break
+        if include_closed and issue.get("state") == "closed":
+            continue
+        if issue.get("state") != "open":
+            scope_error = f"Selected PR {url} is not open (state: {issue.get('state')})."
+            break
+        prs.append({**indexed_prs.get((repo, number), {}), "repo": repos[repo]["full_name"],
+                    "number": number, "url": url, "title": issue.get("title"),
+                    "provider": "dependabot" if author == "dependabot[bot]" else "renovate"})
+
+    if scope_error:
+        prs.clear()
+        repos.clear()
+    alerts = []
+    open_prs_by_repo: dict[str, set[int]] = {}
+    for pr in prs:
+        open_prs_by_repo.setdefault(pr["repo"].lower(), set()).add(pr["number"])
+    for alert in snapshot.get("open_dependabot_alerts", []):
+        repo = str(alert.get("repo", "")).lower()
+        if repo not in open_prs_by_repo:
+            continue
+        if candidate_alerts is not None:
+            # The exact commits are available after retargeting and any bot rebase.
+            candidate_alerts.setdefault(repo, []).append(alert)
+        elif reviewed_alert_prs and open_prs_by_repo[repo] & reviewed_alert_prs.get((repo, alert["number"]), set()):
+            alerts.append(alert)
+    dependabot_prs = [pr for pr in prs if pr["provider"] == "dependabot"]
+    queue = []
+    for repo, row in repos.items():
+        numbers = [pr["number"] for pr in dependabot_prs if pr["repo"].lower() == repo]
+        alert_numbers = [alert["number"] for alert in alerts if alert["repo"].lower() == repo]
+        row.update(open_dependabot_prs=len(numbers), open_dependabot_alerts=len(alert_numbers))
+        if any(pr["repo"].lower() == repo for pr in prs):
+            queue.append({"repo": row["full_name"], "open_alerts": alert_numbers, "open_dependabot_prs": numbers})
+    snapshot.update(
+        selected_prs=list(selection.values()), repositories=list(repos.values()), archived_repositories=[],
+        open_dependabot_prs=dependabot_prs, open_dependency_prs=prs, open_dependabot_alerts=alerts, queue=queue,
+        blockers=[{"check": "selected_pr", "message": scope_error}] if scope_error else [],
+    )
+    snapshot["summary"].update(ok=not scope_error, repositories_in_scope=len(repos), repositories_visible=len(repos),
+        repositories_excluded=0, archived_repositories_excluded=0, repositories_with_work=len(queue),
+        open_dependabot_prs=len(dependabot_prs), open_dependabot_alerts=len(alerts))
+    attention = bool(queue or scope_error)
+    snapshot["outcome"].update(blocked=bool(scope_error), routine=not attention, alert=attention,
+                               queue_present=bool(queue), initial_attention_required=attention)
+    write_json(output, snapshot)
+    if scope_error:
+        raise WorkflowError(scope_error)
     return snapshot, completed
 
 

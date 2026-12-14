@@ -7,6 +7,7 @@ while preparing a tree for removal.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -16,12 +17,11 @@ import stat
 import uuid
 from typing import Any
 
+import psutil
 from github_pr_workflow.command import (
     CommandError,
     project_task_temp_root,
     require_output,
-    require_success,
-    run_command,
 )
 
 
@@ -53,47 +53,90 @@ def _is_reparse(path: pathlib.Path, attributes: os.stat_result) -> bool:
     )
 
 
-def _remove_retired_worktree_check_results(
-    repo_root: pathlib.Path, worktree: pathlib.Path,
-) -> None:
-    """Delete only current outcomes for this absent, unregistered worktree.
+def _retire_worktree_check_results(
+    repo_root: pathlib.Path, worktree: pathlib.Path | None, *,
+    directory: pathlib.Path | None = None, apply: bool = True,
+    expected_directory: tuple[int, int] | None = None,
+) -> pathlib.Path | None:
+    """Read the recorded checkout in preview and retire its disposable results on apply.
 
-    CurrentCheckResults owns the path hash and two filenames below the shared
-    Git directory. Both selected-scope and repository-wide retirement call
-    this boundary before discarding their exact removal record. Git build
-    summaries and other worktrees' results remain independent.
+    A durable worktree removal can outlive both the checkout and its last result
+    file. Its exact path (and the original store inode for a pre-existing orphan)
+    lets a retry remove the empty directory. A newly discovered empty directory
+    has no evidence of ownership. Accepted build receipts and tags live elsewhere.
     """
     common = _common_git_dir(repo_root)
-    identity = hashlib.sha256(os.path.normcase(str(worktree)).encode()).hexdigest()
-    directory = common / "ceratops/results/repository-checks" / identity
-    for parent in (directory, *directory.parents):
-        attributes = _lstat(parent)
-        if attributes is not None and (
-            not stat.S_ISDIR(attributes.st_mode) or _is_reparse(parent, attributes)
-        ):
-            raise PendingWorkError(f"Worktree check-result directory is redirected: {parent}")
-        if parent == common:
-            break
-    if _lstat(directory) is None:
-        return
+    stores = common / "ceratops/results/repository-checks"
+    if directory is None:
+        assert worktree is not None
+        digest = hashlib.sha256(os.path.normcase(str(worktree)).encode()).hexdigest()
+        directory = stores / digest
+    if directory.parent != stores or directory != directory.resolve():
+        raise PendingWorkError(f"Worktree check-result directory is redirected: {directory}")
+    attributes = _lstat(directory)
+    if attributes is None:
+        return None
+    if not stat.S_ISDIR(attributes.st_mode) or _is_reparse(directory, attributes):
+        raise PendingWorkError(f"Worktree check-result directory is redirected: {directory}")
+    store_identity = (attributes.st_dev, attributes.st_ino)
+    if expected_directory is not None and store_identity != expected_directory:
+        raise PendingWorkError(f"Worktree check-result directory was replaced: {directory}")
     files = sorted(directory.iterdir())
+    file_stamps = {}
+    recorded_owner = None
     for path in files:
-        attributes = _lstat(path)
-        if attributes is None:
-            continue
+        attributes = path.lstat()
         if (path.name not in {"check_results.json", ".check_results.in_process.json"}
                 or not stat.S_ISREG(attributes.st_mode)
                 or _is_reparse(path, attributes) or attributes.st_nlink != 1):
             raise PendingWorkError(f"Worktree check-result path is not an owned regular file: {path}")
+        file_stamps[path] = (attributes.st_dev, attributes.st_ino, attributes.st_size, attributes.st_mtime_ns)
+        with path.open("rb") as stream:
+            while line := stream.readline(64 * 1024 * 1024 + 1):
+                if len(line) > 64 * 1024 * 1024:
+                    raise PendingWorkError(f"Cannot read the full check-result ownership record: {path}")
+                if not line.endswith(b"\n"):
+                    break  # A torn trailing append supplies no ownership evidence.
+                try:
+                    record = json.loads(line)
+                except (ValueError, RecursionError) as exc:
+                    raise PendingWorkError(f"Cannot read the recorded check-result owner: {path}") from exc
+                owner = record.get("worktree") if isinstance(record, dict) else None
+                if (not isinstance(record, dict) or record.get("schema") != "ceratops-current-check-results.v1"
+                        or not isinstance(owner, dict) or not isinstance(owner.get("path"), str)):
+                    raise PendingWorkError(f"Check results lack a recorded checkout: {path}")
+                candidate = pathlib.Path(owner["path"])
+                digest = hashlib.sha256(os.path.normcase(str(candidate)).encode()).hexdigest()
+                if (not candidate.is_absolute() or candidate != candidate.resolve()
+                        or digest != directory.name or digest != owner.get("id")
+                        or (worktree is not None and worktree != candidate)
+                        or (recorded_owner is not None and recorded_owner != candidate)):
+                    raise PendingWorkError(f"Check results identify a different checkout: {path}")
+                recorded_owner = candidate
+    if recorded_owner is None and (worktree is None or files):
+        raise PendingWorkError(f"Cannot establish the checkout that owns {directory}")
+    owner_path = recorded_owner or worktree
+    assert owner_path is not None
     for path in [*files, directory]:
-        # A fresh checkout at this path invalidates retirement authority, even
-        # when a previous attempt already removed one of the result files.
-        if _lstat(worktree) is not None or worktree in _registered_worktree_paths(repo_root):
-            raise PendingWorkError(f"Worktree check results still have a live owner: {worktree}")
+        if _lstat(owner_path) is not None or owner_path in _registered_worktree_paths(repo_root):
+            if not apply:
+                return None
+            raise PendingWorkError(f"Worktree check results still have a live owner: {owner_path}")
+        if not apply:
+            return owner_path
+        current = directory.lstat()
+        if (current.st_dev, current.st_ino) != store_identity or _is_reparse(directory, current):
+            raise PendingWorkError(f"Worktree check-result directory was replaced: {directory}")
         if path == directory:
             path.rmdir()
         else:
+            attributes = _lstat(path)
+            if attributes is None:
+                continue
+            if (attributes.st_dev, attributes.st_ino, attributes.st_size, attributes.st_mtime_ns) != file_stamps[path]:
+                raise PendingWorkError(f"Worktree check-result file changed during cleanup: {path}")
             path.unlink(missing_ok=True)
+    return owner_path
 
 
 def _cleanup_boundary(
@@ -123,31 +166,22 @@ def _cleanup_boundary(
     return boundary
 
 
-def _remove_empty_parents(
-    path: pathlib.Path,
-    *,
-    boundary_names: set[str],
-) -> None:
-    """Remove empty real directories below, but never including, a named boundary."""
-
-    boundary = _cleanup_boundary(path, boundary_names)
-    current = path
-    while current != boundary:
-        attributes = _lstat(current)
-        if attributes is None:
-            current = current.parent
-            continue
-        if not stat.S_ISDIR(attributes.st_mode) or _is_reparse(current, attributes):
-            raise PendingWorkError(f"Empty-folder cleanup target is unsafe: {current}")
-        try:
-            if any(current.iterdir()):
-                return
-            current.rmdir()
-        except OSError as exc:
-            raise PendingWorkError(
-                f"Could not remove empty cleanup directory {current}: {exc}"
-            ) from exc
-        current = current.parent
+def _remove_empty_project_directory(path: pathlib.Path, repo: pathlib.Path) -> None:
+    """Remove only this project's real directory; rmdir preserves even a newly added sibling."""
+    if os.path.normcase(path.name) != os.path.normcase(repo.name):
+        return
+    attributes = _lstat(path)
+    if attributes is None:
+        return
+    if path != path.resolve() or not stat.S_ISDIR(attributes.st_mode) or _is_reparse(path, attributes):
+        raise PendingWorkError(f"Empty-folder cleanup target is unsafe: {path}")
+    try:
+        path.rmdir()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
+            raise PendingWorkError(f"Could not remove empty project directory {path}: {exc}") from exc
 
 
 def _remove_tree(root: pathlib.Path) -> None:
@@ -265,23 +299,7 @@ def _remove_matching_task_temp_directories(
             raise PendingWorkError(
                 f"Matching task-temp directory still exists after cleanup: {candidate}"
             )
-    _remove_empty_parents(task_temp_root, boundary_names={canonical_root.parent.name.casefold()})
-
-
-RESIDUAL_CLEANUP_RECORD_VERSION = 2
-
-RESIDUAL_CLEANUP_RECORD_FIELDS = {
-    "version",
-    "scope",
-    "branch",
-    "worktree_path",
-    "worktree_name",
-    "thread_id",
-    "expected_root",
-    "task_temp_root",
-}
-
-ADMINISTRATORS_SID = "*S-1-5-32-544"
+    _remove_empty_project_directory(task_temp_root, repo_root)
 
 
 def _git(repo_root: pathlib.Path, *args: str) -> list[str]:
@@ -298,24 +316,17 @@ def _common_git_dir(repo_root: pathlib.Path) -> pathlib.Path:
     return path.resolve()
 
 
-def _residual_cleanup_record_path(scope: pathlib.Path, branch: str) -> pathlib.Path:
-    """Return the exact record for one automatic residual cleanup."""
-
-    digest = hashlib.sha256(branch.encode("utf-8")).hexdigest()
-    return scope.with_name(f"{scope.stem}.cleanup-sha256-{digest}.json")
-
-
 def _atomic_temporary_path(path: pathlib.Path) -> pathlib.Path:
     """Return the exact helper-owned sibling used for one atomic write."""
 
     return path.with_suffix(".tmp")
 
 
-def _write_scope(path: pathlib.Path, scope: dict[str, Any]) -> None:
+def _write_removal_record(path: pathlib.Path, record: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = _atomic_temporary_path(path)
     temporary.write_text(
-        json.dumps(scope, separators=(",", ":"), sort_keys=True),
+        json.dumps(record, separators=(",", ":"), sort_keys=True),
         encoding="utf-8",
     )
     os.replace(temporary, path)
@@ -413,356 +424,38 @@ def _validate_worktree_path(
 def _classify_worktree_cleanup(
     path: pathlib.Path,
 ) -> tuple[pathlib.Path | None, str | None]:
-    """Return a safe cleanup root or a non-blocking preservation reason."""
-
+    """Keep unavailable checkouts, active processes and unfinished Git operations."""
     expected_root = _worktree_cleanup_root(path)
     if expected_root is None:
-        return None, "resolved parent chain has no 'worktrees' directory"
+        return None, "outside_repository_worktree_root"
     try:
-        _validate_worktree_path(path, expected_root, allow_inaccessible=True)
-    except (OSError, PendingWorkError) as exc:
+        _validate_worktree_path(path, expected_root, allow_inaccessible=False)
+        if _lstat(path) is None:
+            return None, "unavailable_worktree"
+        for process in psutil.process_iter(["cwd"]):
+            cwd = process.info.get("cwd")
+            if cwd and pathlib.Path(cwd).is_relative_to(path):
+                return None, "worktree_in_use"
+        git_dir = pathlib.Path(require_output(
+            _git(path, "rev-parse", "--absolute-git-dir"), cwd=path,
+        ).strip())
+        for name in ("index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+                     "BISECT_START", "rebase-merge", "rebase-apply", "sequencer"):
+            if _lstat(git_dir / name) is not None:
+                return None, "git_operation_in_progress"
+    except (OSError, CommandError, PendingWorkError) as exc:
         return None, str(exc)
     return expected_root, None
-
-
-def _preserved_worktree(
-    branch: str,
-    path: pathlib.Path,
-    reason: str,
-) -> dict[str, str]:
-    """Build the public exact-path record for non-destructive retention."""
-
-    return {"branch": branch, "path": str(path), "reason": reason}
 
 
 def _registered_worktree_paths(repo_root: pathlib.Path) -> set[pathlib.Path]:
     """Return every Git-registered worktree path for residual-path checks."""
 
     raw = require_output(
-        _git(repo_root, "worktree", "list", "--porcelain"), cwd=repo_root
+        _git(repo_root, "worktree", "list", "--porcelain", "-z"), cwd=repo_root
     )
     return {
         pathlib.Path(line.removeprefix("worktree ")).resolve()
-        for line in raw.splitlines()
+        for line in raw.split("\0")
         if line.startswith("worktree ")
     }
-
-
-def _read_residual_cleanup_record(
-    repo_root: pathlib.Path,
-    record_path: pathlib.Path,
-) -> tuple[
-    pathlib.Path,
-    str,
-    pathlib.Path,
-    pathlib.Path,
-    str,
-    str | None,
-    pathlib.Path,
-]:
-    """Validate one residual-cleanup record against repository topology."""
-
-    if record_path.is_symlink() or not record_path.is_file():
-        raise PendingWorkError("Residual-cleanup record is not a regular file.")
-    try:
-        value = json.loads(record_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise PendingWorkError(
-            f"Could not read residual-cleanup record {record_path}: {exc}"
-        ) from exc
-    if (
-        not isinstance(value, dict)
-        or set(value) != RESIDUAL_CLEANUP_RECORD_FIELDS
-        or value.get("version") != RESIDUAL_CLEANUP_RECORD_VERSION
-        or any(
-            not isinstance(value.get(field), str) or not value[field]
-            for field in (
-                "scope",
-                "branch",
-                "worktree_path",
-                "worktree_name",
-                "expected_root",
-                "task_temp_root",
-            )
-        )
-        or (
-            value.get("thread_id") is not None
-            and (not isinstance(value["thread_id"], str) or not value["thread_id"])
-        )
-    ):
-        raise PendingWorkError("Residual-cleanup record has invalid structure.")
-    branch = value["branch"]
-    _validate_branch(repo_root, branch)
-    scope = pathlib.Path(value["scope"])
-    worktree = pathlib.Path(value["worktree_path"])
-    worktree_name = value["worktree_name"]
-    thread_id = value["thread_id"]
-    expected_root = pathlib.Path(value["expected_root"])
-    task_temp_root = pathlib.Path(value["task_temp_root"])
-    if _worktree_cleanup_root(worktree) != expected_root:
-        raise PendingWorkError("Residual-cleanup record has an unexpected root.")
-    canonical_temp_root = project_task_temp_root(repo_root)
-    if task_temp_root != canonical_temp_root:
-        raise PendingWorkError("Residual-cleanup record has an unexpected task-temp root.")
-    if worktree_name != worktree.name:
-        raise PendingWorkError("Residual-cleanup record has an unexpected worktree name.")
-    if thread_id is not None:
-        try:
-            if str(uuid.UUID(thread_id)) != thread_id:
-                raise ValueError
-        except ValueError as exc:
-            raise PendingWorkError(
-                "Residual-cleanup record has an invalid thread ID."
-            ) from exc
-    expected_record = _residual_cleanup_record_path(scope, branch).resolve()
-    if record_path.resolve() != expected_record:
-        raise PendingWorkError("Residual-cleanup record has an unexpected path.")
-    promotions = (
-        _common_git_dir(repo_root)
-        / "ceratops"
-        / "repository-lifecycle"
-        / "promotions"
-    ).resolve()
-    if scope.parent.resolve() != promotions:
-        raise PendingWorkError("Residual-cleanup record has an unexpected scope.")
-    _validate_worktree_path(worktree, expected_root, allow_inaccessible=True)
-    _cleanup_boundary(expected_root, {"worktrees"})
-    return (
-        scope,
-        branch,
-        worktree,
-        expected_root,
-        worktree_name,
-        thread_id,
-        task_temp_root,
-    )
-
-
-def _write_residual_cleanup_record(
-    repo_root: pathlib.Path,
-    scope: pathlib.Path,
-    branch: str,
-    worktree: pathlib.Path,
-    expected_root: pathlib.Path,
-) -> pathlib.Path:
-    """Persist exact identity before automatic residual cleanup can be needed."""
-
-    record_path = _residual_cleanup_record_path(scope, branch)
-    worktree_name = worktree.name
-    thread_id = _worktree_thread_id(worktree)
-    task_temp_root = project_task_temp_root(repo_root)
-    record = {
-        "version": RESIDUAL_CLEANUP_RECORD_VERSION,
-        "scope": str(scope.resolve()),
-        "branch": branch,
-        "worktree_path": str(worktree),
-        "worktree_name": worktree_name,
-        "thread_id": thread_id,
-        "expected_root": str(expected_root),
-        "task_temp_root": str(task_temp_root),
-    }
-    if record_path.exists():
-        (
-            _,
-            existing_branch,
-            existing_worktree,
-            existing_root,
-            existing_worktree_name,
-            existing_thread_id,
-            existing_task_temp_root,
-        ) = _read_residual_cleanup_record(repo_root, record_path)
-        if (
-            existing_branch != branch
-            or existing_worktree != worktree
-            or existing_root != expected_root
-            or existing_worktree_name != worktree_name
-            or existing_thread_id != thread_id
-            or existing_task_temp_root != task_temp_root
-        ):
-            raise PendingWorkError("Residual-cleanup record has conflicting identity.")
-        return record_path
-    _write_scope(record_path, record)
-    return record_path
-
-
-def _take_ownership_and_remove(
-    repo_root: pathlib.Path,
-    path: pathlib.Path,
-    expected_root: pathlib.Path,
-) -> None:
-    """Repair Windows ACL ownership for one already validated residual path."""
-
-    _validate_worktree_path(path, expected_root, allow_inaccessible=False)
-    if path in _registered_worktree_paths(repo_root):
-        raise PendingWorkError("Refusing to take ownership of a registered worktree.")
-    require_success(
-        ["takeown.exe", "/F", str(path), "/A", "/R", "/D", "Y", "/SKIPSL"],
-        cwd=path.parent,
-    )
-    _validate_worktree_path(path, expected_root, allow_inaccessible=False)
-    require_success(
-        [
-            "icacls.exe",
-            str(path),
-            "/grant",
-            f"{ADMINISTRATORS_SID}:(OI)(CI)F",
-            "/T",
-            "/C",
-            "/L",
-            "/Q",
-        ],
-        cwd=path.parent,
-    )
-    _validate_worktree_path(path, expected_root, allow_inaccessible=False)
-    if path in _registered_worktree_paths(repo_root):
-        raise PendingWorkError("Refusing to remove a registered worktree path.")
-    _remove_tree(path)
-
-
-def _run_recorded_residual_cleanup(
-    repo_root: pathlib.Path,
-    record_path: pathlib.Path,
-) -> None:
-    """Revalidate and remove one unregistered residual worktree directory."""
-
-    _, branch, worktree, expected_root, _, _, _ = _read_residual_cleanup_record(
-        repo_root, record_path
-    )
-    _validate_worktree_path(worktree, expected_root, allow_inaccessible=False)
-    registered = _selected_worktree(repo_root, branch)
-    if registered is not None or worktree in _registered_worktree_paths(repo_root):
-        raise PendingWorkError("Refusing to remove a registered worktree path.")
-    if _lstat(worktree) is None:
-        return
-    if os.name == "nt":
-        _take_ownership_and_remove(repo_root, worktree, expected_root)
-    else:
-        _remove_tree(worktree)
-
-
-def _finish_recorded_residual_cleanup(
-    repo_root: pathlib.Path,
-    record_path: pathlib.Path,
-) -> dict[str, str] | None:
-    """Finish one residual cleanup and retain sharing-hold evidence for its caller.
-
-    Sharing violation 32 is non-destructive only after the exact worktree is
-    proven unregistered. Its record remains durable until the caller deletes
-    the branch; every other cleanup failure stays blocking.
-    """
-
-    (
-        _,
-        branch,
-        worktree,
-        expected_root,
-        worktree_name,
-        thread_id,
-        task_temp_root,
-    ) = _read_residual_cleanup_record(repo_root, record_path)
-    registered = _selected_worktree(repo_root, branch)
-    if registered is not None or worktree in _registered_worktree_paths(repo_root):
-        raise PendingWorkError("Refusing to clean up a registered worktree path.")
-    preserved_worktree: dict[str, str] | None = None
-    try:
-        if _lstat(worktree) is not None:
-            _remove_tree(worktree)
-    except PermissionError as exc:
-        if getattr(exc, "winerror", None) == 32:
-            preserved_worktree = _preserved_worktree(
-                branch,
-                worktree,
-                "Windows sharing violation 32 after Git unregistered the worktree",
-            )
-        else:
-            try:
-                _run_recorded_residual_cleanup(repo_root, record_path)
-            except OSError as cleanup_exc:
-                if getattr(cleanup_exc, "winerror", None) != 32:
-                    raise
-                preserved_worktree = _preserved_worktree(
-                    branch,
-                    worktree,
-                    "Windows sharing violation 32 after Git unregistered the worktree",
-                )
-    except OSError as exc:
-        if getattr(exc, "winerror", None) != 32:
-            raise
-        preserved_worktree = _preserved_worktree(
-            branch,
-            worktree,
-            "Windows sharing violation 32 after Git unregistered the worktree",
-        )
-    if preserved_worktree is None and _lstat(worktree) is not None:
-        raise PendingWorkError("Residual worktree directory still exists after cleanup.")
-    _remove_matching_task_temp_directories(
-        repo_root,
-        task_temp_root,
-        worktree_name=worktree_name,
-        thread_id=thread_id,
-    )
-    if preserved_worktree is None:
-        _remove_retired_worktree_check_results(repo_root, worktree)
-        _remove_completed_state_file(record_path)
-        _remove_empty_parents(expected_root, boundary_names={"worktrees"})
-    return preserved_worktree
-
-
-def _validate_branch(repo_root: pathlib.Path, branch: str) -> None:
-    result = run_command(
-        ["git", "check-ref-format", "--branch", branch],
-        cwd=repo_root,
-    )
-    if result.returncode:
-        raise PendingWorkError(f"Invalid source branch: {branch!r}")
-
-
-def _selected_worktree(repo_root: pathlib.Path, branch: str) -> pathlib.Path | None:
-    raw = require_output(
-        _git(
-            repo_root,
-            "for-each-ref",
-            "--format=%(worktreepath)",
-            f"refs/heads/{branch}",
-        ),
-        cwd=repo_root,
-    ).strip()
-    return pathlib.Path(raw).resolve() if raw else None
-
-
-def _remove_selected_worktree(
-    repo_root: pathlib.Path,
-    scope: pathlib.Path,
-    branch: str,
-    path: pathlib.Path,
-    expected_root: pathlib.Path,
-) -> dict[str, str] | None:
-    """Remove a worktree with an exact automatic residual-cleanup record."""
-
-    _validate_worktree_path(path, expected_root, allow_inaccessible=False)
-    record_path = _write_residual_cleanup_record(
-        repo_root,
-        scope,
-        branch,
-        path,
-        expected_root,
-    )
-    result = run_command(
-        _git(repo_root, "worktree", "remove", str(path)),
-        cwd=repo_root,
-    )
-    registered = _selected_worktree(repo_root, branch)
-    if registered is not None:
-        if registered != path:
-            raise PendingWorkError(
-                f"Selected branch moved to another worktree during cleanup: {branch}"
-            )
-        detail = "\n".join(
-            line
-            for stream in (result.stdout, result.stderr)
-            for line in stream.splitlines()[-8:]
-            if line.strip()
-        )
-        suffix = f"\n{detail}" if detail else ""
-        raise CommandError(f"Git did not unregister selected worktree {branch!r}.{suffix}")
-    return _finish_recorded_residual_cleanup(repo_root, record_path)

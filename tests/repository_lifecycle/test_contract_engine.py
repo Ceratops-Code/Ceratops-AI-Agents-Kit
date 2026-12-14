@@ -12,10 +12,7 @@ from unittest import mock
 
 import pytest
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-SCRIPTS = ROOT / "skills" / "ceratops-repo-lifecycle" / "scripts"
-REFERENCES = SCRIPTS.parent / "references" / "contracts"
-sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "skills" / "ceratops-repo-lifecycle" / "scripts"))
 
 from github_contract_engine import (
     audit_snapshot,
@@ -43,8 +40,8 @@ from github_contract_engine.collectors.local_repository import (
 )
 from github_contract_engine.collectors.repository import (
     _latest_completed_runs_per_workflow,
-    _latest_stable_release_assets_count,
     _ruleset_protection_facts,
+    collect_release_assets,
     stale_branch_candidates,
     stale_pull_request_candidates,
     stale_release_candidates,
@@ -78,6 +75,10 @@ from github_pr_workflow import cli as pr_cli
 from github_pr_workflow import codex_review as pr_codex_review
 from github_pr_workflow import merge as pr_merge
 from github_pr_workflow import readiness as pr_validator
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SCRIPTS = ROOT / "skills" / "ceratops-repo-lifecycle" / "scripts"
+REFERENCES = SCRIPTS.parent / "references" / "contracts"
 
 
 class GHContractStateEngineTests(unittest.TestCase):
@@ -522,12 +523,12 @@ class GHContractStateEngineTests(unittest.TestCase):
             mock.patch.object(
                 collect_non_deterministic_evidence,
                 "compose_desired_state",
-                return_value={"rules": []},
+                return_value={"rules": [], "contracts": []},
             ) as compose,
             mock.patch.object(
                 collect_non_deterministic_evidence,
                 "collect_observed_states",
-                return_value=[],
+                return_value={},
             ),
         ):
             collect_non_deterministic_evidence.repo_or_artifact_evidence(args, "code")
@@ -870,7 +871,7 @@ class GHContractStateEngineTests(unittest.TestCase):
             },
         ]
 
-        self.assertEqual(_latest_stable_release_assets_count(releases), 0)
+        self.assertEqual(collect_release_assets(releases)["latest_product_count"], 0)
 
         runs = [
             {
@@ -949,7 +950,10 @@ class GHContractStateEngineTests(unittest.TestCase):
             {"owner": "owner", "repo": "repo", "default_branch": "main"},
             repo_subset_ids(self.contracts, "all"),
         )
-        self.assertEqual(len(desired_state["rules"]), 86)
+        self.assertCountEqual(
+            ((rule["surface"], rule["id"]) for rule in desired_state["rules"]),
+            ((surface, rule["id"]) for surface, contract in self.contracts.items() for rule in contract["checks"]),
+        )
         self.assertTrue(all(rule["assertions"] for rule in desired_state["rules"]))
         self.assertTrue(
             any(

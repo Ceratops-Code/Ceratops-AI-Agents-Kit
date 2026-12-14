@@ -16,11 +16,11 @@ from typing import Any
 
 from github_contract_engine.collectors.local_repository import (
     DEPENDABOT_PATTERNS,
-    _dependabot_ecosystems,
-    collect_dependency_coverage,
     read_renovate_configuration,
 )
+from github_contract_engine.collectors.repository import collect_dependency_coverage
 from github_contract_engine.github_api import http_json, run_gh_api
+from packaging.utils import canonicalize_name
 
 from .dependency_common import (
     RELEASE_BRANCH,
@@ -31,6 +31,7 @@ from .dependency_common import (
     default_workspace_root,
     emit_result,
     parse_checkout_overrides,
+    parse_pr_identifiers,
     refresh_snapshot,
     resolve_checkout,
     scoped_blocker,
@@ -38,19 +39,16 @@ from .dependency_common import (
     write_json,
 )
 from .dependency_evidence import (
+    alert_registry_evidence,
     branch_freshness,
-    dependabot_branch_ecosystem,
     dependency_tree_evidence,
     exact_ci_evidence,
     fetch_ci_annotations,
     fetch_default_branch_head,
     fetch_pr_batch,
-    fetch_pr_body,
     minimum_patched_version,
-    parse_body_updates,
-    parse_update,
     queued_repositories,
-    registry_evidence,
+    read_pr_dependency_changes,
 )
 from .dependency_finalization import finalize
 
@@ -81,6 +79,7 @@ def aggregate_package_evidence(
     projected = [
         {
             "package": item["update"].get("package"),
+            "declarations": [{"file": src["file"], "declaration": src["declaration"]} for src in item["update"].get("sources", [])],
             **item[field],
         }
         for item in items
@@ -98,13 +97,14 @@ def aggregate_package_evidence(
 def package_failure_message(update: dict[str, Any], evidence: dict[str, Any]) -> str:
     """Return one bounded package-qualified review failure."""
 
-    package = str(update.get("package") or "unparsed dependency")
+    package = str(update["package"])
     reason = evidence.get("error") or evidence.get("errors") or evidence.get("reason")
     return f"{package}: {reason or 'evidence unavailable'}"[:360]
 
 
 def wait_for_dependency_rebases(
     details: dict[tuple[str, int], dict[str, Any]],
+    whole_queue: bool = False,
     *,
     wait_seconds: float = 180,
     interval_seconds: float = 15,
@@ -167,7 +167,7 @@ def wait_for_dependency_rebases(
         for repo, number in pending:
             requested[repo].add(number)
         refreshed, errors = fetch_pr_batch(
-            requested, timeout=min(30, max(1, deadline - time.monotonic()))
+            requested, whole_queue=whole_queue, timeout=min(30, max(1, deadline - time.monotonic()))
         )
         blockers.extend(errors)
         for key in list(pending):
@@ -315,7 +315,7 @@ def apply_dependency_pr_policy(
     for identity in closed:
         live_details[identity] = {**live_details[identity], "state": "CLOSED", "closed_as_upstream": True}
     if changed:
-        refreshed, errors = fetch_pr_batch(changed)
+        refreshed, errors = fetch_pr_batch(changed, not snapshot.get("selected_prs"))
         blockers.extend(errors)
         for repo, numbers in changed.items():
             for number in numbers:
@@ -337,22 +337,27 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
 
     workspace_root = args.workspace_root.resolve()
     checkout_overrides = parse_checkout_overrides(args.checkout)
+    selection = parse_pr_identifiers(getattr(args, "pr", ()), urls_only=True)
+    alerts_by_repo: dict[str, list[dict[str, Any]]] = defaultdict(list)
     snapshot, snapshot_process = refresh_snapshot(
         args.snapshot_helper,
         args.org,
         args.exclude_repo,
         args.snapshot,
+        selection,
+        alerts_by_repo if selection else None,
     )
     snapshot_blocked = bool(snapshot.get("outcome", {}).get("blocked")) or snapshot_process.returncode != 0
     # The existing caller adapter owns repository enumeration and GitHub alerts.
     # Extend that exact scope with Renovate's current GitHub evidence. No second
     # scope scan, background monitor or fabricated hosted-job success is added.
     processing: dict[str, dict[str, Any]] = {}
-    dependency_prs = [{**item, "provider": "dependabot"} for item in snapshot.get("open_dependabot_prs", [])]
+    dependency_prs = (snapshot["open_dependency_prs"] if selection else
+                      [{**item, "provider": "dependabot"} for item in snapshot.get("open_dependabot_prs", [])])
     processing_blockers = []
     dependency_findings: list[dict[str, str]] = []
     dependency_configurations: dict[str, dict[str, Any]] = {}
-    weekly = bool(getattr(args, "automation_dir", None))
+    weekly = bool(getattr(args, "automation_dir", None)) and not selection
     manager_defaults: dict[str, dict[str, Any]] = {}
     reported_policies: set[tuple[str, tuple[str, ...]]] = set()
     if weekly:
@@ -394,8 +399,16 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
         full_name = repository.get("full_name") if isinstance(repository, dict) else None
         if not full_name or repository.get("archived"):
             continue
+        dependabot_files: dict[str, str] = {}
         configuration = read_renovate_configuration(None, repository=full_name, is_fork=repository.get("fork") is True,
-            **({"manager_defaults": manager_defaults} if weekly else {}))
+            manager_defaults=manager_defaults if weekly else None, dependabot_files=dependabot_files if weekly else None)
+        dependency_configurations[full_name.lower()] = configuration
+        if selection:
+            if configuration.get("status") == "blocked":
+                processing_blockers.append({"repo": full_name, "check": "dependency_configuration",
+                                            "message": "Could not read the selected repository's dependency settings.",
+                                            "evidence": configuration})
+            continue
         inactive = tuple(configuration.get("inactive_managers", []))
         policy_name = configuration.get("inherited_policy") if configuration.get("require_config") == "ignored" else None
         policy_key = (policy_name or full_name, inactive)
@@ -403,14 +416,10 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             reported_policies.add(policy_key)
             dependency_findings.append({"repo": policy_key[0], "kind": "ecosystem_coverage",
                 "message": "Enable Renovate discovery or supply matching filenames for " + ", ".join(inactive) + "."})
-        for configuration_error in configuration.get("dependabot_config_errors", []):
-            dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",
-                                        "message": f"Could not establish Dependabot version-update coverage. {configuration_error}"})
         if configuration.get("manager_coverage_error"):
             dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",
                                         "message": configuration["manager_coverage_error"]})
         configured = bool(configuration.get("inherited_policy") or configuration.get("config_paths")) or configuration.get("status") == "blocked"
-        dependency_configurations[full_name.lower()] = configuration
         ignored = configuration.get("ignored_local_configs", [])
         if ignored:
             dependency_findings.append({"repo": full_name, "kind": "information", "message":
@@ -426,15 +435,22 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             if "pull_request" in item:
                 dependency_prs.append({"repo": full_name, "number": item["number"], "title": item.get("title"),
                                        "url": item.get("html_url"), "provider": "renovate"})
-        dashboards = [item for item in bot_issues if "pull_request" not in item
-                      and ("dashboard" in str(item.get("title", "")).lower()
-                           or "<!-- manual job -->" in str(item.get("body") or ""))]
-        if not bot_issues and not configured:
+        if not bot_issues and not configured and not weekly:
             continue
-        latest = None
-        for item in dashboards:
-            if latest is None or str(item.get("updated_at", "")) > str(latest.get("updated_at", "")):
-                latest = item
+        coverage = collect_dependency_coverage(None if weekly else {"renovate": configuration},
+            repository.get("default_branch") or "HEAD", repository=full_name, is_fork=repository.get("fork") is True,
+            configuration=configuration, dependabot_files=dependabot_files, issues=bot_issues)
+        latest = coverage["dashboard"]
+        if weekly:
+            configuration["dependabot_version_ecosystems"] = coverage["configured_ecosystems"]
+            if coverage["config_errors"]:
+                configuration["dependabot_config_errors"] = coverage["config_errors"]
+            for message in [*coverage["read_errors"], *coverage["config_errors"]]:
+                dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage", "message": message})
+            if coverage["ownership_known"] and not coverage["config_errors"]:
+                for ecosystem, manifest in coverage["uncovered_manifests"]:
+                    dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",
+                        "message": f"Renovate found {manifest}. No Dependabot {ecosystem} version-update entry covers that project."})
         details: dict[str, Any] = {"provider": "renovate", "dashboard": None, "problems": []}
         if latest:
             body = str(latest.get("body") or "")
@@ -442,36 +458,8 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             details["dashboard"] = {"url": latest.get("html_url"), "updated_at": latest.get("updated_at")}
             details["problems"] = [section[:4000] for section in sections
                                    if re.search(r"(?i)^(?:configuration|repository|package lookup|dependency lookup).*(?:error|warning|problem)", section)]
+            details["dashboard"]["dependency_files"] = coverage["dashboard_files"]
             for section in sections:
-                if section.startswith("Detected Dependencies\n"):
-                    # Dashboard summary rows precede the packages in each file.
-                    # Preserve the bot's own paths, including nested manifests.
-                    file_row = r"(?m)^<details><summary>([^<>\n]+?) \(\d+\)</summary>\n+(?= - `)"
-                    files = re.findall(file_row, section)
-                    details["dashboard"]["dependency_files"] = files
-                    if weekly and "dependabot_version_ecosystems" in configuration and not configuration.get("dependabot_config_errors"):
-                        scope = collect_dependency_coverage({"files": files, "renovate": configuration},
-                            repository=full_name, is_fork=repository.get("fork") is True)
-                        if scope["ownership_known"]:
-                            groups = re.findall(r"(?ms)^<details><summary>([^<>\n]+?) \(\d+\)</summary>\n<blockquote>\n(.*?)^</blockquote>", section)
-                            by_manager = {name: re.findall(file_row, contents) for name, contents in groups}
-                            detected = _dependabot_ecosystems(scope["owned_files"], native_files=by_manager)
-                            registered = set(configuration["dependabot_version_ecosystems"])
-                            for ecosystem, paths in sorted(detected.items()):
-                                if ecosystem in registered:
-                                    continue
-                                # A dashboard lists manifests, and need not list adjacent locks.
-                                # A shared manifest alone cannot distinguish uv, Bun or OpenTofu.
-                                alternatives = {"pip": ("uv", {"pyproject.toml"}), "npm": ("bun", {"package.json"})}
-                                if ecosystem in alternatives:
-                                    alternate, ambiguous = alternatives[ecosystem]
-                                    if alternate in registered:
-                                        paths = [p for p in paths if pathlib.PurePosixPath(p).name not in ambiguous]
-                                if ecosystem == "terraform" and "opentofu" in registered:
-                                    continue
-                                if paths:
-                                    dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",
-                                        "message": f"Renovate found {paths[0]}. Dependabot has no {ecosystem} version-update entry. Refresh this repository's dependency settings."})
                 if not section.startswith("Pending Approval\n"):
                     continue
                 for category in re.split(r"(?m)^### ", section)[1:]:
@@ -499,7 +487,13 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
     for item in snapshot.get("open_dependency_prs", []):
         if isinstance(item, dict) and isinstance(item.get("repo"), str) and isinstance(item.get("number"), int):
             requested[item["repo"]].add(item["number"])
-    live_details, blockers = fetch_pr_batch(requested)
+    live_details, blockers = fetch_pr_batch(requested, not selection)
+    if selection:
+        for pr_key, url in selection.items():
+            if live_details.get(pr_key, {}).get("state") != "OPEN":
+                reason = next((item["message"] for item in blockers if str(item.get("repo", "")).lower() == pr_key[0]
+                               and item.get("pr") == pr_key[1]), "GitHub did not return an open pull request")
+                raise WorkflowError(f"Cannot review selected PR {url}: {reason}")
     blockers.extend(processing_blockers)
     closed: set[tuple[str, int]] = set()
     if getattr(args, "retarget_dependency_prs", False) and not snapshot_blocked:
@@ -537,7 +531,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 dependency_prs[:] = [pr for pr in dependency_prs if (pr["repo"].lower(), pr["number"]) not in closed]
             live_details.update({key: item for key, item in refreshed.items() if key not in closed})
             blockers.extend(target_blockers)
-    live_details, rebase_blockers = wait_for_dependency_rebases(live_details)
+    live_details, rebase_blockers = wait_for_dependency_rebases(live_details, not selection)
     blockers.extend(rebase_blockers)
     if snapshot_blocked:
         snapshot_blockers = []
@@ -571,7 +565,6 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             )
         blockers.extend(snapshot_blockers)
 
-    alerts_by_repo: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for alert in snapshot.get("open_dependabot_alerts", []):
         if isinstance(alert, dict):
             alerts_by_repo[str(alert.get("repo") or "").lower()].append(alert)
@@ -610,6 +603,126 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                     "message": str(ci.get("error") or ci.get("errors"))[:360],
                 }
             )
+        enriched_prs = []
+        prs_by_declaration: dict[tuple[str, str, str], set[int]] = defaultdict(set)
+        for pr in repo_prs:
+            number = pr.get("number")
+            live = live_details.get((key, int(number))) if isinstance(number, int) else None
+            if live is None:
+                repo_blockers.append(
+                    {
+                        "repo": full_name,
+                        "pr": number,
+                        "check": "pr_review",
+                        "message": "live projected PR evidence is unavailable",
+                    }
+                )
+                live = {}
+            base = str(live.get("base_oid") or "")
+            head = str(live.get("head_oid") or "")
+            ci_annotations = fetch_ci_annotations(full_name, str(live.get("head_oid") or ""))
+            if ci_annotations["status"] != "ok":
+                repo_blockers.append({
+                    "repo": full_name, "pr": number, "check": "ci_annotations_review",
+                    "message": ci_annotations.get("error") or "CI annotations unavailable",
+                })
+            comparison: dict[str, Any] = (
+                read_pr_dependency_changes(pathlib.Path(str(checkout["path"])), base, head)
+                if checkout.get("status") == "found" and live else
+                {"base": base, "head": head, "files": [], "updates": [], "errors": [{"error": "PR commits or checkout unavailable"}]}
+            )
+            updates: list[dict[str, Any]] = comparison.pop("updates")
+            for read_error in comparison["errors"]:
+                repo_blockers.append({
+                    "repo": full_name, "pr": number, "check": "pr_dependency_changes",
+                    "message": f"{read_error.get('file', 'PR commits')}: {read_error['error']}", "evidence": read_error,
+                })
+
+            update_evidence = []
+            for update in updates:
+                # A grouped PR can change different packages in different manifests.
+                if update["dependency_kind"] != "runtime":
+                    package = update["package"]
+                    if update["ecosystem"] in {"npm", "github-actions"}:
+                        package = package.lower()
+                    for source in update["sources"]:
+                        prs_by_declaration[(source["file"], update["ecosystem"], package)].add(pr["number"])
+                dependency_tree_item = update.pop("dependency_tree")
+                if dependency_tree_item.get("status") != "ok":
+                    repo_blockers.append(
+                        {
+                            "repo": full_name,
+                            "pr": number,
+                            "check": "dependency_tree_review",
+                            "message": package_failure_message(
+                                update, dependency_tree_item
+                            ),
+                        }
+                    )
+                update_evidence.append(
+                    {
+                        "update": update,
+                        "dependency_tree": dependency_tree_item,
+                    }
+                )
+
+            if len(update_evidence) == 1:
+                update_summary = update_evidence[0]["update"]
+                dependency_tree = update_evidence[0]["dependency_tree"]
+            else:
+                update_summary = {
+                    "grouped": bool(updates),
+                    "package_count": len(updates),
+                    "updates": updates,
+                    "update_type": aggregate_update_type(updates),
+                }
+                dependency_tree = aggregate_package_evidence(
+                    update_evidence, "dependency_tree"
+                )
+            update_types = {
+                str(update.get("update_type") or "unknown") for update in updates
+            }
+            enriched_prs.append(
+                {
+                    **pr,
+                    "live": live,
+                    "dependency_comparison": comparison,
+                    "update": update_summary,
+                    "dependency_tree": dependency_tree,
+                    "ci_annotations": ci_annotations,
+                    "decision_gates": {
+                        "ci_warning_review_required": bool(
+                            ci_annotations["counts"]["warning"] or ci_annotations["counts"]["failure"]
+                        ),
+                        "rebase_repair_required": (
+                            as_object(live.get("rebase_wait")).get("status") == "timed_out"
+                        ),
+                        "compatibility_review_required": bool(
+                            not updates or update_types & {"major", "unknown"}
+                        ),
+                        "api_review_required": "major" in update_types,
+                        "exact_ci_available": ci.get("status") == "ok",
+                        "archived_report_only": archived,
+                    },
+                }
+            )
+        candidates_by_alert: dict[int, list[int]] = {}
+        aliases = {"npm_and_yarn": "npm", "pypi": "pip", "pipenv": "pip", "python": "pip",
+                   "actions": "github-actions", "github_actions": "github-actions"}
+        for alert in repo_alerts:
+            ecosystem = str(alert.get("ecosystem") or "").lower()
+            ecosystem = aliases.get(ecosystem, ecosystem)
+            name = str(alert.get("package") or "")
+            if ecosystem == "pip":
+                name = canonicalize_name(name)
+            elif ecosystem in {"npm", "github-actions"}:
+                name = name.lower()
+            matches = prs_by_declaration.get((str(alert.get("manifest_path") or ""), ecosystem, name))
+            if matches:
+                candidates_by_alert[alert["number"]] = sorted(matches)
+        if selection:
+            repo_alerts = [alert for alert in repo_alerts if alert["number"] in candidates_by_alert]
+            alerts_by_repo[key] = repo_alerts
         enriched_alerts = []
         configuration = dependency_configurations.get(key, {"status": "not_configured"})
         coverage = collect_dependency_coverage({
@@ -628,11 +741,12 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
         alert_trees: dict[tuple[str, str, str], dict[str, Any]] = {}
         for alert in repo_alerts:
             alert_number = alert.get("number")
+            candidates = candidates_by_alert.get(alert_number, []) if isinstance(alert_number, int) else []
             owned = str(alert.get("manifest_path") or "") in coverage["owned_files"]
             if not scope_known or not owned:
                 disposition = "ownership_unknown" if not scope_known else "upstream_maintenance"
                 enriched_alerts.append({**alert, "review": {
-                    "disposition": disposition, "owned": False,
+                    "disposition": disposition, "owned": False, "candidate_pull_requests": candidates,
                     "next_action": "Declare the fork's owned dependency files" if not scope_known else
                                    "Keep the alert open and route its fix to upstream maintenance",
                 }})
@@ -640,7 +754,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                     repo_blockers.append({"repo": full_name, "alert": alert_number, "check": "dependency_ownership",
                                           "message": "Fork ownership scope is missing; no local dependency repair is authorized by this report"})
                 continue
-            update = {
+            alert_update: dict[str, Any] = {
                 "package": alert.get("package"),
                 "current_version": None,
                 "target_version": minimum_patched_version(alert.get("patched_versions")),
@@ -650,22 +764,25 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             }
             # An advisory with no published fix has parsed successfully. Keep
             # its remediation blocker distinct from malformed update metadata.
-            registry: dict[str, Any]
-            if update.get("package") and not alert.get("patched_versions"):
-                registry = {"status": "unavailable", "reason": "no_patched_version_listed"}
-            elif update.get("package") and not update.get("target_version"):
-                registry = {"status": "unavailable", "reason": "unparsed_patched_version_range"}
+            alert_registry: dict[str, Any]
+            if alert_update.get("package") and not alert.get("patched_versions"):
+                alert_registry = {"status": "unavailable", "reason": "no_patched_version_listed"}
+            elif alert_update.get("package") and not alert_update.get("target_version"):
+                alert_registry = {"status": "unavailable", "reason": "unparsed_patched_version_range"}
+            elif candidates:
+                alert_registry = {"status": "ok", "source": "github_advisory",
+                                  "first_patched_version": alert_update["target_version"]}
             else:
-                registry = registry_evidence(update)
+                alert_registry = alert_registry_evidence(alert_update)
             tree_key = (
-                str(update.get("ecosystem")).lower(),
-                str(update.get("package")).lower().replace("_", "-"),
+                str(alert_update.get("ecosystem")).lower(),
+                str(alert_update.get("package")).lower().replace("_", "-"),
                 str(alert.get("manifest_path") or ""),
             )
             if tree_key not in alert_trees:
                 alert_trees[tree_key] = (
                     dependency_tree_evidence(
-                        pathlib.Path(str(checkout["path"])), update, [], [alert],
+                        pathlib.Path(str(checkout["path"])), alert_update, [], [alert],
                         str(default_source["commit"]),
                     )
                     if default_source is not None and default_source.get("status") == "ok"
@@ -674,17 +791,17 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                           else "default_branch_commit_unavailable", "source": default_source}
                 )
             dependency_tree = alert_trees[tree_key]
-            if registry.get("status") != "ok":
+            if alert_registry.get("status") != "ok":
                 repo_blockers.append(
                     {
                         "repo": full_name,
                         "alert": alert_number,
                         "check": (
                             "alert_patch_availability"
-                            if registry.get("reason") == "no_patched_version_listed"
+                            if alert_registry.get("reason") == "no_patched_version_listed"
                             else "alert_registry_review"
                         ),
-                        "message": str(registry.get("error") or registry.get("reason") or "registry metadata unavailable")[:360],
+                        "message": str(alert_registry.get("error") or alert_registry.get("reason") or "registry metadata unavailable")[:360],
                     }
                 )
             if dependency_tree.get("status") != "ok":
@@ -704,176 +821,19 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 {
                     **alert,
                     "review": {
-                        "disposition": "fix_pr_review" if update.get("target_version") else "blocked_no_published_fix",
+                        "disposition": "fix_pr_review" if alert_update.get("target_version") else "blocked_no_published_fix",
                         "owned": True,
-                        "candidate_pull_requests": [],
-                        "next_action": "Review a compatible parent/package upgrade and keep the alert open until the default branch is fixed"
-                            if update.get("target_version") else "Keep the alert open and recheck parent-package releases on the next review",
-                        "update": update,
-                        "registry": registry,
+                        "candidate_pull_requests": candidates,
+                        "next_action": "Check the candidate PR before treating the advisory as fixed"
+                            if candidates else "Review a compatible parent/package upgrade and keep the alert open until the default branch is fixed"
+                            if alert_update.get("target_version") else "Keep the alert open and recheck parent-package releases on the next review",
+                        "update": alert_update,
+                        "registry": alert_registry,
                         "dependency_tree": dependency_tree,
                         "exact_ci_available": ci.get("status") == "ok",
                     },
                 }
             )
-        enriched_prs = []
-        for pr in repo_prs:
-            number = pr.get("number")
-            live = live_details.get((key, int(number))) if isinstance(number, int) else None
-            if live is None:
-                repo_blockers.append(
-                    {
-                        "repo": full_name,
-                        "pr": number,
-                        "check": "pr_review",
-                        "message": "live projected PR evidence is unavailable",
-                    }
-                )
-                live = {}
-            changed_files = live.get("files", [])
-            ci_annotations = fetch_ci_annotations(full_name, str(live.get("head_oid") or ""))
-            if ci_annotations["status"] != "ok":
-                repo_blockers.append({
-                    "repo": full_name, "pr": number, "check": "ci_annotations_review",
-                    "message": ci_annotations.get("error") or "CI annotations unavailable",
-                })
-            title = str(live.get("title") or pr.get("title") or "")
-            updates = [parse_update(title, changed_files, repo_alerts)]
-            if not updates[0].get("package") and live and isinstance(number, int):
-                body_probe = fetch_pr_body(
-                    full_name,
-                    number,
-                    str(live.get("head_oid") or ""),
-                )
-                if body_probe.get("status") == "ok":
-                    body_updates = parse_body_updates(
-                        str(body_probe.get("body") or ""),
-                        changed_files,
-                        repo_alerts,
-                    )
-                    if body_updates:
-                        updates = body_updates
-                else:
-                    repo_blockers.append(
-                        {
-                            "repo": full_name,
-                            "pr": number,
-                            "check": "pr_body_review",
-                            "message": str(body_probe.get("error") or "PR body unavailable")[
-                                :360
-                            ],
-                        }
-                    )
-
-            branch_ecosystem = dependabot_branch_ecosystem(str(live.get("head_ref") or ""))
-            if branch_ecosystem:
-                updates = [{**update, "ecosystem": branch_ecosystem} for update in updates]
-
-            update_evidence = []
-            for update in updates:
-                registry_item = registry_evidence(update)
-                if registry_item.get("status") != "ok":
-                    repo_blockers.append(
-                        {
-                            "repo": full_name,
-                            "pr": number,
-                            "check": "registry_review",
-                            "message": package_failure_message(update, registry_item),
-                        }
-                    )
-                dependency_tree_item = (
-                    dependency_tree_evidence(
-                        pathlib.Path(str(checkout["path"])),
-                        update,
-                        changed_files,
-                        repo_alerts,
-                        str(live.get("head_oid") or ""),
-                    )
-                    if checkout.get("status") == "found"
-                    else {
-                        "status": "unavailable",
-                        "reason": "local_checkout_not_found",
-                        "sources": [],
-                    }
-                )
-                if dependency_tree_item.get("status") != "ok":
-                    repo_blockers.append(
-                        {
-                            "repo": full_name,
-                            "pr": number,
-                            "check": "dependency_tree_review",
-                            "message": package_failure_message(
-                                update, dependency_tree_item
-                            ),
-                        }
-                    )
-                update_evidence.append(
-                    {
-                        "update": update,
-                        "registry": registry_item,
-                        "dependency_tree": dependency_tree_item,
-                    }
-                )
-
-            if len(update_evidence) == 1:
-                update_summary = update_evidence[0]["update"]
-                registry = update_evidence[0]["registry"]
-                dependency_tree = update_evidence[0]["dependency_tree"]
-            else:
-                update_summary = {
-                    "grouped": True,
-                    "package_count": len(updates),
-                    "updates": updates,
-                    "update_type": aggregate_update_type(updates),
-                }
-                registry = aggregate_package_evidence(update_evidence, "registry")
-                dependency_tree = aggregate_package_evidence(
-                    update_evidence, "dependency_tree"
-                )
-            update_types = {
-                str(update.get("update_type") or "unknown") for update in updates
-            }
-            enriched_prs.append(
-                {
-                    **pr,
-                    "live": live,
-                    "update": update_summary,
-                    "registry": registry,
-                    "dependency_tree": dependency_tree,
-                    "ci_annotations": ci_annotations,
-                    "decision_gates": {
-                        "ci_warning_review_required": bool(
-                            ci_annotations["counts"]["warning"] or ci_annotations["counts"]["failure"]
-                        ),
-                        "rebase_repair_required": (
-                            as_object(live.get("rebase_wait")).get("status") == "timed_out"
-                        ),
-                        "compatibility_review_required": bool(
-                            update_types & {"major", "unknown"}
-                        ),
-                        "api_review_required": "major" in update_types,
-                        "exact_ci_available": ci.get("status") == "ok",
-                        "archived_report_only": archived,
-                    },
-                }
-            )
-        for alert in enriched_alerts:
-            review = alert.get("review", {})
-            if not review.get("owned"):
-                continue
-            candidates = []
-            for pull in enriched_prs:
-                updates = pull["update"].get("updates", [pull["update"]])
-                pull_request_paths = {
-                    item.get("path") for item in pull["live"].get("files", []) if isinstance(item, dict)
-                }
-                if alert.get("manifest_path") in pull_request_paths and any(
-                    update.get("package") == alert.get("package") for update in updates
-                ):
-                    candidates.append(pull["number"])
-            review["candidate_pull_requests"] = candidates
-            if candidates:
-                review["next_action"] = "Check the candidate PR's resulting dependency tree against this advisory; a package-name match alone does not prove a fix"
         scoped_repo_blockers = [scoped_blocker(item) for item in repo_blockers]
         blockers.extend(scoped_repo_blockers)
         repositories.append(
@@ -890,6 +850,15 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             }
         )
 
+    if selection:
+        selected_alerts = [alert for group in alerts_by_repo.values() for alert in group]
+        snapshot["open_dependabot_alerts"] = selected_alerts
+        snapshot["summary"]["open_dependabot_alerts"] = len(selected_alerts)
+        for repository in snapshot["repositories"]:
+            repository["open_dependabot_alerts"] = len(alerts_by_repo.get(repository["full_name"].lower(), ()))
+        for row in snapshot["queue"]:
+            row["open_alerts"] = [alert["number"] for alert in alerts_by_repo.get(row["repo"].lower(), ())]
+        write_json(args.snapshot, snapshot)
     blockers = [scoped_blocker(item) for item in blockers]
     summary: dict[str, Any] = {
         **{
@@ -939,6 +908,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
     finding_needs_action = any(item["kind"] != "information" for item in dependency_findings)
     payload: dict[str, Any] = {
         "schema": "ceratops-repo-lifecycle/dependency-review.v1",
+        **({"selected_prs": list(selection.values())} if selection else {}),
         "generated_at": utc_now(),
         "outcome": {
             "routine": not queue_present and not blocked and not finding_needs_action,
@@ -969,7 +939,7 @@ def build_parser() -> argparse.ArgumentParser:
     review_parser.add_argument("--automation-dir", type=pathlib.Path, help="Supply scope and required adapter/output paths from this directory; explicit options override defaults.")
     review_parser.add_argument(
         "--retarget-dependency-prs", action="store_true",
-        help="Move eligible open Dependabot PRs to published release/local before collecting PR evidence. Enabled by --automation-dir.",
+        help="Move eligible open Dependabot PRs to published release/local before collecting PR evidence. The scheduled job supplies this flag explicitly.",
     )
     review_parser.add_argument("--org", required=True)
     review_parser.add_argument("--exclude-repo", action="append", default=[])
@@ -1006,6 +976,9 @@ def build_parser() -> argparse.ArgumentParser:
     finalize_parser.add_argument("--sync-output", type=pathlib.Path, required=True)
     finalize_parser.add_argument("--output", type=pathlib.Path, required=True)
     finalize_parser.set_defaults(handler=finalize)
+    for action in (review_parser, finalize_parser):
+        action.add_argument("--pr", action="append", default=[], metavar="PR_URL",
+                            help="Process only this dependency pull request. Repeat for additional PR URLs.")
     return parser
 
 
@@ -1029,7 +1002,6 @@ def automation_arguments(arguments: list[str], root: pathlib.Path) -> list[str]:
     ]
     if arguments[0] == "review":
         defaults += [
-            "--retarget-dependency-prs",
             "--output", str(root / "dependabot-repository-review.json"),
         ]
     else:
@@ -1148,12 +1120,21 @@ def main(argv: list[str] | None = None) -> int:
             output = preset.output or root / f"dependabot-repository-{preset.action}.json"
             return run_automation(arguments, root, output)
     args = build_parser().parse_args(arguments)
+    started_at = utc_now()
     try:
+        if args.action == "review" and args.pr:
+            clear_automation_report(args.output)
         return int(args.handler(args))
     except (OSError, ValueError, json.JSONDecodeError, WorkflowError, subprocess.SubprocessError) as exc:
+        message = re.sub(r"\s+", " ", str(exc))
+        if args.pr:
+            try:
+                write_automation_failure(args.output, args.action, started_at, 1, message)
+            except OSError as report_error:
+                message += f" Failure report unavailable: {report_error}"
         print(
             json.dumps(
-                {"status": "error", "message": re.sub(r"\s+", " ", str(exc))[:500]},
+                {"status": "error", "message": message[:500]},
                 separators=(",", ":"),
                 ensure_ascii=True,
             ),

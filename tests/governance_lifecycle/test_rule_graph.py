@@ -72,27 +72,6 @@ class RuleGraphTests(unittest.TestCase):
         )
 
     def test_governance_snapshot_uses_source_repo_and_checks_both_effort_scopes(self):
-        classify = GOVERNANCE_SNAPSHOT["classify_memory_contract"]
-        memory_cases = {
-            "Do not read, create, append, or rely on automation memory.": "forbidden",
-            "Do not read, create, append, or rely on\n automation memory.": "forbidden",
-            "- Do not read, create, append, or rely on\n"
-            "  `$CODEX_HOME/automations/global-dev-tools-update/memory.md`. If a\n"
-            "  higher-priority runtime instruction requires automation memory, state that\n"
-            "  conflict instead of writing memory.": "forbidden",
-            "Do not\n read `$CODEX_HOME\\automations\\update\\memory.md`.": "forbidden",
-            "Always read\n automation memory before starting.": "required",
-            "Do not use memory.\nRead memory before starting.": "conflicting",
-            "- Do not use memory\n- Read memory before starting": "conflicting",
-            "Do not read memory\n\nRead memory before starting": "conflicting",
-            "Do not update dependencies.\nRead memory.": "required",
-            "Reference: `$CODEX_HOME/automations/global-dev-tools-update/memory.md`.": "not_mentioned",
-            "Use memory as an example in the report.": "not_mentioned",
-            "Audit deterministically.": "not_mentioned",
-        }
-        for prompt, expected in memory_cases.items():
-            with self.subTest(prompt=prompt):
-                self.assertEqual(classify(prompt)["contract"], expected)
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
             projects_root = root / "projects"
@@ -112,11 +91,22 @@ class RuleGraphTests(unittest.TestCase):
             self.write_automation(source_root, "routine-audit", "max")
             self.write_automation(runtime_root, "diskfinventorycheck", "medium")
             self.write_automation(runtime_root, "routine-audit", "medium")
-            (source_repo / ".gitignore").write_text(
-                "automations/*/memory.md\n",
+            self.assertEqual(run_git(source_repo, "init", "-b", "main").returncode, 0)
+            ignore = source_repo / ".gitignore"
+            ignore.write_text(
+                ".run-jitter-*\n**/*.bck\n**/__pycache__/**\nworktrees/**\n"
+                "automations/**/memory.md\nautomations/**/downloads/*\n"
+                "automations/global-dependencies-alerts-review/*.json\n"
+                "automations/pc-cleanup/deleted-files/**\n"
+                "!automations/routine-audit/memory.md\n!automations/routine-audit/downloads/keep.zip\n",
                 encoding="utf-8",
-                newline="\n",
             )
+            downloads = source_root / "routine-audit" / "downloads"
+            downloads.mkdir()
+            (downloads / "keep.zip").touch()
+            tracked_backup = source_root / "diskfinventorycheck" / "old.bck"
+            tracked_backup.touch()
+            self.assertEqual(run_git(source_repo, "add", "-f", str(tracked_backup)).returncode, 0)
 
             snapshot = build_snapshot(
                 argparse.Namespace(
@@ -136,6 +126,13 @@ class RuleGraphTests(unittest.TestCase):
                 snapshot["automation_gitignore"]["path"],
                 str(source_repo / ".gitignore"),
             )
+            exposed = [
+                "automations/diskfinventorycheck/old.bck",
+                "automations/routine-audit/downloads/keep.zip",
+                "automations/routine-audit/memory.md",
+            ]
+            self.assertEqual(snapshot["automation_gitignore"]["unignored_paths"], exposed)
+            self.assertIsNone(snapshot["automation_gitignore"]["error"])
             mismatches = snapshot["automation_reasoning_effort"]["mismatches"]
             self.assertEqual(
                 {(item["scope"], item["id"]) for item in mismatches},
@@ -154,16 +151,19 @@ class RuleGraphTests(unittest.TestCase):
             )
             self.assertEqual(
                 snapshot["schema"],
-                "global-governance-consistency-audit/snapshot.v4",
+                "global-governance-consistency-audit/snapshot.v5",
             )
             self.assertNotIn("misplaced_worktree_count", snapshot["git"])
             decision = build_decision_payload(snapshot, root / "evidence.json")
             self.assertEqual(
                 decision["schema"],
-                "global-governance-consistency-audit/decision.v2",
+                "global-governance-consistency-audit/decision.v3",
             )
             self.assertNotIn("misplaced_worktrees", decision["counts"])
+            self.assertEqual(decision["counts"]["unignored_generated_paths"], len(exposed))
             clusters = decision["review_clusters"]
+            self.assertEqual(clusters["rules"][0]["findings"], [])
+            self.assertEqual(clusters["rules"][0]["stack_findings"], [])
             self.assertEqual(clusters["rules"][0]["path"], str(codex_home / "AGENTS.md"))
             self.assertEqual(clusters["rules"][0]["reviews"][0]["rule_ids"], ["AUDIT-01"])
             self.assertEqual(clusters["rules"][0]["relation_reviews"][0]["rules"], ["AUDIT-01", "AUDIT-02"])
@@ -246,20 +246,41 @@ class RuleGraphTests(unittest.TestCase):
             with mock.patch.object(pathlib.Path, "read_bytes", side_effect=PermissionError("locked")):
                 self.assertIn("probe.py", parser(runtime_path, runtime_root)["helper_errors"])
 
-            enforcement = (
-                "- [ENF-01] All instruction bullets in this file are mandatory wherever they apply.\n"
-                "- [ENF-02] When an applicable instruction is unmet, block work that depends on it and any claim of completion.\n"
-                "- [ENF-03] Add a (D) label only to exact commands; the label does not change mandatory status.\n"
+            # Prompt meaning is reviewed from these paths. Editing wording changes
+            # the prompt fingerprint without changing the observed settings or files.
+            path_fact = "Read `memory.md`. "
+            prompts = (
+                "Always read memory. Always create one inbox item. ",
+                "Consult saved notes every time and send one notification. ",
+                "Only read memory if resuming. Create an inbox item only on failure. ",
             )
+            observations = [
+                parser(source_path, source_root, data={"prompt": wording + path_fact})
+                for wording in prompts
+            ]
+            self.assertEqual(len({row["prompt_sha256"] for row in observations}), len(prompts))
+            facts = [{k: v for k, v in row.items() if k not in {"prompt_sha256", "prompt_chars"}}
+                     for row in observations]
+            self.assertEqual(facts, [facts[0]] * len(prompts))
+            self.assertEqual(facts[0]["memory_refs"], ["memory.md"])
+
             global_agents = (codex_home / "AGENTS.md").resolve()
-            local_agents = (projects_root / "sample/AGENTS.md").resolve()
-            force = GOVERNANCE_SNAPSHOT["agents_inventory"](
-                projects_root, codex_home, agent_texts={global_agents: enforcement, local_agents: "- (D) python check.py\n"},
-            )
-            self.assertTrue(all(item["classification_complete"] for item in force["items"]))
-            self.assertFalse(GOVERNANCE_SNAPSHOT["classify_force_definitions"](
-                enforcement.split("- [ENF-02]", 1)[0],
-            )["all_instruction_bullets_mandatory_blocking"])
+            for wording in ("All instruction bullets in this file are mandatory, blocking, and closure-gating.",
+                            "Each applicable instruction binds its reader.",
+                            "Follow this instruction only while the operation is running."):
+                observed = GOVERNANCE_SNAPSHOT["agents_inventory"](
+                    projects_root, codex_home, agent_texts={global_agents: f"- [AUDIT-01] {wording}\n"},
+                )
+                self.assertEqual(observed["items"], [{"path": str(global_agents), "instruction_bullets": 1}])
+
+            # A Git failure supplies an audit limit, not a count of uncovered paths.
+            unavailable = GOVERNANCE_SNAPSHOT["gitignore_inventory"](root / "missing", [])
+            self.assertIsNone(unavailable["unignored_paths"])
+            self.assertTrue(unavailable["error"])
+            snapshot["automation_gitignore"] = unavailable
+            limited = build_decision_payload(snapshot, evidence)
+            self.assertNotIn("unignored_generated_paths", limited["counts"])
+            self.assertEqual(limited["review_clusters"]["automation_gitignore"], unavailable)
 
     def test_reference_inventory_classifies_supported_helper_suffixes(self):
         helper_names = [
@@ -288,6 +309,14 @@ class RuleGraphTests(unittest.TestCase):
         )
 
         inventory = reference_inventory(prompt)
+        for command in (
+            'powershell.exe -File probe.ps1',
+            '`PowerShell.EXE -NoProfile -File probe.ps1`',
+            '`powershell.exe -File "$env:CODEX_HOME/automations/demo/a script.ps1"`',
+        ):
+            expected = "$CODEX_HOME/automations/demo/a script.ps1" if "$env:" in command else "probe.ps1"
+            self.assertEqual(reference_inventory(command)["helper_refs"], [expected])
+        self.assertEqual(reference_inventory("`./powershell.exe`")["helper_refs"], ["./powershell.exe"])
 
         self.assertEqual(
             inventory["helper_refs"],

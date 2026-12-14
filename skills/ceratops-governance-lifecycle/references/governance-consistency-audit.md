@@ -13,8 +13,8 @@ domain audits owned by other lifecycle actions.
   --projects-root <projects-root> --evidence-output <task-temp-file>` before
   deep-reading.
 - (D) With `--evidence-output`, the helper atomically writes the complete
-  `global-governance-consistency-audit/snapshot.v4` evidence and emits only
-  `global-governance-consistency-audit/decision.v2` with the evidence path,
+  `global-governance-consistency-audit/snapshot.v5` evidence and emits only
+  `global-governance-consistency-audit/decision.v3` with the evidence path,
   stable state fingerprint, and decision-cluster counts; nonzero execution,
   unreadable JSON, or unreadable evidence blocks the audit.
 - (D) `--automation-root` is installed runtime; automation source defaults to
@@ -29,9 +29,11 @@ domain audits owned by other lifecycle actions.
   repositories, `tmp`, and `worktrees`.
 - (D) The helper must not enumerate Git worktrees or include worktree metadata
   in evidence or decisions.
-- Use helper output as cheap-pass evidence for automation metadata, AGENTS
-  classification, Git state, automation ignore coverage, directly referenced
-  paths, structured rule-graph facts, and overlong `(D)` rule candidates.
+- The snapshot records automation settings, source and runtime differences,
+  AGENTS paths, rule IDs and relations, Git state, referenced files, and
+  overlong `(D)` candidates. Git reports which generated paths are exposed,
+  including tracked files and exceptions to ignore rules. A failed Git query
+  records the error and omits the exposed-path count.
 
 ### Scope
 
@@ -112,7 +114,7 @@ domain audits owned by other lifecycle actions.
 
 - Run the deterministic helper once and inventory files, schedules, model and
   source/runtime effort-policy drift, workspaces, prompt names, helper
-  references, memory/alert contracts, Git state, repeated text, rule IDs,
+  references, literal memory-file paths, Git state, repeated text, rule IDs,
   metadata, statuses, histories, relation edges and cycles, stack interaction,
   and `(D)` rule-brevity candidates.
 - If history contains invalid fields, route the exact repair through
@@ -133,13 +135,14 @@ domain audits owned by other lifecycle actions.
 
 - Apply the deterministic and semantic-review boundaries in
   [rule-design.md](rule-design.md); review each rule body once without pairwise
-  comparison and keep unresolved review edges as findings.
+  comparison. Keep unresolved relations visible as review suggestions.
+  Report a defect once the source instructions establish the conflict.
 - Build relation candidates from sections, explicit ID references, semantic
   similarity, deterministic findings, and direct neighbors. Deep-read only
   those candidate pairs; do not compare every possible rule pair.
-- Check instruction bullets and explicit class labels against declared or
-  inherited force definitions; report conflicting closure behavior as
-  instruction-classification drift.
+- Read the applicable global and local instructions to decide which duties
+  apply, including conditions and exceptions. Read each automation prompt and
+  its referenced helpers to determine memory and inbox requirements.
 - Check contradictions, duplicated broader rules, stale placeholders,
   wrong-scope rules, local files that should be delta-only, missing numbered
   response-shape rules, and rule shapes that should be split, merged, shortened,

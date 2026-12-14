@@ -34,25 +34,6 @@ from rule_graph import (
 D_RULE_CHAR_LIMIT = 220
 RESERVED_PROJECT_TREE_NAMES = frozenset({"tmp", "worktrees"})
 D_RULE_RE = re.compile(r"^\s*(?:-\s+)?\(D\)\s+(.+)$")
-ALL_BULLETS_FORCE_RE = re.compile(
-    r"All instruction bullets in this file are mandatory,\s*blocking,\s*and\s*closure-gating",
-    re.IGNORECASE,
-)
-D_FORCE_PRESERVATION_RE = re.compile(
-    r"The\s+`?\(D\)`?\s+label\s+marks\b.*?\bdoes not change the mandatory status",
-    re.IGNORECASE | re.DOTALL,
-)
-MEMORY_TERM_RE = re.compile(r"\bmemory(?:\.md)?\b", re.IGNORECASE)
-MEMORY_FORBIDDEN_RE = re.compile(
-    r"\b(?:do\s+not|must\s+not)\b[^\n]*\b(?:read|use|create|append|update|write|rely\s+on)\b[^\n]*\bmemory(?:\.md)?\b"
-    r"|\bdo\s+not\s+use\s+automation\s+memory\b",
-    re.IGNORECASE,
-)
-MEMORY_REQUIRED_RE = re.compile(
-    r"\b(?:must|always|required\s+to)\b[^\n]*\b(?:read|use|create|append|update|write)\b[^\n]*\bmemory(?:\.md)?\b"
-    r"|\b(?:read|create|append|update|write)\b[^\n]*\bmemory(?:\.md)?\b",
-    re.IGNORECASE,
-)
 HELPER_SUFFIXES = frozenset(
     {
         ".bat",
@@ -75,7 +56,7 @@ REFERENCE_SUFFIX_PATTERN = "|".join(
     for suffix in sorted(REFERENCE_SUFFIXES, key=lambda value: (-len(value), value))
 )
 REFERENCE_RE = re.compile(
-    rf"(?:[`\"'](?P<quoted>[^`\"'\r\n]+(?:{REFERENCE_SUFFIX_PATTERN})(?![A-Za-z0-9_])|[^`\"'\r\n]*\.gitignore)[`\"']"
+    rf"(?:[`\"'](?P<quoted>(?!powershell\.exe\s)[^`\"'\r\n]+(?:{REFERENCE_SUFFIX_PATTERN})(?![A-Za-z0-9_])|[^`\"'\r\n]*\.gitignore)[`\"']"
     rf"|(?P<bare>[^\s`\"']+(?:{REFERENCE_SUFFIX_PATTERN})(?![A-Za-z0-9_])|[^\s`\"']*\.gitignore))",
     re.IGNORECASE,
 )
@@ -113,6 +94,8 @@ def reference_inventory(prompt: str) -> dict[str, list[str]]:
             r"^\$env:CODEX_HOME", "$CODEX_HOME", reference, flags=re.IGNORECASE
         ).replace("\\", "/")
         lowered = reference.lower()
+        if lowered == "powershell.exe":
+            continue  # A bare launcher names a command, not an automation-owned file.
         if pathlib.PurePosixPath(lowered).suffix in HELPER_SUFFIXES:
             helpers.add(reference)
         elif lowered.endswith("memory.md"):
@@ -137,8 +120,6 @@ def parse_automation(
     data = tomllib.loads(read_text(path)) if data is None else data
     prompt = str(data.get("prompt", ""))
     references = reference_inventory(prompt)
-    memory_contract = classify_memory_contract(prompt)
-    inbox_contract = classify_inbox_contract(prompt)
     helper_fingerprints: dict[str, str | None] = {}
     helper_errors: dict[str, str] = {}
     codex_home = (codex_home or default_codex_home()).resolve()
@@ -176,76 +157,7 @@ def parse_automation(
         "helper_fingerprints": helper_fingerprints,
         "helper_errors": helper_errors,
         **references,
-        "memory_contract": memory_contract["contract"],
-        "memory_mention_count": memory_contract["mention_count"],
-        "memory_incidental_mentions": memory_contract["incidental_mentions"],
-        "inbox_contract": inbox_contract,
     }
-
-
-def memory_statements(prompt: str) -> Iterable[str]:
-    """Join wrapped prose without letting one directive mask another.
-
-    Bullets, paragraphs, and sentences bound separate instructions. Dots inside
-    paths are not sentence boundaries, because they are not followed by space.
-    """
-    for block in re.split(r"\n\s*\n|\n(?=[ \t]*(?:[-*+]|\d+[.)])\s)", prompt):
-        joined = " ".join(block.split())
-        yield from re.split(r"(?<=[.!?])\s+", joined)
-
-
-def classify_memory_contract(prompt: str) -> dict[str, object]:
-    mention_count = len(MEMORY_TERM_RE.findall(prompt))
-    if mention_count == 0:
-        return {"contract": "not_mentioned", "mention_count": 0, "incidental_mentions": 0}
-
-    forbidden = False
-    required = False
-    incidental_mentions = 0
-    for line in memory_statements(prompt):
-        if not MEMORY_TERM_RE.search(line):
-            continue
-        # A path component such as "tools-update" is not a policy verb. Keep
-        # its memory referent while evaluating the surrounding instruction.
-        policy_line = re.sub(
-            r"\S*[/\\]\S*\bmemory(?:\.md)?\b\S*", "memory", line, flags=re.IGNORECASE
-        )
-        if MEMORY_FORBIDDEN_RE.search(policy_line):
-            forbidden = True
-            continue
-        if MEMORY_REQUIRED_RE.search(policy_line):
-            required = True
-            continue
-        incidental_mentions += len(MEMORY_TERM_RE.findall(line))
-
-    if forbidden and required:
-        contract = "conflicting"
-    elif forbidden:
-        contract = "forbidden"
-    elif required:
-        contract = "required"
-    else:
-        contract = "not_mentioned"
-    return {
-        "contract": contract,
-        "mention_count": mention_count,
-        "incidental_mentions": incidental_mentions,
-    }
-
-
-def classify_inbox_contract(prompt: str) -> str:
-    lowered = prompt.lower()
-    if "::inbox-item" not in prompt and "inbox item" not in lowered:
-        return "not_mentioned"
-    if re.search(r"(?:always|exactly one)[^\n.]*inbox item", lowered):
-        return "required"
-    if "do not emit an inbox item" in lowered and not re.search(r"(?:when|if)[^\n.]*inbox item", lowered):
-        return "forbidden"
-    if re.search(r"(?:when|if|only when)[^\n.]*inbox item", lowered) or "inbox_required" in prompt:
-        return "conditional"
-    if "alert state" in lowered and "inbox item" in lowered:
-        return "conditional"
-    return "mentioned"
 
 
 def automations_inventory(
@@ -332,36 +244,23 @@ def run_git(repo: pathlib.Path, *args: str) -> tuple[str | None, str | None]:
     return result.stdout.rstrip("\r\n"), None
 
 
-def git_ignore_excludes(path: pathlib.Path) -> bool:
-    """Use the containing checkout's Git ignore resolution when one exists."""
-    git_root, _ = run_git(path.parent, "rev-parse", "--show-toplevel")
-    if not git_root:
-        return False
+def ignored_git_paths(repo: pathlib.Path, paths: Iterable[str]) -> set[str]:
+    """Ask Git about concrete paths in one batch. Tracked files remain visible."""
+    names = sorted(set(paths))
+    if not names:
+        return set()
     try:
         result = subprocess.run(
-            [
-                "git",
-                "-C",
-                git_root,
-                "check-ignore",
-                "--quiet",
-                "--",
-                str(path),
-            ],
-            capture_output=True,
-            timeout=10,
-            check=False,
+            ["git", "-C", str(repo), "check-ignore", "--stdin", "-z"],
+            input=b"\0".join(map(os.fsencode, names)) + b"\0",
+            capture_output=True, timeout=10, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise RuntimeError(f"git ignore check failed for {path}: {exc}") from exc
-    if result.returncode not in {0, 1}:
-        detail = (result.stderr or result.stdout).decode(
-            "utf-8", errors="replace"
-        ).strip()
-        raise RuntimeError(
-            f"git ignore check failed for {path}: {detail[:240]}"
-        )
-    return result.returncode == 0
+        raise RuntimeError(f"git check-ignore failed in {repo}: {exc}") from exc
+    if result.returncode not in (0, 1):
+        detail = os.fsdecode(result.stderr or result.stdout).strip()
+        raise RuntimeError(f"git check-ignore failed in {repo}: {detail[:240]}")
+    return {os.fsdecode(name) for name in result.stdout.split(b"\0") if name}
 
 
 def iter_primary_main_project_roots(
@@ -401,6 +300,7 @@ def iter_project_agents(projects_root: pathlib.Path) -> Iterable[pathlib.Path]:
 
     local_paths: set[pathlib.Path] = set()
     for project_root in iter_primary_main_project_roots(projects_root):
+        candidates: set[str] = set()
         for current, directories, filenames in os.walk(
             project_root, topdown=True, followlinks=False
         ):
@@ -421,9 +321,9 @@ def iter_project_agents(projects_root: pathlib.Path) -> Iterable[pathlib.Path]:
                 resolved.relative_to(project_root)
             except ValueError:
                 continue
-            if git_ignore_excludes(resolved):
-                continue
-            local_paths.add(resolved)
+            candidates.add(resolved.relative_to(project_root).as_posix())
+        for name in candidates - ignored_git_paths(project_root, candidates):
+            local_paths.add(project_root / name)
     yield from sorted(local_paths)
 
 
@@ -521,24 +421,6 @@ def git_inventory(
         "count": len(items),
         "dirty_count": sum(1 for item in items if item.get("dirty")),
         "items": items,
-    }
-
-
-def classify_force_definitions(text: str) -> dict[str, bool]:
-    enforcement = {
-        match.group(1): " ".join(match.group(2).split())
-        for match in re.finditer(r"(?ms)^- \[(ENF-0[123])\]\s*(.*?)(?=^- \[|\Z)", text)
-    }
-    split_enforcement = (
-        "mandatory" in enforcement.get("ENF-01", "")
-        and "block work" in enforcement.get("ENF-02", "")
-        and "completion" in enforcement.get("ENF-02", "")
-    )
-    return {
-        "all_instruction_bullets_mandatory_blocking": bool(ALL_BULLETS_FORCE_RE.search(text)) or split_enforcement,
-        "d_label_preserves_force": bool(D_FORCE_PRESERVATION_RE.search(text)) or (
-            split_enforcement and "does not change mandatory status" in enforcement.get("ENF-03", "")
-        ),
     }
 
 
@@ -741,52 +623,10 @@ def agents_inventory(
     repeated_lines: Counter[str] = Counter()
     agent_texts = ({path.resolve(): read_text(path) for path in iter_agents(projects_root, codex_home)}
                    if agent_texts is None else agent_texts)
-    global_path = (codex_home / "AGENTS.md").resolve()
-    global_force = classify_force_definitions(agent_texts[global_path]) if global_path in agent_texts else {
-        "all_instruction_bullets_mandatory_blocking": False,
-        "d_label_preserves_force": False,
-    }
     for path, text in agent_texts.items():
-        lines = text.splitlines()
-        declared_force = classify_force_definitions(text)
-        effective_force = {
-            key: declared_force[key] or global_force[key]
-            for key in declared_force
-        }
-        label_counts: Counter[str] = Counter()
-        instruction_bullets = 0
-        for raw_line in lines:
-            if raw_line.startswith("- "):
-                line = raw_line.strip()
-                instruction_bullets += 1
-                repeated_lines[line] += 1
-                d_rule_match = D_RULE_RE.match(line)
-                if d_rule_match:
-                    label_counts["d"] += 1
-                else:
-                    label_match = re.match(r"^-\s+([A-Za-z]+):", line)
-                    if label_match:
-                        label_counts[label_match.group(1).lower()] += 1
-        classification_complete = (
-            effective_force["all_instruction_bullets_mandatory_blocking"]
-            and (label_counts.get("d", 0) == 0 or effective_force["d_label_preserves_force"])
-        )
-        items.append(
-            {
-                "path": str(path),
-                "instruction_bullets": instruction_bullets,
-                "explicit_class_labels": dict(sorted(label_counts.items())),
-                "force_definitions": {
-                    "declared": declared_force,
-                    "effective": effective_force,
-                },
-                "classification_complete": classification_complete,
-                "classification_review_required": not classification_complete,
-                "blocking": label_counts.get("blocking", 0),
-                "mandatory": label_counts.get("mandatory", 0),
-                "metadata": label_counts.get("metadata", 0),
-            }
-        )
+        bullets = [line.strip() for line in text.splitlines() if line.startswith("- ")]
+        repeated_lines.update(bullets)
+        items.append({"path": str(path), "instruction_bullets": len(bullets)})
     return {
         "count": len(items),
         "items": items,
@@ -798,30 +638,38 @@ def agents_inventory(
     }
 
 
-def gitignore_inventory(automation_source_repo: pathlib.Path) -> dict[str, object]:
-    """Validate ignore coverage at the versioned automation source root."""
-    path = automation_source_repo / ".gitignore"
-    text = read_text(path) if path.exists() else ""
-    expected = (
-        ".run-jitter-salt",
-        "*.bck",
-        "automations/*/memory.md",
-        "automations/*/downloads/",
-        "automations/*/__pycache__/",
-        "automations/__pycache__/",
-        "automations/pc-cleanup/deleted-files/",
-        "automations/global-dependabot-alert-review/dependabot-repository-queue-snapshot.json",
-        "automations/global-dependabot-alert-review/dependabot-repository-preflight.json",
-        "automations/global-dependabot-alert-review/dependabot-repository-finalize.json",
-        "automations/global-dependabot-alert-review/local-checkout-sync.json",
-        "deploy/__pycache__/",
-        "worktrees/",
-    )
-    return {
-        "path": str(path),
-        "exists": path.exists(),
-        "missing_expected_entries": [entry for entry in expected if entry not in text],
+def gitignore_inventory(source_repo: pathlib.Path, definitions: Iterable[pathlib.Path]) -> dict[str, object]:
+    """Check generated paths, including existing exceptions to directory rules."""
+    paths = {".run-jitter-salt", "automation.toml.bck"}
+    directories = {
+        "automations/__pycache__": "helper.pyc",
+        "automations/pc-cleanup/deleted-files": "report.txt",
+        "deploy/__pycache__": "helper.pyc",
+        "worktrees": "task/AGENTS.md",
     }
+    for definition in definitions:
+        folder = definition.parent.relative_to(source_repo).as_posix()
+        paths.update((f"{folder}/memory.md", f"{folder}/automation.toml.bck"))
+        directories[f"{folder}/downloads"] = "download.zip"
+        directories[f"{folder}/__pycache__"] = "helper.pyc"
+    for filename in ("dependabot-repository-queue-snapshot.json", "dependabot-repository-review.json",
+                     "dependabot-repository-finalize.json", "local-checkout-sync.json"):
+        paths.add(f"automations/global-dependencies-alerts-review/{filename}")
+
+    # Git lists tracked files and visible untracked exceptions. Representative
+    # filenames also cover missing output directories without creating anything.
+    visible, error = run_git(source_repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                             "--", "*.bck", ":(glob)automations/*/memory.md", *sorted(paths),
+                             *(f"{folder}/" for folder in sorted(directories)))
+    paths.update(f"{folder}/{sample}" for folder, sample in directories.items())
+    unignored = None
+    if error is None and visible is not None:
+        try:
+            unignored = sorted(set(filter(None, visible.split("\0"))) | (paths - ignored_git_paths(source_repo, paths)))
+        except RuntimeError as exc:
+            error = str(exc)
+    path = source_repo / ".gitignore"
+    return {"path": str(path), "exists": path.is_file(), "unignored_paths": unignored, "error": error}
 
 
 def collect_overlong_d_rules(text: str, source: str, source_kind: str) -> list[dict[str, object]]:
@@ -908,7 +756,7 @@ def build_snapshot(args: argparse.Namespace) -> dict[str, object]:
     runtime_inventory = automations_inventory(runtime_root, codex_home=codex_home)
     source_inventory = automations_inventory(source_root, documents=source_documents, codex_home=codex_home)
     return {
-        "schema": "global-governance-consistency-audit/snapshot.v4",
+        "schema": "global-governance-consistency-audit/snapshot.v5",
         "generated_at": utc_now(),
         "automations": runtime_inventory,
         "automation_source": source_inventory,
@@ -923,7 +771,7 @@ def build_snapshot(args: argparse.Namespace) -> dict[str, object]:
         "git": git_inventory(source_repo, projects_root, project_agents=[
             path for path in agent_texts if path != codex_home / "AGENTS.md"
         ]),
-        "automation_gitignore": gitignore_inventory(source_repo),
+        "automation_gitignore": gitignore_inventory(source_repo, source_documents),
         "d_rule_brevity": d_rule_brevity_inventory(
             source_root,
             args.projects_root.resolve(),
@@ -1007,7 +855,7 @@ def build_decision_payload(
     )
     d_rule_brevity = cast(dict[str, Any], snapshot["d_rule_brevity"])
     return {
-        "schema": "global-governance-consistency-audit/decision.v2",
+        "schema": "global-governance-consistency-audit/decision.v3",
         "evidence_path": str(evidence_path),
         "evidence_schema": snapshot["schema"],
         "state_sha256": snapshot_state_sha256(snapshot),
@@ -1026,9 +874,8 @@ def build_decision_payload(
             "approved_debt": rule_graph["approved_debt_count"],
             "git_repositories": git["count"],
             "dirty_git": git["dirty_count"],
-            "automation_gitignore_missing": len(
-                automation_gitignore["missing_expected_entries"]
-            ),
+            **({"unignored_generated_paths": len(automation_gitignore["unignored_paths"])}
+               if automation_gitignore["unignored_paths"] is not None else {}),
             "d_rule_brevity_candidates": d_rule_brevity["candidate_count"],
         },
     }
@@ -1100,7 +947,7 @@ def build_review_clusters(snapshot: dict[str, Any]) -> dict[str, object]:
     fields = (
         "id", "name", "status", "schedule", "model", "reasoning_effort",
         "cwds", "helper_refs", "control_refs", "artifact_refs",
-        "memory_contract", "inbox_contract",
+        "memory_refs",
         "prompt_sha256", "helper_fingerprints",
     )
     for scope, section in sections.items():
@@ -1151,8 +998,6 @@ def build_review_clusters(snapshot: dict[str, Any]) -> dict[str, object]:
         "automation_gitignore": snapshot["automation_gitignore"],
         "d_rule_brevity": snapshot["d_rule_brevity"]["candidates"],
         "repeated_rule_lines": snapshot["agents"]["repeated_rule_lines"],
-        "classification_reviews": [entry for entry in snapshot["agents"]["items"]
-                                   if entry["classification_review_required"]],
         "git": [entry for entry in snapshot["git"]["items"]
                 if not entry["is_git_repo"] or entry.get("dirty")
                 or entry.get("errors") or entry.get("active_release_branch")
@@ -1163,8 +1008,8 @@ def build_review_clusters(snapshot: dict[str, Any]) -> dict[str, object]:
 def summarize_evidence(path: pathlib.Path) -> dict[str, object]:
     """Read one caller-owned snapshot; never scan projects or write artifacts."""
     snapshot = json.loads(read_text(path))
-    if not isinstance(snapshot, dict) or snapshot.get("schema") != "global-governance-consistency-audit/snapshot.v4":
-        raise ValueError("expected global-governance-consistency-audit/snapshot.v4 object")
+    if not isinstance(snapshot, dict) or snapshot.get("schema") != "global-governance-consistency-audit/snapshot.v5":
+        raise ValueError("expected global-governance-consistency-audit/snapshot.v5 object")
     for field in ("automations", "automation_source"):
         if not isinstance(snapshot[field]["duplicate_schedules"], dict):
             raise ValueError(f"{field}.duplicate_schedules must be an object")

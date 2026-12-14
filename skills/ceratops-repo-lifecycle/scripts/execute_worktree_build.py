@@ -513,7 +513,7 @@ def execute_build(
     wait_seconds=60, test_context=None, delivery_baseline=None, run_delivery=True,
     bundles: Sequence[str] = (), version_choices: Mapping[str, Mapping[str, str]] | None = None,
     version_source_commit: str | None = None,
-    compare_builds_from: str | None = None,
+    compare_builds_from: str | None = None, prepare_environment: bool = False,
     promotion_parameters: Mapping[str, str] | None = None,
     check_answers: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -590,6 +590,8 @@ def execute_build(
                 requests = [operations.OperationRequest(name, parameters_if_declared=promotion_parameters)
                             for name in operations.validation_operations(root, (), validation_operations, contract_path)
                             if name.startswith("repository.") or name in (validation_operations or ())]
+            if prepare_environment and "repository.actions.bootstrap" in entries:
+                requests.insert(0, operations.OperationRequest("repository.actions.bootstrap", parameters_if_declared=promotion_parameters))
             groups: dict[str | None, list[Any]] = {}
             for request in requests:
                 parameters = {**(request.parameters_if_declared or {}), **(request.parameters or {})}
@@ -634,6 +636,7 @@ def execute_build(
                 supplied_results.append({
                     "operation": reference + ".actions.build", "status": "completed",
                     "artifact_identity": supplier_receipt["identity"], "artifact_records": supplier_receipt["artifacts"],
+                    "build_result_commit": accepted.final_commit,
                     "artifacts": {reference: [str(path) for path in accepted.artifacts]},
                     "step_results": [{"step": "supplied-build", "result": supplier_receipt}],
                 })
@@ -742,7 +745,7 @@ def execute_build(
                             stale_choice = True
                             break
             comparisons = {}
-            accepted_members = {}
+            accepted_members: dict[tuple[str, str | None], dict[str, Any]] = {}
             needs_decision = set(incompatible_versions)
             rebuilt: set[str] = set()
             adjusted_batches = []
@@ -771,7 +774,8 @@ def execute_build(
                         item = remaining.pop(reference)
                         comparison = recorded_build(item.with_artifacts(available), {
                             ref: available[ref] for ref in item.artifact_references if ref in available},
-                            supplier_results=supplied_results)
+                            supplier_results=[*supplied_results, *(value for (_, built_target), value in accepted_members.items()
+                                               if built_target == item.build_target)])
                         comparison['compared_commit'] = current_commit
                         comparisons[(item.operation, item.build_target)] = comparison
                         accepted = comparison['result']
@@ -899,13 +903,20 @@ def execute_build(
                 explicit_versions={item.operation.rsplit('.actions.', 1)[0] for _, batch in batches
                                    for item in batch if item.version_explicit} | set(version_choices))
             build_context['allocations'] = allocations
+            # Native version preparation can commit source metadata. Bind all
+            # command categories to that source; the executor still rejects
+            # any later HEAD change before running an effect.
+            prepared_commit = operations.repository_commit(root) if allocations else None
             for reference, allocation in allocations.items():
                 if reference.startswith('repository.release-bundles.'):
                     name = reference.removeprefix('repository.release-bundles.')
                     bundle_transactions[name] = allocation
                     bundle_versions[name] = allocation.version
+            # Keep each package's own results until every target can be finalized.
+            receipt_inputs: dict[tuple[str, str], dict[str, Any]] = {}
             for target, prepared in batches:
-                prepared = [replace(item, build_target=target or dict(item.parameters).get("target", "native"),
+                prepared = [replace(item, commit=prepared_commit or item.commit,
+                                    build_target=target or dict(item.parameters).get("target", "native"),
                                     check_answers=check_answers,
                                     test_context=test_context if item.check_phase or item.category == "build" else item.test_context)
                             for item in prepared]
@@ -915,20 +926,21 @@ def execute_build(
                     build_context=build_context, run_delivery=False,
                 )
                 finished.append({"target": target, **result})
-                # Persist a producer once its own required phases are finished,
-                # even if an independent producer or a later target fails.
                 outcomes = {value.get("operation"): value for value in result["results"]}
-                for key, transaction in build_context["transactions"].items():
-                    if key in build_context["receipts"]:
+                suppliers = [value for value in result["results"]
+                             if value.get("status") == "completed" and value.get("operation", "").endswith(".build")]
+                for request in prepared:
+                    if request.result_schema != "ceratops-builder-output":
                         continue
-                    item = build_context["prepared"][key]
-                    if item.build_target != (target or "native"):
+                    package_reference = request.operation.rsplit(".actions.", 1)[0]
+                    package_key = (package_reference, request.build_target or "native")
+                    item = build_context["prepared"].get(package_key)
+                    if item is None or package_key in build_context["receipts"]:
                         continue
-                    owner = item.operation.split(".actions.", 1)[0]
                     required = [check.operation for check in prepared if check.check_phase and (
-                        check.operation.startswith(owner + ".actions.") or
+                        check.operation.startswith(package_reference + ".actions.") or
                         (check.operation.startswith("repository.") and
-                         (not check.artifact_references or owner in check.artifact_references)))]
+                         (not check.artifact_references or package_reference in check.artifact_references)))]
                     if any(outcomes.get(name, {}).get("status") not in {"completed", "no_op"}
                            for name in [item.operation, *required]):
                         continue
@@ -942,31 +954,27 @@ def execute_build(
                         # keep the package and select new results for changed checks.
                         current.put("pending-build", item.operation, {"target": item.build_target},
                                     {**waiting, "completed_checks": checks})
-                    suppliers = [value for value in result["results"]
-                                 if value.get("status") == "completed" and value.get("operation", "").endswith(".build")]
-                    build_context["receipts"][key] = complete_artifact_builds.prepare_versioned_build_receipt(
-                        transaction, item.build_target, None, prepared_operation=item,
-                        command_result=produced, completed_results=[*checks, *suppliers, *supplied_results],
-                        check_summaries=_summaries({"results": [produced, *checks]}))
+                    receipt_inputs[package_key] = {
+                        "prepared_operation": item, "command_result": produced,
+                        "completed_results": [*checks, *suppliers, *supplied_results],
+                        "check_summaries": _summaries({"results": [produced, *checks]}),
+                    }
                 if result["status"] in operations.FAILED_STATUSES:
                     owner, action = diagnostic_owner or (root, "build")
                     result = report_failure(result, report_directory=report_directory,
                                             repo_root=owner, action=action,
                                             successful_results=(successful_results, finished))
                     break
-                if result["status"] == "decision_required":
+                if result["status"] == "decision_required" or result.get("deferred_handoffs"):
                     break
             if result["status"] == "completed" and not result.get("deferred_handoffs"):
                 pending: dict[str, tuple[store_artifacts.ArtifactVersionTransaction, list[complete_artifact_builds.PreparedBuildReceipt]]] = {}
-                for key, transaction in build_context["transactions"].items():
-                    item = build_context["prepared"][key]
-                    batch = next(value for value in finished if value["target"] in (None, item.build_target))
-                    produced = next(value for value in batch["results"] if value.get("operation") == item.operation)
-                    receipt = build_context["receipts"].get(key) or complete_artifact_builds.prepare_versioned_build_receipt(
-                        transaction, item.build_target, None, prepared_operation=item,
-                        command_result=produced, completed_results=[*batch["results"], *supplied_results],
-                        check_summaries=_summaries(batch),
-                    )
+                for package_key, transaction in build_context["transactions"].items():
+                    item = build_context["prepared"][package_key]
+                    receipt = build_context["receipts"].get(package_key)
+                    if receipt is None:
+                        receipt = complete_artifact_builds.prepare_versioned_build_receipt(
+                            transaction, item.build_target, None, **receipt_inputs[package_key])
                     pending.setdefault(transaction.release_bundle, (transaction, []))[1].append(receipt)
                 # A sibling tag can already exist after interrupted completion.
                 # Finish its remaining retained copy and temporary-file cleanup.
@@ -1079,10 +1087,6 @@ def execute_build(
                     result.update(final_commit=completed.final_commit, tag=completed.tag, version=transaction.version,
                                   build_receipts=[str(path) for path in completed.build_receipts])
                     for transaction, _ in pending_builds:
-                        current = reuse_operation_checks.CheckResultStore(root).current
-                        for (reference, target), owner in build_context["transactions"].items():
-                            if owner == transaction:
-                                current.remove_deleted("pending-build", {reference + ".actions.build"}, {"target": target})
                         # Delivery receives retained files. The tested temporary
                         # copies have been removed after completion.
                         for batch in finished:
@@ -1139,7 +1143,7 @@ def execute_build(
                 result = {**result, "target_results": finished,
                           "pending_targets": [target for target, _ in batches[len(finished):]]}
             result["checks"] = [check for batch in finished for check in batch.get("checks", [])]
-            if result["status"] == "completed":
+            if result["status"] == "completed" and not result.get("deferred_handoffs"):
                 result["accepted_commit"] = operations.repository_commit(root)
             if build_decisions:
                 result["build_decisions"] = build_decisions

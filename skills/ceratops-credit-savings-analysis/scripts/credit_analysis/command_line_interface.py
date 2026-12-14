@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import hashlib
+
 from .thread_review_orchestration import *
 from .single_surface_analysis import *
 from .single_surface_analysis import _canonical_bytes, _exclusive_json, _load_evidence_collector
@@ -256,9 +258,23 @@ def _quick_snapshot(
 
 def _quick_semantics(collector: Any, rows: list, ledger: dict) -> dict[str, Any]:
     run_ids = [run["turn_id"] for run in ledger["runs"]]
-    return collector.build_semantic_evidence(
+    semantic = collector.build_semantic_evidence(
         ledger, run_ids, collector.build_semantic_runs(rows, ledger, run_ids),
     )
+    prepared = collector.build_model_review_evidence(rows, ledger)
+    for run in semantic["selected_runs"]:
+        # Previews cannot bind omitted middle text. Keep a digest of complete
+        # redacted originals so later full reads reject changes in that text,
+        # while unrelated turns and moved log paths remain irrelevant.
+        originals = {
+            "user_messages": run["user_messages"],
+            "records": [{key: record[key] for key in ("kind", "name", "model_call_index", "call_id", "content")}
+                        for record in prepared["records"] if record.get("turn_id") == run["turn_id"]
+                        and record.get("kind") in {"message", "tool-call", "tool-result", "message-metadata"}
+                        and record.get("name") != "developer"],
+        }
+        run["original_evidence_fingerprint"] = hashlib.sha256(_canonical_bytes(originals)).hexdigest()
+    return semantic
 
 
 def _quick_receipt(value: dict[str, Any], output: pathlib.Path) -> dict[str, Any]:
@@ -310,7 +326,7 @@ def command_quick_collect(
             except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
                 record["error"] = collector.semantic_summary(str(exc))
         records.append(record)
-    batch = {"schema": "ceratops-credit-quick-batch.v1", "selection": selection,
+    batch = {"schema": "ceratops-credit-quick-batch.v2", "selection": selection,
              "classification_input": collector.classification_input_contract(),
              "threads": records}
     _write_quick_output(target, batch)
@@ -319,7 +335,7 @@ def command_quick_collect(
 
 def _quick_batch(path: pathlib.Path) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Bind retained records to their frozen selection, without reopening sources."""
-    batch = _quick_document(path, "ceratops-credit-quick-batch.v1")
+    batch = _quick_document(path, "ceratops-credit-quick-batch.v2")
     selection = batch.get("selection")
     if not isinstance(selection, dict):
         raise CreditAnalysisError("batch selection is invalid")
@@ -339,11 +355,13 @@ def _quick_text(value: str, limit: int) -> str:
 
 
 def command_inspect_quick_calls(
-    batch_path: pathlib.Path, thread_id: str, turn_id: str,
+    batch_path: pathlib.Path, thread_id: str | None = None, turn_id: str | None = None,
     *, first_call: int = 1, call_count: int = 10,
     text_limit: int = 500, max_bytes: int = 16_000,
+    decisions_path: pathlib.Path | None = None, lead_id: str | None = None,
+    evidence_offset: int = 0,
 ) -> dict[str, Any]:
-    """Page retained redacted calls; never read live sessions or launch models.
+    """Page call previews or complete evidence for a helper-selected lead.
 
     Call and byte limits bound the entire stdout payload. Prompt IDs retain
     their call relationship; omitted calls/actions and shortened text remain
@@ -353,6 +371,69 @@ def command_inspect_quick_calls(
         raise CreditAnalysisError("first-call must be positive; call-count must be 1..50")
     if not 32 <= text_limit <= 2_000 or not 1_000 <= max_bytes <= 64_000:
         raise CreditAnalysisError("text-limit must be 32..2000; max-bytes must be 1000..64000")
+    if decisions_path is not None or lead_id is not None:
+        if decisions_path is None or lead_id is None or thread_id is not None or turn_id is not None:
+            raise CreditAnalysisError("lead inspection requires decisions and lead, without thread or turn")
+        if evidence_offset < 0:
+            raise CreditAnalysisError("evidence-offset must be nonnegative")
+        # Selection and its limits have one owner. This internal use emits no
+        # artifact and launches no model; it returns the same current plan.
+        plan = command_build_quick_classifications(batch_path, decisions_path, None)["follow_up"]
+        chosen = next((lead for lead in plan["leads"]
+                       if lead["id"] == lead_id and lead["selected"]), None)
+        if chosen is None:
+            raise CreditAnalysisError("lead is outside the helper-selected follow-up")
+        batch, threads = _quick_batch(batch_path)
+        collector = _load_evidence_collector()
+        examples = []
+        snapshots = {}
+        for example in chosen["examples"]:
+            identity, turn = example["thread_id"], example["turn_id"]
+            try:
+                if identity not in snapshots:
+                    ledger, rows, _ = _quick_snapshot(
+                        threads[identity], batch["selection"]["days"], batch["selection"]["as_of"],
+                    )
+                    original = threads[identity]["ledger"]
+                    if ({**ledger, "session": original["session"]} != original
+                            or _quick_semantics(collector, rows, ledger) != threads[identity]["semantic"]):
+                        raise CreditAnalysisError("selected source or completed-run window changed")
+                    snapshots[identity] = (ledger, rows)
+                ledger, rows = snapshots[identity]
+                selected = {**ledger, "runs": [run for run in ledger["runs"] if run["turn_id"] == turn]}
+                prepared = collector.build_model_review_evidence(rows, selected)
+                semantic = next(run for run in threads[identity]["semantic"]["selected_runs"]
+                                if run["turn_id"] == turn)
+                examples.append({
+                    **example, "user_messages": semantic["user_messages"],
+                    "records": [record for record in prepared["records"]
+                                if record.get("turn_id") == turn
+                                and record.get("kind") in {"message", "tool-call", "tool-result", "message-metadata"}
+                                and record.get("name") != "developer"],
+                    "preparation": prepared["preparation"],
+                    "excluded_by_design": prepared["excluded_by_design"],
+                })
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+                return {"status": "unassessed", "lead_id": lead_id, "operation": "inspect-quick-calls",
+                        "target": example, "error": str(exc)}
+        # A character cursor pages the complete redacted JSON, including large
+        # individual results. No ellipsis is substituted for omitted content.
+        body = json.dumps({"lead_id": lead_id, "examples": examples}, ensure_ascii=False, sort_keys=True)
+        if evidence_offset > len(body):
+            raise CreditAnalysisError("evidence-offset is outside the selected evidence")
+        end = min(len(body), evidence_offset + max_bytes)
+        while True:
+            evidence_page = {"lead_id": lead_id, "status": "ready", "evidence_offset": evidence_offset,
+                      "next_offset": end if end < len(body) else None,
+                      "evidence_text": body[evidence_offset:end]}
+            size = len(json.dumps(evidence_page, separators=(",", ":")).encode("utf-8")) + 1
+            if size <= max_bytes:
+                return evidence_page
+            end -= max(1, (size - max_bytes + 5) // 6)
+            if end <= evidence_offset:
+                raise CreditAnalysisError("lead evidence framing exceeds max-bytes")
+    if evidence_offset or thread_id is None or turn_id is None:
+        raise CreditAnalysisError("ordinary call inspection requires thread and turn, without evidence-offset")
     _, threads = _quick_batch(batch_path)
     item = threads.get(thread_id)
     if item is None:
@@ -416,7 +497,7 @@ def command_inspect_quick_calls(
 
 
 def command_build_quick_classifications(
-    batch_path: pathlib.Path, decisions_path: pathlib.Path, output_path: pathlib.Path,
+    batch_path: pathlib.Path, decisions_source: pathlib.Path | dict[str, Any], output_path: pathlib.Path | None,
 ) -> dict[str, Any]:
     """Wrap explicit per-thread/run judgments in the collector's input shape.
 
@@ -425,9 +506,123 @@ def command_build_quick_classifications(
     default category or inferred control is ever inserted. The caller owns the
     write-once output and its eventual cleanup, like the adjacent batch commands.
     """
-    target = _quick_output(output_path)
+    target = _quick_output(output_path) if output_path is not None else None
     batch, threads = _quick_batch(batch_path)
-    decisions = _quick_document(decisions_path, "ceratops-credit-quick-decisions.v1")
+    decisions = (_quick_document(decisions_source, "ceratops-credit-quick-decisions.v2")
+                 if isinstance(decisions_source, pathlib.Path) else decisions_source)
+    if decisions.get("schema") != "ceratops-credit-quick-decisions.v2":
+        raise CreditAnalysisError("expected ceratops-credit-quick-decisions.v2")
+    limits = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))["quick_follow_up_limits"]
+    if (set(limits) != {"leads", "examples_per_lead", "analysis_calls"}
+            or any(type(value) is not int or value < 1 for value in limits.values())):
+        raise CreditAnalysisError("quick follow-up limits are invalid")
+    follow_up = decisions.get("follow_up")
+    if not isinstance(follow_up, dict) or set(follow_up) != {"leads", "analysis_calls"}:
+        raise CreditAnalysisError("follow_up requires leads and analysis_calls")
+    leads, analysis_calls = follow_up["leads"], follow_up["analysis_calls"]
+    if not isinstance(leads, list) or not isinstance(analysis_calls, list):
+        raise CreditAnalysisError("follow-up leads and analysis_calls must be lists")
+    if len(analysis_calls) > limits["analysis_calls"]:
+        raise CreditAnalysisError("follow-up analysis-call budget exceeded")
+    available_calls = {
+        (identity, run["turn_id"], call["index"])
+        for identity, item in threads.items() if item.get("status") == "ready"
+        for run in item["ledger"]["runs"] for call in run["calls"]
+    }
+    ranked = []
+    by_id: dict[str, dict[str, Any]] = {}
+    references = {}
+    for lead in leads:
+        if not isinstance(lead, dict):
+            raise CreditAnalysisError("follow-up lead must be an object")
+        identity = lead.get("id")
+        if not isinstance(identity, str) or not identity.strip() or identity in by_id:
+            raise CreditAnalysisError("follow-up lead ID must be nonempty and unique")
+        if any(not isinstance(lead.get(key), str) or not lead[key].strip()
+               for key in ("control", "question")):
+            raise CreditAnalysisError("follow-up lead requires control and question")
+        if any(previous["control"].strip() == lead["control"].strip() for previous in by_id.values()):
+            raise CreditAnalysisError("follow-up leads must merge the same owning control")
+        calls = lead.get("calls")
+        if not isinstance(calls, list):
+            raise CreditAnalysisError("follow-up lead requires call references")
+        refs = []
+        for call in calls:
+            if (not isinstance(call, dict) or set(call) != {"thread_id", "turn_id", "index"}
+                    or not isinstance(call["thread_id"], str) or not isinstance(call["turn_id"], str)
+                    or type(call["index"]) is not int):
+                raise CreditAnalysisError("follow-up call reference is invalid")
+            ref = (call["thread_id"], call["turn_id"], call["index"])
+            if ref not in available_calls or ref in refs:
+                raise CreditAnalysisError("follow-up call is duplicate or outside the ready window")
+            refs.append(ref)
+        missing = lead.get("missing_evidence")
+        if not isinstance(missing, list) or not all(isinstance(text, str) and text.strip() for text in missing):
+            raise CreditAnalysisError("follow-up lead requires explicit missing_evidence")
+        by_id[identity], references[identity] = lead, sorted(refs)
+        ranked.append((-len(refs), -len({ref[:2] for ref in refs}), identity))
+    ranked.sort()
+    selected_ids = [entry[2] for entry in ranked[:limits["leads"]]]
+    call_ids = set()
+    reviewed_ids = set()
+    for call in analysis_calls:
+        if (not isinstance(call, dict) or not isinstance(call.get("id"), str)
+                or not call["id"].strip() or call["id"] in call_ids
+                or not isinstance(call.get("lead_ids"), list) or not call["lead_ids"]
+                or not all(isinstance(identity, str) and identity in selected_ids for identity in call["lead_ids"])
+                or len(set(call["lead_ids"])) != len(call["lead_ids"])):
+            raise CreditAnalysisError("analysis call requires a unique ID and selected lead IDs")
+        call_ids.add(call["id"])
+        reviewed_ids.update(call["lead_ids"])
+    questions = {
+        "cause": "What preventable producer or workflow choice caused this episode?",
+        "prevention_point": "Where could the cause first have been prevented?",
+        "recurrence": "What evidence establishes recurrence or limits its frequency?",
+        "existing_correction": "Does the correction already exist, and is it implemented?",
+        "original_evidence": "Which complete original requests and results support the conclusion?",
+        "producer_evidence": "Which exact producer, helper, or contract evidence establishes the cause?",
+    }
+    reports = []
+    for _, _, identity in ranked:
+        lead = by_id[identity]
+        selected = identity in selected_ids
+        assessment = lead.get("assessment", {})
+        if not isinstance(assessment, dict):
+            raise CreditAnalysisError("follow-up assessment must be an object")
+        status = assessment.get("status", "unresolved")
+        if status not in {"unresolved", "confirmed", "dismissed"}:
+            raise CreditAnalysisError("follow-up assessment status is invalid")
+        if status != "unresolved" and (
+            not selected or identity not in reviewed_ids or not references[identity]
+            or any(not isinstance(assessment.get(key), str) or not assessment[key].strip() for key in questions)
+            or assessment.get("implementation_status") not in {"implemented", "unimplemented", "unknown"}
+            or (status == "confirmed" and assessment["implementation_status"] == "unknown")
+        ):
+            raise CreditAnalysisError("resolved lead requires a recorded review and complete causal/source evidence")
+        missing = list(lead["missing_evidence"])
+        if status == "unresolved" and not missing:
+            missing = [question for key, question in questions.items() if not assessment.get(key)]
+            if not missing:
+                raise CreditAnalysisError("unresolved lead requires exact missing evidence")
+        if status != "unresolved" and missing:
+            raise CreditAnalysisError("resolved lead still declares missing evidence")
+        examples: list[dict[str, Any]] = []
+        seen_runs = set()
+        for thread, turn, index in references[identity]:
+            if (thread, turn) not in seen_runs and len(examples) < limits["examples_per_lead"]:
+                examples.append({"thread_id": thread, "turn_id": turn, "index": index})
+                seen_runs.add((thread, turn))
+        reports.append({"id": identity, "control": lead["control"].strip(), "question": lead["question"],
+                        "selected": selected, "status": status, "examples": examples if selected else [],
+                        "assessment": assessment, "missing_evidence": missing if status == "unresolved" else [],
+                        "disposition": ("deferred-lead-limit" if not selected else "budget-exhausted"
+                                        if status == "unresolved" and len(analysis_calls) == limits["analysis_calls"]
+                                        else status)})
+    pending = [lead for lead in reports if lead["selected"] and lead["status"] == "unresolved"]
+    complete = not pending or len(analysis_calls) == limits["analysis_calls"]
+    plan = {"limits": limits, "leads": reports, "analysis_calls": analysis_calls,
+            "remaining_calls": limits["analysis_calls"] - len(analysis_calls), "complete": complete,
+            "questions": questions}
     supplied = _quick_threads(decisions.get("threads"))
     ready = {identity for identity, item in threads.items() if item.get("status") == "ready"}
     if set(supplied) - ready:
@@ -444,11 +639,20 @@ def command_build_quick_classifications(
                                "session": threads[identity]["ledger"]["session"],
                                "runs": runs},
         })
-    output = {"schema": "ceratops-credit-quick-classifications.v1",
-              "threads": classifications}
+    if target is None or not complete:
+        return {"status": "ready" if complete else "follow-up-required", "follow_up": plan,
+                "next_action": "record_follow_up_assessment_then_repeat_build_quick_classifications",
+                "answer_schema": {"analysis_calls": [{"id": "<actual analysis call ID>", "lead_ids": ["<selected ID>"]}],
+                                  "leads[].assessment": {"status": "unresolved|confirmed|dismissed",
+                                                         "implementation_status": "implemented|unimplemented|unknown",
+                                                         **dict.fromkeys(questions, "<source-backed answer>")}}}
+    output = {"schema": "ceratops-credit-quick-classifications.v2",
+              "threads": classifications, "follow_up": follow_up}
     _write_quick_output(target, output)
     return {"output": str(target), "threads": len(classifications),
             "unclassified_threads": len(ready - supplied.keys()),
+            "follow_up": {"selected_leads": len(selected_ids), "remaining_calls": plan["remaining_calls"],
+                          "unresolved_leads": sum(lead["status"] == "unresolved" for lead in reports)},
             "selection_exclusions": len(batch["selection"]["exclusions"])}
 
 
@@ -511,8 +715,17 @@ def command_quick_validate(
     selection = batch["selection"]
     sources = _quick_selection(selection)
     decisions = _quick_document(
-        classifications_path, "ceratops-credit-quick-classifications.v1",
+        classifications_path, "ceratops-credit-quick-classifications.v2",
     )
+    follow_up = command_build_quick_classifications(batch_path, {
+        "schema": "ceratops-credit-quick-decisions.v2", "threads": [],
+        "follow_up": decisions.get("follow_up"),
+    }, None)["follow_up"]
+    if not follow_up["complete"]:
+        raise CreditAnalysisError("selected follow-up leads remain unresolved within the remaining budget")
+    uncertain_controls = {lead["control"] for lead in follow_up["leads"] if lead["status"] != "confirmed"}
+    confirmed_categories = {lead["control"]: "avoidable_" + lead["assessment"]["implementation_status"]
+                            for lead in follow_up["leads"] if lead["status"] == "confirmed"}
     classified = _quick_threads(decisions.get("threads"))
     if set(classified) - {key for key, item in threads.items() if item.get("status") == "ready"}:
         raise CreditAnalysisError("classifications contain a thread outside the ready batch")
@@ -549,6 +762,15 @@ def command_quick_validate(
                     raise CreditAnalysisError("selected semantic evidence changed")
                 current_decision = {**decision, "session": ledger["session"]}
                 accepted = collector.build_classified_summary(ledger, current_decision)
+                for run in current_decision["runs"]:
+                    for group in run["groups"]:
+                        if group["category"] == "necessary":
+                            continue
+                        control = group["control"].strip()
+                        if control in uncertain_controls:
+                            raise CreditAnalysisError("unresolved or dismissed lead cannot support avoidable-call totals")
+                        if control in confirmed_categories and group["category"] != confirmed_categories[control]:
+                            raise CreditAnalysisError("call category disagrees with the confirmed correction status")
                 record.update(status="validated", classification=current_decision,
                               source_session=ledger["session"], summary=accepted)
                 totals["threads"] += 1
@@ -563,7 +785,8 @@ def command_quick_validate(
     categories, controls = _quick_classification_totals(records, threads, collector)
     result = {"schema": "ceratops-credit-quick-result.v1", "selection": selection,
               "batch": str(batch_path.expanduser().resolve(strict=True)),
-              "threads": records, "totals": totals, "categories": categories, "controls": controls}
+              "threads": records, "totals": totals, "categories": categories, "controls": controls,
+              "follow_up": follow_up}
     _write_quick_output(target, result)
     return _quick_receipt(result, target)
 
@@ -594,8 +817,11 @@ def build_parser() -> argparse.ArgumentParser:
     quick_collect.add_argument("--pricing-profile", type=pathlib.Path)
     inspect_calls = commands.add_parser("inspect-quick-calls")
     inspect_calls.add_argument("--batch", required=True, type=pathlib.Path)
-    inspect_calls.add_argument("--thread", required=True)
-    inspect_calls.add_argument("--turn", required=True)
+    inspect_calls.add_argument("--thread")
+    inspect_calls.add_argument("--turn")
+    inspect_calls.add_argument("--decisions", type=pathlib.Path)
+    inspect_calls.add_argument("--lead")
+    inspect_calls.add_argument("--evidence-offset", type=int, default=0)
     inspect_calls.add_argument("--first-call", type=int, default=1)
     inspect_calls.add_argument("--call-count", type=int, default=10)
     inspect_calls.add_argument("--text-limit", type=int, default=500)
@@ -642,13 +868,16 @@ def main(argv: list[str] | None = None) -> int:
             output = command_inspect_quick_calls(
                 args.batch, args.thread, args.turn, first_call=args.first_call,
                 call_count=args.call_count, text_limit=args.text_limit, max_bytes=args.max_bytes,
+                decisions_path=args.decisions, lead_id=args.lead, evidence_offset=args.evidence_offset,
             )
         elif args.command == "build-quick-classifications":
             output = command_build_quick_classifications(args.batch, args.decisions, args.output)
         else:
             raise CreditAnalysisError("unsupported command")
     except (CreditAnalysisError, OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        target = next((getattr(args, name) for name in ("batch", "selection", "request", "state", "usage_evidence", "output")
+                       if getattr(args, name, None) is not None), "<unspecified>")
+        print(f"error: operation={args.command} target={target}: {exc}", file=sys.stderr)
         return 2
     if output == "OK":
         print("OK")

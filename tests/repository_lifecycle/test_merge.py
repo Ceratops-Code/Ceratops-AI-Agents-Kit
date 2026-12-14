@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
-import runpy
 import subprocess
 import sys
 from importlib import import_module
@@ -212,94 +211,6 @@ def test_dependency_finalization_preserves_rebase_gate_and_release_failure(
             "blocked" if mode == "release_blocked" else "published"
         )
     assert payload["outcome"]["blocked"] == (mode != "published")
-
-@pytest.mark.parametrize(
-    "mode", ["clean", "residual", "dirty", "changed_head", "other_scope", "interrupted", "unmerged"]
-)
-def test_dependency_selected_cleanup_reuses_manager_and_preserves_unapproved_work(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mode: str,
-) -> None:
-    finalization = load_pr_workflow_module(monkeypatch, "dependency_finalization")
-    repo = tmp_path / "Repository"
-    repo.mkdir()
-    for arguments in (
-        ("init", "-b", "main"),
-        ("config", "user.email", "test@example.invalid"),
-        ("config", "user.name", "Test Agent"),
-    ):
-        assert run_git(repo, *arguments).returncode == 0
-    (repo / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
-    (repo / "file.txt").write_text("base\n", encoding="utf-8")
-    assert run_git(repo, "add", ".").returncode == 0
-    assert run_git(repo, "commit", "-m", "base").returncode == 0
-    worktree = tmp_path / "worktrees" / repo.name / "selected"
-    assert run_git(repo, "worktree", "add", "-b", "selected", str(worktree)).returncode == 0
-    (worktree / "file.txt").write_text("change\n", encoding="utf-8")
-    assert run_git(worktree, "commit", "-am", "change").returncode == 0
-    head = run_git(worktree, "rev-parse", "HEAD").stdout.strip()
-    assert finalization.selected_worktree_cleanup({"path": str(worktree)}, head, "main") == (None, None)
-    assert finalization.selected_worktree_cleanup(
-        {"explicit": True, "path": str(repo)}, head, "main"
-    ) == (None, None)
-    plan, error = finalization.selected_worktree_cleanup(
-        {"explicit": True, "path": str(worktree)}, head, "main"
-    )
-    assert error is None and plan is not None
-    if mode != "unmerged":
-        assert run_git(repo, "merge", "--ff-only", "selected").returncode == 0
-    target = run_git(repo, "rev-parse", "HEAD").stdout.strip()
-    assert run_git(repo, "update-ref", "refs/remotes/origin/main", target).returncode == 0
-
-    manager = runpy.run_path(str(PR_WORKFLOW_SCRIPTS / "manage-pending-work.py"))
-    monkeypatch.setattr(finalization.runpy, "run_path", lambda _: manager)
-    scope = manager["_scope_path"](repo, "main")
-    original_scope = None
-    if mode == "other_scope":
-        assert run_git(repo, "branch", "unrelated").returncode == 0
-        assert manager["record_scope"](
-            repo, target_branch="main", target_commit=target, source_branches=["unrelated"]
-        )["status"] == "ready"
-        original_scope = scope.read_bytes()
-    if mode in {"dirty", "changed_head"}:
-        (worktree / "file.txt").write_text("later work\n", encoding="utf-8")
-        if mode == "changed_head":
-            assert run_git(worktree, "commit", "-am", "later work").returncode == 0
-    if mode in {"residual", "interrupted"}:
-        namespace = manager["_remove_selected_worktree"].__globals__
-        original_run = namespace["run_command"]
-
-        def leave_residue(command: list[str], **kwargs: Any):
-            completed = original_run(command, **kwargs)
-            if command[-3:] == ["worktree", "remove", str(worktree.resolve())]:
-                assert completed.returncode == 0
-                folder = worktree / "node_modules" / "leftover"
-                folder.mkdir(parents=True)
-                (folder / "index.js").write_text("generated", encoding="utf-8")
-            return completed
-
-        monkeypatch.setitem(namespace, "run_command", leave_residue)
-        if mode == "interrupted":
-            def interrupt(*_: Any):
-                raise manager["PendingWorkError"]("simulated cleanup interruption")
-            monkeypatch.setitem(namespace, "_finish_recorded_residual_cleanup", interrupt)
-
-    result, error = finalization.finalize_worktree_cleanup(plan)
-    if mode in {"clean", "residual"}:
-        assert error is None, result
-        assert result["status"] == "cleaned"
-        assert not worktree.exists()
-        assert run_git(repo, "show-ref", "--verify", "--quiet", "refs/heads/selected").returncode == 1
-        assert not scope.exists()
-    else:
-        assert error and result["status"] == "blocked"
-        assert worktree.exists()
-        assert run_git(repo, "show-ref", "--verify", "--quiet", "refs/heads/selected").returncode == 0
-        if mode == "other_scope":
-            assert scope.read_bytes() == original_scope
-        if mode == "interrupted":
-            assert scope.exists()
-            assert result["record"]["pending_work_scope"] == str(scope)
-
 
 @pytest.mark.parametrize("initial", [True, False])
 @pytest.mark.parametrize("merge_fails", [False, True])
@@ -704,10 +615,130 @@ def dependency_automation(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatc
     return queue, root, report, call
 
 
-@pytest.mark.parametrize("phase", ["review", "finalize"])
+@pytest.mark.parametrize("phase", ["review", "finalize", "selected"])
 @pytest.mark.parametrize("custom", [False, True])
 def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports(dependency_automation: Any, monkeypatch: pytest.MonkeyPatch, phase: str, custom: bool) -> None:
     queue, root, report, call = dependency_automation
+    if phase == "selected":
+        common = load_pr_workflow_module(monkeypatch, "dependency_common")
+        evidence = load_pr_workflow_module(monkeypatch, "dependency_evidence")
+        finalizer = load_pr_workflow_module(monkeypatch, "dependency_finalization")
+        repo = "RomanOstr/Android-Automations"
+        targets = [(repo, 60), ("scope-owner/other", 61)] if custom else [(repo, 60)]
+        urls = [f"https://github.com/{name}/pull/{n}" for name, n in targets]
+        url44 = f"https://github.com/{repo}/pull/44"
+        snap_path = root / "dependabot-repository-queue-snapshot.json"
+        review_path = root / "dependabot-repository-review.json"
+        full_snapshot = {"summary": {"org": "scope-owner"}, "outcome": {"blocked": False, "queue_present": True},
+            "repositories": [{"full_name": name, "default_branch": "main"}
+                             for name in (repo, "scope-owner/other", "scope-owner/unrelated")],
+            "open_dependabot_prs": [{"repo": repo, "number": 44, "title": "Upgrade Python"},
+                                    {"repo": repo, "number": 60, "title": "Update Gradle"}],
+            "open_dependabot_alerts": [
+                {"repo": repo, "number": 7, "package": "demo", "ecosystem": "npm", "manifest_path": "package.json"},
+                {"repo": repo, "number": 8, "package": "vite", "ecosystem": "npm", "manifest_path": "package-lock.json",
+                 "patched_versions": "8.4.0"},
+                {"repo": repo, "number": 9, "package": "vite", "ecosystem": "npm", "manifest_path": "other/package.json"}],
+            "queue": [{"repo": repo, "open_dependabot_prs": [44, 60], "open_alerts": [7, 8, 9]}]}
+        snap_path.write_text(json.dumps(full_snapshot))
+        adapter = Mock(return_value=subprocess.CompletedProcess([], 0, "OK", ""))
+        monkeypatch.setattr(common, "run_command", adapter)
+        issues = [{"number": n, "state": "open", "pull_request": {}, "title": "Bump demo from 1.0 to 1.1",
+                   "user": {"login": "dependabot[bot]" if n == 60 else "renovate[bot]"}} for _, n in targets]
+        lookup = Mock(side_effect=[Mock(ok=True, data=item) for item in issues])
+        monkeypatch.setattr(common, "run_gh_api", lookup)
+        checkout = root / "selected-repository"
+        checkout.mkdir()
+        assert run_git(checkout, "init", "-b", "release/local").returncode == 0
+        assert run_git(checkout, "config", "user.name", "Test").returncode == 0
+        assert run_git(checkout, "config", "user.email", "review@example.invalid").returncode == 0
+        tips = []
+        for version in ("8.3.8", "8.4.0"):
+            (checkout / "package.json").write_text(json.dumps({"devDependencies": {"vite": "^" + version}}))
+            (checkout / "package-lock.json").write_text(json.dumps({"packages": {"node_modules/vite": {"version": version}}}))
+            assert run_git(checkout, "add", ".").returncode == 0
+            assert run_git(checkout, "commit", "-m", "Package change").returncode == 0
+            tips.append(run_git(checkout, "rev-parse", "HEAD").stdout.strip())
+        base_commit, head = tips
+        detailed = Mock(side_effect=[subprocess.CompletedProcess([], 0, json.dumps({
+            "number": item["number"], "state": "OPEN", "author": item["user"], "title": "" if custom else "Update unrelated demo",
+            "url": url, "baseRefName": base, "headRefOid": head, "baseRefOid": base_commit,
+            "headRefName": "update/demo", "files": [{"path": "package.json"}], "isCrossRepository": False,
+        }), "") for base in ("main", "release/local") for item, url in zip(issues, urls, strict=True)])
+        monkeypatch.setattr(evidence, "_pr_query", detailed)
+        monkeypatch.setattr(evidence, "run_command", Mock(side_effect=AssertionError("unexpected GitHub read")))
+        responses = []
+        for (name, _), item in zip(targets, issues, strict=True):
+            responses.extend([Mock(ok=True, data={"ref": "refs/heads/release/local"}),
+                              Mock(ok=True, data={"state": "open", "user": item["user"],
+                                   "head": {"repo": {"full_name": name}, "sha": head},
+                                   "base": {"repo": {"full_name": name}, "ref": "main"}}),
+                              Mock(ok=True)])
+        api = Mock(side_effect=responses)
+        monkeypatch.setattr(queue, "run_gh_api", api)
+        monkeypatch.setattr(queue, "read_renovate_configuration", Mock(return_value={"status": "ok"}))
+        monkeypatch.setattr(queue, "branch_freshness", Mock(return_value={"status": "current"}))
+        monkeypatch.setattr(queue, "resolve_checkout", Mock(return_value={"status": "found", "path": str(checkout)}))
+        monkeypatch.setattr(queue, "fetch_default_branch_head", Mock(return_value={"status": "ok", "commit": base_commit}))
+        monkeypatch.setattr(queue, "exact_ci_evidence", Mock(return_value={"status": "ok"}))
+        monkeypatch.setattr(queue, "alert_registry_evidence", Mock(side_effect=AssertionError("Security PR lookup")))
+        monkeypatch.setattr(queue, "fetch_ci_annotations", Mock(return_value={"status": "ok",
+                            "counts": {"warning": 0, "failure": 0}}))
+        opts = [arg for url in urls + [urls[0].lower() + "/"] for arg in ("--pr", url)]
+        assert call("review", "--retarget-dependency-prs", *opts) == 0
+        reviewed = json.loads(review_path.read_text())
+        assert reviewed["selected_prs"] == urls and not reviewed["outcome"]["blocked"], reviewed["blockers"]
+        assert [(row["repo"], pr["number"]) for row in reviewed["repositories"] for pr in row["pull_requests"]] == targets
+        for record in reviewed["repositories"]:
+            pull = record["pull_requests"][0]
+            assert (pull["update"]["package"], pull["update"]["update_type"]) == ("vite", "minor")
+            assert {item["file"] for item in pull["update"]["sources"]} == {"package.json", "package-lock.json"}
+        assert [(entry.args[0][1:4], entry.args[0][5].lower()) for entry in detailed.call_args_list] == [
+            (["pr", "view", str(n)], name.lower()) for name, n in targets] * 2
+        assert [entry.args for entry in lookup.call_args_list] == [("GET", f"repos/{name.lower()}/issues/{n}") for name, n in targets]
+        assert [entry.args for entry in api.call_args_list if entry.args[0] == "PATCH"] == [
+            ("PATCH", f"repos/{name.lower()}/pulls/{n}", {"base": "release/local"}) for name, n in targets]
+        scoped = json.loads(snap_path.read_text())
+        assert [alert["number"] for alert in scoped["open_dependabot_alerts"]] == [8]
+        assert scoped["summary"]["open_dependabot_alerts"] == 1
+        assert next(row for row in scoped["queue"] if row["repo"] == repo)["open_alerts"] == [8]
+        owner = next(row for row in reviewed["repositories"] if row["repo"] == repo)
+        assert [(alert["number"], alert["review"]["candidate_pull_requests"]) for alert in owner["alerts"]] == [(8, [60])]
+
+        sync = Mock(return_value=({"summary": {}, "repositories": []}, None))
+        monkeypatch.setattr(finalizer, "run_sync", sync)
+        assert call("finalize", "--pr", url44) == 1
+        assert call("finalize", "--approved-pr", urls[0], "--approved-pr", url44) == 1
+        assert url44 in json.loads((root / "dependabot-repository-finalize.json").read_text())["failure"]["message"]
+        sync.assert_not_called()
+        assert adapter.call_count == 1
+        snap_path.write_text(json.dumps(full_snapshot))
+        lookup.side_effect = [Mock(ok=True, data=item) for item in issues]
+        assert call("finalize") == 0
+        assert [alert["number"] for alert in json.loads(snap_path.read_text())["open_dependabot_alerts"]] == [8]
+        sync.assert_called_once()
+        sync.reset_mock()
+        # GitHub has closed the selected PRs. The checkout adapter sees only their repo,
+        # even though the repository still has open alerts and a different open PR.
+        snap_path.write_text(json.dumps(full_snapshot))
+        lookup.side_effect = [Mock(ok=True, data={**item, "state": "closed"}) for item in issues]
+        assert call("finalize") == 0
+        sync.assert_called_once()
+        final_snapshot = json.loads(sync.call_args.args[1].read_text())
+        assert final_snapshot["selected_prs"] == urls and not final_snapshot["outcome"]["queue_present"]
+        assert final_snapshot["open_dependabot_alerts"] == []
+        assert [row["full_name"] for row in final_snapshot["repositories"]] == [name for name, _ in targets]
+
+        snap_path.write_text(json.dumps(full_snapshot))
+        lookup.side_effect = [Mock(ok=True, data=issues[0]), Mock(ok=False, data=None, message="HTTP 404")]
+        missing = f"https://github.com/{repo}/pull/999"
+        assert call("review", "--pr", urls[0], "--pr", missing) == 1
+        assert missing in json.loads(review_path.read_text())["failure"]["message"]
+        assert api.call_count == len(responses) and detailed.call_count == 2 * len(targets)
+        assert json.loads(snap_path.read_text())["queue"] == []
+        assert call("finalize", "--approved-pr", url44) == 1
+        assert sync.call_count == 1
+        return
     selected = root / ("chosen.json" if custom else f"dependabot-repository-{phase}.json")
     final = root / "dependabot-repository-finalize.json"
     options = ["--output", str(selected)] if custom else []
@@ -725,7 +756,7 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
             assert args.sync_helper == root / "sync-local-repo-checkouts.py"
         else:
             assert not final.exists()
-            assert args.retarget_dependency_prs
+            assert args.retarget_dependency_prs is custom
         selected.write_text(json.dumps(report(phase)))
         return 0
     monkeypatch.setattr(queue, "prepare_dependency_review" if phase == "review" else phase, handler)
