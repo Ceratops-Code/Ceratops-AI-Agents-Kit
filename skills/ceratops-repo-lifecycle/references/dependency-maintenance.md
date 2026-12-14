@@ -120,10 +120,14 @@ first.
   branch and at its exact head. Each update names its file, declaration, old and
   new values, and whether it changes a runtime, package, action or tool. The
   version change (major, minor or patch) is reported separately. Read failures
-  and unsupported files appear as blockers for that PR. A security alert is
-  linked to a candidate PR when its package and ecosystem match a changed
-  declaration in the manifest GitHub names. The review checks the resulting
-  dependency tree to determine whether the change addresses the advisory.
+  and unsupported files appear as blockers for that PR. Give the model the exact
+  PR diff for its scope, test and readiness review. A matching package in the
+  manifest named by an alert identifies a candidate fix. Accept the GitHub security
+  update as evidence for the assembled release only when GitHub links that alert
+  to the exact, unmodified Dependabot PR and the release preserves its dependency
+  resolution inputs. Otherwise require package-manager evidence for the exact
+  release showing that the vulnerable resolution is gone. Missing evidence blocks
+  that fix. The usual CI, review and merge gates apply to both paths.
 - For each queued PR or alert, capture whether it is security-linked or routine,
   severity, affected package or action, ecosystem, path, patched or target
   versions, update size, exploitability, reachability when relevant, branch

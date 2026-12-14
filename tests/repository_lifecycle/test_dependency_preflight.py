@@ -473,6 +473,9 @@ def test_dependency_changes_follow_pr_commits(tmp_path, monkeypatch, case):
             files[root + "pnpm-lock.yaml"] = json.dumps({"lockfileVersion": "9.0", "importers": {".": {
                 "devDependencies": {name: {"version": version, "specifier": "^" + version} for name, version in versions.items()}
             }}, "packages": {f"{name}@{version}": {} for name, version in versions.items()}})
+            if case == "lock_only":
+                boot = {"lockfileVersion": "9.0", "packages": {"vite@7.0.0": {}}}
+                files[root + "pnpm-lock.yaml"] = "---\n" + json.dumps(boot) + "\n---\n" + files[root + "pnpm-lock.yaml"]
         elif case == "action":
             files[".github/workflows/ci.yml"] = "jobs:\n  test:\n    steps:\n      - uses: actions/checkout@" + ("v5" if after else "v4") + "\n"
         elif case == "gradle":
@@ -509,6 +512,10 @@ def test_dependency_changes_follow_pr_commits(tmp_path, monkeypatch, case):
         result = evidence.read_pr_dependency_changes(checkout, tip, head)
         assert (result["base"], result["merge_base"], result["head"]) == (tip, base, head)
         assert "base-only.lock" not in result["files"]
+        assert result["diff"]["encoding"] == "utf-8"
+        patch = result["diff"]["content"]
+        assert all(f"b/{path}" in patch for path in result["files"])
+        assert "base-only.lock" not in patch and "unrelated local edits" not in patch
         updates = result["updates"]
         if case in {"malformed", "malformed_summary", "unsupported"}:
             assert len(result["errors"]) == 1
@@ -533,6 +540,17 @@ def test_dependency_changes_follow_pr_commits(tmp_path, monkeypatch, case):
             for update in updates:
                 assert update["dependency_kind"] == "package"
                 assert {source["file"] for source in update["sources"]} == set(result["files"])
+                if case == "lock_only" and update["package"] == "vite":
+                    pnpm = next(row for row in update["dependency_tree"]["sources"] if row["file"].endswith("pnpm-lock.yaml"))
+                    assert {item["version"] for item in pnpm["matches"]} == {"7.0.0", "8.4.0"}
+                    alert = {"manifest_path": root + "pnpm-lock.yaml", "vulnerable_version_range": "< 7.0.0"}
+                    release = evidence.dependency_resolution_evidence(checkout, update, [], [alert], head, require_fix=True)
+                    assert release["status"] == "ok" and release["resolved_versions"] == ["7.0.0", "8.4.0"]
+                    alert["vulnerable_version_range"] = ">= 7.0.0, < 8.0.0"
+                    release = evidence.dependency_resolution_evidence(checkout, update, [], [alert], head, require_fix=True)
+                    assert release["status"] == "blocked" and release["vulnerable_versions"] == ["7.0.0"]
+                    alert["manifest_path"] = "other/pnpm-lock.yaml"
+                    assert evidence.dependency_resolution_evidence(checkout, update, [], [alert], head, require_fix=True)["status"] == "unavailable"
         elif case == "check_summary":
             assert [(row["package"], row["update_type"]) for row in updates] == [("demo", "patch")]
         else:
@@ -545,7 +563,12 @@ def test_dependency_changes_follow_pr_commits(tmp_path, monkeypatch, case):
         pr = {"repo": "owner/repo", "number": 1}
         live = {("owner/repo", 1): {"head_oid": head, "base_oid": tip, "base_ref": "release/local", "state": "OPEN",
                                     "author": "renovate[bot]" if case == "runtime" else "dependabot[bot]"}}
-        snapshot = {"outcome": {"blocked": False}, "open_dependabot_prs": [pr]}
+        snapshot: dict[str, Any] = {"outcome": {"blocked": False}, "open_dependabot_prs": [pr]}
+        if case == "lock_only":
+            snapshot["open_dependabot_alerts"] = [{"repo": "owner/repo", "number": 11, "package": "vite", "ecosystem": "npm",
+                "manifest_path": root + "pnpm-lock.yaml", "patched_versions": "7.0.0", "vulnerable_version_range": "<7.0.0"}]
+        graphql = Mock(return_value=SimpleNamespace(ok=False, data=None, message="alert link unavailable"))
+        monkeypatch.setattr(queue, "run_gh_graphql", graphql)
         monkeypatch.setattr(queue, "refresh_snapshot", Mock(return_value=(snapshot, subprocess.CompletedProcess([], 0))))
         monkeypatch.setattr(queue, "fetch_pr_batch", Mock(return_value=(live, [])))
         monkeypatch.setattr(queue, "wait_for_dependency_rebases", Mock(return_value=(live, [])))
@@ -557,14 +580,60 @@ def test_dependency_changes_follow_pr_commits(tmp_path, monkeypatch, case):
         monkeypatch.setattr(queue, "alert_registry_evidence", Mock(side_effect=AssertionError("PR requested alert metadata")))
         monkeypatch.setattr(evidence, "fetch_url_json", Mock(side_effect=AssertionError("PR contacted a registry")))
         report = tmp_path / "review.json"
-        assert queue.main(["review", "--org", "owner", "--snapshot-helper", str(tmp_path / "snapshot.py"),
-                           "--snapshot", str(tmp_path / "snapshot.json"), "--output", str(report)]) == 0
+        argv = ["review", "--org", "owner", "--snapshot-helper", str(tmp_path / "snapshot.py"),
+                "--snapshot", str(tmp_path / "snapshot.json"), "--output", str(report)]
+        assert queue.main(argv) == 0
         reviewed = json.loads(report.read_text())
         ci.assert_called_once_with(checkout)
         assert reviewed["blockers"] == []
         item = reviewed["repositories"][0]["pull_requests"][0]
         assert item["live"]["head_oid"] == head and item["decision_gates"]["exact_ci_available"]
         assert item["dependency_tree"]["status"] == "ok" and "registry" not in item
+        assert item["dependency_comparison"]["diff"] == result["diff"]
+        assert item["dependency_comparison"]["github_diff_url"].endswith(f"/compare/{base}...{head}.diff")
+        if case == "lock_only":
+            alert_review = reviewed["repositories"][0]["alerts"][0]["review"]
+            assert alert_review["candidate_pull_requests"] == [1]
+            assert alert_review["dependency_tree"]["candidates"]["1"]["commit"] == head
+            assert alert_review["dependency_tree"]["candidates"]["1"]["source"] == "package_manager_lock"
+            for condition in ("linked", "edited", "unsigned", "human_repoint", "incomplete", "duplicate_commit", "other_alert",
+                              "other_head", "expanded_advisory"):
+                author = "someone" if condition == "edited" else "dependabot[bot]"
+                commit = {"oid": head, "parents": {"totalCount": 1},
+                          "authors": {"totalCount": 1, "nodes": [{"user": {"login": author}}]},
+                          "committer": {"email": "noreply@github.com"}, "signature": {
+                              "isValid": condition != "unsigned", "state": "VALID", "wasSignedByGitHub": True,
+                              "signer": {"login": "web-flow"}}}
+                pull: dict[str, Any] = {"number": 1, "headRefName": "dependabot/demo", "headRefOid": base if condition == "other_head" else head, "isCrossRepository": False,
+                        "author": {"__typename": "Bot", "login": "dependabot"},
+                        "baseRepository": {"nameWithOwner": "owner/repo"}, "headRepository": {"nameWithOwner": "owner/repo"},
+                        "commits": {"totalCount": 1, "pageInfo": {"hasNextPage": condition == "incomplete"}, "nodes": [{"commit": commit}]}}
+                if condition == "duplicate_commit":
+                    pull["commits"]["nodes"].append({"commit": commit})
+                record = {"number": 22 if condition == "other_alert" else 11, "state": "OPEN", "vulnerableManifestPath": root + "pnpm-lock.yaml",
+                          "securityVulnerability": {"package": {"name": "vite", "ecosystem": "NPM"},
+                                                    "vulnerableVersionRange": "<9.0.0" if condition == "expanded_advisory" else "<7.0.0"},
+                          "dependabotUpdate": {"error": None, "pullRequest": pull}}
+                graphql.return_value = SimpleNamespace(ok=True, message=None, data={"data": {"repository": {
+                    "nameWithOwner": "owner/repo", "vulnerabilityAlert": record}}})
+                with monkeypatch.context() as patcher:
+                    activity = {"ref": "refs/heads/dependabot/demo", "after": head, "activity_type": "force_push",
+                                "actor": {"login": "someone" if condition == "human_repoint" else "dependabot[bot]"}}
+                    patcher.setattr(queue, "run_gh_api", Mock(return_value=SimpleNamespace(ok=True, data=[activity])))
+                    lock_reader = Mock(wraps=evidence.package_lock_evidence)
+                    patcher.setattr(evidence, "package_lock_evidence", lock_reader)
+                    assert queue.main(argv) == 0
+                    response = json.loads(report.read_text())
+                    observation = response["repositories"][0]["alerts"][0]["review"]["dependency_tree"]["candidates"]["1"]
+                    assert observation["source"] == ("github_dependabot_security_update" if condition == "linked" else "package_manager_lock")
+                    assert bool([call for call in lock_reader.call_args_list if call.args[1] == "vite"]) == (condition != "linked")
+                    assert observation["commit"] == head
+                    assert [(b["pr"], b["alert_number"]) for b in response["blockers"]] == ([(1, 11)] if condition == "expanded_advisory" else [])
+            graphql.return_value = SimpleNamespace(ok=False, data=None, message="unavailable")
+            snapshot["open_dependabot_alerts"][0]["vulnerable_version_range"] = "<9.0.0"
+            assert queue.main(argv) == 0
+            blockers = json.loads(report.read_text())["blockers"]
+            assert [(b["scope"], b["pr"], b["alert_number"]) for b in blockers] == [("pull_request", 1, 11)]
     missing = evidence.read_pr_dependency_changes(checkout, "", head)
     assert missing["errors"] and missing["updates"] == []
 
@@ -676,7 +745,7 @@ def test_alert_review_distinguishes_missing_patch_and_repeats_after_interruption
         "status": "found", "path": str(tmp_path), "explicit": True,
     })
     monkeypatch.setattr(queue, "exact_ci_evidence", lambda _: {"status": "ok"})
-    monkeypatch.setattr(queue, "dependency_tree_evidence", lambda *_: {"status": "ok"})
+    monkeypatch.setattr(queue, "dependency_resolution_evidence", lambda *_: {"status": "ok"})
     monkeypatch.setattr(queue, "fetch_default_branch_head", lambda *_: {
         "status": "ok", "branch": "main", "commit": "a" * 40,
     })
@@ -880,7 +949,7 @@ def test_android_gradle_plugin_context_requires_one_literal_declaration(
     path.write_text(text, encoding="utf-8")
     update = {"package": "com.android.application", "ecosystem": "gradle", "target_version": "9.5.0"}
     for _ in range(2):
-        result = evidence.dependency_tree_evidence(tmp_path, update, [{"path": path.name}], [])
+        result = evidence.dependency_resolution_evidence(tmp_path, update, [{"path": path.name}], [])
         assert result["status"] == {
             "literal": "ok", "duplicate": "blocked", "dynamic": "unavailable",
             "commented": "unavailable", "block_comment": "blocked",
@@ -918,7 +987,7 @@ def test_gradle_wrapper_context_requires_unambiguous_checkout_bound_files(
         (properties.parent / "gradle-wrapper.jar").write_bytes(jar_bytes)
     update = {"package": "gradle-wrapper", "ecosystem": "gradle", "target_version": "9.8.1"}
     for _ in range(2):
-        result = evidence.dependency_tree_evidence(checkout, update, [{"path": relative}], [])
+        result = evidence.dependency_resolution_evidence(checkout, update, [{"path": relative}], [])
         assert result["status"] == ("ok" if fault == "none" else "blocked")
         if fault == "none":
             assert result["sources"][0]["version"] == "9.8.0"
@@ -974,7 +1043,10 @@ def test_dependency_commit_reader_ignores_local_file_layout(
     fixtures = {
         "npm": {
             "package.json": b'{"devDependencies":{"demo":"2.0.0"},"engines":{"node":">=22"}}',
-            "package-lock.json": b'{"packages":{"node_modules/demo":{"version":"2.0.0"}}}',
+            "package-lock.json": b'{"lockfileVersion":3,"packages":{"node_modules/demo":{"version":"2.0.0"}}}',
+            "v1/npm-shrinkwrap.json": b'{"lockfileVersion":1,"dependencies":{"parent":{"version":"1.0.0",'
+                                      b'"dependencies":{"legacy-name":{"version":"npm:demo@1.2.0"}}}}}',
+            "v3/package-lock.json": b'{"lockfileVersion":3,"dependencies":{}}',
         },
         "pip": {
             "pyproject.toml": b'[project]\nrequires-python = ">=3.14"\ndependencies = ["demo==2.0.0"]\n',
@@ -1015,20 +1087,31 @@ def test_dependency_commit_reader_ignores_local_file_layout(
         "android-gradle": "com.android.application",
     }.get(ecosystem, "demo")
     update = {"package": package, "ecosystem": "gradle" if ecosystem == "android-gradle" else ecosystem}
-    first = evidence.dependency_tree_evidence(checkout, update, [{"path": name} for name in files], [], head)
+    first = evidence.dependency_resolution_evidence(checkout, update, [{"path": name} for name in files], [], head)
     assert first["status"] == "ok", first
     assert first["commit"] == head
-    assert evidence.dependency_tree_evidence(checkout, update, [{"path": name} for name in files], [], head) == first
+    assert evidence.dependency_resolution_evidence(checkout, update, [{"path": name} for name in files], [], head) == first
     assert _checkout_state(checkout) == before
     sources = first["sources"]
     if ecosystem == "npm":
         assert sources[0]["matches"][0]["version"] == "2.0.0"
         assert sources[1]["declared"]["constraint"] == "2.0.0"
         assert sources[1]["project_engines"] == {"node": ">=22"}
+        for manifest, expected in (("package-lock.json", "ok"), ("v1/npm-shrinkwrap.json", "blocked"), ("v3/package-lock.json", "unavailable")):
+            alert = {"manifest_path": manifest, "vulnerable_version_range": "<2.0.0"}
+            resolution = evidence.dependency_resolution_evidence(checkout, update, [], [alert], head, require_fix=True)
+            assert resolution["status"] == expected
+            if expected == "blocked":
+                assert resolution["vulnerable_versions"] == ["1.2.0"]
     elif ecosystem == "pip":
         assert len(sources) == 4
         assert all(source["matches"] for source in sources)
         assert any(source.get("project_requires_python") == ">=3.14" for source in sources)
+        alert = {"manifest_path": "uv.lock", "vulnerable_version_range": "< 2.0.0"}
+        fix = evidence.dependency_resolution_evidence(checkout, update, [], [alert], head, require_fix=True)
+        assert fix["status"] == "ok" and fix["resolved_versions"] == ["2.0.0"]
+        alert["manifest_path"] = "pyproject.toml"
+        assert evidence.dependency_resolution_evidence(checkout, update, [], [alert], head, require_fix=True)["status"] == "unavailable"
     elif ecosystem == "github-actions":
         assert sources == [{"file": ".github/workflows/ci.yml", "line": 4, "source": package, "ref": "v4"}]
     elif ecosystem == "gradle":
@@ -1079,13 +1162,13 @@ def test_dependency_commit_fetch_converges_without_changing_checkout(
     update = {"package": "demo", "ecosystem": "npm"}
     if interrupt:
         with pytest.raises(KeyboardInterrupt, match="fetch"):
-            evidence.dependency_tree_evidence(checkout, update, [], [], head)
+            evidence.dependency_resolution_evidence(checkout, update, [], [], head)
         assert _checkout_state(checkout) == before
         interrupt = False
-    result = evidence.dependency_tree_evidence(checkout, update, [], [], head)
+    result = evidence.dependency_resolution_evidence(checkout, update, [], [], head)
     assert result["status"] == "ok", result
     assert result["sources"][0]["declared"]["constraint"] == "2.0.0"
-    assert evidence.dependency_tree_evidence(checkout, update, [], [], head) == result
+    assert evidence.dependency_resolution_evidence(checkout, update, [], [], head) == result
     assert len(fetches) == (2 if interruption == "before_fetch" else 1)
     assert _checkout_state(checkout) == before
 
@@ -1116,7 +1199,7 @@ def test_dependency_commit_read_failures_preserve_cause_without_local_fallback(
         return subprocess.CompletedProcess(command, 73, b"partial output", b"token=secret-fixture denied")
 
     monkeypatch.setattr(evidence.subprocess, "run", run)
-    first = evidence.dependency_tree_evidence(checkout, {"package": "demo", "ecosystem": "npm"}, [], [], head)
+    first = evidence.dependency_resolution_evidence(checkout, {"package": "demo", "ecosystem": "npm"}, [], [], head)
     assert first["status"] in {"unavailable", "blocked"}
     assert first["sources"] == []
     failure = first["errors"][0]
@@ -1130,7 +1213,7 @@ def test_dependency_commit_read_failures_preserve_cause_without_local_fallback(
         "failed": "token=<redacted> denied", "timeout": "connection timeout", "oserror": "<absent>",
     }[fault]
     assert "secret-fixture" not in json.dumps(first)
-    assert evidence.dependency_tree_evidence(checkout, {"package": "demo", "ecosystem": "npm"}, [], [], head) == first
+    assert evidence.dependency_resolution_evidence(checkout, {"package": "demo", "ecosystem": "npm"}, [], [], head) == first
     assert len(failed_commands) == 2
     monkeypatch.setattr(evidence.subprocess, "run", original_run)
     assert _checkout_state(checkout) == before
@@ -1143,7 +1226,7 @@ def test_dependency_commit_reader_requires_exact_head(
     evidence = load_pr_workflow_module(monkeypatch, "dependency_evidence")
     (tmp_path / "package.json").write_text('{"dependencies":{"demo":"2.0.0"}}', encoding="utf-8")
     for _ in range(2):
-        result = evidence.dependency_tree_evidence(tmp_path, {"package": "demo"}, [], [], head)
+        result = evidence.dependency_resolution_evidence(tmp_path, {"package": "demo"}, [], [], head)
         assert result["status"] == "unavailable" and result["sources"] == []
         assert result["errors"][0]["error"] == "Dependency source must be an exact commit ID"
 
@@ -1165,7 +1248,7 @@ def test_dependency_commit_reader_rejects_unsafe_or_malformed_sources(
     relative = {"escape": "../package.json", "absolute": "/package.json"}.get(fault, "package.json")
     before = _checkout_state(checkout)
     for _ in range(2):
-        result = evidence.dependency_tree_evidence(checkout, {"package": "demo"}, [{"path": relative}], [], head)
+        result = evidence.dependency_resolution_evidence(checkout, {"package": "demo"}, [{"path": relative}], [], head)
         assert result["status"] in {"blocked", "unavailable"} and result["errors"]
         assert result["sources"] == []
         if fault in {"escape", "absolute"}:
@@ -1190,7 +1273,7 @@ def test_dependency_commit_wrapper_uses_only_bounded_committed_jar(
     (checkout / "gradle/wrapper/gradle-wrapper.jar").write_bytes(b"small local JAR")
     update = {"package": "gradle-wrapper", "ecosystem": "gradle"}
     for _ in range(2):
-        result = evidence.dependency_tree_evidence(checkout, update, [{"path": relative}], [], head)
+        result = evidence.dependency_resolution_evidence(checkout, update, [{"path": relative}], [], head)
         assert result["status"] == "blocked" and result["sources"] == []
         assert result["errors"][0]["error"] == (
             "file_missing_from_dependency_commit" if fault == "missing_jar" else "wrapper JAR exceeds the evidence size bound"
@@ -1267,14 +1350,14 @@ def test_alert_review_reads_live_default_tree_without_touching_release_checkout(
         return {"status": "ok", "commit": published} if source_available else {"status": "unavailable", "reason": "HTTP 403"}
 
     monkeypatch.setattr(queue, "fetch_default_branch_head", source)
-    original_tree = queue.dependency_tree_evidence
+    original_tree = queue.dependency_resolution_evidence
     tree_reads = []
 
     def tree(*arguments):
         tree_reads.append(arguments[-1])
         return original_tree(*arguments)
 
-    monkeypatch.setattr(queue, "dependency_tree_evidence", tree)
+    monkeypatch.setattr(queue, "dependency_resolution_evidence", tree)
     output = tmp_path / "review.json"
     argv = ["review", "--org", "owner", "--snapshot-helper", str(tmp_path / "snapshot.py"),
             "--snapshot", str(tmp_path / "snapshot.json"), "--output", str(output), "--workspace-root", str(tmp_path)]
