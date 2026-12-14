@@ -31,12 +31,17 @@ from sdlc_results import _result_git
 from github_pr_workflow import ship as github_ship
 from github_pr_workflow.command import (
     CommandError,
+    _publish_report_cleanup_errors,
     capture_failure_report,
     describe_command_failure,
+    operation_report_directory,
+    operation_report_root,
+    project_task_temp_root,
     release_write_context,
     remove_resolved_failures,
     report_phase,
     run_command,
+    sanitize_for_output,
     write_operation_report,
 )
 
@@ -505,8 +510,8 @@ def _resume_ship_command(
         command.append("--reusable-head")
     if report_directory := getattr(args, "report_directory", None):
         command.extend(("--report-directory", str(report_directory)))
-        if owner := getattr(args, "diagnostic_owner", None):
-            command.extend(("--diagnostic-repo-root", str(owner[0]), "--diagnostic-action", owner[1]))
+    if owner := getattr(args, "diagnostic_owner", None):
+        command.extend(("--diagnostic-repo-root", str(owner[0]), "--diagnostic-action", owner[1]))
     return command
 
 
@@ -570,15 +575,34 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
             f"{repo_root} so deployment can replace the installed skill."
         )
     owner_root, action = getattr(args, "diagnostic_owner", None) or (repo_root, "ship")
+    report_directory = getattr(args, "report_directory", None)
+    cleanup_root, report_task = owner_root, report_directory
+    report_roots = None
+    cleanup_warnings: dict[str, Any] = {}
+    if action == "ship":
+        # Retirement can remove the task checkout. On retry, Ship still knows
+        # the primary checkout and the name of the task whose report it owns.
+        try:
+            cleanup_root = operation_report_root(owner_root if owner_root.is_dir() else repo_root)
+            report_roots = cleanup_root, project_task_temp_root(cleanup_root)
+            report_task = operation_report_directory(
+                report_directory, owner_root, action, project_roots=report_roots,
+            ).parents[1]
+        except (OSError, ValueError, CommandError) as exc:
+            _publish_report_cleanup_errors(
+                cleanup_warnings, {str(report_directory or owner_root): sanitize_for_output(str(exc))},
+            )
+        else:
+            if report_directory is not None:
+                report_directory, owner_root = report_task, cleanup_root
     with release_write_context(
         args.repo_root,
         operation="Ship", wait_seconds=60,
         confirm_stopped=getattr(args, "confirm_previous_commands_stopped", False),
     ), capture_failure_report(
-        getattr(args, "report_directory", None), repo_root=owner_root, action=action,
+        report_directory, repo_root=owner_root, action=action,
         failure_id="ship_repository",
     ):
-        completed_result = None
         try:
             repo_root = args.repo_root.expanduser().resolve(strict=True)
             if _local_branch_exists(repo_root, "release"):
@@ -698,6 +722,7 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                 _remove_completed_operation_checkpoint(checkpoint)
 
             result: dict[str, Any] = {
+                **cleanup_warnings,
                 "status": shipped["status"],
                 "repository": shipped.get("repository"),
                 "commit": target_commit,
@@ -708,13 +733,11 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                 "deployment": deployment,
                 "finalization": finalized,
             }
-            completed_result = result
-            return completed_result
+            if not cleanup_warnings:
+                remove_resolved_failures(
+                    result, report_directory=report_task, repo_root=cleanup_root,
+                    action=action, resolved_failures=("ship_repository",), project_roots=report_roots,
+                )
+            return result
         except PromotionError as exc:
             raise RepositoryShipError(str(exc), exc.payload) from exc
-        finally:
-            if completed_result is not None and completed_result.get("status") in {"shipped", "already_shipped"}:
-                remove_resolved_failures(
-                    completed_result, report_directory=getattr(args, "report_directory", None),
-                    repo_root=owner_root, action=action, resolved_failures=("ship_repository",),
-                )
