@@ -1045,8 +1045,9 @@ and Ceratops's runner finish pending report deletion when they reuse a saved
 successful command, without running that command again.
 SDLC passes its checkout temp directory to the runner. The runner puts pytest
 files and caches in that checkout's `.pytest-scratch` directory. A nested run
-gets its own subdirectory. After its workers exit, the runner removes its
-scratch. The next run in that checkout clears leftovers from a forced stop.
+gets its own subdirectory. After its workers exit, the top-level runner removes
+its scratch and then the checkout's temp directory if empty. The next run in
+that checkout clears leftovers from a forced stop.
 The compatibility checker flags missing or unsafe temp roots on SDLC commands
 that invoke `scripts/run-tests.py`.
 Collection snapshots and failure diagnostics remain regenerable reports, not

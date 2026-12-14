@@ -1589,7 +1589,8 @@ checkout's temp directory directly. Nested commands use subdirectories.
 
 Start one top-level test command per checkout. It clears its previous scratch
 at startup and removes its own scratch after its workers exit, on success or
-failure. After a forced stop, let the old worker tree exit before starting
+failure. The top-level command then removes the checkout's temporary directory
+if it is empty. After a forced stop, let the old worker tree exit before starting
 the next command in that checkout. Result receipts and failure reports keep
 their existing storage and lifetimes.
 
