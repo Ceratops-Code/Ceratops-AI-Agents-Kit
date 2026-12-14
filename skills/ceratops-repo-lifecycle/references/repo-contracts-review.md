@@ -99,10 +99,7 @@ are applied.
 
 ### Skill-Specific Rules
 
-- Routine runs must review Ceratops compatibility, repository-validation
-  coverage, and the GitHub org,
-  repo state, repo-content, workflow, security, artifact-publishing, and release
-  surfaces represented in this action's `references/`.
+- For routine runs, review every contract in the `audit-snapshot` inventory.
 - Review current official docs, live product behavior, official API or registry
   metadata, and at most 2-3 current public third-party GitHub reference
   repositories only for a concrete standards question surfaced by local
@@ -115,16 +112,6 @@ are applied.
 - Treat artifact surfaces as in scope only when
   `references/contracts/artifact-deterministic-contract.json` or this lifecycle
   action set claims to cover them.
-- Keep artifact identity in `deliverables.<name>.artifacts`, beside optional
-  `publish` operations in `.ceratops/sdlc/sdlc.yml`; keep reusable artifact
-  standards in
-  skill-local contracts. Omit undeclared publication and identity sections.
-- Do not recreate a separate standards checklist file.
-- If a recommendation would widen contract scope beyond supported GH lifecycle
-  surfaces, change default GitHub policy, change merge or review posture, change
-  security posture, add mandatory paid features, or materially alter checker
-  behavior, report it as approval-required and do not apply it without explicit
-  approval.
 
 ## Workflow
 
