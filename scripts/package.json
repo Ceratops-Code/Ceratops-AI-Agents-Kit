@@ -13,6 +13,6 @@
     "re2js": "2.8.7"
   },
   "devDependencies": {
-    "markdownlint-cli": "0.50.0"
+    "markdownlint-cli": "0.50.1"
   }
 }
