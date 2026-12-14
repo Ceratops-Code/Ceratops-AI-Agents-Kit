@@ -7,6 +7,7 @@ This module is internal test infrastructure, with no independent entrypoint.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import pathlib
@@ -146,6 +147,13 @@ def _owned_test_scratch(
         # Test commands join their workers before returning. After a hard stop,
         # the next top-level invocation runs only once that worker tree has exited.
         _remove_test_scratch(directory)
+        if not nested:
+            # rmdir leaves the checkout's other files in place, even if one just arrived.
+            try:
+                scope.parent.rmdir()
+            except OSError as exc:
+                if exc.errno not in {errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST}:
+                    raise
 
 
 class PytestEnvironmentError(RuntimeError):

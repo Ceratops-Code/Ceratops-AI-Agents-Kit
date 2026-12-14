@@ -62,14 +62,6 @@ def test_pytest_environment_isolates_peers_and_nested_runs_and_cleans_up(
         root = pathlib.Path(first["TMP"])
         assert root == tmp_path / "sample/sample/.pytest-scratch"
         assert all(first[key] == str(root) for key in ("TEMP", "TMPDIR", "PYTEST_DEBUG_TEMPROOT"))
-        readonly = root / "readonly"
-        readonly.write_text("git object", encoding="utf-8")
-        readonly.chmod(stat.S_IREAD)
-        with environment.isolated_environment(task, environ=caller, windows=False) as peer:
-            peer_root = pathlib.Path(peer["TMP"])
-            assert peer_root == tmp_path / "sample/topic/.pytest-scratch"
-            assert readonly.is_file()
-        assert not peer_root.exists() and root.is_dir()
         with (
             pytest.raises(RuntimeError, match="interrupted work"),
             environment.isolated_environment(primary, environ=first, windows=False) as nested,
@@ -78,13 +70,22 @@ def test_pytest_environment_isolates_peers_and_nested_runs_and_cleans_up(
             assert nested_root.parent == root
             raise RuntimeError("interrupted work")
         assert not nested_root.exists() and root.is_dir()
-    assert not root.exists() and sentinel.read_text(encoding="utf-8") == "caller-owned"
+        readonly = root / "readonly"
+        readonly.write_text("git object", encoding="utf-8")
+        readonly.chmod(stat.S_IREAD)
+        with environment.isolated_environment(task, environ=caller, windows=False) as peer:
+            peer_root = pathlib.Path(peer["TMP"])
+            assert peer_root == tmp_path / "sample/topic/.pytest-scratch"
+            assert readonly.is_file()
+        assert not peer_root.parent.exists() and root.is_dir()
+    assert not root.parent.exists() and root.parent.parent.is_dir()
+    assert sentinel.read_text(encoding="utf-8") == "caller-owned"
     explicit = tmp_path / "selected-parent"
     for _ in range(2):
         with environment.isolated_environment(primary, environ=caller, windows=False, temporary_root=explicit) as selected:
             selected_root = pathlib.Path(selected["TMP"])
             assert selected_root == explicit / "sample/sample/.pytest-scratch"
-        assert not selected_root.exists()
+        assert not selected_root.parent.exists()
     assert caller == before and dict(os.environ) == process_before
 
 
@@ -145,7 +146,7 @@ def test_test_runner_reclaims_abandoned_scratch_after_its_worker_exits(
     assert marker.exists()
     with scratch_module.isolated_environment(ROOT, environ=environment, windows=False) as child:
         assert pathlib.Path(child["TMP"]) == abandoned and not marker.exists()
-    assert not abandoned.exists()
+    assert not abandoned.parent.exists()
 
 
 def test_test_scratch_startup_reclaims_only_this_checkouts_directory(
@@ -155,8 +156,8 @@ def test_test_scratch_startup_reclaims_only_this_checkouts_directory(
     environment = {**os.environ, "PYTEST_DEBUG_TEMPROOT": str(tmp_path)}
     with module.isolated_environment(ROOT, environ=environment, windows=False) as child:
         scratch = pathlib.Path(child["TMP"])
-    sentinel = scratch.parent / "caller-owned.txt"
-    sentinel.write_bytes(b"keep")
+        sentinel = scratch.parent / "caller-owned.txt"
+        sentinel.write_bytes(b"keep")
     for _ in range(2):
         scratch.mkdir(mode=0o700)
         (scratch / "interrupted").touch()
@@ -177,7 +178,7 @@ def test_test_scratch_reclaims_readonly_hardlink_and_preserves_other_link(
     external.write_bytes(b"git object")
     external.chmod(stat.S_IREAD)
     original = external.stat()
-    abandoned.mkdir(mode=0o700)
+    abandoned.mkdir(parents=True, mode=0o700)
     (abandoned / "linked-object").hardlink_to(external)
     try:
         for _ in range(2):
@@ -190,29 +191,39 @@ def test_test_scratch_reclaims_readonly_hardlink_and_preserves_other_link(
         external.chmod(stat.S_IREAD | stat.S_IWRITE)
 
 
+@pytest.mark.parametrize("target_kind", ["scratch", "checkout"])
+@pytest.mark.parametrize("after_removal", [False, True], ids=["before", "after"])
 def test_test_scratch_reports_a_failed_removal_and_retries_on_the_next_run(
     test_runner_module: Any, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+    target_kind: str, after_removal: bool,
 ) -> None:
     module = test_runner_module.pytest_environment
     environment = {**os.environ, "PYTEST_DEBUG_TEMPROOT": str(tmp_path)}
-    original = module.shutil.rmtree
     with pytest.raises(OSError, match="controlled sharing failure") as failure, monkeypatch.context() as patch:
         with module.isolated_environment(ROOT, environ=environment, windows=False) as child:
             abandoned = pathlib.Path(child["TMP"])
             marker = abandoned / "previous-run"
             marker.touch()
+            if target_kind == "scratch":
+                target, owner, method = abandoned, module.shutil, "rmtree"
+            else:
+                target, owner, method = abandoned.parent, pathlib.Path, "rmdir"
+            original = getattr(owner, method)
 
             def remove(path, **options):
-                if path == abandoned:
-                    raise PermissionError("controlled sharing failure")
-                return original(path, **options)
+                if path != target:
+                    return original(path, **options)
+                if after_removal:
+                    original(path, **options)
+                raise PermissionError(f"controlled sharing failure: {path}")
 
-            patch.setattr(module.shutil, "rmtree", remove)
-    assert str(abandoned) in str(failure.value)
-    assert marker.is_file()
+            patch.setattr(owner, method, remove)
+    assert str(target) in str(failure.value)
+    assert target.exists() != after_removal
+    assert marker.is_file() == (target_kind == "scratch" and not after_removal)
     with module.isolated_environment(ROOT, environ=environment, windows=False):
         assert not marker.exists()
-    assert not abandoned.exists()
+    assert not abandoned.parent.exists()
 
 
 def test_non_windows_environment_keeps_git_and_explicit_pytest_options(

@@ -203,7 +203,7 @@ def test_generated_python_runner_cleans_owned_temp_even_with_overrides(
         assert cache.is_relative_to(process_temp)
         assert process_temp.is_relative_to(task_temp)
         assert junit.is_file()
-        assert not process_temp.exists()
+        assert not process_temp.parent.exists()
         assert not observed.exists()
         assert not outside.exists()
         assert not list((repo / "scripts/testing").rglob("__pycache__"))
@@ -295,6 +295,8 @@ def test_generated_runner_requires_explicit_temporary_root(tmp_path, monkeypatch
     previous = None
     for attempt in range(2):
         if attempt:
+            assert unrelated.read_text() == "keep"
+            unrelated.unlink()
             # A distinct request must execute; an identical request reuses its pass.
             contract_path = root / ".ceratops/sdlc/sdlc.yml"
             declaration = yaml.safe_load(contract_path.read_text())
@@ -312,8 +314,8 @@ def test_generated_runner_requires_explicit_temporary_root(tmp_path, monkeypatch
         assert not process_temp.is_relative_to(root)
         assert process_temp == expected / ".pytest-scratch"
         assert not process_temp.exists() and not nested_repo.exists()
-        assert unrelated.read_text() == "keep"
         previous = process_temp
+    assert not expected.exists() and expected.parent.is_dir()
     result = run_operation_cli(root, operation, ci=ci)
     assert result.returncode == 0, result.stderr
     assert pathlib.Path(json.loads(marker.read_text())[0]) == previous
