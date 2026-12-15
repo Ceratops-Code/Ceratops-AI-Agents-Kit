@@ -636,9 +636,10 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
                                     {"repo": repo, "number": 60, "title": "Update Gradle"}],
             "open_dependabot_alerts": [
                 {"repo": repo, "number": 7, "package": "demo", "ecosystem": "npm", "manifest_path": "package.json"},
-                {"repo": repo, "number": 8, "package": "vite", "ecosystem": "npm", "manifest_path": "package-lock.json",
+                {"repo": repo, "number": 8, "package": "vite", "ecosystem": "npm",
+                 "manifest_path": "packages/app/package.json" if custom else "package-lock.json",
                  "vulnerable_version_range": "<8.4.0", "patched_versions": "8.4.0"},
-                {"repo": repo, "number": 9, "package": "vite", "ecosystem": "npm", "manifest_path": "other/package.json"}],
+                {"repo": repo, "number": 9, "package": "vite", "ecosystem": "npm", "manifest_path": "packages/upstream/package.json"}],
             "queue": [{"repo": repo, "open_dependabot_prs": [44, 60], "open_alerts": [7, 8, 9]}]}
         snap_path.write_text(json.dumps(full_snapshot))
         adapter = Mock(return_value=subprocess.CompletedProcess([], 0, "OK", ""))
@@ -652,12 +653,20 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
         assert run_git(checkout, "init", "-b", "release/local").returncode == 0
         assert run_git(checkout, "config", "user.name", "Test").returncode == 0
         assert run_git(checkout, "config", "user.email", "review@example.invalid").returncode == 0
+        if custom:
+            (checkout / "package.json").write_text(json.dumps({"workspaces": ["packages/*", "!packages/upstream"]}))
+            for project in ("app", "upstream"):
+                member = checkout / "packages" / project
+                member.mkdir(parents=True)
+                (member / "package.json").write_text(json.dumps({"name": project, "devDependencies": {"vite": "^8"}}))
         tips = []
         for version in ("8.3.8", "8.4.0"):
-            (checkout / "package.json").write_text(json.dumps({"devDependencies": {"vite": "^" + version}}))
-            (checkout / "package-lock.json").write_text(json.dumps({
-                "lockfileVersion": 3, "packages": {"node_modules/vite": {"version": version}},
-            }))
+            locked = {"node_modules/vite": {"version": version}}
+            if custom:
+                locked["packages/app"] = {"name": "app"}
+            else:
+                (checkout / "package.json").write_text(json.dumps({"devDependencies": {"vite": "^" + version}}))
+            (checkout / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": locked}))
             assert run_git(checkout, "add", ".").returncode == 0
             assert run_git(checkout, "commit", "-m", "Package change").returncode == 0
             tips.append(run_git(checkout, "rev-parse", "HEAD").stdout.strip())
@@ -696,7 +705,8 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
         for record in reviewed["repositories"]:
             pull = record["pull_requests"][0]
             assert (pull["update"]["package"], pull["update"]["update_type"]) == ("vite", "minor")
-            assert {item["file"] for item in pull["update"]["sources"]} == {"package.json", "package-lock.json"}
+            expected_files = {"package-lock.json"} if custom else {"package.json", "package-lock.json"}
+            assert {item["file"] for item in pull["update"]["sources"]} == expected_files
         assert [(entry.args[0][1:4], entry.args[0][5].lower()) for entry in detailed.call_args_list] == [
             (["pr", "view", str(n)], name.lower()) for name, n in targets] * 2
         assert [entry.args for entry in lookup.call_args_list] == [("GET", f"repos/{name.lower()}/issues/{n}") for name, n in targets]

@@ -40,6 +40,7 @@ from .dependency_common import (
     write_json,
 )
 from .dependency_evidence import (
+    NPM_LOCKFILES,
     alert_registry_evidence,
     branch_freshness,
     dependency_resolution_evidence,
@@ -691,6 +692,9 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             links[alert["number"]] = {"verified": intact, "pr": linked_number, "head": linked["head_oid"],
                                       "ecosystem": ecosystem, "package": canonicalize_name(name) if ecosystem == "pip" else name.lower(),
                                       "reason": "github_dependabot_security_update" if intact else "incomplete_or_edited_update"}
+        workspace_alerts = tuple((str(alert["manifest_path"]), str(alert["package"])) for alert in repo_alerts
+                                 if alert.get("package") and str(alert.get("ecosystem")).lower() in {"npm", "npm_and_yarn"}
+                                 and str(alert.get("manifest_path")).endswith("/package.json"))
         prs_by_declaration: dict[tuple[str, str, str], set[int]] = defaultdict(set)
         for pr in repo_prs:
             number = pr.get("number")
@@ -716,13 +720,15 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             attested = tuple({**alert, "package": link["package"], "ecosystem": link["ecosystem"]} for alert in repo_alerts
                              if (link := links.get(alert["number"])) and link["verified"] and link["pr"] == number)
             comparison: dict[str, Any] = (
-                read_pr_dependency_changes(pathlib.Path(str(checkout["path"])), base, head, **({"linked_alerts": attested} if attested else {}))
+                read_pr_dependency_changes(pathlib.Path(str(checkout["path"])), base, head,
+                                           linked_alerts=attested, workspace_alerts=workspace_alerts)
                 if checkout.get("status") == "found" and live else
                 {"base": base, "head": head, "files": [], "updates": [], "errors": [{"error": "PR commits or checkout unavailable"}]}
             )
             if comparison.get("merge_base"):
                 comparison["github_diff_url"] = f"https://github.com/{full_name}/compare/{comparison['merge_base']}...{head}.diff"
             updates: list[dict[str, Any]] = comparison.pop("updates")
+            lockfile_manifests = comparison.pop("lockfile_manifests", {})
             for read_error in comparison["errors"]:
                 repo_blockers.append({
                     "repo": full_name, "pr": number, "check": "pr_dependency_changes",
@@ -737,7 +743,9 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                     if update["ecosystem"] in {"npm", "github-actions"}:
                         package = package.lower()
                     for source in update["sources"]:
-                        prs_by_declaration[(source["file"], update["ecosystem"], package)].add(pr["number"])
+                        source_path = source["file"]
+                        for manifest_path in (source_path, *lockfile_manifests.get(source_path, ())):
+                            prs_by_declaration[(manifest_path, update["ecosystem"], package)].add(pr["number"])
                 dependency_tree_item = update.pop("dependency_tree")
                 if dependency_tree_item.get("status") != "ok":
                     repo_blockers.append(
@@ -809,7 +817,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             manifest = pathlib.PurePosixPath(str(alert.get("manifest_path") or ""))
             paths = {str(manifest)}
             if ecosystem == "npm" and manifest.name == "package.json":
-                paths.update(str(manifest.parent / lock) for lock in ("npm-shrinkwrap.json", "package-lock.json", "pnpm-lock.yaml"))
+                paths.update(str(manifest.parent / lock) for lock in NPM_LOCKFILES)
             elif ecosystem == "pip" and manifest.name == "pyproject.toml":
                 paths.update(str(manifest.parent / lock) for lock in ("uv.lock", "poetry.lock"))
             matches = {number for path in paths for number in prs_by_declaration.get((path, ecosystem, name), ())}

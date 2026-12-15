@@ -19,6 +19,7 @@ from collections import defaultdict
 from typing import Any
 
 import yaml
+from github_contract_engine.collectors.local_repository import _workspace_member, _workspace_patterns
 from github_contract_engine.format_report import sanitize_for_output
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
@@ -42,6 +43,8 @@ from .dependency_common import (
 # two uses of the same tool, including different workflow inputs.
 type DependencyPin = tuple[str, str, str, str, str]  # ecosystem, kind, name, field, value
 NPM_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+WORKSPACE_LOCKFILES = {"package.json": ("package-lock.json", "npm-shrinkwrap.json"), "pnpm-workspace.yaml": ("pnpm-lock.yaml",)}
+NPM_LOCKFILES = tuple(name for locks in WORKSPACE_LOCKFILES.values() for name in locks)
 INCLUSIVE_LOWER_BOUND_RE = re.compile(
     r"^>=\s*(?P<version>v?[0-9][0-9A-Za-z.!+_-]*)$",
     re.IGNORECASE,
@@ -450,13 +453,15 @@ def declared_version(value: str | None, kind: str) -> str | None:
     return lower[0] if len(lower) == 1 else None
 
 
-def read_pr_dependency_changes(checkout: pathlib.Path, base: str, head: str, *, linked_alerts: tuple[dict[str, Any], ...] = ()) -> dict[str, Any]:
+def read_pr_dependency_changes(checkout: pathlib.Path, base: str, head: str, *, linked_alerts: tuple[dict[str, Any], ...] = (),
+                               workspace_alerts: tuple[tuple[str, str], ...] = ()) -> dict[str, Any]:
     """Compare only the PR's own changes, even if the base branch has since advanced."""
     changes: dict[tuple[Any, ...], dict[str, Any]] = {}
     errors: list[dict[str, Any]] = []
     origin = ""
     diff: dict[str, str] = {}
     paths: set[str] = set()
+    lockfile_manifests: dict[str, list[str]] = defaultdict(list)
     try:
         base_reader = _DependencyFileReader(checkout, set(), base)
         candidate = _DependencyFileReader(checkout, set(), head)
@@ -473,6 +478,17 @@ def read_pr_dependency_changes(checkout: pathlib.Path, base: str, head: str, *, 
         # One inventory for both sides. Added and removed paths have an empty side.
         for reader in (before, candidate):
             reader.load_paths(paths)
+        changed_locks = {path for path in paths if pathlib.PurePosixPath(path).name in NPM_LOCKFILES}
+        for manifest, package in dict(workspace_alerts).items():
+            parents = pathlib.PurePosixPath(manifest).parent.parents
+            if not any(pathlib.PurePosixPath(lock).parent in parents for lock in changed_locks):
+                continue
+            candidate.load_paths({manifest})
+            member = candidate.path(manifest)
+            if candidate.is_file(member):
+                owned = package_json_evidence(member, package, candidate, workspace_locks=True)["resolution_lockfiles"]
+                for lock in changed_locks.intersection(owned):
+                    lockfile_manifests[lock].append(manifest)
         for path in sorted(paths):
             parent = pathlib.PurePosixPath(path).parent
             if path == str(parent / "gradle-wrapper.jar") and str(parent / "gradle-wrapper.properties") in paths:
@@ -523,7 +539,7 @@ def read_pr_dependency_changes(checkout: pathlib.Path, base: str, head: str, *, 
         errors.append(_dependency_read_error(str(checkout), exc))
     if not changes and not errors:
         errors.append({"error": "No readable dependency declaration changed in these commits"})
-    return {"base": base, "head": head, "merge_base": origin, "diff": diff, "files": sorted(paths),
+    return {"base": base, "head": head, "merge_base": origin, "diff": diff, "files": sorted(paths), "lockfile_manifests": lockfile_manifests,
             "updates": list(changes.values()), "errors": errors}
 
 
@@ -864,7 +880,9 @@ def _dependency_read_error(path: str, exc: Exception) -> dict[str, Any]:
     return {"file": path, "error": str(exc)[:300], **(exc.details if isinstance(exc, _DependencySourceError) else {})}
 
 
-def package_json_evidence(path: pathlib.Path, package: str | None, reader: _DependencyFileReader | None = None) -> dict[str, Any]:
+def package_json_evidence(path: pathlib.Path, package: str | None, reader: _DependencyFileReader | None = None,
+                          *, workspace_locks: bool = False) -> dict[str, Any]:
+    """Read the manifest and identify lockfiles owned by this project at the selected commit."""
     raw = json.loads(reader.read_text(path) if reader else path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise WorkflowError("package.json must be an object")
@@ -879,6 +897,29 @@ def package_json_evidence(path: pathlib.Path, package: str | None, reader: _Depe
     if package is None:
         return {"declarations": pins}
     result = {"file": str(path), "project_engines": raw.get("engines"), "package_manager": raw.get("packageManager")}
+    if workspace_locks and reader is not None:
+        member = pathlib.PurePosixPath(reader._relative(path)).parent
+        roots = (member, *member.parents)
+        names = (*NPM_LOCKFILES, "package.json", "pnpm-workspace.yaml")
+        reader.load_paths({str(root / name) for root in roots for name in names})
+        owned_locks: list[str] = []
+        for root in roots:
+            present = [name for name in NPM_LOCKFILES if reader.is_file(reader.path(str(root / name)))]
+            if root == member:
+                owned_locks.extend(str(root / name) for name in present)
+                continue
+            # An ancestor must explicitly include the member in this manager's workspace.
+            project = str(root / "package.json")
+            for config, locks in WORKSPACE_LOCKFILES.items():
+                declaration = str(root / config)
+                matching = [name for name in present if name in locks]
+                if not matching or not reader.is_file(reader.path(declaration)):
+                    continue
+                texts = {project: "{}", declaration: reader.read_text(reader.path(declaration))}
+                members, excluded = _workspace_patterns("npm", project, texts)
+                if _workspace_member(root, member, members, excluded):
+                    owned_locks.extend(str(root / name) for name in matching)
+        result["resolution_lockfiles"] = owned_locks
     for section in NPM_SECTIONS:
         if package in as_object(raw.get(section)):
             result["declared"] = {"section": section, "constraint": raw[section][package]}
@@ -886,7 +927,8 @@ def package_json_evidence(path: pathlib.Path, package: str | None, reader: _Depe
     return result
 
 
-def package_lock_evidence(path: pathlib.Path, package: str | None, reader: _DependencyFileReader | None = None) -> dict[str, Any]:
+def package_lock_evidence(path: pathlib.Path, package: str | None, reader: _DependencyFileReader | None = None,
+                          *, workspace_member: str | None = None) -> dict[str, Any]:
     text = reader.read_text(path) if reader else path.read_text(encoding="utf-8")
     matches: list[dict[str, Any]] = []
     pins: set[DependencyPin] = set()
@@ -926,6 +968,8 @@ def package_lock_evidence(path: pathlib.Path, package: str | None, reader: _Depe
                     matches.append({"location": prefix + "packages." + locator, "version": version})
         if package is None:
             return {"declarations": pins}
+        if workspace_member is not None:
+            inventory_complete = inventory_complete and isinstance(as_object(documents[-1].get("importers")).get(workspace_member), dict)
         return {"file": str(path), "matches": matches[:25], "matches_truncated": max(0, len(matches) - 25),
                 "resolved_versions": sorted({item["version"] for item in matches}), "inventory_complete": inventory_complete}
     raw = json.loads(text)
@@ -935,6 +979,8 @@ def package_lock_evidence(path: pathlib.Path, package: str | None, reader: _Depe
     lock_version = raw.get("lockfileVersion")
     inventory_complete = ((lock_version == 1 and isinstance(raw.get("dependencies"), dict))
                           or (lock_version in (2, 3) and isinstance(packages, dict)))
+    if workspace_member is not None:
+        inventory_complete = lock_version in (2, 3) and isinstance(as_object(packages).get(workspace_member), dict)
     if isinstance(packages, dict):
         for location, item in packages.items():
             if not isinstance(item, dict):
@@ -1292,7 +1338,7 @@ def dependency_resolution_evidence(
                 pass
         locks: tuple[str, ...]
         if ecosystem in {"npm", "npm_and_yarn"}:
-            locks = ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml")
+            locks = NPM_LOCKFILES
             manifests = {"package.json", *locks}
         elif ecosystem in {"pip", "pypi", "python"}:
             locks = ("uv.lock", "poetry.lock")
@@ -1313,6 +1359,10 @@ def dependency_resolution_evidence(
             reader = _DependencyFileReader(checkout, relative_paths, commit)
         else:
             reader.load_paths(relative_paths)
+        if require_fix and manifest.name == "package.json":
+            reader.load_paths({str(manifest)})
+            project_locks = package_json_evidence(reader.path(str(manifest)), str(package), reader, workspace_locks=True)
+            relative_paths = set(project_locks["resolution_lockfiles"])
     except (OSError, ValueError, WorkflowError) as exc:
         return {
             "status": "unavailable", "reason": "dependency_source_unavailable", "commit": commit,
@@ -1337,8 +1387,11 @@ def dependency_resolution_evidence(
             lower = path.name.lower()
             if lower == "package.json":
                 sources.append(package_json_evidence(path, str(package), reader))
-            elif lower in {"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml"}:
-                sources.append(package_lock_evidence(path, str(package), reader))
+            elif lower in NPM_LOCKFILES:
+                lock_root = pathlib.PurePosixPath(relative).parent
+                member_path = (manifest.parent.relative_to(lock_root).as_posix()
+                               if require_fix and manifest.parent != lock_root else None)
+                sources.append(package_lock_evidence(path, str(package), reader, workspace_member=member_path))
             elif lower == "pyproject.toml":
                 sources.append(pyproject_evidence(path, str(package), reader))
             elif lower in {"uv.lock", "poetry.lock"}:

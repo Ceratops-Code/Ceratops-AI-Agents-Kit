@@ -240,7 +240,7 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
 
     monkeypatch.setattr(queue, "fetch_ci_annotations", messages)
 
-    def comparison(checkout: pathlib.Path, base: str, head: str):
+    def comparison(checkout: pathlib.Path, base: str, head: str, **alert_context: Any):
         assert base == new["base_oid"] and head == new["head_oid"]
         assert order in (["wait", "ci"], ["wait", "ci", "tree"])
         order.append("tree")
@@ -1047,6 +1047,16 @@ def test_dependency_commit_reader_ignores_local_file_layout(
             "v1/npm-shrinkwrap.json": b'{"lockfileVersion":1,"dependencies":{"parent":{"version":"1.0.0",'
                                       b'"dependencies":{"legacy-name":{"version":"npm:demo@1.2.0"}}}}}',
             "v3/package-lock.json": b'{"lockfileVersion":3,"dependencies":{}}',
+            "workspaces/npm/package.json": b'{"workspaces":{"packages":["packages/*","!packages/upstream"]}}',
+            "workspaces/npm/package-lock.json": b'{"lockfileVersion":3,"packages":{"packages/app":{"name":"app"},'
+                                                b'"packages/upstream":{},"node_modules/demo":{"version":"2.0.0"}}}',
+            "workspaces/npm/packages/app/package.json": b'{"dependencies":{"demo":"^2"}}',
+            "workspaces/npm/packages/upstream/package.json": b'{}',
+            "workspaces/npm/packages/missing/package.json": b'{}',
+            "workspaces/pnpm/pnpm-workspace.yaml": b"packages: ['packages/*']\n",
+            "workspaces/pnpm/pnpm-lock.yaml": b"lockfileVersion: '9.0'\nimporters: {packages/app: {}}\npackages: {demo@1.5.0: {}}\n",
+            "workspaces/pnpm/packages/app/package.json": b'{"dependencies":{"demo":"^1"}}',
+            "workspaces/pnpm/packages/missing/package.json": b'{}',
         },
         "pip": {
             "pyproject.toml": b'[project]\nrequires-python = ">=3.14"\ndependencies = ["demo==2.0.0"]\n',
@@ -1097,12 +1107,18 @@ def test_dependency_commit_reader_ignores_local_file_layout(
         assert sources[0]["matches"][0]["version"] == "2.0.0"
         assert sources[1]["declared"]["constraint"] == "2.0.0"
         assert sources[1]["project_engines"] == {"node": ">=22"}
-        for manifest, expected in (("package-lock.json", "ok"), ("v1/npm-shrinkwrap.json", "blocked"), ("v3/package-lock.json", "unavailable")):
+        for manifest, expected, vulnerable in (
+            ("package-lock.json", "ok", []), ("v1/npm-shrinkwrap.json", "blocked", ["1.2.0"]),
+            ("v3/package-lock.json", "unavailable", []), ("workspaces/npm/packages/app/package.json", "ok", []),
+            ("workspaces/npm/packages/upstream/package.json", "unavailable", []),
+            ("workspaces/npm/packages/missing/package.json", "unavailable", []),
+            ("workspaces/pnpm/packages/app/package.json", "blocked", ["1.5.0"]),
+            ("workspaces/pnpm/packages/missing/package.json", "unavailable", []),
+        ):
             alert = {"manifest_path": manifest, "vulnerable_version_range": "<2.0.0"}
             resolution = evidence.dependency_resolution_evidence(checkout, update, [], [alert], head, require_fix=True)
-            assert resolution["status"] == expected
-            if expected == "blocked":
-                assert resolution["vulnerable_versions"] == ["1.2.0"]
+            assert resolution["status"] == expected, (manifest, resolution)
+            assert resolution.get("vulnerable_versions", []) == vulnerable
     elif ecosystem == "pip":
         assert len(sources) == 4
         assert all(source["matches"] for source in sources)
