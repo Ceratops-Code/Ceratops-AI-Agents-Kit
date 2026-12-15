@@ -229,10 +229,8 @@ A changed candidate returns to Promote before publication continues.
 Dependency finalization supplies each selected GitHub head as
 `--reviewed-pr-commit COMMIT`. Promote checks the selection under the release
 lock. Unpublished release commits outside the selection require explicit authority.
-For selected security fixes the finalizer also supplies the reviewed alerts.
-Promote checks their evidence against the assembled commit before advancing
-`release/local`. A changed resolution or missing evidence can therefore stop
-publication even when the source PR passed its checks.
+The same release checks apply to selected security updates. Dependency review
+reports GitHub's alert status for the published default branch.
 
 Every submitted branch is merged into the task worktree before checks start.
 The returned result distinguishes submitted commits, the tested commit and the

@@ -392,8 +392,7 @@ def publish_dependency_batch(
                 raise WorkflowError(f"PR #{number} changed from approved head {head} to {fetched}")
             allowed.append(head)
             remaining_open.append(head)
-        selected_heads = {item["pr"]: item["approved_head"] for item in items}
-        reviewed_heads = set(selected_heads.values())
+        reviewed_heads = {item["approved_head"] for item in items}
         already_published = published_heads == reviewed_heads and all(dependency_ancestor(primary, commit, base) for commit in authorities)
         report_directory = primary.parent / "tmp" / primary.name / task
         invocation = []
@@ -443,11 +442,6 @@ def publish_dependency_batch(
             body = "Publish approved dependency updates through release/local.\n\n" + "\n".join(
                 f"- https://github.com/{repo}/pull/{item['pr']} at {item['approved_head']}" for item in items
             )
-            alerts = {alert["number"]: dict(alert) for item in items for alert in item.get("security_alerts", [])}
-            for alert in alerts.values():
-                link = as_object(alert.get("github_security_update"))
-                if link and selected_heads.get(link.get("pr")) != link.get("head"):
-                    alert["github_security_update"] = None
             invocation = [
                 sys.executable, str(merge_helper_directory() / "promote-repository.py"),
                 "--repo-root", str(worktree), "--source-branch", branch,
@@ -456,7 +450,6 @@ def publish_dependency_batch(
                 "--title", "Update approved dependencies", "--body", body,
                 "--report-directory", str(report_directory),
                 *(arg for commit in sorted(reviewed_heads) for arg in ("--reviewed-pr-commit", commit)),
-                *(arg for number in sorted(alerts) for arg in ("--reviewed-security-alert", json.dumps(alerts[number], separators=(",", ":")))),
                 *(arg for commit in dict.fromkeys(authorities) for arg in ("--include-unpublished-release", commit)),
             ]
         if invocation:
@@ -821,13 +814,6 @@ def finalize(args: argparse.Namespace) -> int:
             "repo": repo, "pr": number, "approved_head": approved_head,
             "live": live, "checkout": str(checkout_path),
             "default_branch": as_object(policy.get("defaultBranchRef")).get("name"),
-            "security_alerts": [
-                {**{field: alert.get(field) for field in ("number", "ecosystem", "package", "manifest_path", "vulnerable_version_range")},
-                 "github_security_update": as_object(alert.get("review")).get("github_security_update")}
-                for alert in repository.get("alerts", [])
-                if as_object(alert.get("review")).get("owned") is not False
-                and number in as_object(alert.get("review")).get("candidate_pull_requests", [])
-            ],
         })
 
     ready_batches, review_blockers = review_dependency_batches(ready_batches, args)

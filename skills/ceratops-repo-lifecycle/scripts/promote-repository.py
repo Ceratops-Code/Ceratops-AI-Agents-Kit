@@ -162,8 +162,6 @@ def _promotion_inputs(args: argparse.Namespace) -> tuple[pathlib.Path, list[str]
         raise PromotionError(f"release_branch must be {RELEASE_BRANCH}.")
     branches = list(dict.fromkeys(args.source_branch or []))
     ship_after_promotion = bool(getattr(args, "ship_after_promotion", False))
-    if getattr(args, "reviewed_security_alert", None) and not getattr(args, "reviewed_pr_commit", None):
-        raise PromotionError("Reviewed security alerts require the selected dependency PR commits.")
     if not ship_after_promotion and (getattr(args, "reviewed_pr_commit", None) or getattr(args, "include_unpublished_release", None)):
         raise PromotionError("Publication inputs require --ship-after-promotion.")
     if not ship_after_promotion and any(
@@ -396,26 +394,6 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
                 )
                 if target_commit != tested_commit:
                     git_branches.fast_forward_branch(task_root, target_commit, expected_old_commit=tested_commit)
-            security_results = []
-            for alert in getattr(args, "reviewed_security_alert", ()):
-                from github_pr_workflow.dependency_evidence import (
-                    dependency_resolution_evidence,
-                )
-
-                if not isinstance(alert, dict) or not isinstance(alert.get("number"), int):
-                    raise PromotionError("The dependency review supplied an unreadable security alert.")
-                # The locked candidate now includes incoming release work, every
-                # selected PR and any changes the build itself committed.
-                evidence = dependency_resolution_evidence(task_root, alert, [], [alert], target_commit, require_fix=True,
-                                                    github_update=alert.get("github_security_update"), reviewed_heads=tuple(reviewed))
-                if evidence.get("status") != "ok":
-                    raise PromotionError(f"Security evidence for alert #{alert['number']} on {alert.get('manifest_path')}: "
-                                         f"{evidence.get('reason') or 'unavailable'}", {
-                        "status": "security_evidence_required", "alert": alert["number"], "evidence": evidence,
-                        "release_branch": args.release_branch, "remote_mutation": False,
-                    })
-                security_results.append({"alert": alert["number"], "source": evidence["source"],
-                                         "manifest": alert["manifest_path"]})
             if ship_after_promotion:
                 checkout_state = git_branches._preflight_release_checkout(repo_root, args.main_branch, args.release_branch)
                 if checkout_state.release_head is None and not new_release:
@@ -449,7 +427,6 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
                 "incoming_release_commits": list(dict.fromkeys(incoming)),
                 "operations": None,
                 "checks": validation.get("checks", []),
-                **({"security_evidence": security_results} if security_results else {}),
             }
             remove_resolved_failures(result, report_directory=getattr(args, "report_directory", None),
                                      repo_root=args.repo_root, action="promote", action_finished=True)
@@ -483,8 +460,6 @@ def promote(args: argparse.Namespace, *, timings: dict[str, float] | None = None
                     continue
                 if incoming:
                     shipped["incoming_release_commits"] = list(dict.fromkeys(incoming))
-                if security_results:
-                    shipped["security_evidence"] = security_results
                 return shipped
             validation_handoffs = validation.get("deferred_handoffs", [])
             if validation_handoffs:
@@ -612,8 +587,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source-branch", action="append")
     parser.add_argument("--reviewed-pr-commit", action="append", default=[], metavar="COMMIT",
                         help="Exact source commit selected in a dependency PR review.")
-    parser.add_argument("--reviewed-security-alert", action="append", default=[], type=json.loads,
-                        metavar="ALERT_JSON", help="Alert supplied by dependency finalization for the assembled release.")
     parser.add_argument("--include-unpublished-release", action="append", default=[], metavar="COMMIT",
                         help="Include this exact incoming release commit and its ancestry in publication.")
     parser.add_argument("--bundle", action="append")
