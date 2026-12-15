@@ -637,7 +637,7 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
             "open_dependabot_alerts": [
                 {"repo": repo, "number": 7, "package": "demo", "ecosystem": "npm", "manifest_path": "package.json"},
                 {"repo": repo, "number": 8, "package": "vite", "ecosystem": "npm", "manifest_path": "package-lock.json",
-                 "patched_versions": "8.4.0"},
+                 "vulnerable_version_range": "<8.4.0", "patched_versions": "8.4.0"},
                 {"repo": repo, "number": 9, "package": "vite", "ecosystem": "npm", "manifest_path": "other/package.json"}],
             "queue": [{"repo": repo, "open_dependabot_prs": [44, 60], "open_alerts": [7, 8, 9]}]}
         snap_path.write_text(json.dumps(full_snapshot))
@@ -655,7 +655,9 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
         tips = []
         for version in ("8.3.8", "8.4.0"):
             (checkout / "package.json").write_text(json.dumps({"devDependencies": {"vite": "^" + version}}))
-            (checkout / "package-lock.json").write_text(json.dumps({"packages": {"node_modules/vite": {"version": version}}}))
+            (checkout / "package-lock.json").write_text(json.dumps({
+                "lockfileVersion": 3, "packages": {"node_modules/vite": {"version": version}},
+            }))
             assert run_git(checkout, "add", ".").returncode == 0
             assert run_git(checkout, "commit", "-m", "Package change").returncode == 0
             tips.append(run_git(checkout, "rev-parse", "HEAD").stdout.strip())
@@ -676,6 +678,8 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
                               Mock(ok=True)])
         api = Mock(side_effect=responses)
         monkeypatch.setattr(queue, "run_gh_api", api)
+        no_link = {"data": {"repository": {"nameWithOwner": repo, "vulnerabilityAlert": None}}}
+        monkeypatch.setattr(queue, "run_gh_graphql", Mock(return_value=Mock(ok=True, message=None, data=no_link)))
         monkeypatch.setattr(queue, "read_renovate_configuration", Mock(return_value={"status": "ok"}))
         monkeypatch.setattr(queue, "branch_freshness", Mock(return_value={"status": "current"}))
         monkeypatch.setattr(queue, "resolve_checkout", Mock(return_value={"status": "found", "path": str(checkout)}))
@@ -704,6 +708,8 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
         assert next(row for row in scoped["queue"] if row["repo"] == repo)["open_alerts"] == [8]
         owner = next(row for row in reviewed["repositories"] if row["repo"] == repo)
         assert [(alert["number"], alert["review"]["candidate_pull_requests"]) for alert in owner["alerts"]] == [(8, [60])]
+        resolution = owner["alerts"][0]["review"]["dependency_tree"]["candidates"]["60"]
+        assert (resolution["source"], resolution["commit"], resolution["resolved_versions"]) == ("package_manager_lock", head, ["8.4.0"])
 
         sync = Mock(return_value=({"summary": {}, "repositories": []}, None))
         monkeypatch.setattr(finalizer, "run_sync", sync)
