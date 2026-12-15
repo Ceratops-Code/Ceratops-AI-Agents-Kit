@@ -80,6 +80,9 @@ class DependencyFinalizationTests(unittest.TestCase):
                 repositories.append({
                     "repo": repo, "checkout": {"status": "found", "path": str(root)},
                     "pull_requests": prs,
+                    "alerts": [{"number": 77, "package": "demo", "ecosystem": "npm", "manifest_path": "package-lock.json",
+                                "vulnerable_version_range": "<2.0.0", "review": {
+                                    "owned": True, "candidate_pull_requests": [prs[0]["number"]]}}],
                 })
             review_path = root / "review.json"
             snapshot = root / "snapshot.json"
@@ -111,6 +114,9 @@ class DependencyFinalizationTests(unittest.TestCase):
 
             def publish(repo, items, checkout, options):
                 calls.append((repo, [item["pr"] for item in items]))
+                first = next(n for project, n in approved if project == repo)
+                for item in items:
+                    self.assertEqual([alert["number"] for alert in item["security_alerts"]], [77] if item["pr"] == first else [])
                 if publication_failure == repo:
                     return {"repo": repo, "status": "blocked", "pull_requests": []}, "release checks failed"
                 return {
@@ -407,7 +413,8 @@ class DependencyPublicationTests(unittest.TestCase):
             yield primary, heads, release_authority
 
     def exercise(self, *, fault_index=None, after=False, unpublished=False, authorize=False, staged_pr=False, interrupted_cleanup=False):
-        from github_pr_workflow import command as command_module, ship_repository
+        from github_pr_workflow import command as command_module
+        from github_pr_workflow import ship_repository
 
         with self.repository(unpublished=unpublished) as (primary, heads, authority):
             states = {1: "OPEN", 2: "OPEN"}
@@ -425,6 +432,11 @@ class DependencyPublicationTests(unittest.TestCase):
             items = [{
                 "repo": "owner/repo", "pr": n, "approved_head": head,
                 "default_branch": "main",
+                "security_alerts": [
+                    {"number": alert, "ecosystem": "npm", "package": "demo", "manifest_path": "package-lock.json",
+                     "vulnerable_version_range": "<2.0.0", "github_security_update": {"verified": True, "pr": pr, "head": head}}
+                    for alert, pr in ((77, n), (78, 99)) if n == 1
+                ],
                 "live": {**DependencyFinalizationTests.live(head), "state": states[n]},
             } for n, head in heads.items()]
 
@@ -479,6 +491,9 @@ class DependencyPublicationTests(unittest.TestCase):
                     self.assertEqual(arguments[arguments.index("--main-branch") + 1], "main")
                     source = arguments[arguments.index("--source-branch") + 1]
                     self.assertEqual({arguments[i + 1] for i, value in enumerate(arguments) if value == "--reviewed-pr-commit"}, set(heads.values()))
+                    alerts = [json.loads(arguments[i + 1]) for i, value in enumerate(arguments) if value == "--reviewed-security-alert"]
+                    self.assertEqual([(a["number"], a["github_security_update"]) for a in alerts],
+                                     [(77, {"verified": True, "pr": 1, "head": heads[1]}), (78, None)])
                     if staged_pr:
                         # Only #2 was staged in the dependency worktree. The release
                         # preparer receives authority for #1 through remote staging.

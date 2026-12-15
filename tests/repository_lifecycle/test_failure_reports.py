@@ -749,13 +749,15 @@ def test_ship_forwards_selected_path_and_owner_to_github_gates(report_repo, monk
     assert request.require_base_in_source
 
 
-def test_composed_ship_retry_keeps_original_report_ownership(report_repo, monkeypatch):
+@pytest.mark.parametrize("select_directory", [False, True])
+def test_composed_ship_retry_keeps_original_report_ownership(report_repo, monkeypatch, select_directory):
     repo, path = report_repo
+    primary = report_primary_checkout(repo)
     args = ship_repository.ShipOptions(
-        repo_root=repo, head_branch="release/local",
-        report_directory=path.parents[2], diagnostic_owner=(repo, "operation"),
+        repo_root=primary, head_branch="release/local",
+        report_directory=path.parents[2] if select_directory else None, diagnostic_owner=(repo, "operation"),
     )
-    argv = ship_repository._resume_ship_command(args, repo, "a" * 40)
+    argv = ship_repository._resume_ship_command(args, primary, "a" * 40)
     captured = []
 
     def done(request):
@@ -765,7 +767,7 @@ def test_composed_ship_retry_keeps_original_report_ownership(report_repo, monkey
     monkeypatch.setattr(ship_cli, "ship_repository", done)
     start = argv.index("--repo-root")
     assert ship_cli.main(argv[start:]) == 0
-    assert captured[0].report_directory == path.parents[2]
+    assert captured[0].report_directory == args.report_directory
     assert captured[0].diagnostic_owner == (repo, "operation")
 
 
@@ -1010,17 +1012,28 @@ def test_terminal_workflow_cleans_only_its_matching_failure(report_repo, monkeyp
 
 
 @pytest.mark.parametrize("report_state", ["never_created", "removed", "retained"])
-def test_ship_report_cleanup_after_worktree_removal(report_repo, monkeypatch, report_state):
+@pytest.mark.parametrize("caller", ["primary", "worktree_default", "worktree_explicit"])
+def test_ship_report_cleanup_after_worktree_removal(report_repo, monkeypatch, report_state, caller):
     repo, path = report_repo
     primary = report_primary_checkout(repo)
     path = path.parent.with_name("ship") / path.name
     if report_state != "never_created":
         command.write_failure_report(path.parents[2], repo_root=primary, action="ship",
                                      failures={"ship_repository": "earlier shipping failure"})
+    primary_report = command.write_failure_report(None, repo_root=primary, action="ship",
+                                                  failures={"ship_repository": "primary checkout failure"})
+    primary_contents = primary_report.read_bytes()
+    interruption = None
 
     def finalize(_args, **_kwargs):
+        if report_state == "never_created":
+            assert not path.parents[2].exists()
+        if interruption == "before":
+            raise KeyboardInterrupt
         if repo.exists():
             assert run_git(primary, "worktree", "remove", str(repo)).returncode == 0
+        if interruption == "after":
+            raise KeyboardInterrupt
         if report_state == "removed" and path.parent.exists():
             shutil.rmtree(path.parent)
         return {"status": "completed"}
@@ -1031,11 +1044,40 @@ def test_ship_report_cleanup_after_worktree_removal(report_repo, monkeypatch, re
     monkeypatch.setattr(ship_repository, "_call_github_ship", Mock(return_value={
         "status": "shipped", "commit": head, "synchronized_head": head}))
     monkeypatch.setattr(ship_repository, "retire_shipped_work", finalize)
-    args = ship_repository.ShipOptions(repo_root=primary, head_branch="release/local", report_directory=path.parents[2])
+    args = ship_repository.ShipOptions(
+        repo_root=primary, head_branch="release/local",
+        diagnostic_owner=None if caller == "primary" else (repo, "ship"),
+        report_directory=None if caller == "worktree_default" else path.parents[2],
+    )
+    if report_state == "retained":
+        original = path.read_bytes()
+        for interruption in ("before", "after"):
+            with pytest.raises(KeyboardInterrupt):
+                ship_repository.ship_repository(args)
+            assert repo.exists() == (interruption == "before")
+            assert path.read_bytes() == original
+        interruption = None
+        with monkeypatch.context() as patch:
+            patch.setattr(ship_repository, "retire_shipped_work", Mock(side_effect=OSError("retirement blocked")))
+            with pytest.raises(ship_repository.RepositoryShipError) as failure:
+                ship_repository.ship_repository(args)
+        if args.report_directory is None:
+            assert path.read_bytes() == original
+        else:
+            assert failure.value.payload["diagnostic_output"] == str(path)
+            assert "retirement blocked" in json.loads(path.read_text())["failures"]["ship_repository"]["message"]
     for _ in range(2):
         result = ship_repository.ship_repository(args)
         assert result["status"] == "shipped" and not repo.exists()
         assert "report_cleanup_error" not in result and not path.exists()
+        assert not path.parent.exists()
+        assert primary_report.read_bytes() == primary_contents
+    if caller == "worktree_explicit" and report_state == "retained":
+        wrong_task = replace(args, report_directory=primary_report.parents[2])
+        result = ship_repository.ship_repository(wrong_task)
+        assert result["status"] == "shipped"
+        assert "belongs to another worktree" in result["report_cleanup_error"]
+        assert primary_report.read_bytes() == primary_contents
 
 
 def test_report_read_error_preserves_success_and_report(report_repo, monkeypatch):

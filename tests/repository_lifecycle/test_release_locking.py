@@ -11,9 +11,9 @@ import runpy
 import subprocess
 import sys
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
-from unittest.mock import Mock
 import yaml
 
 from tests.repository_lifecycle.support import (
@@ -972,8 +972,10 @@ def test_ship_handoff_keeps_same_process_lock(tmp_path, monkeypatch, caller):
         (["--title", "Complete Dev Tools catalog", "--body", "Exact description"], None),
         (["--body", ""], None),
         ([], "release/local"), ([], "main"),
+        ([], "fixed-alert"), ([], "vulnerable-alert"), ([], "unresolved-alert"), ([], "linked-alert"),
     ],
-    ids=["defaults", "title", "body", "both", "empty-body", "staging-moved", "main-moved"],
+    ids=["defaults", "title", "body", "both", "empty-body", "staging-moved", "main-moved",
+         "assembled-fix", "assembled-vulnerable", "assembled-missing-lock", "assembled-linked"],
 )
 def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
     tmp_path: pathlib.Path,
@@ -984,6 +986,31 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
     assert run_git(repo, "switch", "main").returncode == 0
     task = tmp_path / "worktrees" / repo.name / "approved"
     assert run_git(repo, "worktree", "add", str(task), "approved").returncode == 0
+    alert_args = []
+    alert_case = remote_change if remote_change and remote_change.endswith("-alert") else None
+    if alert_case:
+        # The resolution is on remote staging only. Reading the approved PR or
+        # default branch would give the wrong answer for the combined release.
+        remote_change = None
+        assert run_git(repo, "switch", "-c", "security-inputs").returncode == 0
+        if alert_case == "linked-alert":
+            assert run_git(repo, "merge", "--ff-only", approved_head).returncode == 0
+            (repo / ".ceratops/check_summary.json").write_text('{"checks":[]}')
+        elif alert_case != "unresolved-alert":
+            lock = {"lockfileVersion": 3, "packages": {"node_modules/demo": {
+                "version": "2.0.0" if alert_case == "fixed-alert" else "1.9.0"}}}
+            (repo / "package-lock.json").write_text(json.dumps(lock))
+        else:
+            (repo / "package.json").write_text('{"dependencies":{"demo":"^2.0.0"}}')
+        assert run_git(repo, "add", ".").returncode == 0
+        assert run_git(repo, "commit", "-m", "Stage security inputs").returncode == 0
+        staging_head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        assert run_git(repo, "push", "origin", "HEAD:refs/heads/release/local").returncode == 0
+        assert run_git(repo, "switch", "main").returncode == 0
+        alert_args = ["--reviewed-pr-commit", approved_head, "--include-unpublished-release", staging_head,
+                      "--reviewed-security-alert", json.dumps({"number": 3, "ecosystem": "npm",
+                          "package": "demo", "manifest_path": "package-lock.json", "vulnerable_version_range": "<2.0.0",
+                          "github_security_update": {"verified": True, "pr": 1, "head": approved_head}})]
     late_commit = None
     if remote_change:
         assert run_git(repo, "switch", "-c", "other-release").returncode == 0
@@ -1024,6 +1051,7 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
         "origin",
         "--ship-after-promotion",
         *metadata,
+        *alert_args,
         *(["--reviewed-pr-commit", run_git(task, "rev-parse", "HEAD").stdout.strip()] if remote_change == "release/local" else []),
         *(["--include-unpublished-release", late_commit] if remote_change == "release/local" else []),
     ]
@@ -1073,6 +1101,11 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
     def call_ship(request):
         ship_requests.append(request)
         assert pathlib.Path.cwd() == repo and request.repo_root == repo
+        if alert_case:
+            assert alert_case in {"fixed-alert", "linked-alert"}
+            assert run_git(repo, "merge-base", "--is-ancestor", staging_head, request.commit).returncode == 0
+            assert run_git(repo, "merge-base", "--is-ancestor", approved_head, request.commit).returncode == 0
+            return {**shipped, "commit": request.commit}
         if remote_change:
             assert late_commit is not None
             assert run_git(repo, "rev-parse", "release/local").stdout.strip() == request.commit
@@ -1116,8 +1149,21 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
     promote = loaded["promote"]
     promote.__globals__["_ship_after_promotion"] = ship_after_promotion
     monkeypatch.setattr(loaded["repository_ship"], "ship_repository", call_ship)
+    if alert_case in {"vulnerable-alert", "unresolved-alert"}:
+        for _ in range(2):
+            with pytest.raises(loaded["PromotionError"], match="Security evidence for alert #3"):
+                promote(parsed)
+            assert not ship_requests
+            assert run_git(repo, "ls-remote", "origin", "refs/heads/release/local").stdout.split()[0] == staging_head
+            assert run_git(repo, "merge-base", "--is-ancestor", approved_head, "main").returncode != 0
+        return
     result = promote(parsed)
 
+    if alert_case:
+        assert result["status"] == "shipped" and len(ship_requests) == 1
+        assert result["security_evidence"][0]["source"] == (
+            "github_dependabot_security_update" if alert_case == "linked-alert" else "package_manager_lock")
+        return
     if remote_change:
         assert result["status"] == "already_shipped" and len(ship_requests) == 2
         assert (tmp_path / "checks").read_text().splitlines() == ["False", "True"]
@@ -1445,6 +1491,7 @@ def test_operation_runner_reports_command_shutdown_to_release_owner(tmp_path, mo
 @pytest.mark.parametrize("boundary", ["before-read", "after-read", "after-ref"])
 def test_expected_release_commit_blocks_external_changes(tmp_path, monkeypatch, boundary):
     from unittest.mock import Mock
+
     import git_branch_operations as branches
 
     repo, task, _, release_head, _ = prepare_divergent_promotion_repo(tmp_path / "guarded")

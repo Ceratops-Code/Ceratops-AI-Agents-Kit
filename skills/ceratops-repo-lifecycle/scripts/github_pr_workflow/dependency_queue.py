@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from collections import defaultdict
 from typing import Any
@@ -19,7 +20,7 @@ from github_contract_engine.collectors.local_repository import (
     read_renovate_configuration,
 )
 from github_contract_engine.collectors.repository import collect_dependency_coverage
-from github_contract_engine.github_api import http_json, run_gh_api
+from github_contract_engine.github_api import http_json, run_gh_api, run_gh_graphql
 from packaging.utils import canonicalize_name
 
 from .dependency_common import (
@@ -39,18 +40,40 @@ from .dependency_common import (
     write_json,
 )
 from .dependency_evidence import (
+    NPM_LOCKFILES,
     alert_registry_evidence,
     branch_freshness,
-    dependency_tree_evidence,
+    dependency_resolution_evidence,
     exact_ci_evidence,
     fetch_ci_annotations,
     fetch_default_branch_head,
     fetch_pr_batch,
     minimum_patched_version,
+    project_pr,
     queued_repositories,
     read_pr_dependency_changes,
 )
 from .dependency_finalization import finalize
+
+ALERT_UPDATE_QUERY = """
+query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    nameWithOwner
+    vulnerabilityAlert(number: $number) {
+      number state vulnerableManifestPath
+      securityVulnerability { package { name ecosystem } vulnerableVersionRange }
+      dependabotUpdate { error { __typename } pullRequest {
+        number headRefName headRefOid isCrossRepository author { __typename login }
+        baseRepository { nameWithOwner } headRepository { nameWithOwner }
+        commits(first: 100) { totalCount pageInfo { hasNextPage } nodes { commit {
+          oid parents(first: 1) { totalCount } authors(first: 2) { totalCount nodes { user { login } } }
+          committer { email } signature { state isValid wasSignedByGitHub signer { login } }
+        } } }
+      } }
+    }
+  }
+}
+"""
 
 UPDATE_RISK_ORDER = {
     "same_or_nonsemantic": 0,
@@ -487,14 +510,14 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
     for item in snapshot.get("open_dependency_prs", []):
         if isinstance(item, dict) and isinstance(item.get("repo"), str) and isinstance(item.get("number"), int):
             requested[item["repo"]].add(item["number"])
-    live_details, blockers = fetch_pr_batch(requested, not selection)
+    live_details, pr_blockers = fetch_pr_batch(requested, not selection)
     if selection:
         for pr_key, url in selection.items():
             if live_details.get(pr_key, {}).get("state") != "OPEN":
-                reason = next((item["message"] for item in blockers if str(item.get("repo", "")).lower() == pr_key[0]
+                reason = next((item["message"] for item in pr_blockers if str(item.get("repo", "")).lower() == pr_key[0]
                                and item.get("pr") == pr_key[1]), "GitHub did not return an open pull request")
                 raise WorkflowError(f"Cannot review selected PR {url}: {reason}")
-    blockers.extend(processing_blockers)
+    blockers = [*pr_blockers, *processing_blockers]
     closed: set[tuple[str, int]] = set()
     if getattr(args, "retarget_dependency_prs", False) and not snapshot_blocked:
         eligible = {}
@@ -567,7 +590,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
 
     for alert in snapshot.get("open_dependabot_alerts", []):
         if isinstance(alert, dict):
-            alerts_by_repo[str(alert.get("repo") or "").lower()].append(alert)
+            alerts_by_repo[str(alert.get("repo") or "").lower()].append(dict(alert))
     prs_by_repo: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for pr in snapshot.get("open_dependency_prs", []):
         if isinstance(pr, dict):
@@ -604,6 +627,74 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 }
             )
         enriched_prs = []
+        # A dependency-name match can suggest a fix. Only GitHub's link from
+        # this particular alert can identify its Dependabot security update.
+        links: dict[int, dict[str, Any]] = {}
+        bot_pushes: dict[tuple[str, str], bool] = {}
+        aliases = {"npm_and_yarn": "npm", "pypi": "pip", "pipenv": "pip", "python": "pip",
+                   "actions": "github-actions", "github_actions": "github-actions"}
+        owner, _, slug = full_name.partition("/")
+        for alert in repo_alerts if repo_prs else ():
+            try:
+                response = run_gh_graphql(ALERT_UPDATE_QUERY, {"owner": owner, "repo": slug, "number": alert["number"]},
+                                          f"{full_name} Dependabot alert #{alert['number']}")
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                links[alert["number"]] = {"verified": False, "reason": str(exc)}
+                continue
+            repository = as_object(as_object(as_object(response.data).get("data")).get("repository"))
+            record = as_object(repository.get("vulnerabilityAlert"))
+            vulnerability = as_object(record.get("securityVulnerability"))
+            package = as_object(vulnerability.get("package"))
+            ecosystem = str(alert.get("ecosystem") or "").lower()
+            ecosystem = aliases.get(ecosystem, ecosystem)
+            gh_ecosystem = str(package.get("ecosystem") or "").lower()
+            name = str(alert.get("package") or "")
+            gh_name = str(package.get("name") or "")
+            same_package = (canonicalize_name(name) == canonicalize_name(gh_name) if ecosystem == "pip"
+                            else name.casefold() == gh_name.casefold())
+            update_info = as_object(record.get("dependabotUpdate"))
+            raw_pr = as_object(update_info.get("pullRequest"))
+            linked = project_pr(raw_pr)
+            linked_number = linked.get("number")
+            if not (response.ok and name and same_package and aliases.get(gh_ecosystem, gh_ecosystem) == ecosystem
+                    and str(repository.get("nameWithOwner")).casefold() == key and record.get("number") == alert["number"]
+                    and record.get("vulnerableManifestPath") == alert.get("manifest_path") and record.get("state") == "OPEN"):
+                links[alert["number"]] = {"verified": False, "reason": response.message or "no_matching_github_alert_update"}
+                continue
+            current_range = vulnerability.get("vulnerableVersionRange")
+            same_range = bool(current_range and current_range == alert.get("vulnerable_version_range"))
+            if isinstance(current_range, str) and current_range.strip():
+                # A refreshed advisory also governs the package-manager fallback.
+                alert["vulnerable_version_range"] = current_range
+            if not isinstance(linked_number, int) or str(as_object(raw_pr.get("baseRepository")).get("nameWithOwner")).casefold() != key:
+                links[alert["number"]] = {"verified": False, "reason": "no_matching_github_alert_update"}
+                continue
+            live_head = as_object(live_details.get((key, linked_number))).get("head_oid")
+            intact = bool(linked.get("dependabot_commits_verified") and live_head and linked["head_oid"] == live_head
+                          and str(as_object(raw_pr.get("headRepository")).get("nameWithOwner")).casefold() == key
+                          and not update_info.get("error") and same_range)
+            if intact:
+                # A person can repoint a bot-owned PR to a previously signed
+                # bot commit. GitHub records who actually updated the branch.
+                ref = f"refs/heads/{linked.get('head_ref') or ''}"
+                push = (ref, str(live_head))
+                if push not in bot_pushes:
+                    endpoint = f"repos/{full_name}/activity?" + urllib.parse.urlencode({"ref": ref, "per_page": 1, "direction": "desc"})
+                    try:
+                        activity = run_gh_api("GET", endpoint)
+                        event = as_object(activity.data[0]) if activity.ok and isinstance(activity.data, list) and activity.data else {}
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        event = {}
+                    bot_pushes[push] = (event.get("ref") == ref and event.get("after") == live_head
+                                        and event.get("activity_type") in {"push", "force_push", "branch_creation"}
+                                        and as_object(event.get("actor")).get("login") == "dependabot[bot]")
+                intact = bot_pushes[push]
+            links[alert["number"]] = {"verified": intact, "pr": linked_number, "head": linked["head_oid"],
+                                      "ecosystem": ecosystem, "package": canonicalize_name(name) if ecosystem == "pip" else name.lower(),
+                                      "reason": "github_dependabot_security_update" if intact else "incomplete_or_edited_update"}
+        workspace_alerts = tuple((str(alert["manifest_path"]), str(alert["package"])) for alert in repo_alerts
+                                 if alert.get("package") and str(alert.get("ecosystem")).lower() in {"npm", "npm_and_yarn"}
+                                 and str(alert.get("manifest_path")).endswith("/package.json"))
         prs_by_declaration: dict[tuple[str, str, str], set[int]] = defaultdict(set)
         for pr in repo_prs:
             number = pr.get("number")
@@ -626,12 +717,18 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                     "repo": full_name, "pr": number, "check": "ci_annotations_review",
                     "message": ci_annotations.get("error") or "CI annotations unavailable",
                 })
+            attested = tuple({**alert, "package": link["package"], "ecosystem": link["ecosystem"]} for alert in repo_alerts
+                             if (link := links.get(alert["number"])) and link["verified"] and link["pr"] == number)
             comparison: dict[str, Any] = (
-                read_pr_dependency_changes(pathlib.Path(str(checkout["path"])), base, head)
+                read_pr_dependency_changes(pathlib.Path(str(checkout["path"])), base, head,
+                                           linked_alerts=attested, workspace_alerts=workspace_alerts)
                 if checkout.get("status") == "found" and live else
                 {"base": base, "head": head, "files": [], "updates": [], "errors": [{"error": "PR commits or checkout unavailable"}]}
             )
+            if comparison.get("merge_base"):
+                comparison["github_diff_url"] = f"https://github.com/{full_name}/compare/{comparison['merge_base']}...{head}.diff"
             updates: list[dict[str, Any]] = comparison.pop("updates")
+            lockfile_manifests = comparison.pop("lockfile_manifests", {})
             for read_error in comparison["errors"]:
                 repo_blockers.append({
                     "repo": full_name, "pr": number, "check": "pr_dependency_changes",
@@ -646,7 +743,9 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                     if update["ecosystem"] in {"npm", "github-actions"}:
                         package = package.lower()
                     for source in update["sources"]:
-                        prs_by_declaration[(source["file"], update["ecosystem"], package)].add(pr["number"])
+                        source_path = source["file"]
+                        for manifest_path in (source_path, *lockfile_manifests.get(source_path, ())):
+                            prs_by_declaration[(manifest_path, update["ecosystem"], package)].add(pr["number"])
                 dependency_tree_item = update.pop("dependency_tree")
                 if dependency_tree_item.get("status") != "ok":
                     repo_blockers.append(
@@ -707,8 +806,6 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 }
             )
         candidates_by_alert: dict[int, list[int]] = {}
-        aliases = {"npm_and_yarn": "npm", "pypi": "pip", "pipenv": "pip", "python": "pip",
-                   "actions": "github-actions", "github_actions": "github-actions"}
         for alert in repo_alerts:
             ecosystem = str(alert.get("ecosystem") or "").lower()
             ecosystem = aliases.get(ecosystem, ecosystem)
@@ -717,7 +814,16 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 name = canonicalize_name(name)
             elif ecosystem in {"npm", "github-actions"}:
                 name = name.lower()
-            matches = prs_by_declaration.get((str(alert.get("manifest_path") or ""), ecosystem, name))
+            manifest = pathlib.PurePosixPath(str(alert.get("manifest_path") or ""))
+            paths = {str(manifest)}
+            if ecosystem == "npm" and manifest.name == "package.json":
+                paths.update(str(manifest.parent / lock) for lock in NPM_LOCKFILES)
+            elif ecosystem == "pip" and manifest.name == "pyproject.toml":
+                paths.update(str(manifest.parent / lock) for lock in ("uv.lock", "poetry.lock"))
+            matches = {number for path in paths for number in prs_by_declaration.get((path, ecosystem, name), ())}
+            linked_number = links.get(alert["number"], {}).get("pr")
+            if isinstance(linked_number, int) and any(pr.get("number") == linked_number for pr in repo_prs):
+                matches.add(linked_number)
             if matches:
                 candidates_by_alert[alert["number"]] = sorted(matches)
         if selection:
@@ -734,13 +840,17 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
         # release checkout may intentionally contain a different dependency tree.
         default_source = (
             fetch_default_branch_head(full_name, repo.get("default_branch"))
-            if scope_known and coverage["owned_files"] and checkout.get("status") == "found" else None
+            if scope_known and checkout.get("status") == "found" and any(
+                alert.get("manifest_path") in coverage["owned_files"] and alert["number"] not in candidates_by_alert
+                for alert in repo_alerts
+            ) else None
         )
         # Multiple advisories often name the same package and manifest. Their
         # immutable default-commit tree is read once per fresh review call.
         alert_trees: dict[tuple[str, str, str], dict[str, Any]] = {}
         for alert in repo_alerts:
             alert_number = alert.get("number")
+            security_link = links.get(alert_number) if isinstance(alert_number, int) else None
             candidates = candidates_by_alert.get(alert_number, []) if isinstance(alert_number, int) else []
             owned = str(alert.get("manifest_path") or "") in coverage["owned_files"]
             if not scope_known or not owned:
@@ -779,9 +889,26 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 str(alert_update.get("package")).lower().replace("_", "-"),
                 str(alert.get("manifest_path") or ""),
             )
-            if tree_key not in alert_trees:
+            if candidates:
+                candidate_results = {}
+                for number in candidates:
+                    candidate_head = as_object(live_details.get((key, number))).get("head_oid")
+                    candidate_link = security_link if security_link and security_link.get("pr") == number else None
+                    evidence = (dependency_resolution_evidence(pathlib.Path(checkout["path"]), alert_update, [], [alert],
+                                                              candidate_head, require_fix=True, github_update=candidate_link,
+                                                              reviewed_heads=(candidate_head,))
+                                if checkout.get("status") == "found" and candidate_head else
+                                {"status": "unavailable", "reason": "missing_candidate_commit"})
+                    candidate_results[str(number)] = evidence
+                    if evidence.get("status") != "ok":
+                        repo_blockers.append({"repo": full_name, "pr": number, "alert_number": alert_number,
+                                              "check": "alert_dependency_tree_review",
+                                              "message": f"Alert #{alert_number}: {evidence.get('reason') or evidence.get('errors')}"})
+                dependency_tree = {"status": "ok" if all(item["status"] == "ok" for item in candidate_results.values()) else "blocked",
+                                   "candidates": candidate_results}
+            elif tree_key not in alert_trees:
                 alert_trees[tree_key] = (
-                    dependency_tree_evidence(
+                    dependency_resolution_evidence(
                         pathlib.Path(str(checkout["path"])), alert_update, [], [alert],
                         str(default_source["commit"]),
                     )
@@ -790,7 +917,8 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                           "reason": "local_checkout_not_found" if default_source is None
                           else "default_branch_commit_unavailable", "source": default_source}
                 )
-            dependency_tree = alert_trees[tree_key]
+            if not candidates:
+                dependency_tree = alert_trees[tree_key]
             if alert_registry.get("status") != "ok":
                 repo_blockers.append(
                     {
@@ -804,7 +932,11 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                         "message": str(alert_registry.get("error") or alert_registry.get("reason") or "registry metadata unavailable")[:360],
                     }
                 )
-            if dependency_tree.get("status") != "ok":
+                for number in candidates:
+                    repo_blockers.append({"repo": full_name, "pr": number, "alert_number": alert_number,
+                                          "check": "alert_patch_availability",
+                                          "message": f"Alert #{alert_number}: {alert_registry.get('reason') or 'missing patch evidence'}"})
+            if not candidates and dependency_tree.get("status") != "ok":
                 repo_blockers.append(
                     {
                         "repo": full_name,
@@ -824,6 +956,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                         "disposition": "fix_pr_review" if alert_update.get("target_version") else "blocked_no_published_fix",
                         "owned": True,
                         "candidate_pull_requests": candidates,
+                        "github_security_update": security_link,
                         "next_action": "Check the candidate PR before treating the advisory as fixed"
                             if candidates else "Review a compatible parent/package upgrade and keep the alert open until the default branch is fixed"
                             if alert_update.get("target_version") else "Keep the alert open and recheck parent-package releases on the next review",

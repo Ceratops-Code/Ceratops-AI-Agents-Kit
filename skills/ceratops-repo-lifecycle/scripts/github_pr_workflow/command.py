@@ -360,10 +360,13 @@ def project_task_temp_root(primary_repo_root: pathlib.Path) -> pathlib.Path:
 
 def operation_report_directory(
     task_root: pathlib.Path | None, repo_root: pathlib.Path, action: str,
+    *, project_roots: tuple[pathlib.Path, pathlib.Path] | None = None,
 ) -> pathlib.Path:
     """Keep Promote and Deploy failures in shared Git storage, scoped to the invoking checkout.
 
     Other operations write diagnostics only in their selected task directory.
+    Ship captures the primary checkout and its project temp directory before
+    retirement. The selected path is still checked for redirection at use.
     Git's registration name distinguishes linked worktrees even when their directory names match.
     """
     if action in {"promote", "deploy"}:
@@ -382,8 +385,11 @@ def operation_report_directory(
         if directory.resolve() != directory:
             raise ValueError(f"Checkout report directory is redirected: {directory}")
         return directory
-    primary = operation_report_root(repo_root)
-    project = project_task_temp_root(primary)
+    if project_roots is None:
+        primary = operation_report_root(repo_root)
+        project = project_task_temp_root(primary)
+    else:
+        primary, project = project_roots
     task = (task_root or project / repo_root.name).expanduser().absolute()
     if task.parent != project:
         raise ValueError(f"Report directory must be one task directory under {project}.")
@@ -687,6 +693,7 @@ def remove_resolved_failures(
     result: dict[str, Any], *, report_directory: pathlib.Path | None,
     repo_root: pathlib.Path, action: str, resolved_failures: tuple[str, ...] = (),
     resolved_prefixes: tuple[str, ...] = (), action_finished: bool = False,
+    project_roots: tuple[pathlib.Path, pathlib.Path] | None = None,
 ) -> None:
     """Only completing the owning Promote or Deploy clears its entire report."""
     if action in {"promote", "deploy"}:
@@ -701,7 +708,7 @@ def remove_resolved_failures(
     errors = dict(result.get("report_cleanup_errors", {}))
     failed_path = report_directory or repo_root
     try:
-        directory = operation_report_directory(report_directory, repo_root, action)
+        directory = operation_report_directory(report_directory, repo_root, action, project_roots=project_roots)
         task_root = directory.parent.parent
         owned = directory.parent
         for path in ([directory / "failures.json", directory / ".failures.json.operation-report.tmp"] if directory.is_dir() else []):

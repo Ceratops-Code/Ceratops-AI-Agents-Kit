@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import pathlib
@@ -18,10 +19,15 @@ from collections import defaultdict
 from typing import Any
 
 import yaml
+from github_contract_engine.collectors.local_repository import _workspace_member, _workspace_patterns
 from github_contract_engine.format_report import sanitize_for_output
 from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
-from sdlc_results import parse_check_summary
+from packaging.version import Version
+from sdlc_results import REPOSITORY_CHECK_SUMMARY_PATH, parse_check_summary
+from semantic_version import NpmSpec
+from semantic_version import Version as NpmVersion
 
 from .dependency_common import (
     FAILED_CHECK_RESULTS,
@@ -37,6 +43,8 @@ from .dependency_common import (
 # two uses of the same tool, including different workflow inputs.
 type DependencyPin = tuple[str, str, str, str, str]  # ecosystem, kind, name, field, value
 NPM_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+WORKSPACE_LOCKFILES = {"package.json": ("package-lock.json", "npm-shrinkwrap.json"), "pnpm-workspace.yaml": ("pnpm-lock.yaml",)}
+NPM_LOCKFILES = tuple(name for locks in WORKSPACE_LOCKFILES.values() for name in locks)
 INCLUSIVE_LOWER_BOUND_RE = re.compile(
     r"^>=\s*(?P<version>v?[0-9][0-9A-Za-z.!+_-]*)$",
     re.IGNORECASE,
@@ -170,7 +178,34 @@ def project_pr(value: dict[str, Any]) -> dict[str, Any]:
     checks = value.get("statusCheckRollup")
     files = value.get("files")
     author = as_object(value.get("author"))
+    provenance = {}
+    if "commits" in value:
+        commits = as_object(value.get("commits"))
+        signed = set()
+        nodes = commits.get("nodes")
+        for node in nodes if isinstance(nodes, list) else []:
+            commit = as_object(as_object(node).get("commit"))
+            authors = as_object(commit.get("authors"))
+            signature = as_object(commit.get("signature"))
+            authors_list = authors.get("nodes")
+            signer = as_object(signature.get("signer")).get("login")
+            if (isinstance(commit.get("oid"), str) and re.fullmatch(r"[0-9a-f]{40}", commit["oid"])
+                    and as_object(commit.get("parents")).get("totalCount") == 1
+                    and isinstance(authors_list, list) and len(authors_list) == authors.get("totalCount") == 1
+                    and as_object(as_object(authors_list[0]).get("user")).get("login") == "dependabot[bot]"
+                    and signature.get("isValid") is True and signature.get("state") == "VALID"
+                    and (signer == "dependabot[bot]" or
+                         (signer == "web-flow" and signature.get("wasSignedByGitHub") is True
+                          and as_object(commit.get("committer")).get("email") == "noreply@github.com"))):
+                signed.add(commit["oid"])
+        provenance = {"dependabot_commits_verified": bool(
+            author.get("__typename") == "Bot" and author.get("login") == "dependabot" and value.get("isCrossRepository") is False
+            and value.get("headRefOid") in signed and isinstance(nodes, list)
+            and len(nodes) == len(signed) == commits.get("totalCount")
+            and as_object(commits.get("pageInfo")).get("hasNextPage") is False
+        )}
     return {
+        **provenance,
         "number": value.get("number"),
         "url": value.get("url"),
         "title": value.get("title"),
@@ -418,22 +453,42 @@ def declared_version(value: str | None, kind: str) -> str | None:
     return lower[0] if len(lower) == 1 else None
 
 
-def read_pr_dependency_changes(checkout: pathlib.Path, base: str, head: str) -> dict[str, Any]:
+def read_pr_dependency_changes(checkout: pathlib.Path, base: str, head: str, *, linked_alerts: tuple[dict[str, Any], ...] = (),
+                               workspace_alerts: tuple[tuple[str, str], ...] = ()) -> dict[str, Any]:
     """Compare only the PR's own changes, even if the base branch has since advanced."""
     changes: dict[tuple[Any, ...], dict[str, Any]] = {}
     errors: list[dict[str, Any]] = []
     origin = ""
+    diff: dict[str, str] = {}
     paths: set[str] = set()
+    lockfile_manifests: dict[str, list[str]] = defaultdict(list)
     try:
         base_reader = _DependencyFileReader(checkout, set(), base)
         candidate = _DependencyFileReader(checkout, set(), head)
         origin = candidate._git(["merge-base", base, head]).stdout.decode("ascii").strip()
         before = base_reader if origin == base else _DependencyFileReader(checkout, set(), origin)
+        patch = candidate._git(["diff", "--no-ext-diff", "--no-textconv", "--no-color",
+                                "--full-index", "--binary", origin, head, "--"]).stdout
+        try:
+            diff = {"encoding": "utf-8", "content": patch.decode("utf-8")}
+        except UnicodeDecodeError:
+            diff = {"encoding": "base64", "content": base64.b64encode(patch).decode("ascii")}
         raw_paths = candidate._git(["diff", "--name-only", "--no-renames", "-z", origin, head, "--"]).stdout
         paths = {part.decode("utf-8") for part in raw_paths.split(b"\0") if part}
         # One inventory for both sides. Added and removed paths have an empty side.
         for reader in (before, candidate):
             reader.load_paths(paths)
+        changed_locks = {path for path in paths if pathlib.PurePosixPath(path).name in NPM_LOCKFILES}
+        for manifest, package in dict(workspace_alerts).items():
+            parents = pathlib.PurePosixPath(manifest).parent.parents
+            if not any(pathlib.PurePosixPath(lock).parent in parents for lock in changed_locks):
+                continue
+            candidate.load_paths({manifest})
+            member = candidate.path(manifest)
+            if candidate.is_file(member):
+                owned = package_json_evidence(member, package, candidate, workspace_locks=True)["resolution_lockfiles"]
+                for lock in changed_locks.intersection(owned):
+                    lockfile_manifests[lock].append(manifest)
         for path in sorted(paths):
             parent = pathlib.PurePosixPath(path).parent
             if path == str(parent / "gradle-wrapper.jar") and str(parent / "gradle-wrapper.properties") in paths:
@@ -468,17 +523,23 @@ def read_pr_dependency_changes(checkout: pathlib.Path, base: str, head: str) -> 
                     update["sources"].append({"file": path, "declaration": field, "before": old, "after": new})
         changed_files = [{"path": path} for path in sorted(paths)]
         for update in changes.values():
-            if update["dependency_kind"] == "runtime" or update["change"] == "removed":
+            alert_numbers = [alert["number"] for alert in linked_alerts
+                             if alert["package"] == update["package"] and alert["ecosystem"] == update["ecosystem"]
+                             and any(source["file"] == alert["manifest_path"] for source in update["sources"])]
+            if alert_numbers:
+                update["dependency_tree"] = {"status": "ok", "source": "github_dependabot_security_update",
+                                             "commit": head, "alerts": alert_numbers}
+            elif update["dependency_kind"] == "runtime" or update["change"] == "removed":
                 update["dependency_tree"] = {"status": "ok", "commit": head, "sources": update["sources"]}
             else:
-                update["dependency_tree"] = dependency_tree_evidence(
+                update["dependency_tree"] = dependency_resolution_evidence(
                     checkout, update, changed_files, [], head, reader=candidate,
                 )
     except (OSError, ValueError, WorkflowError) as exc:
         errors.append(_dependency_read_error(str(checkout), exc))
     if not changes and not errors:
         errors.append({"error": "No readable dependency declaration changed in these commits"})
-    return {"base": base, "head": head, "merge_base": origin, "files": sorted(paths),
+    return {"base": base, "head": head, "merge_base": origin, "diff": diff, "files": sorted(paths), "lockfile_manifests": lockfile_manifests,
             "updates": list(changes.values()), "errors": errors}
 
 
@@ -819,7 +880,9 @@ def _dependency_read_error(path: str, exc: Exception) -> dict[str, Any]:
     return {"file": path, "error": str(exc)[:300], **(exc.details if isinstance(exc, _DependencySourceError) else {})}
 
 
-def package_json_evidence(path: pathlib.Path, package: str | None, reader: _DependencyFileReader | None = None) -> dict[str, Any]:
+def package_json_evidence(path: pathlib.Path, package: str | None, reader: _DependencyFileReader | None = None,
+                          *, workspace_locks: bool = False) -> dict[str, Any]:
+    """Read the manifest and identify lockfiles owned by this project at the selected commit."""
     raw = json.loads(reader.read_text(path) if reader else path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise WorkflowError("package.json must be an object")
@@ -834,6 +897,29 @@ def package_json_evidence(path: pathlib.Path, package: str | None, reader: _Depe
     if package is None:
         return {"declarations": pins}
     result = {"file": str(path), "project_engines": raw.get("engines"), "package_manager": raw.get("packageManager")}
+    if workspace_locks and reader is not None:
+        member = pathlib.PurePosixPath(reader._relative(path)).parent
+        roots = (member, *member.parents)
+        names = (*NPM_LOCKFILES, "package.json", "pnpm-workspace.yaml")
+        reader.load_paths({str(root / name) for root in roots for name in names})
+        owned_locks: list[str] = []
+        for root in roots:
+            present = [name for name in NPM_LOCKFILES if reader.is_file(reader.path(str(root / name)))]
+            if root == member:
+                owned_locks.extend(str(root / name) for name in present)
+                continue
+            # An ancestor must explicitly include the member in this manager's workspace.
+            project = str(root / "package.json")
+            for config, locks in WORKSPACE_LOCKFILES.items():
+                declaration = str(root / config)
+                matching = [name for name in present if name in locks]
+                if not matching or not reader.is_file(reader.path(declaration)):
+                    continue
+                texts = {project: "{}", declaration: reader.read_text(reader.path(declaration))}
+                members, excluded = _workspace_patterns("npm", project, texts)
+                if _workspace_member(root, member, members, excluded):
+                    owned_locks.extend(str(root / name) for name in matching)
+        result["resolution_lockfiles"] = owned_locks
     for section in NPM_SECTIONS:
         if package in as_object(raw.get(section)):
             result["declared"] = {"section": section, "constraint": raw[section][package]}
@@ -841,38 +927,64 @@ def package_json_evidence(path: pathlib.Path, package: str | None, reader: _Depe
     return result
 
 
-def package_lock_evidence(path: pathlib.Path, package: str | None, reader: _DependencyFileReader | None = None) -> dict[str, Any]:
+def package_lock_evidence(path: pathlib.Path, package: str | None, reader: _DependencyFileReader | None = None,
+                          *, workspace_member: str | None = None) -> dict[str, Any]:
     text = reader.read_text(path) if reader else path.read_text(encoding="utf-8")
     matches: list[dict[str, Any]] = []
     pins: set[DependencyPin] = set()
     if path.name.lower() == "pnpm-lock.yaml":
-        doc = yaml.load(text, Loader=yaml.BaseLoader)
-        if not isinstance(doc, dict) or str(doc.get("lockfileVersion")).split(".")[0] != "9":
-            raise WorkflowError("unsupported pnpm lockfile version")
-        for importer, settings in as_object(doc.get("importers")).items():
-            for section in NPM_SECTIONS:
-                for name, item in as_object(as_object(settings).get(section)).items():
-                    version = as_object(item).get("version")
-                    if not isinstance(version, str):
-                        raise WorkflowError(f"unsupported pnpm resolution for {name}")
-                    field = f"importers.{importer}.{section}"
-                    pins.add(("npm", "package", name, field + ".version", version.split("(", 1)[0]))
-                    specifier = as_object(item).get("specifier")
-                    if isinstance(specifier, str):
-                        pins.add(("npm", "package", name, field + ".specifier", specifier))
-        for locator in as_object(doc.get("packages")):
-            name, sep, version = locator.partition("(")[0].rpartition("@")
-            if not sep or not name or not version:
-                raise WorkflowError(f"unsupported pnpm package locator {locator}")
-            pins.add(("npm", "package", name, "packages", version))
-        return {"declarations": pins}
+        documents = list(yaml.load_all(text, Loader=yaml.BaseLoader))
+        if len(documents) not in {1, 2}:
+            raise WorkflowError("unsupported number of pnpm lockfile documents")
+        # pnpm can put the tools it installs in a boot document before the
+        # project graph. Both can resolve the same package to different versions.
+        inventory_complete = True
+        for index, doc in enumerate(documents):
+            if not isinstance(doc, dict) or str(doc.get("lockfileVersion")).split(".")[0] != "9":
+                raise WorkflowError("unsupported pnpm lockfile version")
+            prefix = "boot." if index < len(documents) - 1 else ""
+            for importer, settings in as_object(doc.get("importers")).items():
+                for section in NPM_SECTIONS:
+                    for name, item in as_object(as_object(settings).get(section)).items():
+                        version = as_object(item).get("version")
+                        if not isinstance(version, str):
+                            raise WorkflowError(f"unsupported pnpm resolution for {name}")
+                        field = f"{prefix}importers.{importer}.{section}"
+                        pins.add(("npm", "package", name, field + ".version", version.split("(", 1)[0]))
+                        specifier = as_object(item).get("specifier")
+                        if isinstance(specifier, str):
+                            pins.add(("npm", "package", name, field + ".specifier", specifier))
+            if "packages" in doc and not isinstance(doc["packages"], dict):
+                raise WorkflowError("unsupported pnpm packages table")
+            if not isinstance(doc.get("importers"), dict) and not isinstance(doc.get("packages"), dict):
+                raise WorkflowError("missing pnpm dependency graph")
+            inventory_complete = inventory_complete and isinstance(doc.get("packages"), dict)
+            for locator in as_object(doc.get("packages")):
+                name, sep, version = locator.partition("(")[0].rpartition("@")
+                if not sep or not name or not version:
+                    raise WorkflowError(f"unsupported pnpm package locator {locator}")
+                pins.add(("npm", "package", name, prefix + "packages", version))
+                if package and name.lower() == package.lower():
+                    matches.append({"location": prefix + "packages." + locator, "version": version})
+        if package is None:
+            return {"declarations": pins}
+        if workspace_member is not None:
+            inventory_complete = inventory_complete and isinstance(as_object(documents[-1].get("importers")).get(workspace_member), dict)
+        return {"file": str(path), "matches": matches[:25], "matches_truncated": max(0, len(matches) - 25),
+                "resolved_versions": sorted({item["version"] for item in matches}), "inventory_complete": inventory_complete}
     raw = json.loads(text)
     if not isinstance(raw, dict):
         raise WorkflowError("npm lockfile must be an object")
     packages = raw.get("packages")
+    lock_version = raw.get("lockfileVersion")
+    inventory_complete = ((lock_version == 1 and isinstance(raw.get("dependencies"), dict))
+                          or (lock_version in (2, 3) and isinstance(packages, dict)))
+    if workspace_member is not None:
+        inventory_complete = lock_version in (2, 3) and isinstance(as_object(packages).get(workspace_member), dict)
     if isinstance(packages, dict):
         for location, item in packages.items():
             if not isinstance(item, dict):
+                inventory_complete = False
                 continue
             name = item.get("name") or location.rpartition("node_modules/")[2]
             version = item.get("version")
@@ -885,29 +997,42 @@ def package_lock_evidence(path: pathlib.Path, package: str | None, reader: _Depe
                             pins.add(("npm", "package", dep, f"packages[{location!r}].{section}", constraint))
             if package and (str(name).lower() == package.lower() or location.endswith(f"node_modules/{package}")):
                 matches.append({"location": location, "version": version, "resolved": item.get("resolved"), "engines": item.get("engines")})
-    elif "dependencies" not in raw and package is None:
+    elif not isinstance(raw.get("dependencies"), dict):
         raise WorkflowError("unsupported npm lockfile structure")
     # npm v1 nests resolutions. v2 also writes a compatibility copy beside packages.
     pending = [(name, item, "dependencies") for name, item in as_object(raw.get("dependencies")).items()]
     while pending:
         name, item, field = pending.pop()
         if not isinstance(item, dict):
+            inventory_complete = False
             continue
         version = item.get("version")
-        if not isinstance(packages, dict) and isinstance(version, str):
-            pins.add(("npm", "package", name, field, version))
-            pending.extend((child, info, f"{field}.{name}.dependencies")
-                           for child, info in as_object(item.get("dependencies")).items())
+        if not isinstance(packages, dict):
+            children = item.get("dependencies", {})
+            if not isinstance(version, str) or not isinstance(children, dict):
+                inventory_complete = False
+            if isinstance(version, str):
+                pins.add(("npm", "package", name, field, version))
+                if version.startswith("npm:"):
+                    alias_target, separator, pinned = version[4:].rpartition("@")
+                    if not separator or not alias_target or not pinned:
+                        inventory_complete = False
+                    elif package and alias_target.lower() == package.lower():
+                        matches.append({"location": field + "." + name, "version": pinned, "resolved": item.get("resolved")})
+            pending.extend((child, info, f"{field}.{name}.dependencies") for child, info in as_object(children).items())
         if package == name:
             matches.append({"location": field, "version": version, "resolved": item.get("resolved")})
     if package is None:
         return {"declarations": pins}
-    return {"file": str(path), "matches": matches[:25], "matches_truncated": max(0, len(matches) - 25)}
+    return {"file": str(path), "matches": matches[:25], "matches_truncated": max(0, len(matches) - 25),
+            "resolved_versions": sorted({item["version"] for item in matches if isinstance(item["version"], str)}),
+            "inventory_complete": inventory_complete,
+            "incomplete_versions": any(not isinstance(item["version"], str) for item in matches)}
 
 
 def python_lock_evidence(path: pathlib.Path, package: str | None, reader: _DependencyFileReader | None = None) -> dict[str, Any]:
     raw = tomllib.loads(reader.read_text(path) if reader else path.read_text(encoding="utf-8"))
-    packages = raw.get("package", [])
+    packages = raw.get("package")
     if not isinstance(packages, list):
         raise WorkflowError("unsupported package list in Python lockfile")
     if package is None:
@@ -918,7 +1043,11 @@ def python_lock_evidence(path: pathlib.Path, package: str | None, reader: _Depen
          "dependencies": bounded_json(item.get("dependencies"))}
         for item in packages if isinstance(item, dict) and canonicalize_name(str(item.get("name") or "")) == canonicalize_name(package)
     ]
-    return {"file": str(path), "matches": matches[:25], "matches_truncated": max(0, len(matches) - 25)}
+    return {"file": str(path), "matches": matches[:25], "matches_truncated": max(0, len(matches) - 25),
+            "resolved_versions": sorted({item["version"] for item in matches if isinstance(item["version"], str)}),
+            "inventory_complete": all(isinstance(p, dict) and isinstance(p.get("name"), str) and
+                                      isinstance(p.get("version"), str) for p in packages),
+            "incomplete_versions": any(not isinstance(item["version"], str) for item in matches)}
 
 
 def requirements_evidence(path: pathlib.Path, package: str | None, reader: _DependencyFileReader | None = None) -> dict[str, Any]:
@@ -1153,13 +1282,14 @@ def android_gradle_plugin_tree_evidence(
     }
 
 
-def dependency_tree_evidence(
+def dependency_resolution_evidence(
     checkout: pathlib.Path,
     update: dict[str, Any],
     changed_files: list[dict[str, Any]],
     alerts: list[dict[str, Any]],
     commit: str | None = None,
-    *, reader: _DependencyFileReader | None = None,
+    *, reader: _DependencyFileReader | None = None, require_fix: bool = False,
+    github_update: dict[str, Any] | None = None, reviewed_heads: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Collect facts from the selected commit or explicit local context.
 
@@ -1179,19 +1309,60 @@ def dependency_tree_evidence(
         for item in alerts
         if item.get("manifest_path")
     )
-    relative_paths.update((
-        "package.json",
-        "package-lock.json",
-        "pyproject.toml",
-        "uv.lock",
-        "poetry.lock",
-        "requirements.txt",
-    ))
+    ecosystem = str(update.get("ecosystem") or "").lower()
+    if require_fix:
+        # Only the lock belonging to this advisory can establish a fix. A
+        # similarly named dependency in an unrelated project proves nothing.
+        if not commit or len(alerts) != 1 or not alerts[0].get("manifest_path"):
+            return {"status": "unavailable", "reason": "missing_release_or_alert_manifest", "sources": []}
+        manifest = pathlib.PurePosixPath(alerts[0]["manifest_path"])
+        link = as_object(github_update)
+        signed_head = link.get("head")
+        if (link.get("verified") is True and isinstance(link.get("pr"), int)
+                and isinstance(signed_head, str) and signed_head in reviewed_heads):
+            try:
+                reader = reader or _DependencyFileReader(checkout, set(), commit)
+                # Prove inclusion as well as content identity. A rollback can
+                # contain the PR in its ancestry while restoring the old lock.
+                # The one producer-owned check summary is written after Build.
+                included = reader._git(["merge-base", "--is-ancestor", signed_head, commit], allowed=(0, 1))
+                if included.returncode == 0 and reader._git([
+                    "diff", "--quiet", "--no-ext-diff", "--ignore-submodules=none", signed_head, commit,
+                    "--", ".", f":(top,exclude,literal){REPOSITORY_CHECK_SUMMARY_PATH}",
+                ], allowed=(0, 1)).returncode == 0:
+                    return {"status": "ok", "source": "github_dependabot_security_update", "commit": commit,
+                            "reviewed_head": signed_head, "pr": link["pr"], "manifest": str(manifest)}
+            except (OSError, ValueError, WorkflowError):
+                # A failed proof cannot authorize the release. The package
+                # manager can independently establish the answer at this commit.
+                pass
+        locks: tuple[str, ...]
+        if ecosystem in {"npm", "npm_and_yarn"}:
+            locks = NPM_LOCKFILES
+            manifests = {"package.json", *locks}
+        elif ecosystem in {"pip", "pypi", "python"}:
+            locks = ("uv.lock", "poetry.lock")
+            manifests = {"pyproject.toml", "requirements.txt", *locks}
+        else:
+            return {"status": "unavailable", "reason": "resolved_package_manager_evidence_required",
+                    "commit": commit, "manifest": str(manifest), "sources": []}
+        if manifest.name not in manifests:
+            return {"status": "unavailable", "reason": "unrecognized_alert_manifest",
+                    "commit": commit, "manifest": str(manifest), "sources": []}
+        relative_paths = ({str(manifest)} if manifest.name in locks
+                          else {str(manifest.parent / name) for name in locks})
+    else:
+        relative_paths.update(("package.json", "package-lock.json", "pyproject.toml",
+                               "uv.lock", "poetry.lock", "requirements.txt"))
     try:
         if reader is None:
             reader = _DependencyFileReader(checkout, relative_paths, commit)
         else:
             reader.load_paths(relative_paths)
+        if require_fix and manifest.name == "package.json":
+            reader.load_paths({str(manifest)})
+            project_locks = package_json_evidence(reader.path(str(manifest)), str(package), reader, workspace_locks=True)
+            relative_paths = set(project_locks["resolution_lockfiles"])
     except (OSError, ValueError, WorkflowError) as exc:
         return {
             "status": "unavailable", "reason": "dependency_source_unavailable", "commit": commit,
@@ -1216,18 +1387,43 @@ def dependency_tree_evidence(
             lower = path.name.lower()
             if lower == "package.json":
                 sources.append(package_json_evidence(path, str(package), reader))
-            elif lower in {"package-lock.json", "npm-shrinkwrap.json"}:
-                sources.append(package_lock_evidence(path, str(package), reader))
-            elif lower == "pnpm-lock.yaml":
-                sources.extend(source for source in update.get("sources", []) if source["file"] == relative)
+            elif lower in NPM_LOCKFILES:
+                lock_root = pathlib.PurePosixPath(relative).parent
+                member_path = (manifest.parent.relative_to(lock_root).as_posix()
+                               if require_fix and manifest.parent != lock_root else None)
+                sources.append(package_lock_evidence(path, str(package), reader, workspace_member=member_path))
             elif lower == "pyproject.toml":
                 sources.append(pyproject_evidence(path, str(package), reader))
             elif lower in {"uv.lock", "poetry.lock"}:
                 sources.append(python_lock_evidence(path, str(package), reader))
             elif "requirements" in lower and path.suffix.lower() in {"", ".in", ".txt"}:
                 sources.append(requirements_evidence(path, str(package), reader))
-        except (OSError, ValueError, WorkflowError) as exc:
+        except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError, WorkflowError) as exc:
             errors.append(_dependency_read_error(relative, exc))
+    if require_fix:
+        observation = {"commit": commit, "manifest": str(manifest), "sources": sources, "errors": errors,
+                       "source": "package_manager_lock"}
+        if (errors or len(sources) != 1 or sources[0].get("incomplete_versions")
+                or sources[0].get("inventory_complete") is not True):
+            return {**observation, "status": "unavailable", "reason": "missing_ambiguous_or_incomplete_resolution"}
+        versions = sources[0]["resolved_versions"]
+        affected = alerts[0].get("vulnerable_version_range")
+        if not isinstance(affected, str) or not affected.strip():
+            return {**observation, "status": "unavailable", "reason": "missing_advisory_range"}
+        try:
+            if ecosystem in {"npm", "npm_and_yarn"}:
+                comparators = re.sub(r"([<>=]+)\s+", r"\1", affected.replace(",", " "))
+                npm_range = NpmSpec(" ".join(comparators.split()))
+                vulnerable = [v for v in versions if NpmVersion(v) in npm_range]
+            else:
+                python_range = SpecifierSet(affected)
+                vulnerable = [v for v in versions if python_range.contains(Version(v), prereleases=True)]
+        except ValueError as exc:
+            return {**observation, "status": "unavailable", "reason": "unreadable_version_or_advisory_range",
+                    "detail": str(exc)}
+        return {**observation, "status": "blocked" if vulnerable else "ok",
+                "reason": "vulnerable_resolution" if vulnerable else "outside_advisory_range",
+                "resolved_versions": versions, "vulnerable_versions": vulnerable}
     return {
         "status": "ok" if sources and not errors else ("blocked" if errors else "unavailable"),
         "sources": sources,
