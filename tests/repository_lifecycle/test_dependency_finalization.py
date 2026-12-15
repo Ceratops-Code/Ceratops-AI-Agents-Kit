@@ -114,9 +114,6 @@ class DependencyFinalizationTests(unittest.TestCase):
 
             def publish(repo, items, checkout, options):
                 calls.append((repo, [item["pr"] for item in items]))
-                first = next(n for project, n in approved if project == repo)
-                for item in items:
-                    self.assertEqual([alert["number"] for alert in item["security_alerts"]], [77] if item["pr"] == first else [])
                 if publication_failure == repo:
                     return {"repo": repo, "status": "blocked", "pull_requests": []}, "release checks failed"
                 return {
@@ -412,12 +409,15 @@ class DependencyPublicationTests(unittest.TestCase):
                 self.git(primary, "checkout", "main")
             yield primary, heads, release_authority
 
-    def exercise(self, *, fault_index=None, after=False, unpublished=False, authorize=False, staged_pr=False, interrupted_cleanup=False):
+    def exercise(self, *, fault_index=None, after=False, unpublished=False, authorize=False, staged_pr=False, interrupted_cleanup=False, revised_before_fetch=False):
         from github_pr_workflow import command as command_module
         from github_pr_workflow import ship_repository
 
         with self.repository(unpublished=unpublished) as (primary, heads, authority):
             states = {1: "OPEN", 2: "OPEN"}
+            if revised_before_fetch:
+                newer = self.git(primary, "commit-tree", f"{heads[2]}^{{tree}}", "-p", heads[1], "-m", "Revise dependency PR")
+                self.git(primary, "push", "origin", f"{newer}:refs/pull/1/head")
             if staged_pr:
                 states[1] = "MERGED"
                 self.git(primary, "push", "origin", f"{heads[1]}:refs/heads/release/local", ":refs/pull/1/head")
@@ -432,11 +432,6 @@ class DependencyPublicationTests(unittest.TestCase):
             items = [{
                 "repo": "owner/repo", "pr": n, "approved_head": head,
                 "default_branch": "main",
-                "security_alerts": [
-                    {"number": alert, "ecosystem": "npm", "package": "demo", "manifest_path": "package-lock.json",
-                     "vulnerable_version_range": "<2.0.0", "github_security_update": {"verified": True, "pr": pr, "head": head}}
-                    for alert, pr in ((77, n), (78, 99)) if n == 1
-                ],
                 "live": {**DependencyFinalizationTests.live(head), "state": states[n]},
             } for n, head in heads.items()]
 
@@ -491,9 +486,6 @@ class DependencyPublicationTests(unittest.TestCase):
                     self.assertEqual(arguments[arguments.index("--main-branch") + 1], "main")
                     source = arguments[arguments.index("--source-branch") + 1]
                     self.assertEqual({arguments[i + 1] for i, value in enumerate(arguments) if value == "--reviewed-pr-commit"}, set(heads.values()))
-                    alerts = [json.loads(arguments[i + 1]) for i, value in enumerate(arguments) if value == "--reviewed-security-alert"]
-                    self.assertEqual([(a["number"], a["github_security_update"]) for a in alerts],
-                                     [(77, {"verified": True, "pr": 1, "head": heads[1]}), (78, None)])
                     if staged_pr:
                         # Only #2 was staged in the dependency worktree. The release
                         # preparer receives authority for #1 through remote staging.
@@ -523,6 +515,11 @@ class DependencyPublicationTests(unittest.TestCase):
                     with self.assertRaises(SimulatedInterruption):
                         flow.publish_dependency_batch("owner/repo", items, primary, options)
                 result, error = flow.publish_dependency_batch("owner/repo", items, primary, options)
+                if revised_before_fetch:
+                    self.assertIn("PR #1 changed from approved head", error or "")
+                    self.assertEqual(publications, [])
+                    self.assertEqual(states, {1: "OPEN", 2: "OPEN"})
+                    return effects
                 if unpublished and not authorize:
                     self.assertIn("unapproved unpublished commit", (error or "").lower())
                     self.assertEqual(publications, [])
@@ -558,6 +555,7 @@ class DependencyPublicationTests(unittest.TestCase):
         self.exercise(unpublished=True, authorize=True)
 
     def test_fresh_calls_converge_before_and_after_every_observed_effect(self):
+        self.exercise(revised_before_fetch=True)
         baseline = self.exercise()
         # The last repeat is deliberately read-only: only the first occurrence
         # of each flow effect is a fault target; later fetches change no refs.

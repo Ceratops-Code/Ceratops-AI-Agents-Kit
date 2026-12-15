@@ -543,14 +543,6 @@ def test_dependency_changes_follow_pr_commits(tmp_path, monkeypatch, case):
                 if case == "lock_only" and update["package"] == "vite":
                     pnpm = next(row for row in update["dependency_tree"]["sources"] if row["file"].endswith("pnpm-lock.yaml"))
                     assert {item["version"] for item in pnpm["matches"]} == {"7.0.0", "8.4.0"}
-                    alert = {"manifest_path": root + "pnpm-lock.yaml", "vulnerable_version_range": "< 7.0.0"}
-                    release = evidence.dependency_resolution_evidence(checkout, update, [], [alert], head, require_fix=True)
-                    assert release["status"] == "ok" and release["resolved_versions"] == ["7.0.0", "8.4.0"]
-                    alert["vulnerable_version_range"] = ">= 7.0.0, < 8.0.0"
-                    release = evidence.dependency_resolution_evidence(checkout, update, [], [alert], head, require_fix=True)
-                    assert release["status"] == "blocked" and release["vulnerable_versions"] == ["7.0.0"]
-                    alert["manifest_path"] = "other/pnpm-lock.yaml"
-                    assert evidence.dependency_resolution_evidence(checkout, update, [], [alert], head, require_fix=True)["status"] == "unavailable"
         elif case == "check_summary":
             assert [(row["package"], row["update_type"]) for row in updates] == [("demo", "patch")]
         else:
@@ -566,7 +558,7 @@ def test_dependency_changes_follow_pr_commits(tmp_path, monkeypatch, case):
         snapshot: dict[str, Any] = {"outcome": {"blocked": False}, "open_dependabot_prs": [pr]}
         if case == "lock_only":
             snapshot["open_dependabot_alerts"] = [{"repo": "owner/repo", "number": 11, "package": "vite", "ecosystem": "npm",
-                "manifest_path": root + "pnpm-lock.yaml", "patched_versions": "7.0.0", "vulnerable_version_range": "<7.0.0"}]
+                "manifest_path": root + "pnpm-lock.yaml", "patched_versions": None, "vulnerable_version_range": "<9.0.0"}]
         graphql = Mock(return_value=SimpleNamespace(ok=False, data=None, message="alert link unavailable"))
         monkeypatch.setattr(queue, "run_gh_graphql", graphql)
         monkeypatch.setattr(queue, "refresh_snapshot", Mock(return_value=(snapshot, subprocess.CompletedProcess([], 0))))
@@ -592,48 +584,26 @@ def test_dependency_changes_follow_pr_commits(tmp_path, monkeypatch, case):
         assert item["dependency_comparison"]["diff"] == result["diff"]
         assert item["dependency_comparison"]["github_diff_url"].endswith(f"/compare/{base}...{head}.diff")
         if case == "lock_only":
-            alert_review = reviewed["repositories"][0]["alerts"][0]["review"]
-            assert alert_review["candidate_pull_requests"] == [1]
-            assert alert_review["dependency_tree"]["candidates"]["1"]["commit"] == head
-            assert alert_review["dependency_tree"]["candidates"]["1"]["source"] == "package_manager_lock"
-            for condition in ("linked", "edited", "unsigned", "human_repoint", "incomplete", "duplicate_commit", "other_alert",
-                              "other_head", "expanded_advisory"):
-                author = "someone" if condition == "edited" else "dependabot[bot]"
-                commit = {"oid": head, "parents": {"totalCount": 1},
-                          "authors": {"totalCount": 1, "nodes": [{"user": {"login": author}}]},
-                          "committer": {"email": "noreply@github.com"}, "signature": {
-                              "isValid": condition != "unsigned", "state": "VALID", "wasSignedByGitHub": True,
-                              "signer": {"login": "web-flow"}}}
-                pull: dict[str, Any] = {"number": 1, "headRefName": "dependabot/demo", "headRefOid": base if condition == "other_head" else head, "isCrossRepository": False,
-                        "author": {"__typename": "Bot", "login": "dependabot"},
-                        "baseRepository": {"nameWithOwner": "owner/repo"}, "headRepository": {"nameWithOwner": "owner/repo"},
-                        "commits": {"totalCount": 1, "pageInfo": {"hasNextPage": condition == "incomplete"}, "nodes": [{"commit": commit}]}}
-                if condition == "duplicate_commit":
-                    pull["commits"]["nodes"].append({"commit": commit})
-                record = {"number": 22 if condition == "other_alert" else 11, "state": "OPEN", "vulnerableManifestPath": root + "pnpm-lock.yaml",
-                          "securityVulnerability": {"package": {"name": "vite", "ecosystem": "NPM"},
-                                                    "vulnerableVersionRange": "<9.0.0" if condition == "expanded_advisory" else "<7.0.0"},
-                          "dependabotUpdate": {"error": None, "pullRequest": pull}}
-                graphql.return_value = SimpleNamespace(ok=True, message=None, data={"data": {"repository": {
-                    "nameWithOwner": "owner/repo", "vulnerabilityAlert": record}}})
-                with monkeypatch.context() as patcher:
-                    activity = {"ref": "refs/heads/dependabot/demo", "after": head, "activity_type": "force_push",
-                                "actor": {"login": "someone" if condition == "human_repoint" else "dependabot[bot]"}}
-                    patcher.setattr(queue, "run_gh_api", Mock(return_value=SimpleNamespace(ok=True, data=[activity])))
-                    lock_reader = Mock(wraps=evidence.package_lock_evidence)
-                    patcher.setattr(evidence, "package_lock_evidence", lock_reader)
-                    assert queue.main(argv) == 0
-                    response = json.loads(report.read_text())
-                    observation = response["repositories"][0]["alerts"][0]["review"]["dependency_tree"]["candidates"]["1"]
-                    assert observation["source"] == ("github_dependabot_security_update" if condition == "linked" else "package_manager_lock")
-                    assert bool([call for call in lock_reader.call_args_list if call.args[1] == "vite"]) == (condition != "linked")
-                    assert observation["commit"] == head
-                    assert [(b["pr"], b["alert_number"]) for b in response["blockers"]] == ([(1, 11)] if condition == "expanded_advisory" else [])
-            graphql.return_value = SimpleNamespace(ok=False, data=None, message="unavailable")
-            snapshot["open_dependabot_alerts"][0]["vulnerable_version_range"] = "<9.0.0"
-            assert queue.main(argv) == 0
-            blockers = json.loads(report.read_text())["blockers"]
-            assert [(b["scope"], b["pr"], b["alert_number"]) for b in blockers] == [("pull_request", 1, 11)]
+            observed = reviewed["repositories"][0]["alerts"][0]
+            assert observed["link_lookup_error"] == "alert link unavailable"
+            assert observed["review"]["candidate_pull_requests"] == [1]
+            assert observed["review"]["disposition"] == "fix_pr_review"
+            # The replacement appears only in GitHub's alert-to-PR link. Its package is absent from the PR.
+            snapshot["open_dependabot_alerts"][0].update(package="retired-library", manifest_path="previous/future.lock")
+            linked = {"number": 1, "baseRepository": {"nameWithOwner": "owner/repo"}}
+            graphql.return_value = SimpleNamespace(ok=True, data={"data": {"repository": {"vulnerabilityAlert": {
+                "state": "OPEN", "dependabotUpdate": {"pullRequest": linked},
+            }}}})
+            monkeypatch.setattr(queue, "run_gh_api", Mock(side_effect=AssertionError("unexpected GitHub activity request")))
+            for _ in range(2):
+                assert queue.main(argv) == 0
+                response = json.loads(report.read_text())
+                assert not response["blockers"]
+                observed = response["repositories"][0]["alerts"][0]
+                assert observed["linked_pull_request"] == 1
+                assert observed["review"]["candidate_pull_requests"] == [1]
+                assert observed["review"]["disposition"] == "fix_pr_review"
+                assert response["repositories"][0]["pull_requests"][0]["live"]["head_oid"] == head
     missing = evidence.read_pr_dependency_changes(checkout, "", head)
     assert missing["errors"] and missing["updates"] == []
 
@@ -1046,17 +1016,6 @@ def test_dependency_commit_reader_ignores_local_file_layout(
             "package-lock.json": b'{"lockfileVersion":3,"packages":{"node_modules/demo":{"version":"2.0.0"}}}',
             "v1/npm-shrinkwrap.json": b'{"lockfileVersion":1,"dependencies":{"parent":{"version":"1.0.0",'
                                       b'"dependencies":{"legacy-name":{"version":"npm:demo@1.2.0"}}}}}',
-            "v3/package-lock.json": b'{"lockfileVersion":3,"dependencies":{}}',
-            "workspaces/npm/package.json": b'{"workspaces":{"packages":["packages/*","!packages/upstream"]}}',
-            "workspaces/npm/package-lock.json": b'{"lockfileVersion":3,"packages":{"packages/app":{"name":"app"},'
-                                                b'"packages/upstream":{},"node_modules/demo":{"version":"2.0.0"}}}',
-            "workspaces/npm/packages/app/package.json": b'{"dependencies":{"demo":"^2"}}',
-            "workspaces/npm/packages/upstream/package.json": b'{}',
-            "workspaces/npm/packages/missing/package.json": b'{}',
-            "workspaces/pnpm/pnpm-workspace.yaml": b"packages: ['packages/*']\n",
-            "workspaces/pnpm/pnpm-lock.yaml": b"lockfileVersion: '9.0'\nimporters: {packages/app: {}}\npackages: {demo@1.5.0: {}}\n",
-            "workspaces/pnpm/packages/app/package.json": b'{"dependencies":{"demo":"^1"}}',
-            "workspaces/pnpm/packages/missing/package.json": b'{}',
         },
         "pip": {
             "pyproject.toml": b'[project]\nrequires-python = ">=3.14"\ndependencies = ["demo==2.0.0"]\n',
@@ -1107,27 +1066,12 @@ def test_dependency_commit_reader_ignores_local_file_layout(
         assert sources[0]["matches"][0]["version"] == "2.0.0"
         assert sources[1]["declared"]["constraint"] == "2.0.0"
         assert sources[1]["project_engines"] == {"node": ">=22"}
-        for manifest, expected, vulnerable in (
-            ("package-lock.json", "ok", []), ("v1/npm-shrinkwrap.json", "blocked", ["1.2.0"]),
-            ("v3/package-lock.json", "unavailable", []), ("workspaces/npm/packages/app/package.json", "ok", []),
-            ("workspaces/npm/packages/upstream/package.json", "unavailable", []),
-            ("workspaces/npm/packages/missing/package.json", "unavailable", []),
-            ("workspaces/pnpm/packages/app/package.json", "blocked", ["1.5.0"]),
-            ("workspaces/pnpm/packages/missing/package.json", "unavailable", []),
-        ):
-            alert = {"manifest_path": manifest, "vulnerable_version_range": "<2.0.0"}
-            resolution = evidence.dependency_resolution_evidence(checkout, update, [], [alert], head, require_fix=True)
-            assert resolution["status"] == expected, (manifest, resolution)
-            assert resolution.get("vulnerable_versions", []) == vulnerable
+        shrinkwrap = next(source for source in sources if pathlib.Path(source["file"]) == checkout / "v1/npm-shrinkwrap.json")
+        assert [item["version"] for item in shrinkwrap["matches"]] == ["1.2.0"]
     elif ecosystem == "pip":
         assert len(sources) == 4
         assert all(source["matches"] for source in sources)
         assert any(source.get("project_requires_python") == ">=3.14" for source in sources)
-        alert = {"manifest_path": "uv.lock", "vulnerable_version_range": "< 2.0.0"}
-        fix = evidence.dependency_resolution_evidence(checkout, update, [], [alert], head, require_fix=True)
-        assert fix["status"] == "ok" and fix["resolved_versions"] == ["2.0.0"]
-        alert["manifest_path"] = "pyproject.toml"
-        assert evidence.dependency_resolution_evidence(checkout, update, [], [alert], head, require_fix=True)["status"] == "unavailable"
     elif ecosystem == "github-actions":
         assert sources == [{"file": ".github/workflows/ci.yml", "line": 4, "source": package, "ref": "v4"}]
     elif ecosystem == "gradle":

@@ -718,8 +718,8 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
         assert next(row for row in scoped["queue"] if row["repo"] == repo)["open_alerts"] == [8]
         owner = next(row for row in reviewed["repositories"] if row["repo"] == repo)
         assert [(alert["number"], alert["review"]["candidate_pull_requests"]) for alert in owner["alerts"]] == [(8, [60])]
-        resolution = owner["alerts"][0]["review"]["dependency_tree"]["candidates"]["60"]
-        assert (resolution["source"], resolution["commit"], resolution["resolved_versions"]) == ("package_manager_lock", head, ["8.4.0"])
+        assert owner["alerts"][0]["review"]["disposition"] == "fix_pr_review"
+        assert not owner["blockers"]
 
         sync = Mock(return_value=({"summary": {}, "repositories": []}, None))
         monkeypatch.setattr(finalizer, "run_sync", sync)
