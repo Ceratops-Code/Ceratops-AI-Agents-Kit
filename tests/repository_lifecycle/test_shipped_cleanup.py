@@ -1110,7 +1110,11 @@ def test_repository_ship_missing_contract_blocks_remote_work(
 
     monkeypatch.setattr(loaded["github_ship"], "ship", receive)
     args.review_replies_request = tmp_path / "review-replies.json"
-    loaded["_call_github_ship"](args, repo, None)
+    # Exercise the prepared handoff separately from the missing-contract gate.
+    tip = git(repo, "rev-parse", "HEAD")
+    args.prepared_remote_heads = {"main": "b" * 40, "release/local": tip}
+    loaded["_call_github_ship"](args, repo, tip)
+    assert received[0].commit == tip
     assert received[0].review_replies_request == args.review_replies_request
     assert not hasattr(received[0], "pending_work_scope")
 
