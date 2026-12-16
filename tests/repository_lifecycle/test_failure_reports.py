@@ -916,6 +916,7 @@ def test_ship_retires_saved_delivery_failure_without_repeating_effect(report_rep
     monkeypatch.setattr(ship_repository, "prepare_operations", lambda *_args, **_kwargs: pytest.fail("must not reinstall"))
     code, outcome, _ = ship_repository._checkpointed_operation_batch(
         repo_root=repo, contract=repo / "sdlc.yml", operations=[operation],
+        requests={operation: ship_repository.OperationRequest(operation)},
         phase="deployment", target_branch="release/local", target_commit="a" * 40,
         synchronized_commit="b" * 40, report_directory=path.parents[2], diagnostic_owner=(repo, "operation"),
     )

@@ -148,7 +148,8 @@ def write_declared_version(root: pathlib.Path, declaration: Mapping[str, Any], v
     return paths
 
 
-def _commit_source(allocation: store_artifacts.ArtifactVersionAllocation, paths: Sequence[str]) -> str:
+def _commit_source(allocation: store_artifacts.ArtifactVersionAllocation, paths: Sequence[str], *,
+                   operation: str, source_commit: str) -> str:
     """Commit only the caller's paths; unrelated staged/unstaged files stay intact."""
     root = allocation.repo_root
     if paths:
@@ -177,6 +178,21 @@ def _commit_source(allocation: store_artifacts.ArtifactVersionAllocation, paths:
         _require_command(changed, root=root)
         commit_paths = sorted(owned.intersection(changed.stdout.split('\0')))
         if commit_paths:
+            from git_branch_operations import SHIP_TASK_BRANCH
+
+            if allocation.branch == SHIP_TASK_BRANCH:
+                # Before Git exposes the native version change, bind the exact
+                # staged tree to its parent in the worktree's pending build.
+                # The builder replaces this with its actual source commit and
+                # output. Receipt completion retires the same entry.
+                from retain_check_results import CurrentCheckResults
+
+                tree = _git(root, 'write-tree')
+                _require_command(tree, root=root)
+                CurrentCheckResults(root).put('pending-build', operation, {'target': allocation.required_targets[0]}, {
+                    'operation': operation, 'version': allocation.version, 'source_parent': source_commit,
+                    'source_tree': tree.stdout.strip(), 'source_attempt': allocation.attempt_id,
+                })
             _require_command(_git(root, 'commit', '--only', '--no-gpg-sign', '-m',
                                   f'Prepare {allocation.release_bundle} {allocation.version}\n\n'
                                   f'Ceratops-Source-Build: {allocation.release_bundle}/{allocation.version} {allocation.attempt_id}',
@@ -428,7 +444,9 @@ def prepare_package_versions(root, contract, declarations, versions, *, targets,
                 capture_output=True, text=True, check=False), root=root)
         owned = {name for paths in paths_by_reference.values() for name in paths}
         owned.update(path.relative_to(root).as_posix() for path in metadata)
-        commit = _commit_source(next(iter(allocations.values())), sorted(owned))
+        owner = next(iter(allocations))
+        commit = _commit_source(allocations[owner], sorted(owned), operation=owner + '.actions.build',
+                                source_commit=source_commit)
         committed = True
         for reference, allocation in list(allocations.items()):
             if not isinstance(allocation, store_artifacts.ArtifactVersionTransaction):
@@ -515,6 +533,7 @@ def execute_build(
     version_source_commit: str | None = None,
     compare_builds_from: str | None = None, prepare_environment: bool = False,
     promotion_parameters: Mapping[str, str] | None = None,
+    deferred_installs: Sequence[str] = (),
     check_answers: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one fresh build/delivery request against source read under its lock.
@@ -610,6 +629,12 @@ def execute_build(
                 # A parameter belonging solely to an unselected action is a caller error.
                 unused = set(promotion_parameters).difference(
                     name for _, batch in batches for item in batch for name, _value in item.parameters)
+                # Ship runs selected installers after synchronization. Their
+                # declared inputs are still part of this promotion request.
+                for name in deferred_installs:
+                    if name in entries:
+                        unused.difference_update(operations._collect_operation_parameters(
+                            entries[name], operations.OperationRequest(name, parameters_if_declared=promotion_parameters)))
                 if unused:
                     raise operations.OperationError("No selected SDLC action declares: " + ", ".join(sorted(unused)))
             # Explicit supplier files suppress their build operation. Read their

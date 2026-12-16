@@ -483,7 +483,7 @@ def test_composed_shipping_preserves_caller_identity_at_delegation(tmp_path, mon
     requested = repo if caller == "primary" else nested if caller == "subdirectory" else workspace
     args = module["build_parser"]().parse_args([
         "--repo-root", str(requested), "--source-branch", "active-task", "--ship-after-promotion",
-        "--deploy-operation", "deliverables.apps.sample.actions.install",
+        "--deploy-operation", "deliverables.apps.sample.actions.install", "--parameter", "destination=local path",
     ])
     commit = run_git(workspace, "rev-parse", "HEAD").stdout.strip()
     original_branch = run_git(workspace, "branch", "--show-current").stdout.strip()
@@ -497,6 +497,7 @@ def test_composed_shipping_preserves_caller_identity_at_delegation(tmp_path, mon
         assert not hasattr(request, "preserve_worktree")
         with request.deployment_timer():
             assert request.deploy_operation == ["deliverables.apps.sample.actions.install"]
+            assert request.parameter == ["destination=local path"]
         if outcome == "failed":
             raise owner.RepositoryShipError("remote gate refused")
         if outcome == "interrupted":

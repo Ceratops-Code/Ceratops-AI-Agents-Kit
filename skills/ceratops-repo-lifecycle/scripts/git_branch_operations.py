@@ -20,6 +20,9 @@ from github_pr_workflow.command import (
 )
 
 
+SHIP_TASK_BRANCH = "codex/ship-release"
+
+
 class PromotionError(RuntimeError):
     """Raised when a local promotion invariant is not satisfied."""
 
@@ -106,7 +109,12 @@ def _selected_worktree(
         if _worktree_status(task, repo_root):
             tip = _branch_head(task, "HEAD")
             fast_forward_branch(task, tip, expected_old_commit=tip)
-        require_authorized_release_history(task, "HEAD", [task_start, *authorized])
+        pending = None
+        if branch == SHIP_TASK_BRANCH:
+            from retain_check_results import CurrentCheckResults
+
+            pending = CurrentCheckResults(task).records("pending-build")
+        require_authorized_release_history(task, "HEAD", [task_start, *authorized], pending_builds=pending)
     return task
 
 
@@ -515,10 +523,16 @@ def remote_branch_heads(
 
 
 def require_authorized_release_history(
-    root: pathlib.Path, tip: str, allowed: list[str],
+    root: pathlib.Path, tip: str, allowed: list[str], *,
+    pending_builds: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Admit explicitly authorized Git ancestry and content-neutral merges."""
-    extra = require_output(_git(root, "rev-list", tip, "--not", *allowed), cwd=root).splitlines()
+    """Check each extra commit independently, including parents of generated work.
+
+    Only the local Ship task can supply build evidence. Never widen the remote
+    or selected-PR ancestry on the strength of a commit message.
+    """
+    extra = require_output(_git(root, "rev-list", "--topo-order", tip, "--not", *allowed), cwd=root).splitlines()
+    prepared_sources = {record["source_commit"] for record in pending_builds or () if "source_commit" in record}
     unapproved = []
     for commit in extra:
         parents = require_output(_git(root, "show", "-s", "--format=%P", commit), cwd=root).split()
@@ -528,7 +542,51 @@ def require_authorized_release_history(
                 _git(root, "show", "-s", "--format=%T", commit), cwd=root
             ).strip():
                 continue
-        unapproved.append(commit)
+        if pending_builds is None or len(parents) != 1:
+            unapproved.append(commit)
+            continue
+        tree, _, message = require_output(_git(root, "show", "-s", "--format=%T%n%B", commit), cwd=root).partition("\n")
+        source = re.search(r"^Ceratops-Source-Build: \S+ (\S+)$", message, re.MULTILINE)
+        if source and (commit in prepared_sources or any(
+            (item.get("source_parent"), item.get("source_tree"), item.get("source_attempt"))
+            == (parents[0], tree, source[1]) for item in pending_builds
+        )):
+            continue
+        # Completed builds retire the pending entry. Their immutable tag
+        # binds the receipt commit and the source it was built from.
+        attempt = re.search(r"^Ceratops-Attempt: (\S+)$", message, re.MULTILINE)
+        if not attempt:
+            unapproved.append(commit)
+            continue
+        from complete_artifact_builds import _git_diff_paths
+        from sdlc_results import _build_blob, read_build_check_summary
+
+        paths = _git_diff_paths(root, parents[0], commit)
+        recorded: set[str] = set()
+        attempts = set()
+        # Git can have the result commit before all group tags exist.
+        # Each pending member still owns both exact byte strings.
+        for item in pending_builds:
+            files = item.get("commit_files")
+            if not files or files["path"] not in paths:
+                continue
+            summary = str(pathlib.PurePosixPath(files["path"]).with_name("check_summary.json"))
+            pair = {files["path"]: files["receipt"].encode(), summary: files["summary"].encode()}
+            if all(_build_blob(root, commit, path, len(raw)) == raw for path, raw in pair.items()):
+                attempts.add(files["attempt"])
+                recorded.update(pair)
+        tags = require_output(_git(root, "tag", "--points-at", commit), cwd=root).splitlines()
+        for path in paths - recorded:
+            if not path.endswith("/build_receipt.json"):
+                continue
+            tag = next((name for name in tags if path.startswith(f".ceratops/build/{name}/")), None)
+            if tag:
+                receipt = read_build_check_summary(root, tag, path, revision=commit)["receipt"]
+                attempts.add(receipt["identity"].get("attemptId"))
+                recorded.update(receipt["committedResultPaths"])
+                prepared_sources.add(receipt["preTestCommit"])
+        if attempt[1] not in attempts or recorded != paths:
+            unapproved.append(commit)
     if unapproved:
         message = f"Unapproved unpublished commits in {tip}: {', '.join(unapproved)}"
         raise PromotionError(message, {"status": "release_authority_required", "message": message,

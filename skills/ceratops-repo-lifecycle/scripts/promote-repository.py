@@ -122,6 +122,7 @@ def _ship_after_promotion(
         title=getattr(args, "title", None),
         body=getattr(args, "body", None),
         deploy_operation=_operation_ids(args.deploy_operation, "deploy-local"),
+        parameter=getattr(args, "parameter", None),
         deployment_timer=partial(_timed_phase, timings, "deployment") if timings is not None and args.deploy_operation else None,
         report_directory=getattr(args, "report_directory", None),
         diagnostic_owner=(args.repo_root, "ship"),
@@ -390,7 +391,7 @@ def promote(
                         if checkout_state.branch != args.release_branch or repo_root != requested_root:
                             raise PromotionError("Start Ship from the primary release checkout before combining changes.")
                         git_branches._clean(repo_root, "before preparing Ship")
-                        task_branch = "codex/ship-release"
+                        task_branch = git_branches.SHIP_TASK_BRANCH
                         worktree = git_branches._selected_worktree(
                             repo_root, task_branch, task_start=accepted, authorized=(base, staging) if staging else (base,),
                         )
@@ -419,6 +420,7 @@ def promote(
                     check_answers=getattr(args, "check_answers", None),
                     compare_builds_from=observed_release if not install_requests else None,
                     promotion_parameters=parameters, prepare_environment=ship_after_promotion,
+                    deferred_installs=args.deploy_operation or (),
                     report_directory=getattr(args, "report_directory", None),
                     diagnostic_owner=(task_root, "promote"),
                 )

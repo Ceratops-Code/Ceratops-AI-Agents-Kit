@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
 import os
@@ -22,6 +23,7 @@ from repository_operation import (
     OperationRequest,
     execute_prepared_operations,
     operation_category,
+    parse_parameters,
     prepare_operations,
     remove_operation_failures,
     repository_commit,
@@ -157,14 +159,17 @@ def _prepare_operation_batch(
     repo_root: pathlib.Path,
     contract: pathlib.Path,
     operations: list[str],
-) -> None:
-    """Prepare the explicitly requested local installers before contacting GitHub."""
-
+    parameter: list[str] | None,
+) -> dict[str, OperationRequest]:
+    """Bind each installer's declared arguments before GitHub and reuse them after sync."""
     try:
-        prepare_operations(
-            repo_root, [OperationRequest(name) for name in dict.fromkeys(operations)], contract,
-            defer_install_inputs=True,
+        values = parse_parameters(parameter or [])
+        prepared = prepare_operations(
+            repo_root, [OperationRequest(name, parameters_if_declared=values)
+                        for name in dict.fromkeys(operations)], contract, defer_install_inputs=True,
         )
+        return {item.operation: OperationRequest(item.operation, parameters=dict(item.parameters))
+                for item in prepared}
     except OperationError as exc:
         raise RepositoryShipError(str(exc), {"phase": "operation_preparation", "remote_mutation": False}) from exc
 
@@ -254,13 +259,14 @@ def _operation_identity(
     contract: pathlib.Path,
     operation: str,
     position: int,
+    request: OperationRequest,
 ) -> dict[str, object]:
     """Bind reusable phase evidence to one exact synchronized release."""
 
     resolved_contract = (
         contract if contract.is_absolute() else repo_root / contract
     ).resolve(strict=True)
-    return {
+    identity: dict[str, object] = {
         "version": 2,
         "phase": phase,
         "target_branch": target_branch,
@@ -270,6 +276,12 @@ def _operation_identity(
         "operation": operation,
         "position": position,
     }
+    # A different destination or version is a different install, even at the
+    # same release. Parameterless installs keep their original identity.
+    if request.parameters:
+        encoded = json.dumps(dict(request.parameters), sort_keys=True).encode()
+        identity["parameter_digest"] = hashlib.sha256(encoded).hexdigest()
+    return identity
 
 
 def _read_operation_checkpoint(
@@ -288,7 +300,7 @@ def _read_operation_checkpoint(
         ) from exc
     if (
         not isinstance(value, dict)
-        or set(value) != {*identity, "result"}
+        or set(value) - {"parameter_digest"} != {*identity, "result"} - {"parameter_digest"}
         or value.get("version") != 2
         or any(
             not isinstance(value.get(key), str)
@@ -305,7 +317,9 @@ def _read_operation_checkpoint(
         or not isinstance(value.get("result"), dict)
     ):
         raise RepositoryShipError("Operation checkpoint has invalid structure.")
-    if any(value.get(key) != expected for key, expected in identity.items()):
+    if value.get("parameter_digest") != identity.get("parameter_digest") or any(
+        value.get(key) != expected for key, expected in identity.items()
+    ):
         return None
     return dict(value["result"])
 
@@ -349,6 +363,7 @@ def _checkpointed_operation_batch(
     repo_root: pathlib.Path,
     contract: pathlib.Path,
     operations: list[str],
+    requests: dict[str, OperationRequest],
     phase: str,
     target_branch: str,
     target_commit: str,
@@ -380,6 +395,7 @@ def _checkpointed_operation_batch(
             contract=contract,
             operation=operation,
             position=position,
+            request=requests[operation],
         )
         checkpoints.append(checkpoint)
         identities.append(identity)
@@ -405,7 +421,7 @@ def _checkpointed_operation_batch(
         require_clean_commit(repo_root, synchronized_commit)
         for offset, operation in enumerate(pending):
             batch = execute_prepared_operations(
-                prepare_operations(repo_root, [OperationRequest(operation)], contract),
+                prepare_operations(repo_root, [requests[operation]], contract),
                 report_directory=report_directory, diagnostic_owner=diagnostic_owner,
                 successful_results=completed_results,
             )
@@ -474,7 +490,7 @@ def _call_github_ship(
         CommandError, github_ship.ShipError, github_ship.ensure_pr.EnsurePrError,
         github_ship.merge.WorkflowError, github_ship.sync.SyncError,
         github_ship.readiness.CommandError, github_ship.codex_review.CommandError,
-        OSError, ValueError,
+        OperationError, OSError, ValueError,
     ) as exc:
         payload = describe_command_failure(exc)
         raise RepositoryShipError(str(exc), payload) from exc
@@ -523,6 +539,8 @@ def _resume_ship_command(
     )
     for operation in _operation_ids(args.deploy_operation, "deploy-local"):
         command.extend(("--deploy-operation", operation))
+    for parameter in args.parameter or ():
+        command.extend(("--parameter", parameter))
     if args.delete_branch:
         command.append("--delete-branch")
     if args.reusable_head:
@@ -635,10 +653,10 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                 release_commit = repository_commit(repo_root)
                 requested_commit = requested_commit or release_commit
             deploy_operations = _operation_ids(args.deploy_operation, "deploy-local")
-            if deploy_operations:
-                _prepare_operation_batch(
-                    repo_root=repo_root, contract=args.sdlc_contract, operations=deploy_operations,
-                )
+            install_requests = _prepare_operation_batch(
+                repo_root=repo_root, contract=args.sdlc_contract, operations=deploy_operations,
+                parameter=args.parameter,
+            ) if deploy_operations else {}
             deployment: dict[str, Any] | None = (
                 None if deploy_operations else _no_op_operations([], "not_selected")
             )
@@ -675,6 +693,7 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                         repo_root=repo_root,
                         contract=args.sdlc_contract,
                         operations=deploy_operations,
+                        requests=install_requests,
                         phase="deployment",
                         target_branch=args.head_branch,
                         target_commit=target_commit,
