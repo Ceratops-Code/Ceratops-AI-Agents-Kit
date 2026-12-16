@@ -43,9 +43,6 @@ surface for standards refresh, repository consistency, creation, and mutation.
 
 ### Skill-Specific Rules
 
-- Keep skill creation, source validation, deployment, fast change, update,
-  contract review, and consistency review inside this multi-action skill and
-  its `references/` files.
 - For skill-source mutation in this repo, treat source skill text, metadata,
   shared sections, `skills/skill-sections.json`, runtime payloads,
   validators, contracts, helper scripts, and docs as one coupled maintenance
