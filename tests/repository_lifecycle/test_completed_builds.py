@@ -566,6 +566,19 @@ def test_release_build_consumes_existing_tagged_receipt_without_starting_builder
     assert builds.recorded_build(replace(prepared, parameters=(*prepared.parameters, ("mode", "debug"))), {})["result"] is None
 
 
+PACKAGE_REVIEW = (
+    "import json,os,pathlib,sys\n"
+    "count=pathlib.Path(sys.argv[1])\n"
+    "with count.open('a') as stream: stream.write('x')\n"
+    "answer=json.loads(os.environ.get('CERATOPS_CHECK_ANSWER','null'))\n"
+    "if answer is not None and not count.with_name('ask-again').exists(): sys.exit(0 if answer['answer']['approve'] else 6)\n"
+    "print(json.dumps({'schema':'ceratops-check-decision','status':'decision_required',"
+    "'question':'Accept these observed changes?', 'answer_schema':{'type':'object','required':['approve'],"
+    "'properties':{'approve':{'type':'boolean'}},'additionalProperties':False},"
+    "'payload':{'details':{'tests':['one','two']},'report':'review.txt'}}))\n"
+)
+
+
 @pytest.mark.parametrize("failure", ["compiler", "decision", "changed-package", "changed-check",
                                       "malformed-answer", "rejected-answer", "repeated-decision", "decision-cli", "ship-decision",
                                       "missing-tool", "tool-version-failed", "wrong-installed-version"])
@@ -646,20 +659,12 @@ def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path,
         return
     if failure != "compiler":
         check_path = repository / "scripts/review.py"
-        check_path.write_text(
-            "import json,os,pathlib,sys\n"
-            "count=pathlib.Path('.git/review-count'); count.write_text(count.read_text()+'x' if count.exists() else 'x')\n"
-            "answer=json.loads(os.environ.get('CERATOPS_CHECK_ANSWER','null'))\n"
-            "if answer is not None and not pathlib.Path('.git/ask-again').exists(): sys.exit(0 if answer['answer']['approve'] else 6)\n"
-            "print(json.dumps({'schema':'ceratops-check-decision','status':'decision_required',"
-            "'question':'Accept these observed changes?', 'answer_schema':{'type':'object','required':['approve'],"
-            "'properties':{'approve':{'type':'boolean'}},'additionalProperties':False},"
-            "'payload':{'details':{'tests':['one','two']},'report':'review.txt'}}))\n"
-        )
+        check_path.write_text(PACKAGE_REVIEW)
+        review_count = tmp_path / "review-count"
         contract_path = repository / runner.DEFAULT_CONTRACT
         contract = json.loads(contract_path.read_text())
         check = contract["deliverables"]["packages"]["claims"]["actions"]["post-build-checks"]["check-groups"]["contents"]
-        check.update(steps=[{"run": [sys.executable, "scripts/review.py"]}],
+        check.update(steps=[{"run": [sys.executable, "scripts/review.py", str(review_count)]}],
             **{"check-results": {"result-owner": "operation", "product-inputs": ["src/**", "pyproject.toml"],
                                  "check-inputs": ["scripts/review.py"]}})
         contract_path.write_text(json.dumps(contract))
@@ -676,15 +681,12 @@ def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path,
             github = importlib.import_module("github_pr_workflow.ship")
             repo = repository
             assert run_git(repo, "restore", "--staged", "--worktree", "unrelated.txt").returncode == 0
-            check_path.write_text(check_path.read_text().replace(".git/review-count", ".review-count"))
             contract["deliverables"]["packages"]["claims"]["actions"]["install"] = {
                 "requires": {"tools": []}, "parameters": ["destination"],
                 "steps": [{"run": [sys.executable, "-c", "raise AssertionError('premature install')", "{destination}"]}],
             }
             contract_path.write_text(json.dumps(contract))
-            with (repo / ".gitignore").open("a") as stream:
-                stream.write(".review-count\n")
-            assert run_git(repo, "commit", "-am", "Use a worktree-local review counter").returncode == 0
+            assert run_git(repo, "commit", "-am", "Declare the installer destination").returncode == 0
             assert run_git(repo, "branch", "release/local").returncode == 0
             (repo / "src/claims.py").write_text("print('updated')\n")
             assert run_git(repo, "commit", "-am", "Update a package on main").returncode == 0
@@ -727,7 +729,7 @@ def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path,
                 with pytest.raises(KeyboardInterrupt, match="before publishing"):
                     cli["main"](resume)
             assert (task / ".build-count").read_text() == "x"
-            assert (task / ".review-count").read_text() == "xx"
+            assert review_count.read_text() == "xx"
             assert run_git(task, "rev-parse", "HEAD").stdout == run_git(repo, "rev-parse", "HEAD").stdout
             # A copied trailer cannot authorize unrelated changes.
             (task / "unrelated.txt").write_text("not a version change")
@@ -754,7 +756,7 @@ def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path,
         again = runner.execute_build(repository, **options)
         assert again["status"] == "decision_required" and again["decision_id"] == waiting["decision_id"], again
         assert (repository / ".build-count").read_text() == "x"
-        assert (repository / ".git/review-count").read_text() == "x"
+        assert review_count.read_text() == "x"
         if failure == "changed-package":
             package = next(storage._artifact_store_path(repository, temporary=True).rglob("*.whl"))
             package.write_bytes(b"changed after the question")
@@ -764,7 +766,7 @@ def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path,
         if failure == "malformed-answer":
             malformed = runner.execute_build(repository, **options, check_answers={waiting["decision_id"]: {"approve": "yes"}})
             assert malformed["status"] in runner.FAILED_STATUSES, malformed
-            assert (repository / ".git/review-count").read_text() == "x"
+            assert review_count.read_text() == "x"
             assert (repository / ".build-count").read_text() == "x"
             assert run_git(repository, "tag", "--list").stdout == ""
         elif failure == "rejected-answer":
@@ -775,7 +777,7 @@ def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path,
             assert not current.records("check-decision")
             return
         elif failure == "repeated-decision":
-            (repository / ".git/ask-again").touch()
+            (tmp_path / "ask-again").touch()
         if failure == "decision-cli":
             command = waiting["next_command"]
             command[-1] = json.dumps(answers)
@@ -789,7 +791,7 @@ def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path,
             if failure != "repeated-decision":
                 assert "answer_not_applied" in json.dumps(answered)
             else:
-                (repository / ".git/ask-again").unlink()
+                (tmp_path / "ask-again").unlink()
             assert answered["decision_id"] != waiting["decision_id"], answered
             answers = {answered["decision_id"]: {"approve": True}}
             answered = runner.execute_build(repository, **options, check_answers=answers)
@@ -1731,7 +1733,7 @@ def test_build_recipe_and_independent_member_versions(tmp_path, capsys, monkeypa
 
 
 @pytest.mark.parametrize("effect", ["result-commit", "artifact-receipt", "first-tag", "second-tag", "cleanup",
-                                    "downstream-check", "zero-post-checks"])
+                                    "downstream-check", "promote-decision", "zero-post-checks"])
 def test_grouped_completion_interruption(tmp_path, monkeypatch, effect):
     repository, options = _worktree_build_case(tmp_path)
     path = repository / runner.DEFAULT_CONTRACT
@@ -1743,8 +1745,10 @@ def test_grouped_completion_interruption(tmp_path, monkeypatch, effect):
     content_check["check-results"] = {"result-owner": "operation", "product-inputs": ["src/claims.py"],
                                       "check-inputs": ["scripts/build.py"]}
     choices = {"repository.release-bundles.suite": {"version": "2.0.0b1"}}
-    consumer = effect in {"downstream-check", "zero-post-checks"}
+    consumer = effect in {"downstream-check", "promote-decision", "zero-post-checks"}
     reject_check = tmp_path / "reject-desktop-check"
+    review_count = tmp_path / "review-count"
+    claims_checks = tmp_path / "claims-check-count"
     if consumer:
         desktop = json.loads(json.dumps(contract["deliverables"]["packages"]["claims"]))
         desktop.update({"root-dir": "desktop", "project": "desktop/pyproject.toml",
@@ -1759,8 +1763,17 @@ def test_grouped_completion_interruption(tmp_path, monkeypatch, effect):
             "(pathlib.Path(sys.argv[1])/name).write_bytes(source.read_bytes()); "
             "print(json.dumps({'schema':'ceratops-builder-output','status':'passed','artifacts':[{'type':'python-wheel',"
             "'path':name}],'installationArtifactPath':name}))", "{artifact_directory}", "{version}", "{artifacts}"]}]
-        if effect == "downstream-check":
-            desktop["actions"]["post-build-checks"]["check-groups"]["contents"]["steps"] = [{"run": [
+        desktop_check = desktop["actions"]["post-build-checks"]["check-groups"]["contents"]
+        if effect == "promote-decision":
+            # Keep observations outside the linked checkout, where .git is a file.
+            _write_fixture_bytes(repository, "scripts/review.py", PACKAGE_REVIEW.encode())
+            desktop_check["steps"] = [{"run": [sys.executable, "scripts/review.py", str(review_count)]}]
+            desktop_check["check-results"] = {"result-owner": "operation", "product-inputs": ["desktop/pyproject.toml"],
+                                              "check-inputs": ["scripts/review.py"]}
+            content_check["steps"] = [{"run": [sys.executable, "-c",
+                "import sys\nwith open(sys.argv[1], 'a') as count: count.write('x')", str(claims_checks)]}]
+        elif effect == "downstream-check":
+            desktop_check["steps"] = [{"run": [
                 sys.executable, "-c", "import pathlib,sys; sys.exit(7 if pathlib.Path(sys.argv[1]).exists() else 0)",
                 str(reject_check)]}]
             reject_check.touch()
@@ -1774,14 +1787,40 @@ def test_grouped_completion_interruption(tmp_path, monkeypatch, effect):
     assert run_git(repository, "add", ".").returncode == 0
     assert run_git(repository, "commit", "-m", "bundle").returncode == 0
     if consumer:
-        if effect == "downstream-check":
+        task = repository
+        if effect == "promote-decision":
+            from tests.repository_lifecycle.support import PROMOTE_REPOSITORY
+
+            assert run_git(repository, "branch", "release/local").returncode == 0
+            before = run_git(repository, "rev-parse", "release/local").stdout.strip()
+            task = tmp_path / "task"
+            assert run_git(repository, "worktree", "add", "-b", "feature", str(task)).returncode == 0
+            (task / "src/claims.py").write_text("print('updated claims')\n")
+            assert run_git(task, "commit", "-am", "Update claims").returncode == 0
+            parameters = options["requests"][0].parameters
+            choices[producer] = {"version": parameters["version"]}
+            command = [sys.executable, str(PROMOTE_REPOSITORY), "--repo-root", str(task), "--source-branch", "feature",
+                       "--bundle", "suite", "--no-run-operation", "--parameter", "target=" + parameters["target"],
+                       "--version-choices", json.dumps(choices)]
+            paused = subprocess.run(command, cwd=task, capture_output=True, text=True)
+            assert paused.returncode == 2, (paused.stdout, paused.stderr)
+            question = json.loads(paused.stdout)
+            assert question["status"] == "decision_required", question
+            assert question["operation"] == "deliverables.packages.desktop.actions.post-build-checks.check-groups.contents"
+            assert question["decision_id"] and question["answer_schema"]["required"] == ["approve"]
+            assert question["answer_schema"]["properties"]["approve"]["type"] == "boolean"
+            assert run_git(repository, "rev-parse", "release/local").stdout.strip() == before
+            assert review_count.read_text() == claims_checks.read_text() == "x"
+        elif effect == "downstream-check":
             failed = runner.execute_build(repository, **options, bundles=["suite"], version_choices=choices)
             assert failed["status"] in runner.FAILED_STATUSES, failed
             assert failed["results"][-1]["operation"].startswith("deliverables.packages.desktop.actions.post-build-checks")
-            assert run_git(repository, "status", "--porcelain", "--untracked-files=all").stdout == ""
-            assert not list((repository / ".ceratops/build").rglob("*.json"))
-            assert run_git(repository, "tag", "--list").stdout == ""
-            current = runner.reuse_operation_checks.CheckResultStore(repository).current
+            reject_check.unlink()
+        if effect != "zero-post-checks":
+            assert run_git(task, "status", "--porcelain", "--untracked-files=all").stdout == ""
+            assert not list((task / ".ceratops/build").rglob("*.json"))
+            assert run_git(task, "tag", "--list").stdout == ""
+            current = runner.reuse_operation_checks.CheckResultStore(task).current
             waiting = {item["operation"]: item for item in current.records("pending-build")}
             original = waiting[producer + ".actions.build"]
             package = pathlib.Path(original["result"]["artifacts"][producer][0])
@@ -1790,16 +1829,31 @@ def test_grouped_completion_interruption(tmp_path, monkeypatch, effect):
             check_id = next(row["check_result"]["result_id"] for row in original["completed_checks"]
                             if row["operation"].endswith(".contents"))
             assert original["completed_checks"] and original_bytes == b"package bytes"
-            reject_check.unlink()
-        finished = runner.execute_build(repository, **options, bundles=["suite"], version_choices=choices)
-        assert finished["status"] == "completed", finished
+        if effect == "promote-decision":
+            resume = question["next_command"]
+            assert resume[:2] == command[:2]
+            answer_index = resume.index("--check-answers") + 1
+            assert list(json.loads(resume[answer_index])) == [question["decision_id"]]
+            resume[answer_index] = json.dumps({question["decision_id"]: {"approve": True}})
+            resumed = subprocess.run(resume, cwd=task, capture_output=True, text=True)
+            assert resumed.returncode == 0, (resumed.stdout, resumed.stderr)
+            promoted = json.loads(resumed.stdout)
+            assert promoted["status"] == "ready"
+            assert promoted["accepted_commit"] != before
+            assert run_git(repository, "rev-parse", "release/local").stdout.strip() == promoted["accepted_commit"]
+            assert review_count.read_text() == "xx" and claims_checks.read_text() == "x"
+        else:
+            finished = runner.execute_build(repository, **options, bundles=["suite"], version_choices=choices)
+            assert finished["status"] == "completed", finished
         selected = results.read_artifact_receipt_chain(repository, tag="bundles/suite/2.0.0b1",
             expected=results.artifact_identity(repository.name, "bundles/suite", "2.0.0b1", "python-3.14-windows"))
         assert len(selected.members) == 2
+        assert {member.build_receipt.value["tag"] for member in selected.members} == {
+            "members/packages/claims/1.2.20b1", "members/packages/desktop/1.0.0b1"}
         assert all(member.final_commit == selected.final_commit for member in selected.members)
-        assert (repository / ".build-count").read_text() == "x"
-        assert run_git(repository, "status", "--porcelain", "--untracked-files=all").stdout == ""
-        if effect == "downstream-check":
+        assert (task / ".build-count").read_text() == "x"
+        assert run_git(task, "status", "--porcelain", "--untracked-files=all").stdout == ""
+        if effect != "zero-post-checks":
             accepted = next(member for member in selected.members if member.identity == original_id)
             assert accepted.artifacts[0].read_bytes() == original_bytes
             receipt = accepted.build_receipt.value
