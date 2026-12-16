@@ -410,23 +410,7 @@ def publish_dependency_batch(
         else:
             git_branches.require_authorized_release_history(primary, release, allowed)
             branch = f"codex/{task}"
-            if worktree.exists():
-                actual_root = pathlib.Path(dependency_command(
-                    worktree, "git", "rev-parse", "--show-toplevel",
-                )).resolve()
-                actual_common = pathlib.Path(dependency_command(
-                    worktree, "git", "rev-parse", "--path-format=absolute", "--git-common-dir",
-                )).resolve()
-                if actual_root != worktree or actual_common != common:
-                    raise WorkflowError(f"task path is not this repository's registered worktree: {worktree}")
-                branch = dependency_command(worktree, "git", "branch", "--show-current")
-                if not branch or branch in {base_ref, "release/local"}:
-                    raise WorkflowError("dependency staging requires an attached task branch")
-                if dependency_command(worktree, "git", "status", "--porcelain"):
-                    raise WorkflowError(f"task worktree contains uncommitted work: {worktree}")
-                git_branches.require_authorized_release_history(worktree, "HEAD", [release, *allowed])
-            else:
-                dependency_command(primary, "git", "worktree", "add", "-b", branch, str(worktree), release)
+            git_branches._selected_worktree(primary, branch, task_start=release, authorized=tuple(allowed))
             result["source_branch"] = branch
             for head in remaining_open:
                 git_branches.merge_release_into_task(worktree, head)

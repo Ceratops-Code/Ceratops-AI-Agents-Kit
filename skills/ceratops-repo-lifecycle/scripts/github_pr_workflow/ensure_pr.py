@@ -447,18 +447,18 @@ def ensure_pr(args: argparse.Namespace) -> dict[str, object]:
         # Pin the fetched remote base so readiness and metadata describe the
         # same commit range GitHub will compare, even when local main is behind.
         base_remote = getattr(args, "base_remote", None) or args.remote_name
-        remote_base = f"refs/remotes/{base_remote}/{args.base_branch}"
-        require_success(
-            _git(
-                repo_root, "fetch", "--no-tags", base_remote,
-                f"+refs/heads/{args.base_branch}:{remote_base}",
-            ),
-            cwd=repo_root,
-        )
-        base_head = require_output(
-            _git(repo_root, "rev-parse", "--verify", f"{remote_base}^{{commit}}"),
-            cwd=repo_root,
-        ).strip()
+        remote_heads = getattr(args, "prepared_remote_heads", None)
+        if remote_heads is None:
+            remote_base = f"refs/remotes/{base_remote}/{args.base_branch}"
+            require_success(
+                _git(repo_root, "fetch", "--no-tags", base_remote, f"+refs/heads/{args.base_branch}:{remote_base}"),
+                cwd=repo_root,
+            )
+            base_head = require_output(
+                _git(repo_root, "rev-parse", "--verify", f"{remote_base}^{{commit}}"), cwd=repo_root,
+            ).strip()
+        else:
+            base_head = remote_heads[args.base_branch]
         if getattr(args, "require_base_in_source", False) and (base_head == local_head or not git_branches._is_ancestor(repo_root, base_head, local_head)):
             return {"status": "release_preparation_required", "branch": args.base_branch,
                     "observed": base_head, "commit": local_head}
@@ -481,9 +481,8 @@ def ensure_pr(args: argparse.Namespace) -> dict[str, object]:
             ):
                 raise EnsurePrError("Validation changed the prepared state; inspect it before publishing")
         lease = []
-        remote_heads = getattr(args, "prepared_remote_heads", None)
         if remote_heads is None and getattr(args, "require_base_in_source", False):
-            staging = git_branches.remote_branch_head(repo_root, args.remote_name, args.head_branch)
+            staging = git_branches.remote_branch_heads(repo_root, args.remote_name, args.head_branch).get(args.head_branch)
             remote_heads = {args.base_branch: base_head, args.head_branch: staging}
             args.prepared_remote_heads = remote_heads
         if remote_heads is not None:

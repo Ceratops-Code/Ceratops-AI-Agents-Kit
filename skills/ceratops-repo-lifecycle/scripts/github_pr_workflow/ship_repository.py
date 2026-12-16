@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import pathlib
@@ -13,6 +14,7 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Any
 
+import git_branch_operations as git_branches
 from git_branch_operations import PromotionError
 from repository_operation import (
     FAILED_STATUSES,
@@ -40,7 +42,6 @@ from github_pr_workflow.command import (
     release_write_context,
     remove_resolved_failures,
     report_phase,
-    run_command,
     sanitize_for_output,
     write_operation_report,
 )
@@ -79,6 +80,12 @@ class ShipOptions:
     report_directory: pathlib.Path | None = None
     diagnostic_owner: tuple[pathlib.Path, str] | None = None
     prepared_remote_heads: dict[str, str | None] | None = None
+    include_unpublished_release: list[str] | None = None
+    parameter: list[str] | None = None
+    command_arguments: list[str] | None = None
+    version_choices: dict[str, Any] | None = None
+    version_source_commit: str | None = None
+    check_answers: dict[str, Any] | None = None
     # A composed Promote times installation separately from remote CI and merge.
     deployment_timer: Callable[[], AbstractContextManager[None]] | None = None
 
@@ -441,13 +448,25 @@ def _call_github_ship(
     request.commit = target_commit
     request.require_base_in_source = True
     try:
-        result = github_ship.ship(request)
-        if result.get("status") == "release_preparation_required" and result["branch"] == args.base_branch:
-            # Use the two commits observed by Ship even if the branches have moved again.
-            ancestor = run_command(["git", "merge-base", result["observed"], result["commit"]], cwd=repo_root)
-            if ancestor.returncode not in {0, 1}:
-                raise CommandError("Git could not read the shared history of the release and its base.", completed=ancestor)
-            result["common_ancestor"] = ancestor.stdout.strip() if ancestor.returncode == 0 else None
+        if request.prepared_remote_heads is not None:
+            return github_ship.ship(request)
+        # Import the sibling entry point in-process so preparation and the GitHub
+        # transaction share the release lock, even when Ship is called directly.
+        promotion = importlib.import_module("promote-repository")
+        request.commit = github_ship._resolve_commit(request, repo_root)
+        request.pinned_commit = args.commit is not None
+        # Reuse the promotion defaults and all shared answers without reparsing
+        # the caller's command line or inventing a source branch for a normal Ship.
+        inputs = argparse.Namespace(**vars(request))
+        inputs.release_branch = args.head_branch
+        inputs.main_branch = args.base_branch
+        inputs.prepare_release_only = False
+        inputs.run_operation = inputs.validation_operation = None
+        result = promotion.promote(inputs, ship_request=request)
+        if result.get("status") in {"shipped", "already_shipped"}:
+            if result.get("commit") != request.commit:
+                raise RepositoryShipError("GitHub did not ship the selected release commit.")
+            result["prepared_commit"] = request.commit
         return result
     except github_ship.wait_pr_checks.ShipBlocked as exc:
         raise RepositoryShipError(str(exc), describe_command_failure(exc)) from exc
@@ -624,9 +643,15 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                 None if deploy_operations else _no_op_operations([], "not_selected")
             )
             if release_commit:
+                if requested_commit == release_commit and git_branches._worktree_status(repo_root, repo_root):
+                    # Finish only a checkout interrupted after our guarded ref update.
+                    git_branches.fast_forward_branch(repo_root, release_commit, expected_old_commit=release_commit)
                 require_clean_commit(repo_root, requested_commit or release_commit)
             shipped = _call_github_ship(args, repo_root, requested_commit)
-            if shipped.get("status") == "release_preparation_required":
+            # A standalone preparation can advance the release. Its owner binds
+            # this result to the exact accepted commit before returning it.
+            requested_commit = shipped.pop("prepared_commit", requested_commit)
+            if shipped.get("status") in {"release_preparation_required", "version_decision_required", "decision_required"}:
                 return shipped
             if shipped.get("status") not in {"shipped", "already_shipped"}:
                 raise RepositoryShipError("GitHub ship returned a non-terminal result.")
@@ -732,6 +757,8 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                 "synchronized_head": synchronized_head,
                 "deployment": deployment,
                 "finalization": finalized,
+                **({"incoming_release_commits": shipped["incoming_release_commits"]}
+                   if shipped.get("incoming_release_commits") else {}),
             }
             if not cleanup_warnings:
                 remove_resolved_failures(

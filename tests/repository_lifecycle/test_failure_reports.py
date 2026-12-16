@@ -741,6 +741,7 @@ def test_promote_returns_error_and_keeps_one_failure_report(report_repo, monkeyp
 def test_ship_forwards_selected_path_and_owner_to_github_gates(report_repo, monkeypatch):
     repo, path = report_repo
     args = ship_repository.ShipOptions(repo_root=repo, head_branch="release/local", report_directory=path.parents[2])
+    args.prepared_remote_heads = {"main": "b" * 40, "release/local": None}
     receive = Mock(return_value={"status": "shipped"})
     monkeypatch.setattr(ship_repository.github_ship, "ship", receive)
     ship_repository._call_github_ship(args, repo, "a" * 40)

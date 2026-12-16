@@ -76,17 +76,38 @@ def _branch_head(repo_root: pathlib.Path, branch: str) -> str:
     ).splitlines()[0]
 
 
-def _selected_worktree(repo_root: pathlib.Path, branch: str) -> pathlib.Path | None:
-    raw = require_output(
-        _git(
-            repo_root,
-            "for-each-ref",
-            "--format=%(worktreepath)",
-            f"refs/heads/{branch}",
-        ),
-        cwd=repo_root,
-    ).strip()
-    return pathlib.Path(raw).resolve() if raw else None
+def _selected_worktree(
+    repo_root: pathlib.Path, branch: str, *, task_start: str | None = None,
+    authorized: tuple[str, ...] = (),
+) -> pathlib.Path | None:
+    """Find the branch owner, optionally preparing a clean, authorized integration task.
+
+    Creation is limited to the named task location. Never repurpose an unrelated
+    branch, a locked checkout, or a directory left by a different repository.
+    """
+    if task_start is None:
+        raw = require_output(_git(repo_root, "for-each-ref", "--format=%(worktreepath)",
+                                  f"refs/heads/{branch}"), cwd=repo_root).strip()
+        return pathlib.Path(raw).resolve() if raw else None
+    owner = _branch_worktrees(repo_root, require_available=branch).get(branch)
+    if not re.fullmatch(r"codex/[a-z0-9_-]+", branch):
+        raise PromotionError(f"Invalid integration branch: {branch}")
+    task = repo_root.parent / "worktrees" / repo_root.name / branch.removeprefix("codex/")
+    if task.resolve() != task or (owner is not None and owner != task):
+        raise PromotionError(f"Unexpected worktree for {branch}: {owner or task}")
+    if owner is None:
+        if task.exists() or _ref_exists(repo_root, f"refs/heads/{branch}"):
+            raise PromotionError(f"Integration branch or task path is already in use: {branch} at {task}")
+        require_success(_git(repo_root, "worktree", "add", "-b", branch, str(task), task_start), cwd=repo_root)
+    else:
+        if (not task.is_dir() or _primary_checkout(task) != repo_root
+                or require_output(_git(task, "branch", "--show-current"), cwd=task).strip() != branch):
+            raise PromotionError(f"Task path is not this repository's registered worktree: {task}")
+        if _worktree_status(task, repo_root):
+            tip = _branch_head(task, "HEAD")
+            fast_forward_branch(task, tip, expected_old_commit=tip)
+        require_authorized_release_history(task, "HEAD", [task_start, *authorized])
+    return task
 
 
 def _primary_checkout(repo_root: pathlib.Path) -> pathlib.Path:
@@ -362,7 +383,7 @@ class SyncError(RuntimeError):
     """Raised when local sync safety conditions are not satisfied."""
 
 
-def _branch_worktrees(repo_root: pathlib.Path) -> dict[str, pathlib.Path]:
+def _branch_worktrees(repo_root: pathlib.Path, *, require_available: str | None = None) -> dict[str, pathlib.Path]:
     """Map each checked-out local branch to the worktree that owns it."""
 
     output = require_output(
@@ -376,6 +397,8 @@ def _branch_worktrees(repo_root: pathlib.Path) -> dict[str, pathlib.Path]:
             current_path = None
             continue
         key, _, value = field.partition(" ")
+        if key in {"locked", "prunable"} and require_available and worktrees.get(require_available) == current_path:
+            raise PromotionError(f"Task worktree is locked or unavailable: {current_path}")
         if key == "worktree":
             current_path = pathlib.Path(value).resolve(strict=False)
         elif key == "branch" and current_path is not None:
@@ -481,22 +504,14 @@ def fast_forward_branch(worktree: pathlib.Path, revision: str, *, expected_old_c
     _clean(worktree, "after fast-forward")
 
 
-def remote_branch_head(
-    repo_root: pathlib.Path, remote_name: str, branch: str
-) -> str | None:
-    output = require_output(
-        _git(
-            repo_root,
-            "ls-remote",
-            "--heads",
-            remote_name,
-            f"refs/heads/{branch}",
-        ),
-        cwd=repo_root,
-    )
-    if not output:
-        return None
-    return output.split()[0]
+def remote_branch_heads(
+    repo_root: pathlib.Path, remote_name: str, *branches: str,
+) -> dict[str, str]:
+    """Read the requested live refs together, omitting absent branches."""
+    output = require_output(_git(repo_root, "ls-remote", "--heads", remote_name,
+                                 *(f"refs/heads/{branch}" for branch in branches)), cwd=repo_root)
+    return {ref.removeprefix("refs/heads/"): oid
+            for oid, ref in (line.split() for line in output.splitlines())}
 
 
 def require_authorized_release_history(
@@ -537,7 +552,10 @@ def merge_release_into_task(worktree: pathlib.Path, release_commit: str) -> str:
         active = run_command(_git(worktree, "rev-parse", "--verify", "MERGE_HEAD"), cwd=worktree)
         if active.returncode == 0 and active.stdout.strip() == release_commit:
             require_success(_git(worktree, "merge", "--abort"), cwd=worktree)
+        shared = run_command(_git(worktree, "merge-base", head, release_commit), cwd=worktree)
         raise PromotionError("Task merge did not finish; release is unchanged.", {
+            "task_worktree": str(worktree), "task_head": head, "incoming_commit": release_commit,
+            "common_ancestor": shared.stdout.strip() if shared.returncode == 0 else None,
             "status": "merge_conflict" if conflicts else "operation_failed",
             "conflict_paths": conflicts, "message": _command_detail(merged)})
     return _branch_head(worktree, "HEAD")

@@ -220,12 +220,14 @@ same expected-old-commit guard and creates release. Setup repair undoes only
 changes made by that setup while their refs still have the values it wrote.
 `--prepare-release-only` requires clean main and stops after this baseline setup.
 
-For shipping, Promote fetches the remote release and main branches and merges
-the authorized commits in the task worktree. Its declared bootstrap runs before
-the candidate checks. A conflict reports its paths and preserves both staging
-branches. Ship runs from the primary checkout under the same lock. Its push
-is bound to the accepted commit and the remote staging tip used in preparation.
-A changed candidate returns to Promote before publication continues.
+For shipping, both commands fetch the remote release and main together.
+Promote uses the caller's task worktree for every attempt. It merges authorized
+history there and runs bootstrap before the candidate checks. A conflict
+preserves both staging branches. After acceptance, fetch both branches again.
+When the task and local release still match the accepted commit and it contains
+both remote tips, Ship publishes it from the primary checkout under the same
+lock without repeating checks. A changed remote tip returns to the same loop.
+The push remains conditional on the observed staging tip.
 Dependency finalization supplies each selected GitHub head as
 `--reviewed-pr-commit COMMIT`. Promote checks the selection under the release
 lock. Unpublished release commits outside the selection require explicit authority.

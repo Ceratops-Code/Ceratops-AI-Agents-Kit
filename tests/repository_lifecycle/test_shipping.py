@@ -196,7 +196,7 @@ def test_repository_ship_metadata_reaches_shared_pr_producer(
     events: list[str] = []
     monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", lambda *args: "example/repository")
     monkeypatch.setattr(ship, "_resolve_commit", lambda *args: "a" * 40)
-    monkeypatch.setattr(ship, "_fresh_remote_base_head", lambda *args: "b"*40)
+    args.prepared_remote_heads = {"main": "b" * 40, "release/local": None}
     monkeypatch.setattr(ship.git_branches, "_is_ancestor", lambda *args: False)
     monkeypatch.setattr(ship, "require_output", lambda argv, **kwargs: "release/local" if "--show-current" in argv else "a"*40)
     monkeypatch.setattr(
