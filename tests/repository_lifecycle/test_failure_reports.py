@@ -741,6 +741,7 @@ def test_promote_returns_error_and_keeps_one_failure_report(report_repo, monkeyp
 def test_ship_forwards_selected_path_and_owner_to_github_gates(report_repo, monkeypatch):
     repo, path = report_repo
     args = ship_repository.ShipOptions(repo_root=repo, head_branch="release/local", report_directory=path.parents[2])
+    args.prepared_remote_heads = {"main": "b" * 40, "release/local": None}
     receive = Mock(return_value={"status": "shipped"})
     monkeypatch.setattr(ship_repository.github_ship, "ship", receive)
     ship_repository._call_github_ship(args, repo, "a" * 40)
@@ -915,6 +916,7 @@ def test_ship_retires_saved_delivery_failure_without_repeating_effect(report_rep
     monkeypatch.setattr(ship_repository, "prepare_operations", lambda *_args, **_kwargs: pytest.fail("must not reinstall"))
     code, outcome, _ = ship_repository._checkpointed_operation_batch(
         repo_root=repo, contract=repo / "sdlc.yml", operations=[operation],
+        requests={operation: ship_repository.OperationRequest(operation)},
         phase="deployment", target_branch="release/local", target_commit="a" * 40,
         synchronized_commit="b" * 40, report_directory=path.parents[2], diagnostic_owner=(repo, "operation"),
     )

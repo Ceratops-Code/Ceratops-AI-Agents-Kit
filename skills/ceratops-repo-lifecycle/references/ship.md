@@ -30,12 +30,14 @@ Synchronize local main and perform requested installation and task cleanup.
 - Start a fresh Ship from the clean `release/local` checkout. The helper
   takes the commit from Git, including a commit made directly on that branch.
   An explicit `--commit` identifies the exact shipment on retry.
-- In composed shipping, Promote supplies the tested commit and the remote
-  staging tip used to prepare it. A concurrent staging update or new main
-  content returns to preparation in the task worktree. A standalone Ship
-  reports when its candidate needs that preparation. When the default branch
-  diverges, the response includes the observed base, the candidate and their
-  last shared commit (`common_ancestor`, or `null` for unrelated histories).
+- Both commands fetch the remote base and staging branches together. Ship
+  uses the selected local release directly when it already includes their
+  history. Missing history enters normal promotion under the same lock.
+  Only include other unpublished staging commits with explicit authority
+  through `--include-unpublished-release COMMIT`. Use the exact commit supplied
+  for that release. Supply declared build inputs through `--parameter NAME=VALUE`.
+  For a check or version decision, use the returned Ship command with the
+  requested answers. Leave the worktree intact while a decision is pending.
   If GitHub merges the PR but the reply is lost, an ordinary Ship retry finds
   the merged PR and finishes local synchronization and cleanup.
 - After the merge, local synchronization and any requested installation, Ship
@@ -44,11 +46,11 @@ Synchronize local main and perform requested installation and task cleanup.
 
 ### Callable implementation and lock lifetime
 
-`ship-repository.py` is the public parser and JSON/exit-code adapter. It and
-Promote call the same `github_pr_workflow/ship_repository.py::ship_repository()`
-implementation with shared `ShipOptions`; that implementation calls
-`github_pr_workflow.ship.ship()` directly with an explicit repository path.
-Neither internal call builds argv or captures printed JSON. External commands
+Both commands share the preparation loop in `promote-repository.py` and
+the same authority, parameter, version and check-answer inputs. They use
+`github_pr_workflow.ship_repository.ship_repository()` with `ShipOptions`
+for publication, installation and cleanup. Calls share one process and
+release lock without parsing console output. External commands
 use `command.py::run_command_for_json()` and always start a separate program.
 The outer release lock stays held during the automatic attempt and its current
 CI/review waits. Confirmed local command shutdown allows a clean unlock on
@@ -159,10 +161,16 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
    thread and top-comment identities to prepared replies; the helper pushes the
    exact head and addresses the requested threads. GitHub records posted replies
    and resolved threads. The helper removes the consumed request.
-2. Fetch the current base branch. For a commit already included there, look up
-   its merged PR on GitHub by repository, branch and commit, then finish local
-   synchronization. For a release tip still ahead, reuse its open PR or publish
-   it and open one. A fresh call reads the current PR and its checks.
+2. A release already in the default branch goes straight to merged PR lookup
+   and local synchronization. Otherwise, combine missing authorized history in
+   the existing promotion task. Only standalone Ship creates or reuses
+   `<repo-parent>/worktrees/<repo-name>/ship-release` on `codex/ship-release`,
+   and only when preparation is needed. Preserve work on conflict or interruption.
+   Ship retires the worktree with other merged work after synchronization.
+   After promotion, fetch both branches again. Publish the accepted tip when
+   the task and local release still match it and it contains both remote tips.
+   Reuse unchanged results when new remote commits require more preparation.
+   Reuse an open PR for this release or open one. Read its current checks.
 3. Use the selected release commit for the PR. Prepare any requested Install
    declarations before opening it.
 4. (D) The delegated GitHub workflow must resolve exact-head gates with bounded,
@@ -171,9 +179,9 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
    GitHub reads that fail with HTTP 502, 503, or 504 retry once after ten
    seconds. PR creation uses the same delay and retries only after a fresh
    lookup confirms the intended PR is absent.
-5. After those gates pass, fetch the current GitHub base. If main has changes
-   outside the selected release commit, return the branches that need integration.
-   Incorporate those changes in `release/local` and retry. Merge the exact PR head.
+5. After the gates pass, compare both live remote tips with the prepared
+   base and the published release. A change returns to the same preparation
+   loop. Merge only the exact PR head.
    The shared merge command supplies the approved head to `gh pr merge --admin`.
 6. After merge, Ship fast-forwards local main to GitHub's main. If a checkout
    already uses main, Ship updates it there. Otherwise it advances the branch

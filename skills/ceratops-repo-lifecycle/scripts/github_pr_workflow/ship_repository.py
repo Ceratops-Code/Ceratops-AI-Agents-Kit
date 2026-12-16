@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib
 import json
 import os
 import pathlib
@@ -13,6 +15,7 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Any
 
+import git_branch_operations as git_branches
 from git_branch_operations import PromotionError
 from repository_operation import (
     FAILED_STATUSES,
@@ -20,6 +23,7 @@ from repository_operation import (
     OperationRequest,
     execute_prepared_operations,
     operation_category,
+    parse_parameters,
     prepare_operations,
     remove_operation_failures,
     repository_commit,
@@ -40,7 +44,6 @@ from github_pr_workflow.command import (
     release_write_context,
     remove_resolved_failures,
     report_phase,
-    run_command,
     sanitize_for_output,
     write_operation_report,
 )
@@ -79,6 +82,12 @@ class ShipOptions:
     report_directory: pathlib.Path | None = None
     diagnostic_owner: tuple[pathlib.Path, str] | None = None
     prepared_remote_heads: dict[str, str | None] | None = None
+    include_unpublished_release: list[str] | None = None
+    parameter: list[str] | None = None
+    command_arguments: list[str] | None = None
+    version_choices: dict[str, Any] | None = None
+    version_source_commit: str | None = None
+    check_answers: dict[str, Any] | None = None
     # A composed Promote times installation separately from remote CI and merge.
     deployment_timer: Callable[[], AbstractContextManager[None]] | None = None
 
@@ -150,14 +159,17 @@ def _prepare_operation_batch(
     repo_root: pathlib.Path,
     contract: pathlib.Path,
     operations: list[str],
-) -> None:
-    """Prepare the explicitly requested local installers before contacting GitHub."""
-
+    parameter: list[str] | None,
+) -> dict[str, OperationRequest]:
+    """Bind each installer's declared arguments before GitHub and reuse them after sync."""
     try:
-        prepare_operations(
-            repo_root, [OperationRequest(name) for name in dict.fromkeys(operations)], contract,
-            defer_install_inputs=True,
+        values = parse_parameters(parameter or [])
+        prepared = prepare_operations(
+            repo_root, [OperationRequest(name, parameters_if_declared=values)
+                        for name in dict.fromkeys(operations)], contract, defer_install_inputs=True,
         )
+        return {item.operation: OperationRequest(item.operation, parameters=dict(item.parameters))
+                for item in prepared}
     except OperationError as exc:
         raise RepositoryShipError(str(exc), {"phase": "operation_preparation", "remote_mutation": False}) from exc
 
@@ -247,13 +259,14 @@ def _operation_identity(
     contract: pathlib.Path,
     operation: str,
     position: int,
+    request: OperationRequest,
 ) -> dict[str, object]:
     """Bind reusable phase evidence to one exact synchronized release."""
 
     resolved_contract = (
         contract if contract.is_absolute() else repo_root / contract
     ).resolve(strict=True)
-    return {
+    identity: dict[str, object] = {
         "version": 2,
         "phase": phase,
         "target_branch": target_branch,
@@ -263,6 +276,12 @@ def _operation_identity(
         "operation": operation,
         "position": position,
     }
+    # A different destination or version is a different install, even at the
+    # same release. Parameterless installs keep their original identity.
+    if request.parameters:
+        encoded = json.dumps(dict(request.parameters), sort_keys=True).encode()
+        identity["parameter_digest"] = hashlib.sha256(encoded).hexdigest()
+    return identity
 
 
 def _read_operation_checkpoint(
@@ -281,7 +300,7 @@ def _read_operation_checkpoint(
         ) from exc
     if (
         not isinstance(value, dict)
-        or set(value) != {*identity, "result"}
+        or set(value) - {"parameter_digest"} != {*identity, "result"} - {"parameter_digest"}
         or value.get("version") != 2
         or any(
             not isinstance(value.get(key), str)
@@ -298,7 +317,9 @@ def _read_operation_checkpoint(
         or not isinstance(value.get("result"), dict)
     ):
         raise RepositoryShipError("Operation checkpoint has invalid structure.")
-    if any(value.get(key) != expected for key, expected in identity.items()):
+    if value.get("parameter_digest") != identity.get("parameter_digest") or any(
+        value.get(key) != expected for key, expected in identity.items()
+    ):
         return None
     return dict(value["result"])
 
@@ -342,6 +363,7 @@ def _checkpointed_operation_batch(
     repo_root: pathlib.Path,
     contract: pathlib.Path,
     operations: list[str],
+    requests: dict[str, OperationRequest],
     phase: str,
     target_branch: str,
     target_commit: str,
@@ -373,6 +395,7 @@ def _checkpointed_operation_batch(
             contract=contract,
             operation=operation,
             position=position,
+            request=requests[operation],
         )
         checkpoints.append(checkpoint)
         identities.append(identity)
@@ -398,7 +421,7 @@ def _checkpointed_operation_batch(
         require_clean_commit(repo_root, synchronized_commit)
         for offset, operation in enumerate(pending):
             batch = execute_prepared_operations(
-                prepare_operations(repo_root, [OperationRequest(operation)], contract),
+                prepare_operations(repo_root, [requests[operation]], contract),
                 report_directory=report_directory, diagnostic_owner=diagnostic_owner,
                 successful_results=completed_results,
             )
@@ -441,13 +464,25 @@ def _call_github_ship(
     request.commit = target_commit
     request.require_base_in_source = True
     try:
-        result = github_ship.ship(request)
-        if result.get("status") == "release_preparation_required" and result["branch"] == args.base_branch:
-            # Use the two commits observed by Ship even if the branches have moved again.
-            ancestor = run_command(["git", "merge-base", result["observed"], result["commit"]], cwd=repo_root)
-            if ancestor.returncode not in {0, 1}:
-                raise CommandError("Git could not read the shared history of the release and its base.", completed=ancestor)
-            result["common_ancestor"] = ancestor.stdout.strip() if ancestor.returncode == 0 else None
+        if request.prepared_remote_heads is not None:
+            return github_ship.ship(request)
+        # Import the sibling entry point in-process so preparation and the GitHub
+        # transaction share the release lock, even when Ship is called directly.
+        promotion = importlib.import_module("promote-repository")
+        request.commit = github_ship._resolve_commit(request, repo_root)
+        request.pinned_commit = args.commit is not None
+        # Reuse the promotion defaults and all shared answers without reparsing
+        # the caller's command line or inventing a source branch for a normal Ship.
+        inputs = argparse.Namespace(**vars(request))
+        inputs.release_branch = args.head_branch
+        inputs.main_branch = args.base_branch
+        inputs.prepare_release_only = False
+        inputs.run_operation = inputs.validation_operation = None
+        result = promotion.promote(inputs, ship_request=request)
+        if result.get("status") in {"shipped", "already_shipped"}:
+            if result.get("commit") != request.commit:
+                raise RepositoryShipError("GitHub did not ship the selected release commit.")
+            result["prepared_commit"] = request.commit
         return result
     except github_ship.wait_pr_checks.ShipBlocked as exc:
         raise RepositoryShipError(str(exc), describe_command_failure(exc)) from exc
@@ -455,7 +490,7 @@ def _call_github_ship(
         CommandError, github_ship.ShipError, github_ship.ensure_pr.EnsurePrError,
         github_ship.merge.WorkflowError, github_ship.sync.SyncError,
         github_ship.readiness.CommandError, github_ship.codex_review.CommandError,
-        OSError, ValueError,
+        OperationError, OSError, ValueError,
     ) as exc:
         payload = describe_command_failure(exc)
         raise RepositoryShipError(str(exc), payload) from exc
@@ -504,6 +539,8 @@ def _resume_ship_command(
     )
     for operation in _operation_ids(args.deploy_operation, "deploy-local"):
         command.extend(("--deploy-operation", operation))
+    for parameter in args.parameter or ():
+        command.extend(("--parameter", parameter))
     if args.delete_branch:
         command.append("--delete-branch")
     if args.reusable_head:
@@ -616,17 +653,23 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                 release_commit = repository_commit(repo_root)
                 requested_commit = requested_commit or release_commit
             deploy_operations = _operation_ids(args.deploy_operation, "deploy-local")
-            if deploy_operations:
-                _prepare_operation_batch(
-                    repo_root=repo_root, contract=args.sdlc_contract, operations=deploy_operations,
-                )
+            install_requests = _prepare_operation_batch(
+                repo_root=repo_root, contract=args.sdlc_contract, operations=deploy_operations,
+                parameter=args.parameter,
+            ) if deploy_operations else {}
             deployment: dict[str, Any] | None = (
                 None if deploy_operations else _no_op_operations([], "not_selected")
             )
             if release_commit:
+                if requested_commit == release_commit and git_branches._worktree_status(repo_root, repo_root):
+                    # Finish only a checkout interrupted after our guarded ref update.
+                    git_branches.fast_forward_branch(repo_root, release_commit, expected_old_commit=release_commit)
                 require_clean_commit(repo_root, requested_commit or release_commit)
             shipped = _call_github_ship(args, repo_root, requested_commit)
-            if shipped.get("status") == "release_preparation_required":
+            # A standalone preparation can advance the release. Its owner binds
+            # this result to the exact accepted commit before returning it.
+            requested_commit = shipped.pop("prepared_commit", requested_commit)
+            if shipped.get("status") in {"release_preparation_required", "version_decision_required", "decision_required"}:
                 return shipped
             if shipped.get("status") not in {"shipped", "already_shipped"}:
                 raise RepositoryShipError("GitHub ship returned a non-terminal result.")
@@ -650,6 +693,7 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                         repo_root=repo_root,
                         contract=args.sdlc_contract,
                         operations=deploy_operations,
+                        requests=install_requests,
                         phase="deployment",
                         target_branch=args.head_branch,
                         target_commit=target_commit,
@@ -732,6 +776,8 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
                 "synchronized_head": synchronized_head,
                 "deployment": deployment,
                 "finalization": finalized,
+                **({"incoming_release_commits": shipped["incoming_release_commits"]}
+                   if shipped.get("incoming_release_commits") else {}),
             }
             if not cleanup_warnings:
                 remove_resolved_failures(

@@ -20,6 +20,9 @@ from github_pr_workflow.command import (
 )
 
 
+SHIP_TASK_BRANCH = "codex/ship-release"
+
+
 class PromotionError(RuntimeError):
     """Raised when a local promotion invariant is not satisfied."""
 
@@ -76,17 +79,43 @@ def _branch_head(repo_root: pathlib.Path, branch: str) -> str:
     ).splitlines()[0]
 
 
-def _selected_worktree(repo_root: pathlib.Path, branch: str) -> pathlib.Path | None:
-    raw = require_output(
-        _git(
-            repo_root,
-            "for-each-ref",
-            "--format=%(worktreepath)",
-            f"refs/heads/{branch}",
-        ),
-        cwd=repo_root,
-    ).strip()
-    return pathlib.Path(raw).resolve() if raw else None
+def _selected_worktree(
+    repo_root: pathlib.Path, branch: str, *, task_start: str | None = None,
+    authorized: tuple[str, ...] = (),
+) -> pathlib.Path | None:
+    """Find the branch owner, optionally preparing a clean, authorized integration task.
+
+    Creation is limited to the named task location. Never repurpose an unrelated
+    branch, a locked checkout, or a directory left by a different repository.
+    """
+    if task_start is None:
+        raw = require_output(_git(repo_root, "for-each-ref", "--format=%(worktreepath)",
+                                  f"refs/heads/{branch}"), cwd=repo_root).strip()
+        return pathlib.Path(raw).resolve() if raw else None
+    owner = _branch_worktrees(repo_root, require_available=branch).get(branch)
+    if not re.fullmatch(r"codex/[a-z0-9_-]+", branch):
+        raise PromotionError(f"Invalid integration branch: {branch}")
+    task = repo_root.parent / "worktrees" / repo_root.name / branch.removeprefix("codex/")
+    if task.resolve() != task or (owner is not None and owner != task):
+        raise PromotionError(f"Unexpected worktree for {branch}: {owner or task}")
+    if owner is None:
+        if task.exists() or _ref_exists(repo_root, f"refs/heads/{branch}"):
+            raise PromotionError(f"Integration branch or task path is already in use: {branch} at {task}")
+        require_success(_git(repo_root, "worktree", "add", "-b", branch, str(task), task_start), cwd=repo_root)
+    else:
+        if (not task.is_dir() or _primary_checkout(task) != repo_root
+                or require_output(_git(task, "branch", "--show-current"), cwd=task).strip() != branch):
+            raise PromotionError(f"Task path is not this repository's registered worktree: {task}")
+        if _worktree_status(task, repo_root):
+            tip = _branch_head(task, "HEAD")
+            fast_forward_branch(task, tip, expected_old_commit=tip)
+        pending = None
+        if branch == SHIP_TASK_BRANCH:
+            from retain_check_results import CurrentCheckResults
+
+            pending = CurrentCheckResults(task).records("pending-build")
+        require_authorized_release_history(task, "HEAD", [task_start, *authorized], pending_builds=pending)
+    return task
 
 
 def _primary_checkout(repo_root: pathlib.Path) -> pathlib.Path:
@@ -362,7 +391,7 @@ class SyncError(RuntimeError):
     """Raised when local sync safety conditions are not satisfied."""
 
 
-def _branch_worktrees(repo_root: pathlib.Path) -> dict[str, pathlib.Path]:
+def _branch_worktrees(repo_root: pathlib.Path, *, require_available: str | None = None) -> dict[str, pathlib.Path]:
     """Map each checked-out local branch to the worktree that owns it."""
 
     output = require_output(
@@ -376,6 +405,8 @@ def _branch_worktrees(repo_root: pathlib.Path) -> dict[str, pathlib.Path]:
             current_path = None
             continue
         key, _, value = field.partition(" ")
+        if key in {"locked", "prunable"} and require_available and worktrees.get(require_available) == current_path:
+            raise PromotionError(f"Task worktree is locked or unavailable: {current_path}")
         if key == "worktree":
             current_path = pathlib.Path(value).resolve(strict=False)
         elif key == "branch" and current_path is not None:
@@ -481,29 +512,27 @@ def fast_forward_branch(worktree: pathlib.Path, revision: str, *, expected_old_c
     _clean(worktree, "after fast-forward")
 
 
-def remote_branch_head(
-    repo_root: pathlib.Path, remote_name: str, branch: str
-) -> str | None:
-    output = require_output(
-        _git(
-            repo_root,
-            "ls-remote",
-            "--heads",
-            remote_name,
-            f"refs/heads/{branch}",
-        ),
-        cwd=repo_root,
-    )
-    if not output:
-        return None
-    return output.split()[0]
+def remote_branch_heads(
+    repo_root: pathlib.Path, remote_name: str, *branches: str,
+) -> dict[str, str]:
+    """Read the requested live refs together, omitting absent branches."""
+    output = require_output(_git(repo_root, "ls-remote", "--heads", remote_name,
+                                 *(f"refs/heads/{branch}" for branch in branches)), cwd=repo_root)
+    return {ref.removeprefix("refs/heads/"): oid
+            for oid, ref in (line.split() for line in output.splitlines())}
 
 
 def require_authorized_release_history(
-    root: pathlib.Path, tip: str, allowed: list[str],
+    root: pathlib.Path, tip: str, allowed: list[str], *,
+    pending_builds: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Admit explicitly authorized Git ancestry and content-neutral merges."""
-    extra = require_output(_git(root, "rev-list", tip, "--not", *allowed), cwd=root).splitlines()
+    """Check each extra commit independently, including parents of generated work.
+
+    Only the local Ship task can supply build evidence. Never widen the remote
+    or selected-PR ancestry on the strength of a commit message.
+    """
+    extra = require_output(_git(root, "rev-list", "--topo-order", tip, "--not", *allowed), cwd=root).splitlines()
+    prepared_sources = {record["source_commit"] for record in pending_builds or () if "source_commit" in record}
     unapproved = []
     for commit in extra:
         parents = require_output(_git(root, "show", "-s", "--format=%P", commit), cwd=root).split()
@@ -513,7 +542,51 @@ def require_authorized_release_history(
                 _git(root, "show", "-s", "--format=%T", commit), cwd=root
             ).strip():
                 continue
-        unapproved.append(commit)
+        if pending_builds is None or len(parents) != 1:
+            unapproved.append(commit)
+            continue
+        tree, _, message = require_output(_git(root, "show", "-s", "--format=%T%n%B", commit), cwd=root).partition("\n")
+        source = re.search(r"^Ceratops-Source-Build: \S+ (\S+)$", message, re.MULTILINE)
+        if source and (commit in prepared_sources or any(
+            (item.get("source_parent"), item.get("source_tree"), item.get("source_attempt"))
+            == (parents[0], tree, source[1]) for item in pending_builds
+        )):
+            continue
+        # Completed builds retire the pending entry. Their immutable tag
+        # binds the receipt commit and the source it was built from.
+        attempt = re.search(r"^Ceratops-Attempt: (\S+)$", message, re.MULTILINE)
+        if not attempt:
+            unapproved.append(commit)
+            continue
+        from complete_artifact_builds import _git_diff_paths
+        from sdlc_results import _build_blob, read_build_check_summary
+
+        paths = _git_diff_paths(root, parents[0], commit)
+        recorded: set[str] = set()
+        attempts = set()
+        # Git can have the result commit before all group tags exist.
+        # Each pending member still owns both exact byte strings.
+        for item in pending_builds:
+            files = item.get("commit_files")
+            if not files or files["path"] not in paths:
+                continue
+            summary = str(pathlib.PurePosixPath(files["path"]).with_name("check_summary.json"))
+            pair = {files["path"]: files["receipt"].encode(), summary: files["summary"].encode()}
+            if all(_build_blob(root, commit, path, len(raw)) == raw for path, raw in pair.items()):
+                attempts.add(files["attempt"])
+                recorded.update(pair)
+        tags = require_output(_git(root, "tag", "--points-at", commit), cwd=root).splitlines()
+        for path in paths - recorded:
+            if not path.endswith("/build_receipt.json"):
+                continue
+            tag = next((name for name in tags if path.startswith(f".ceratops/build/{name}/")), None)
+            if tag:
+                receipt = read_build_check_summary(root, tag, path, revision=commit)["receipt"]
+                attempts.add(receipt["identity"].get("attemptId"))
+                recorded.update(receipt["committedResultPaths"])
+                prepared_sources.add(receipt["preTestCommit"])
+        if attempt[1] not in attempts or recorded != paths:
+            unapproved.append(commit)
     if unapproved:
         message = f"Unapproved unpublished commits in {tip}: {', '.join(unapproved)}"
         raise PromotionError(message, {"status": "release_authority_required", "message": message,
@@ -537,7 +610,10 @@ def merge_release_into_task(worktree: pathlib.Path, release_commit: str) -> str:
         active = run_command(_git(worktree, "rev-parse", "--verify", "MERGE_HEAD"), cwd=worktree)
         if active.returncode == 0 and active.stdout.strip() == release_commit:
             require_success(_git(worktree, "merge", "--abort"), cwd=worktree)
+        shared = run_command(_git(worktree, "merge-base", head, release_commit), cwd=worktree)
         raise PromotionError("Task merge did not finish; release is unchanged.", {
+            "task_worktree": str(worktree), "task_head": head, "incoming_commit": release_commit,
+            "common_ancestor": shared.stdout.strip() if shared.returncode == 0 else None,
             "status": "merge_conflict" if conflicts else "operation_failed",
             "conflict_paths": conflicts, "message": _command_detail(merged)})
     return _branch_head(worktree, "HEAD")

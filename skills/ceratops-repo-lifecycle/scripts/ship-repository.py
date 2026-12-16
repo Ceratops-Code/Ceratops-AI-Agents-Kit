@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import pathlib
 import sys
@@ -38,6 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-branch", default=defaults.base_branch)
     parser.add_argument("--remote-name", default=defaults.remote_name)
     parser.add_argument("--commit")
+    importlib.import_module("promote-repository").build_parser(publication_parser=parser)
     parser.add_argument("--title")
     parser.add_argument("--body")
     parser.add_argument(
@@ -81,6 +83,7 @@ def main(argv: list[str] | None = None) -> int:
     if owner_root is not None:
         values["diagnostic_owner"] = (owner_root, action)
     args = ShipOptions(**values)
+    args.command_arguments = argv if argv is not None else sys.argv[1:]
     try:
         result = ship_repository(args)
     except RepositoryShipError as exc:
@@ -99,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     print(json.dumps(result, separators=(",", ":")))
-    return 2 if result.get("status") in {"pending_work", "decision_required", "release_preparation_required"} else 0
+    return 2 if result.get("status") in {"pending_work", "version_decision_required", "decision_required", "release_preparation_required"} else 0
 
 
 if __name__ == "__main__":

@@ -302,7 +302,7 @@ def test_ensure_pr_metadata_preserves_overrides_and_existing_fields(
         assert run_git(repo, "ls-remote", "origin", "refs/heads/release/local").stdout.split()[0] == head
         assert run_git(repo, "rev-parse", "--abbrev-ref", "release/local@{upstream}").stdout.strip() == "origin/release/local"
     assert run_git(repo, "rev-parse", "staging").stdout.strip() == local_base
-    assert run_git(repo, "rev-parse", "origin/staging").stdout.strip() == remote_base
+    assert run_git(repo, "rev-parse", "origin/staging").stdout.strip() == (local_base if accepted_push else remote_base)
     assert len(pushes) == 1
     needs_defaults = not existing and (title is None or body is None)
     assert any("log" in command for command in git_reads) == needs_defaults
@@ -425,14 +425,14 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
     monkeypatch.setattr(
         ship,
         "_live_pr",
-        lambda *args: {"state": "OPEN", "headRefOid": head},
+        lambda *args: {"state": "OPEN", "headRefOid": run_git(remote, "rev-parse", "release/local").stdout.strip()},
     )
     monkeypatch.setattr(
         ship,
         "run_parallel_gates",
         lambda *args, **kwargs: {
             "disposition": "admin_authorized",
-            "ci": ci,
+            "ci": {**ci, "head_oid": args[3]},
             "codex": {"active_threads": 0, "unresolved_threads": 0},
         },
     )
@@ -446,15 +446,25 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
         expected_head: str,
         readiness_summary: dict[str, object],
     ) -> dict[str, Any]:
+        nonlocal merge_commit
         events.append("merge")
         assert args.admin is True
         assert args.auto is False
-        assert expected_head == head
-        assert readiness_summary is ci
-        # GitHub's protected merge can refuse an outdated base after Ship's last fetch.
+        assert expected_head == run_git(remote, "rev-parse", "release/local").stdout.strip()
+        assert readiness_summary["head_oid"] == expected_head
+        expected_base = base
         if other_main is not None:
-            assert run_git(remote, "update-ref", "refs/heads/main", other_main, base).returncode == 0
-        applied = run_git(remote, "update-ref", "refs/heads/main", merge_commit, base)
+            if len(events) == 1:
+                # The server changes after the last live read and refuses the stale merge.
+                assert run_git(remote, "update-ref", "refs/heads/main", other_main, base).returncode == 0
+            else:
+                expected_base = other_main
+                assert expected_head != head
+                merged_again = run_git(remote, *remote_commit, "release/local^{tree}", "-p", other_main,
+                                       "-p", expected_head, "-m", "merge updated release")
+                assert merged_again.returncode == 0
+                merge_commit = merged_again.stdout.strip()
+        applied = run_git(remote, "update-ref", "refs/heads/main", merge_commit, expected_base)
         if applied.returncode:
             raise ship.CommandError("The protected branch changed before merge.")
         if merge_outcome == "reply-lost":
@@ -465,12 +475,15 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
             "merge_commit": merge_commit,
         }
 
-    monkeypatch.setattr(ship.ensure_pr, "ensure_pr", lambda *args: {"pr": 24, "url": state["url"]})
+    monkeypatch.setattr(ship.ensure_pr, "_publication_target", Mock())
+    monkeypatch.setattr(ship.ensure_pr, "_open_pr", lambda args: {
+        "number": 24, "url": state["url"], "state": "OPEN",
+        "headRefOid": run_git(remote, "rev-parse", "release/local").stdout.strip(),
+    })
     monkeypatch.setattr(ship.merge, "merge_verified_pr", delegated)
     request = workflow.ShipOptions(
-        repo_root=repo, repo="example/repository", commit=head, head_branch="release/local",
+        repo_root=repo, repo="example/repository", commit=None if main_moved else head, head_branch="release/local",
         reusable_head=True, ci_wait_seconds=0, review_wait_seconds=0, interval_seconds=0,
-        prepared_remote_heads={"main": base, "release/local": head},
     )
     if merge_outcome == "reply-lost":
         with pytest.raises(workflow.RepositoryShipError, match="merge reply was lost"):
@@ -478,16 +491,21 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
         assert run_git(remote, "rev-parse", "main").stdout.strip() == merge_commit
         assert run_git(repo, "rev-parse", "main").stdout.strip() == base
         assert worktree.exists()
-    result = workflow.ship_repository(request)
-    assert events == ["merge"]
-    if main_moved:
-        assert result == {
-            "status": "release_preparation_required", "branch": "main", "observed": other_main,
-            "commit": head, "common_ancestor": base if merge_outcome == "main-moved" else None,
-        }
+    if merge_outcome == "unrelated-main":
+        with pytest.raises(workflow.RepositoryShipError) as blocked:
+            workflow.ship_repository(request)
+        assert blocked.value.payload["common_ancestor"] is None
         assert run_git(remote, "rev-parse", "main").stdout.strip() == other_main
-        assert worktree.exists()
+        assert run_git(repo, "rev-parse", "release/local").stdout.strip() == head
+        assert worktree.exists() and events == ["merge"]
         return
+    result = workflow.ship_repository(request)
+    assert not (worktree.parent / "ship-release").exists()
+    assert events == (["merge", "merge"] if main_moved else ["merge"])
+    if main_moved:
+        assert result["commit"] != head
+        assert run_git(repo, "merge-base", "--is-ancestor", head, result["commit"]).returncode == 0
+        assert other_main and run_git(repo, "merge-base", "--is-ancestor", other_main, result["commit"]).returncode == 0
     assert result["status"] == ("already_shipped" if merge_outcome == "reply-lost" else "shipped")
     assert run_git(repo, "rev-parse", "main").stdout.strip() == merge_commit
     assert not worktree.exists()

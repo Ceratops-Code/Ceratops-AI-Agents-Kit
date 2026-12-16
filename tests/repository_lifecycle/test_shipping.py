@@ -196,7 +196,7 @@ def test_repository_ship_metadata_reaches_shared_pr_producer(
     events: list[str] = []
     monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", lambda *args: "example/repository")
     monkeypatch.setattr(ship, "_resolve_commit", lambda *args: "a" * 40)
-    monkeypatch.setattr(ship, "_fresh_remote_base_head", lambda *args: "b"*40)
+    args.prepared_remote_heads = {"main": "b" * 40, "release/local": None}
     monkeypatch.setattr(ship.git_branches, "_is_ancestor", lambda *args: False)
     monkeypatch.setattr(ship, "require_output", lambda argv, **kwargs: "release/local" if "--show-current" in argv else "a"*40)
     monkeypatch.setattr(
@@ -288,6 +288,19 @@ def test_repository_ship_deploy_failure_preserves_merge_and_cleanup_scope(
     tmp_path: pathlib.Path,
 ) -> None:
     repo, loaded, args, log, state, _ = _setup(tmp_path)
+    contract_path = repo / ".ceratops/sdlc/sdlc.yml"
+    contract = json.loads(contract_path.read_text())
+    install = contract["deliverables"]["apps"]["fixture"]["actions"]["install"]
+    install["parameters"] = ["destination"]
+    install["steps"][0]["run"].append("{destination}")
+    contract_path.write_text(json.dumps(contract))
+    with (repo / "install-local.py").open("a", encoding="utf-8") as stream:
+        stream.write("assert sys.argv[1:] == ['local path=one']\n")
+    _commit(repo)
+    with pytest.raises(loaded["RepositoryShipError"], match="missing destination"):
+        loaded["ship_repository"](args)
+    assert state["calls"] == 0
+    args.parameter = ["destination=local path=one"]
     state["external_failure"].touch()
     args.report_directory = repo.parent / "tmp" / repo.name / repo.name
     timed_phase = runpy.run_path(str(PROMOTE_REPOSITORY))["_timed_phase"]
@@ -306,6 +319,8 @@ def test_repository_ship_deploy_failure_preserves_merge_and_cleanup_scope(
     assert payload["remote_mutation"] is True
     assert "check" not in log.read_text() and "finalize" not in log.read_text()
     assert pathlib.Path(payload["resume_action"]["cwd"]) == repo
+    resume = payload["resume_action"]["argv"]
+    assert resume[resume.index("--parameter") + 1] == args.parameter[0]
     state["external_failure"].unlink()
     result = loaded["ship_repository"](args)
     assert result["status"] == "already_shipped"
@@ -356,6 +371,13 @@ def test_repository_ship_checkpoints_each_operation_before_the_next(
     repo, loaded, args, log, _state, _ = _setup(tmp_path)
     receipt = {"schema": "test.operation-receipt.v1", "status": "OK", "kind": "deploy"}
     if capture_receipt:
+        path = repo / ".ceratops/sdlc/sdlc.yml"
+        contract = json.loads(path.read_text())
+        install = contract["deliverables"]["apps"]["fixture"]["actions"]["install"]
+        install["parameters"] = ["destination"]
+        install["steps"][0]["run"].append("{destination}")
+        path.write_text(json.dumps(contract))
+        args.parameter = ["destination=first"]
         with (repo / "install-local.py").open("a", encoding="utf-8") as stream:
             stream.write(f"print({json.dumps(receipt)!r})\n")
         _commit(repo)
@@ -383,9 +405,11 @@ def test_repository_ship_checkpoints_each_operation_before_the_next(
     finally:
         namespace["execute_prepared_operations"] = original
     assert log.read_text().splitlines().count("deploy") == 1
+    if capture_receipt:
+        args.parameter = ["destination=second"]
     resumed = loaded["ship_repository"](args)
     assert resumed["status"] == "already_shipped"
-    assert log.read_text().splitlines().count("deploy") == 2
+    assert log.read_text().splitlines().count("deploy") == (3 if capture_receipt else 2)
     for operation in resumed["deployment"]["results"]:
         assert operation.get("step_results", []) == expected_results
 

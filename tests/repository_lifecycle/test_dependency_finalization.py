@@ -426,6 +426,7 @@ class DependencyPublicationTests(unittest.TestCase):
             effects: list[str] = []
             armed = True
             original = flow.run_command
+            git_success = flow.git_branches.require_success
             options = argparse.Namespace(task_name="review", include_unpublished_release=(
                 [f"owner/repo={authority}"] if authorize else []
             ))
@@ -457,11 +458,15 @@ class DependencyPublicationTests(unittest.TestCase):
                         closures.append(number)
                         return subprocess.CompletedProcess(arguments, 0, "{}", "")
                     return effect("close-source-pr", close)
+                if arguments[:2] == ["git", "-C"]:
+                    operation = partial(git_success, arguments, cwd=cwd, **kwargs)
+                    if arguments[3:5] == ["worktree", "add"]:
+                        return effect("git worktree add", operation)
+                    return operation()
                 action = arguments[1] if len(arguments) > 1 else ""
                 mutation = arguments[0] == "git" and (
                     action == "fetch" or action == "merge"
                     or (action == "branch" and not arguments[2].startswith("-"))
-                    or arguments[1:3] == ["worktree", "add"]
                 )
                 operation = partial(original, arguments, cwd=cwd, **kwargs)
                 return effect(" ".join(arguments[:3]), operation) if mutation else operation()
@@ -508,6 +513,7 @@ class DependencyPublicationTests(unittest.TestCase):
 
             with (
                 mock.patch.object(flow, "run_command", side_effect=run),
+                mock.patch.object(flow.git_branches, "require_success", side_effect=run),
                 mock.patch.object(flow, "fresh_live", side_effect=live),
                 mock.patch.object(command_module, "run_command_for_json", side_effect=publish),
             ):
@@ -557,6 +563,7 @@ class DependencyPublicationTests(unittest.TestCase):
     def test_fresh_calls_converge_before_and_after_every_observed_effect(self):
         self.exercise(revised_before_fetch=True)
         baseline = self.exercise()
+        self.assertEqual(baseline.count("git worktree add"), 1)
         # The last repeat is deliberately read-only: only the first occurrence
         # of each flow effect is a fault target; later fetches change no refs.
         first_publication_end = baseline.index("close-source-pr", baseline.index("publish-release")) + 2

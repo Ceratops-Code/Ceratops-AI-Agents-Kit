@@ -426,7 +426,7 @@ def restore_reusable_branch(
         raise ShipError(
             f"Reusable local branch {branch!r} is not at synchronized main."
         )
-    remote_head = git_branches.remote_branch_head(repo_root, remote_name, branch)
+    remote_head = git_branches.remote_branch_heads(repo_root, remote_name, branch).get(branch)
     if remote_head == synchronized_head:
         return {"branch": branch, "status": "already_aligned", "head": remote_head}
     if remote_head is None:
@@ -571,7 +571,9 @@ def ship(args: argparse.Namespace) -> dict[str, Any]:
             args.repo_root = repo_root
             repository = wait_pr_checks.resolve_repository_name(repo_root, args.repo)
             commit = _resolve_commit(args, repo_root)
-            base = _fresh_remote_base_head(repo_root, args.remote_name, args.base_branch)
+            prepared = getattr(args, "prepared_remote_heads", None)
+            base = (prepared[args.base_branch] if prepared is not None
+                    else _fresh_remote_base_head(repo_root, args.remote_name, args.base_branch))
             contained = git_branches._is_ancestor(repo_root, commit, base)
             changes: list[str] = []
             gate_disposition = None
@@ -630,10 +632,13 @@ def ship(args: argparse.Namespace) -> dict[str, Any]:
                     gates = run_parallel_gates(args, pr, repository, commit, ci_wait_seconds=0, review_wait_seconds=0)
                     gate_disposition = gates["disposition"]
                     if getattr(args, "require_base_in_source", False):
-                        latest_base = _fresh_remote_base_head(repo_root, args.remote_name, args.base_branch)
-                        if not git_branches._is_ancestor(repo_root, latest_base, commit):
-                            return {"status": "release_preparation_required", "branch": args.base_branch,
-                                    "observed": latest_base, "commit": commit}
+                        # CI can outlive either branch. Compare both remote refs in one
+                        # read, without downloading another copy of their history.
+                        current = git_branches.remote_branch_heads(repo_root, args.remote_name, args.base_branch, args.head_branch)
+                        for branch, expected_tip in ((args.base_branch, base), (args.head_branch, commit)):
+                            if current.get(branch) != expected_tip:
+                                return {"status": "release_preparation_required", "branch": branch,
+                                        "expected": expected_tip, "observed": current.get(branch), "commit": commit}
                     publish.publication_phase = "merging"
                     outcome = merge.merge_verified_pr(argparse.Namespace(
                         pr=pr, repo_root=repo_root, repo=repository, merge_method=args.merge_method,
@@ -673,16 +678,19 @@ def ship(args: argparse.Namespace) -> dict[str, Any]:
             phase = getattr(publish, "publication_phase", None)
             if expected is None or phase not in {"pushing", "pushed", "pr_ready", "merging"}:
                 raise
-            latest_base = _fresh_remote_base_head(repo_root, args.remote_name, args.base_branch)
-            if phase == "merging" and git_branches._is_ancestor(repo_root, commit, latest_base):
+            current = git_branches.remote_branch_heads(repo_root, args.remote_name, args.base_branch, args.head_branch)
+            latest_base = current.get(args.base_branch)
+            if (phase == "merging" and latest_base != expected[args.base_branch]
+                    and git_branches._is_ancestor(repo_root, commit,
+                                                  _fresh_remote_base_head(repo_root, args.remote_name, args.base_branch))):
                 # GitHub accepted the change. A normal retry can now finish local cleanup.
                 raise
             expected_tip = expected[args.head_branch] if phase == "pushing" else commit
-            remote_head = git_branches.remote_branch_head(repo_root, args.remote_name, args.head_branch)
+            remote_head = current.get(args.head_branch)
             if remote_head != expected_tip:
                 return {"status": "release_preparation_required", "branch": args.head_branch,
                         "expected": expected_tip, "observed": remote_head, "commit": commit}
-            if latest_base != expected[args.base_branch] and not git_branches._is_ancestor(repo_root, latest_base, commit):
+            if latest_base != expected[args.base_branch]:
                 return {"status": "release_preparation_required", "branch": args.base_branch,
                         "observed": latest_base, "commit": commit}
             raise

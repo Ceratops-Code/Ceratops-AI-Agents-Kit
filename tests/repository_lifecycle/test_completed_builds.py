@@ -567,9 +567,9 @@ def test_release_build_consumes_existing_tagged_receipt_without_starting_builder
 
 
 @pytest.mark.parametrize("failure", ["compiler", "decision", "changed-package", "changed-check",
-                                      "malformed-answer", "rejected-answer", "repeated-decision", "decision-cli",
+                                      "malformed-answer", "rejected-answer", "repeated-decision", "decision-cli", "ship-decision",
                                       "missing-tool", "tool-version-failed", "wrong-installed-version"])
-def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path, failure):
+def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path, failure, monkeypatch, capsys):
     repository, options = _worktree_build_case(tmp_path)
     if failure in {"missing-tool", "tool-version-failed", "wrong-installed-version"}:
         contract_path = repository / runner.DEFAULT_CONTRACT
@@ -666,6 +666,76 @@ def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path,
         assert run_git(repository, "add", "scripts/review.py", runner.DEFAULT_CONTRACT.as_posix()).returncode == 0
         assert run_git(repository, "commit", "--only", "-m", "declare package review", "--",
                        "scripts/review.py", runner.DEFAULT_CONTRACT.as_posix()).returncode == 0
+        if failure == "ship-decision":
+            from tests.repository_lifecycle.support import SHIP_REPOSITORY
+
+            # Standalone Ship has a real remote, a native version write and a
+            # post-build question. Stop before any GitHub request.
+            cli = runpy.run_path(str(SHIP_REPOSITORY))
+            branches = importlib.import_module("git_branch_operations")
+            github = importlib.import_module("github_pr_workflow.ship")
+            repo = repository
+            assert run_git(repo, "restore", "--staged", "--worktree", "unrelated.txt").returncode == 0
+            check_path.write_text(check_path.read_text().replace(".git/review-count", ".review-count"))
+            contract["deliverables"]["packages"]["claims"]["actions"]["install"] = {
+                "requires": {"tools": []}, "parameters": ["destination"],
+                "steps": [{"run": [sys.executable, "-c", "raise AssertionError('premature install')", "{destination}"]}],
+            }
+            contract_path.write_text(json.dumps(contract))
+            with (repo / ".gitignore").open("a") as stream:
+                stream.write(".review-count\n")
+            assert run_git(repo, "commit", "-am", "Use a worktree-local review counter").returncode == 0
+            assert run_git(repo, "branch", "release/local").returncode == 0
+            (repo / "src/claims.py").write_text("print('updated')\n")
+            assert run_git(repo, "commit", "-am", "Update a package on main").returncode == 0
+            remote = tmp_path / "remote.git"
+            assert run_git(repo, "init", "--bare", str(remote)).returncode == 0
+            assert run_git(repo, "remote", "add", "origin", str(remote)).returncode == 0
+            assert run_git(repo, "push", "origin", "main", "release/local").returncode == 0
+            assert run_git(repo, "switch", "release/local").returncode == 0
+            # Give release a change of its own, so this is a new shipment.
+            (repo / "unrelated.txt").write_text("staged locally")
+            assert run_git(repo, "commit", "-am", "Local release work").returncode == 0
+            original = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+            ship_args = ["--repo-root", str(repo), "--head-branch", "release/local",
+                         "--deploy-operation", "deliverables.packages.claims.actions.install",
+                         "--parameter", "destination=local path", "--parameter", "version=1.2.20b1"]
+            task = tmp_path / "worktrees" / repo.name / "ship-release"
+            with monkeypatch.context() as early:
+                early.setattr(storage, "bind_artifact_inputs", Mock(side_effect=KeyboardInterrupt("before builder")))
+                with pytest.raises(KeyboardInterrupt, match="before builder"):
+                    cli["main"](ship_args)
+            assert not (task / ".build-count").exists()
+            assert cli["main"](ship_args) == 2, capsys.readouterr()
+            question = json.loads(capsys.readouterr().out.splitlines()[-1])
+            assert question["status"] == "decision_required"
+            assert run_git(repo, "rev-parse", "HEAD").stdout.strip() == original
+            resume = question["next_command"][2:]
+            resume[-1] = json.dumps({question["decision_id"]: {"approve": True}})
+            with monkeypatch.context() as untagged:
+                untagged.setattr(completion, "_create_artifact_tag", Mock(side_effect=KeyboardInterrupt("before tag")))
+                with pytest.raises(KeyboardInterrupt, match="before tag"):
+                    cli["main"](resume)
+            assert not run_git(task, "tag", "--list").stdout.strip()
+            with monkeypatch.context() as accepted:
+                accepted.setattr(branches, "_prepare_release_checkout", Mock(side_effect=KeyboardInterrupt("after receipt")))
+                with pytest.raises(KeyboardInterrupt, match="after receipt"):
+                    cli["main"](resume)
+            assert run_git(task, "tag", "--list").stdout.strip()
+            with monkeypatch.context() as publish:
+                publish.setattr(github, "ship", Mock(side_effect=KeyboardInterrupt("before publishing")))
+                with pytest.raises(KeyboardInterrupt, match="before publishing"):
+                    cli["main"](resume)
+            assert (task / ".build-count").read_text() == "x"
+            assert (task / ".review-count").read_text() == "xx"
+            assert run_git(task, "rev-parse", "HEAD").stdout == run_git(repo, "rev-parse", "HEAD").stdout
+            # A copied trailer cannot authorize unrelated changes.
+            (task / "unrelated.txt").write_text("not a version change")
+            assert run_git(task, "commit", "-am", "Ceratops-Source-Build: members/packages/claims/1.2.20b1 fake").returncode == 0
+            with pytest.raises(branches.PromotionError, match="Unapproved"):
+                branches._selected_worktree(repo, branches.SHIP_TASK_BRANCH,
+                                             task_start=run_git(repo, "rev-parse", "HEAD").stdout.strip())
+            return
         if failure == "decision-cli":
             request = options["requests"][0]
             command = [sys.executable, runner.__file__, "--repo-root", str(repository),
