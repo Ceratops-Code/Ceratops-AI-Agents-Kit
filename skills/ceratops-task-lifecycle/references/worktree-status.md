@@ -10,7 +10,7 @@ implementation evidence.
 
 - Requested repository paths or saved projects.
 - Release branch, base branch, and remote when they differ from
-  `release/local`, `main`, and `origin`.
+  `integ`, `main`, and `origin`.
 
 ## Rules
 
@@ -57,7 +57,7 @@ Use these compact headers and column order:
 
 The helper emits `ceratops-worktree-status-report.v1`, including per-repository
 records, coverage gaps, table-ready cells, and rendered Markdown. It omits
-`main`, `release/local`, configured integration branches, and their remote
+`main`, `integ`, configured integration branches, and their remote
 counterparts, including worktrees on those branches. Every other worktree and
 branch in the selected view appears once. Detached or absent
 worktrees use `-`; shipping remains `Unavailable` if the fetch fails or the

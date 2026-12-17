@@ -37,7 +37,7 @@ def _require_clean_tracked_files(repo_root: pathlib.Path) -> None:
 def sync_main(args: argparse.Namespace) -> dict[str, Any]:
     """Own the release lock when alignment or checkout switching affects it."""
     current = require_output(_git(args.repo_root, "branch", "--show-current"), cwd=args.repo_root)
-    required = "release/local" in [args.main_branch, current, *args.align_branch]
+    required = "integ" in [args.main_branch, current, *args.align_branch]
     affected_worktrees = [
         git_branches._selected_worktree(args.repo_root, branch)
         for branch in (args.main_branch, *args.align_branch)

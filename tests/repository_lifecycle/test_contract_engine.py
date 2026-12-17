@@ -2925,7 +2925,7 @@ class GHContractStateEngineTests(unittest.TestCase):
             "mergeable": "MERGEABLE",
             "reviewDecision": "",
             "statusCheckRollup": [],
-            "headRefName": "release/local",
+            "headRefName": "integ",
             "headRefOid": "a" * 40,
             "baseRefName": "main",
             "autoMergeRequest": None,

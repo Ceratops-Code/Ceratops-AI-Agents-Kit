@@ -2,7 +2,7 @@
 
 ## Goal
 
-Merge the current commit on `release/local` through the GitHub PR gates.
+Merge the current commit on `integ` through the GitHub PR gates.
 Synchronize local main and perform requested installation and task cleanup.
 
 ## Context
@@ -11,10 +11,8 @@ Synchronize local main and perform requested installation and task cleanup.
 
 - (D) From the target repository directory, run the installed helper:
   `python "<skill-root>/scripts/ship-repository.py" --repo-root PATH
-  --head-branch release/local --base-branch main --remote-name origin
+  --head-branch integ --base-branch main --remote-name origin
   --reusable-head`.
-  If `refs/heads/release` exists, stop before mutation and report that the
-  repository must free the `release/local` branch namespace.
   `<skill-root>` is the installed `ceratops-repo-lifecycle` directory.
   The CI wait defaults to 30 minutes; `--ci-wait-seconds` overrides it.
 - Run the helper before manual readiness or implementation inspection, without
@@ -27,7 +25,7 @@ Synchronize local main and perform requested installation and task cleanup.
 - Repeat `--deploy-operation LOCATION` for explicitly requested installation.
   Use `--sdlc-contract PATH` for its alternate contract when supplied.
   The Release action owns GitHub version publication.
-- Start a fresh Ship from the clean `release/local` checkout. The helper
+- Start a fresh Ship from the clean `integ` checkout. The helper
   takes the commit from Git, including a commit made directly on that branch.
   An explicit `--commit` identifies the exact shipment on retry.
 - Both commands fetch the remote base and staging branches together. Ship
@@ -141,9 +139,8 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
 
 ### Boundaries
 
-- Ship the clean `release/local` branch. Git also requires the `refs/heads/release`
-  name to be free so that it can store `refs/heads/release/local`.
-- If GitHub requests a correction, include it on `release/local` and retry
+- Ship the clean `integ` branch.
+- If GitHub requests a correction, include it on `integ` and retry
   with that branch's new tip. Promote integrates corrections made in task branches.
 - Keep standalone merge behavior under `merge-pr`; its admin choice is
   unchanged.

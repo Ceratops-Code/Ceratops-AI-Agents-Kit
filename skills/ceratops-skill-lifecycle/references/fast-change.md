@@ -3,7 +3,7 @@
 ## Goal
 
 Apply one exact classified change directly on a clean primary local
-`release/local` checkout, update only its affected runtime skills, and commit
+`integ` checkout, update only its affected runtime skills, and commit
 once.
 Prefer this action whenever its complete scope is eligible.
 
@@ -11,7 +11,7 @@ Prefer this action whenever its complete scope is eligible.
 
 ### Inputs To Capture
 
-- Intended local `release/local` checkout.
+- Intended local `integ` checkout.
 - Exact structured replacements and every selected or removed source skill.
 - Classification: `rules-only` or `helper`.
 - Existing pytest node IDs covering every changed helper behavior.
@@ -23,7 +23,7 @@ Infer these inputs from the exact approved change before asking.
 
 - (D) Prepare a clean release checkout, when needed, through repository
   lifecycle: `python scripts/promote-repository.py --repo-root PATH
-  --main-branch main --release-branch release/local --remote-name origin
+  --main-branch main --release-branch integ --remote-name origin
   --prepare-release-only`.
 - (D) Write one version-2 JSON request directly under
   `<repo-parent>/tmp/<repo-name>/<task>/` and run `python
@@ -55,10 +55,10 @@ Infer these inputs from the exact approved change before asking.
 ### Workflow
 
 1. Confirm the complete structured replacements, selected skills,
-   classification, exact existing tests, `release/local`, commit message, and
+   classification, exact existing tests, `integ`, commit message, and
    runtime root.
 2. If the primary checkout is clean on `main`, use repository lifecycle release
-   preparation. If it is already clean on `release/local`, keep it;
+   preparation. If it is already clean on `integ`, keep it;
    otherwise stop.
 3. Run the fast-change helper once. It mechanically validates branch, clean
    state, request fields, edit paths, ownership, exact-match cardinality, the
@@ -97,7 +97,7 @@ Infer these inputs from the exact approved change before asking.
 
 Report only:
 
-- `release/local` and commit
+- `integ` and commit
 - affected source and runtime skills
 - Markdown lint, targeted behavior tests, and installation outcome
 - exact escalation or compensation blocker

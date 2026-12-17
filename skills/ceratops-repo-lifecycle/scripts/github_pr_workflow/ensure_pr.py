@@ -376,7 +376,7 @@ def _publication_target(args: argparse.Namespace) -> None:
     if base_repo.lower() != repo.lower():
         raise EnsurePrError("The base remote does not match --repo")
     if args.base_branch == "main" and push_repo.lower() != repo.lower():
-        raise EnsurePrError("Pull requests to main must come from this repository's release/local.")
+        raise EnsurePrError("Pull requests to main must come from this repository's integ.")
     args.repo = repo
     args.push_repo = push_repo
     args.pr_head = f"{push_repo.split('/')[0]}:{args.head_branch}"
@@ -412,14 +412,14 @@ def ensure_pr(args: argparse.Namespace) -> dict[str, object]:
     """Protect release publication and any requested local release edits."""
     current = require_output(_git(args.repo_root, "branch", "--show-current"), cwd=args.repo_root)
     with release_write_context(
-        args.repo_root, required="release/local" in {args.head_branch, current}, operation="PR preparation",
+        args.repo_root, required="integ" in {args.head_branch, current}, operation="PR preparation",
         confirm_stopped=getattr(args, "confirm_previous_commands_stopped", False),
     ) as owned:
         repo_root = args.repo_root.expanduser().resolve(strict=True)
         args.repo_root = repo_root
         args.publication_phase = "preflight"
-        if args.base_branch == "main" and args.head_branch != "release/local":
-            raise EnsurePrError("Pull requests to main must come from this repository's release/local.")
+        if args.base_branch == "main" and args.head_branch != "integ":
+            raise EnsurePrError("Pull requests to main must come from this repository's integ.")
         _publication_target(args)
         if getattr(args, "prepare", False):
             args.publication_phase = "preparation_pending"

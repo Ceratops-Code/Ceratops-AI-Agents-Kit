@@ -486,7 +486,7 @@ def test_latest_worktree_build_never_replaces_another_worktrees_build(accepted):
     assert other.build.receipt_path.exists() and newer.build.receipt_path.exists()
     assert json.loads(second.record.read_text())["selected"] == [other.version]
     assert first.group == first.root / "worktrees" / "first" / first.unit
-    release = replace(first, worktree="release-local")
+    release = replace(first, worktree="integ")
     release_build = _original_version(base, release, "4.0.0b1")
     assert not _run(release, approved=release_build).deferred
     newest = _original_version(base, first, "2.0.0a3")
@@ -503,11 +503,11 @@ def test_worktree_retirement_requires_completed_release_and_available_copy(accep
     replacement = replace(base, build=replace(base.build, receipt_path=kept / "artifact-receipt.json"))
     args = {"unit": shared.unit, "target": shared.target, "pool": "worktree", "worktree": "primary",
             "approved": base, "release_replacement": replacement}
-    assert run_git(case["repository"], "branch", "release/local", case["build"]["preTestCommit"]).returncode == 0
+    assert run_git(case["repository"], "branch", "integ", case["build"]["preTestCommit"]).returncode == 0
     with pytest.raises(storage.OperationError, match="Release does not select"):
         storage.retain_completed_artifacts(case["repository"], **args)
     assert base.build.receipt_path.exists()
-    assert run_git(case["repository"], "branch", "-f", "release/local", base.build.final_commit).returncode == 0
+    assert run_git(case["repository"], "branch", "-f", "integ", base.build.final_commit).returncode == 0
     removed = storage.retain_completed_artifacts(case["repository"], **args)
     assert not removed.deferred and not local.paths[base.version].exists()
     assert base.build.receipt_path.exists()
@@ -628,7 +628,7 @@ def test_missing_approval_cannot_discard_previous_accepted_copy(accepted):
 def test_completed_multi_target_reader_uses_retained_packages_after_original_removal(tmp_path):
     repo, _commit, transaction, prepared, _receipts = _prepared_versioned_completion(tmp_path)
     completed = completion.complete_versioned_artifacts(transaction, prepared)
-    assert run_git(repo, "branch", "release/local", completed.final_commit).returncode == 0
+    assert run_git(repo, "branch", "integ", completed.final_commit).returncode == 0
     kept = {}
     for target in transaction.required_targets:
         selected = results.read_artifact_receipt_chain(repo, tag=completed.tag, expected={

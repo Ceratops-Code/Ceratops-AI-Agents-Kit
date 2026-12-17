@@ -46,7 +46,7 @@ class DependencyFinalizationTests(unittest.TestCase):
     def live(head: str, *, failed: bool = False) -> dict[str, Any]:
         return {
             "url": "https://github.com/owner/repo/pull/1",
-            "head_oid": head, "base_ref": "release/local", "state": "OPEN", "is_draft": False,
+            "head_oid": head, "base_ref": "integ", "state": "OPEN", "is_draft": False,
             "checks": [{"name": "ci", "classification": "failed"}] if failed else [],
             "mergeable": "MERGEABLE", "review_decision": "APPROVED", "merge_state": "CLEAN",
         }
@@ -69,7 +69,7 @@ class DependencyFinalizationTests(unittest.TestCase):
                     if candidate_repo != repo:
                         continue
                     head = str(number) * 40
-                    approved_live: dict[str, Any] = {"head_oid": head, "base_ref": "release/local"}
+                    approved_live: dict[str, Any] = {"head_oid": head, "base_ref": "integ"}
                     if rebase_timeout:
                         approved_live["rebase_wait"] = {"status": "timed_out"}
                     prs.append({"number": number, "live": approved_live})
@@ -302,7 +302,7 @@ class DependencyFinalizationTests(unittest.TestCase):
         for admin in (False, True):
             with (
                 self.subTest(admin=admin),
-                mock.patch.object(merge, "_validate_readiness", return_value={"head_oid": head, "base": "release/local"}) as gate,
+                mock.patch.object(merge, "_validate_readiness", return_value={"head_oid": head, "base": "integ"}) as gate,
                 mock.patch.object(codex_review, "wait_for_codex_threads", return_value={"head_oid": head}),
                 mock.patch.object(flow, "run_command") as command,
             ):
@@ -314,7 +314,7 @@ class DependencyFinalizationTests(unittest.TestCase):
         head = "a" * 40
         with (
             mock.patch.object(merge, "_validate_readiness", side_effect=[
-                {"head_oid": head, "base": "release/local"}, {"head_oid": "b" * 40, "base": "release/local"},
+                {"head_oid": head, "base": "integ"}, {"head_oid": "b" * 40, "base": "integ"},
             ]),
             mock.patch.object(codex_review, "wait_for_codex_threads", return_value={"head_oid": head}),
             self.assertRaisesRegex(flow.WorkflowError, "changed during"),
@@ -324,7 +324,7 @@ class DependencyFinalizationTests(unittest.TestCase):
     def test_source_review_does_not_accept_active_codex_threads(self):
         head = "a" * 40
         with (
-            mock.patch.object(merge, "_validate_readiness", return_value={"head_oid": head, "base": "release/local"}),
+            mock.patch.object(merge, "_validate_readiness", return_value={"head_oid": head, "base": "integ"}),
             mock.patch.object(codex_review, "wait_for_codex_threads", return_value={
                 "head_oid": head, "active_codex_thread_count": 1,
             }),
@@ -335,7 +335,7 @@ class DependencyFinalizationTests(unittest.TestCase):
     def test_source_review_preserves_required_conversation_resolution(self):
         head = "a" * 40
         with (
-            mock.patch.object(merge, "_validate_readiness", return_value={"head_oid": head, "base": "release/local"}),
+            mock.patch.object(merge, "_validate_readiness", return_value={"head_oid": head, "base": "integ"}),
             mock.patch.object(codex_review, "wait_for_codex_threads", return_value={
                 "head_oid": head, "unresolved_review_thread_count": 1,
             }),
@@ -401,7 +401,7 @@ class DependencyPublicationTests(unittest.TestCase):
             self.git(primary, "checkout", "main")
             release_authority = None
             if unpublished:
-                self.git(primary, "checkout", "-b", "release/local")
+                self.git(primary, "checkout", "-b", "integ")
                 (primary / "unpublished.txt").write_text("approved separately\n", encoding="utf-8")
                 self.git(primary, "add", ".")
                 self.git(primary, "commit", "-m", "unrelated unpublished work")
@@ -420,7 +420,7 @@ class DependencyPublicationTests(unittest.TestCase):
                 self.git(primary, "push", "origin", f"{newer}:refs/pull/1/head")
             if staged_pr:
                 states[1] = "MERGED"
-                self.git(primary, "push", "origin", f"{heads[1]}:refs/heads/release/local", ":refs/pull/1/head")
+                self.git(primary, "push", "origin", f"{heads[1]}:refs/heads/integ", ":refs/pull/1/head")
             publications: list[str] = []
             closures = []
             effects: list[str] = []
@@ -487,7 +487,7 @@ class DependencyPublicationTests(unittest.TestCase):
                     task = primary.parent / "worktrees" / primary.name / "review"
                     self.assertEqual(pathlib.Path(arguments[arguments.index("--repo-root") + 1]), task)
                     self.assertIn("--ship-after-promotion", arguments)
-                    self.assertEqual(arguments[arguments.index("--release-branch") + 1], "release/local")
+                    self.assertEqual(arguments[arguments.index("--release-branch") + 1], "integ")
                     self.assertEqual(arguments[arguments.index("--main-branch") + 1], "main")
                     source = arguments[arguments.index("--source-branch") + 1]
                     self.assertEqual({arguments[i + 1] for i, value in enumerate(arguments) if value == "--reviewed-pr-commit"}, set(heads.values()))
@@ -496,10 +496,10 @@ class DependencyPublicationTests(unittest.TestCase):
                         # preparer receives authority for #1 through remote staging.
                         self.assertFalse(flow.dependency_ancestor(task, heads[1], "HEAD"))
                         self.assertNotIn("--include-unpublished-release", arguments)
-                        self.git(task, "merge", "--no-edit", "origin/release/local")
-                    self.git(cwd, "push", "--atomic", "origin", f"{source}:main", f"{source}:release/local")
+                        self.git(task, "merge", "--no-edit", "origin/integ")
+                    self.git(cwd, "push", "--atomic", "origin", f"{source}:main", f"{source}:integ")
                     tip = self.git(cwd, "rev-parse", source)
-                    self.git(primary, "update-ref", "refs/heads/release/local", tip)
+                    self.git(primary, "update-ref", "refs/heads/integ", tip)
                     publications.append(tip)
                     if interrupted_cleanup:
                         for n in heads:
@@ -551,7 +551,7 @@ class DependencyPublicationTests(unittest.TestCase):
                 self.assertEqual(sorted(closures), [2] if staged_pr else [1, 2])
             return effects
 
-    def test_two_updates_publish_once_through_release_local_and_repeat_without_effects(self):
+    def test_two_updates_publish_once_through_integ_and_repeat_without_effects(self):
         self.exercise()
         self.exercise(staged_pr=True)
         self.exercise(interrupted_cleanup=True)

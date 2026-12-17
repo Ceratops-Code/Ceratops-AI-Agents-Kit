@@ -342,14 +342,14 @@ def collect_dependency_coverage(
         target = update.get("target-branch")
         limit = update.get("open-pull-requests-limit")
         security_only = type(limit) is int and limit == 0
-        if not security_only and target != "release/local":
+        if not security_only and target != "integ":
             target_branch = load_compatibility_contract()["dependency_updates"]["target-branch"]
             result["version_update_target_errors"].append(
                 f"{label}.target-branch must be {target_branch} for version updates"
             )
         if security_only:
             continue
-        if target not in (None, default_branch, "release/local"):
+        if target not in (None, default_branch, "integ"):
             continue
         configured.add(ecosystem)
         plural = "directories" in update
@@ -1166,7 +1166,7 @@ def assess_workflow_triggers(
             if base != "any matching branch":
                 ctx["github.base_ref"] = ctx["github.event.pull_request.base.ref"] = base
             if not author:
-                source = "<other-branch>" if actor == "<other-branch>" else "release/local"
+                source = "<other-branch>" if actor == "<other-branch>" else "integ"
                 ctx.update({
                     "github.event.pull_request.head.repo.full_name": "<fork>" if actor == "<fork>" else repository,
                     "github.event.pull_request.head.ref": source, "github.head_ref": source,
@@ -1231,7 +1231,7 @@ def assess_workflow_triggers(
                         if isinstance(a, (bool, str)) and type(a) is type(b):
                             special = {a, b} & {"<human>", "<other-branch>"}
                             if not special or (special == {"<human>"} and bool({a, b} & set(DEPENDENCY_PR_AUTHORS))) or (
-                                special == {"<other-branch>"} and "release/local" in (a, b)
+                                special == {"<other-branch>"} and "integ" in (a, b)
                             ):
                                 equal = a == b
                                 value = equal if isinstance(node.ops[0], ast.Eq) else not equal
@@ -1420,7 +1420,7 @@ def collect_repository(
     )
     paths = local.get("files") or _tree_paths(tree_response.data)
     # Read the branch definitions that GitHub actually uses, including repositories
-    # with no local checkout. Equal blobs on main and release/local are read once.
+    # with no local checkout. Equal blobs on main and integ are read once.
     workflow_policy: dict[str, list[str]] = {}
     default_workflows: dict[str, str] | None = None
     default_setup = _result(
@@ -1452,7 +1452,7 @@ def collect_repository(
                 workflow_policy["unknown"] = [f"GitHub-managed CodeQL default setup: {message or 'unknown API state'}"]
     if not repo.get("archived") and (check_prs or check_summaries):
         blob_cache: dict[str, str] = {}
-        for branch in dict.fromkeys((default_branch, "release/local") if check_prs else (default_branch,)):
+        for branch in dict.fromkeys((default_branch, "integ") if check_prs else (default_branch,)):
             if not branch:
                 release_read_errors.append("GitHub did not return the default branch")
                 workflow_policy.setdefault("unknown", []).append("GitHub did not return the default branch")
@@ -1726,20 +1726,20 @@ def collect_repository(
         parameters,
     )
     release_branch = _result(
-        fetched, "/repos/${owner}/${repo}/branches/release%2Flocal", parameters
+        fetched, "/repos/${owner}/${repo}/branches/integ", parameters
     )
     release_rules = _result(
-        fetched, "/repos/${owner}/${repo}/rules/branches/release%2Flocal?per_page=100",
+        fetched, "/repos/${owner}/${repo}/rules/branches/integ?per_page=100",
         parameters,
     )
-    # A failed lookup cannot establish that release/local is absent or protected.
+    # A failed lookup cannot establish that integ is absent or protected.
     release_exists = None
     if release_branch.status == 404:
         release_exists = False
     elif (
         release_branch.ok
         and isinstance(release_branch.data, dict)
-        and release_branch.data.get("name") == "release/local"
+        and release_branch.data.get("name") == "integ"
     ):
         release_exists = True
 

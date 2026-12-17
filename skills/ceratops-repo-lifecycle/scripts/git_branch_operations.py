@@ -122,7 +122,7 @@ def _primary_checkout(repo_root: pathlib.Path) -> pathlib.Path:
     """Resolve a linked-worktree invocation to its primary checkout.
 
     Promotion keeps the caller's task worktree as the source-branch owner. Git
-    permits ``main`` and ``release/local`` switching only in the checkout that
+    permits ``main`` and ``integ`` switching only in the checkout that
     owns those branches, so the helper performs release preparation from the
     primary checkout instead of asking the caller or model to rerun there.
     """

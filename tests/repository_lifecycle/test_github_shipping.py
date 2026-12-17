@@ -138,7 +138,7 @@ def metadata_repo(tmp_path: pathlib.Path) -> pathlib.Path:
         ("commit", "--allow-empty", "-m", "Already released baseline"),
         ("remote", "add", "origin", str(remote)),
         ("push", "-u", "origin", "main"),
-        ("switch", "-c", "release/local"),
+        ("switch", "-c", "integ"),
     ):
         result = run_git(repo, *arguments)
         assert result.returncode == 0, result.stderr
@@ -161,7 +161,7 @@ def test_ensure_pr_metadata_describes_only_selected_change_commits(
             repo, "commit", "--allow-empty", "-m", "Use explicit exclusions",
             "-m", "Preserve configured deployment behavior.",
         ).returncode == 0
-        assert run_git(repo, "switch", "release/local").returncode == 0
+        assert run_git(repo, "switch", "integ").returncode == 0
         assert run_git(
             repo, "merge", "--no-ff", "collection-policy", "-m", "Merge collection-policy",
         ).returncode == 0
@@ -252,7 +252,7 @@ def test_ensure_pr_metadata_preserves_overrides_and_existing_fields(
     pr = {"number": 66, "headRefOid": head, "state": "OPEN"}
     accepted_push = title is None and body is None
     if accepted_push and existing:
-        assert run_git(repo, "push", "origin", f"{local_base}:refs/heads/release/local").returncode == 0
+        assert run_git(repo, "push", "origin", f"{local_base}:refs/heads/integ").returncode == 0
     responses = iter([pr if existing else None, pr])
     monkeypatch.setattr(ensure_pr, "_open_pr", lambda args: next(responses))
     original_output = ensure_pr.require_output
@@ -273,11 +273,11 @@ def test_ensure_pr_metadata_preserves_overrides_and_existing_fields(
                 original_success(command, cwd=cwd)
                 return
             if accepted_push:
-                assert f"--force-with-lease=refs/heads/release/local:{local_base if existing else ''}" in command
-                assert command[-1] == f"{head}:refs/heads/release/local"
+                assert f"--force-with-lease=refs/heads/integ:{local_base if existing else ''}" in command
+                assert command[-1] == f"{head}:refs/heads/integ"
                 original_success(command, cwd=cwd)
             else:
-                assert command[3:] == ["push", "-u", "origin", "release/local:release/local"]
+                assert command[3:] == ["push", "-u", "origin", "integ:integ"]
             pushes.append(command)
             return
         captured_body = None
@@ -290,17 +290,17 @@ def test_ensure_pr_metadata_preserves_overrides_and_existing_fields(
     monkeypatch.setattr(ensure_pr, "require_output", output)
     monkeypatch.setattr(ensure_pr, "require_success", publish)
     arguments = ensure_pr.build_parser().parse_args(
-        ["--repo-root", str(repo), "--head-branch", "release/local", "--base-branch", "staging"]
+        ["--repo-root", str(repo), "--head-branch", "integ", "--base-branch", "staging"]
     )
     arguments.title, arguments.body = title, body
     if accepted_push:
         arguments.accepted_commit = head
         arguments.require_base_in_source = True
-        arguments.prepared_remote_heads = {"staging": remote_base, "release/local": local_base if existing else None}
+        arguments.prepared_remote_heads = {"staging": remote_base, "integ": local_base if existing else None}
     assert ensure_pr.ensure_pr(arguments)["status"] == "pr_ready"
     if accepted_push:
-        assert run_git(repo, "ls-remote", "origin", "refs/heads/release/local").stdout.split()[0] == head
-        assert run_git(repo, "rev-parse", "--abbrev-ref", "release/local@{upstream}").stdout.strip() == "origin/release/local"
+        assert run_git(repo, "ls-remote", "origin", "refs/heads/integ").stdout.split()[0] == head
+        assert run_git(repo, "rev-parse", "--abbrev-ref", "integ@{upstream}").stdout.strip() == "origin/integ"
     assert run_git(repo, "rev-parse", "staging").stdout.strip() == local_base
     assert run_git(repo, "rev-parse", "origin/staging").stdout.strip() == (local_base if accepted_push else remote_base)
     assert len(pushes) == 1
@@ -387,12 +387,12 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
     repo, head, _, _ = prepare_repository_lifecycle_repo(tmp_path)
     remote = tmp_path / "remote.git"
     base = run_git(repo, "rev-parse", "main").stdout.strip()
-    assert run_git(repo, "switch", "-c", "release/local").returncode == 0
-    assert run_git(repo, "push", "origin", "release/local").returncode == 0
+    assert run_git(repo, "switch", "-c", "integ").returncode == 0
+    assert run_git(repo, "push", "origin", "integ").returncode == 0
     worktree = tmp_path / "worktrees" / repo.name / "approved"
     assert run_git(repo, "worktree", "add", str(worktree), "approved").returncode == 0
     remote_commit = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit-tree")
-    merged = run_git(remote, *remote_commit, "release/local^{tree}", "-p", base, "-p", head, "-m", "merge release")
+    merged = run_git(remote, *remote_commit, "integ^{tree}", "-p", base, "-p", head, "-m", "merge release")
     assert merged.returncode == 0, merged.stderr
     merge_commit = merged.stdout.strip()
     main_moved = merge_outcome in {"main-moved", "unrelated-main"}
@@ -425,7 +425,7 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
     monkeypatch.setattr(
         ship,
         "_live_pr",
-        lambda *args: {"state": "OPEN", "headRefOid": run_git(remote, "rev-parse", "release/local").stdout.strip()},
+        lambda *args: {"state": "OPEN", "headRefOid": run_git(remote, "rev-parse", "integ").stdout.strip()},
     )
     monkeypatch.setattr(
         ship,
@@ -450,7 +450,7 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
         events.append("merge")
         assert args.admin is True
         assert args.auto is False
-        assert expected_head == run_git(remote, "rev-parse", "release/local").stdout.strip()
+        assert expected_head == run_git(remote, "rev-parse", "integ").stdout.strip()
         assert readiness_summary["head_oid"] == expected_head
         expected_base = base
         if other_main is not None:
@@ -460,7 +460,7 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
             else:
                 expected_base = other_main
                 assert expected_head != head
-                merged_again = run_git(remote, *remote_commit, "release/local^{tree}", "-p", other_main,
+                merged_again = run_git(remote, *remote_commit, "integ^{tree}", "-p", other_main,
                                        "-p", expected_head, "-m", "merge updated release")
                 assert merged_again.returncode == 0
                 merge_commit = merged_again.stdout.strip()
@@ -478,11 +478,11 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
     monkeypatch.setattr(ship.ensure_pr, "_publication_target", Mock())
     monkeypatch.setattr(ship.ensure_pr, "_open_pr", lambda args: {
         "number": 24, "url": state["url"], "state": "OPEN",
-        "headRefOid": run_git(remote, "rev-parse", "release/local").stdout.strip(),
+        "headRefOid": run_git(remote, "rev-parse", "integ").stdout.strip(),
     })
     monkeypatch.setattr(ship.merge, "merge_verified_pr", delegated)
     request = workflow.ShipOptions(
-        repo_root=repo, repo="example/repository", commit=None if main_moved else head, head_branch="release/local",
+        repo_root=repo, repo="example/repository", commit=None if main_moved else head, head_branch="integ",
         reusable_head=True, ci_wait_seconds=0, review_wait_seconds=0, interval_seconds=0,
     )
     if merge_outcome == "reply-lost":
@@ -496,7 +496,7 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
             workflow.ship_repository(request)
         assert blocked.value.payload["common_ancestor"] is None
         assert run_git(remote, "rev-parse", "main").stdout.strip() == other_main
-        assert run_git(repo, "rev-parse", "release/local").stdout.strip() == head
+        assert run_git(repo, "rev-parse", "integ").stdout.strip() == head
         assert worktree.exists() and events == ["merge"]
         return
     result = workflow.ship_repository(request)
@@ -873,13 +873,13 @@ def test_integrated_ship_delegates_admin_semantics_to_merge_owner(
         lambda *args, **kwargs: argparse.Namespace(
             ok=False,
             data=None,
-            message="no checks reported on the release/local branch",
+            message="no checks reported on the integ branch",
         ),
     )
     monkeypatch.setattr(
         ship.readiness, "run_command",
         lambda command, **kwargs: subprocess.CompletedProcess(
-            command, 1, stdout="", stderr="no checks reported on the release/local branch",
+            command, 1, stdout="", stderr="no checks reported on the integ branch",
         ),
     )
     with pytest.raises(ship.wait_pr_checks.ShipBlocked) as missing_blocked:
@@ -1011,7 +1011,7 @@ def test_ship_stops_before_remote_mutation_on_confirmed_actions_outage(
     monkeypatch.setattr(ship, "_resolve_commit", lambda *args: head)
     monkeypatch.setattr(ship, "_fresh_remote_base_head", lambda *args: "b"*40)
     monkeypatch.setattr(ship.git_branches, "_is_ancestor", lambda *args: False)
-    monkeypatch.setattr(ship, "require_output", lambda argv, **kwargs: "release/local" if "--show-current" in argv else head)
+    monkeypatch.setattr(ship, "require_output", lambda argv, **kwargs: "integ" if "--show-current" in argv else head)
     monkeypatch.setattr(
         ship.actions_availability,
         "confirmed_actions_outage",
@@ -1028,7 +1028,7 @@ def test_ship_stops_before_remote_mutation_on_confirmed_actions_outage(
                 repo_root=repo,
                 repo="example/repository",
                 commit=head,
-                head_branch="release/local",
+                head_branch="integ",
                 base_branch="main",
                 remote_name="origin",
                 title=None,
@@ -1071,7 +1071,7 @@ def test_ship_reconciles_merged_pr_before_actions_outage(
     for git_args in (("init", "-b", "main"), ("config", "user.name", "Test"),
                      ("config", "user.email", "test@example.invalid"),
                      ("commit", "--allow-empty", "-m", "base"), ("remote", "add", "origin", str(remote)),
-                     ("switch", "-c", "release/local")):
+                     ("switch", "-c", "integ")):
         completed = run_git(repo, *git_args)
         assert completed.returncode == 0, completed.stderr
     (repo / ".gitignore").write_bytes(b"/.test-diagnostics/\n")
@@ -1088,13 +1088,13 @@ def test_ship_reconciles_merged_pr_before_actions_outage(
     merged = run_git(repo, "commit-tree", "HEAD^{tree}", "-p", "main", "-p", head, "-m", "merge release")
     assert merged.returncode == 0, merged.stderr
     merge_commit = merged.stdout.strip()
-    assert run_git(repo, "push", "origin", f"{merge_commit}:refs/heads/main", "release/local").returncode == 0
+    assert run_git(repo, "push", "origin", f"{merge_commit}:refs/heads/main", "integ").returncode == 0
     if start_at_merge:
         assert run_git(repo, "merge", "--ff-only", merge_commit).returncode == 0
 
     repository = "example/repository"
     pr = {"state": "MERGED", "number": 70, "url": "https://example.invalid/pull/70",
-          "headRefName": "release/local", "baseRefName": "main", "headRefOid": head,
+          "headRefName": "integ", "baseRefName": "main", "headRefOid": head,
           "headRepository": {"nameWithOwner": repository}, "repository": {"nameWithOwner": repository},
           "mergeCommit": {"oid": merge_commit}}
     connection = {"nodes": [pr], "pageInfo": {"hasNextPage": False, "endCursor": None}}
@@ -1103,7 +1103,7 @@ def test_ship_reconciles_merged_pr_before_actions_outage(
     monkeypatch.setattr(ship.actions_availability, "confirmed_actions_outage",
                         Mock(side_effect=AssertionError("a completed merge must bypass outage probing")))
     monkeypatch.setattr(ship.merge, "merge_verified_pr", Mock(side_effect=AssertionError("second remote merge")))
-    args = workflow.ShipOptions(repo_root=repo, head_branch="release/local", repo=repository, reusable_head=True)
+    args = workflow.ShipOptions(repo_root=repo, head_branch="integ", repo=repository, reusable_head=True)
     for selected in (merge_commit if start_at_merge else head, merge_commit):
         args.commit = selected
         result = workflow.ship_repository(args)
@@ -1112,8 +1112,8 @@ def test_ship_reconciles_merged_pr_before_actions_outage(
             70, selected, merge_commit, merge_commit,
         )
         assert run_git(repo, "rev-parse", "main").stdout.strip() == merge_commit
-        assert run_git(repo, "rev-parse", "release/local").stdout.strip() == merge_commit
-        assert run_git(remote, "rev-parse", "release/local").stdout.strip() == merge_commit
+        assert run_git(repo, "rev-parse", "integ").stdout.strip() == merge_commit
+        assert run_git(remote, "rev-parse", "integ").stdout.strip() == merge_commit
         assert diagnostic.read_bytes() == b'{"test": "previous failure"}\n'
         assert not worktree.exists()
         assert run_git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 1

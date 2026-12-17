@@ -46,8 +46,8 @@ def test_dependency_pr_policy_after_interruption(monkeypatch, case, fault, bot):
 
     def api(method, endpoint, body=None, *, paginate=False):
         nonlocal fault
-        if method == "GET" and endpoint.endswith("/git/ref/heads/release/local"):
-            return SimpleNamespace(ok=True, data={"ref": "refs/heads/release/local"})
+        if method == "GET" and endpoint.endswith("/git/ref/heads/integ"):
+            return SimpleNamespace(ok=True, data={"ref": "refs/heads/integ"})
         if method == "GET" and endpoint.endswith("/pulls/12"):
             if comments and case == "closed during review":
                 pull["state"] = "closed"
@@ -70,8 +70,8 @@ def test_dependency_pr_policy_after_interruption(monkeypatch, case, fault, bot):
         else:
             assert (method, endpoint) == ("PATCH", f"repos/{repo}/pulls/12")
             if case == "retarget":
-                assert body == {"base": "release/local"}
-                live["base_ref"] = pull["base"]["ref"] = "release/local"
+                assert body == {"base": "integ"}
+                live["base_ref"] = pull["base"]["ref"] = "integ"
             else:
                 assert body == {"state": "closed"}
                 pull["state"] = "closed"
@@ -89,7 +89,7 @@ def test_dependency_pr_policy_after_interruption(monkeypatch, case, fault, bot):
         assert bool(blockers) == expected_block
         if not expected_block:
             if case == "retarget":
-                assert details[key]["base_ref"] == "release/local"
+                assert details[key]["base_ref"] == "integ"
             else:
                 assert details[key]["closed_as_upstream"]
     assert len(comments) == int(case in {"upstream", "closed during review", "new head during review"})
@@ -111,8 +111,8 @@ def test_dependabot_retarget_preserves_existing_pr_controls(
 
     def api(method, endpoint):
         assert method == "GET"
-        if endpoint.endswith("/git/ref/heads/release/local"):
-            return SimpleNamespace(ok=True, data={"ref": "refs/heads/release/local"})
+        if endpoint.endswith("/git/ref/heads/integ"):
+            return SimpleNamespace(ok=True, data={"ref": "refs/heads/integ"})
         return SimpleNamespace(ok=True, data={
             "state": "open", "user": {"login": "dependabot[bot]"},
             "head": {"repo": {"full_name": repo}},
@@ -191,7 +191,7 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
     config_files = ["renovate.json"] if (tmp_path / "renovate.json").is_file() else []
     native_read = Mock(return_value={"status": "ok", "config_paths": config_files, "errors": [],
                                      "declarations": {}, "dependency_files": [], "effective_settings": {
-                                         "baseBranchPatterns": ["release/local"], "vulnerabilityAlerts": {"enabled": False},
+                                         "baseBranchPatterns": ["integ"], "vulnerabilityAlerts": {"enabled": False},
                                          "osvVulnerabilityAlerts": False, "dependencyDashboard": {"enabled": True},
                                      }})
     if bot_state == "configuration_failed":
@@ -410,11 +410,11 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
         from github_contract_engine.collectors import local_repository
         from github_contract_engine.collectors import repository as github_repository
 
-        preset = {"requireConfig": "ignored", "baseBranchPatterns": ["release/local"]}
+        preset = {"requireConfig": "ignored", "baseBranchPatterns": ["integ"]}
         monkeypatch.setattr(local_repository, "run_gh_api", Mock(return_value=SimpleNamespace(ok=True, data={
             "content": base64.b64encode(json.dumps(preset).encode()).decode()})))
         monkeypatch.setattr(local_repository, "run_gh_graphql", Mock(return_value=SimpleNamespace(ok=True, data={
-            "data": {"repository": {"db0": {"text": "version: 2\nupdates:\n- {package-ecosystem: uv, directory: /scripts, target-branch: release/local, schedule: {interval: weekly}}"}}}})))
+            "data": {"repository": {"db0": {"text": "version: 2\nupdates:\n- {package-ecosystem: uv, directory: /scripts, target-branch: integ, schedule: {interval: weekly}}"}}}})))
         monkeypatch.setattr(queue, "read_renovate_configuration", local_repository.read_renovate_configuration)
         schema.return_value["definitions"]["enabledManagers"]["items"]["enum"].append("new-opt-in")
         schema.return_value["definitions"]["new-opt-in"] = {"default": {"managerFilePatterns": []}}
@@ -553,7 +553,7 @@ def test_dependency_changes_follow_pr_commits(tmp_path, monkeypatch, case):
         # transport are fixtures. Any extra release lookup fails the review.
         queue = load_pr_workflow_module(monkeypatch, "dependency_queue")
         pr = {"repo": "owner/repo", "number": 1}
-        live = {("owner/repo", 1): {"head_oid": head, "base_oid": tip, "base_ref": "release/local", "state": "OPEN",
+        live = {("owner/repo", 1): {"head_oid": head, "base_oid": tip, "base_ref": "integ", "state": "OPEN",
                                     "author": "renovate[bot]" if case == "runtime" else "dependabot[bot]"}}
         snapshot: dict[str, Any] = {"outcome": {"blocked": False}, "open_dependabot_prs": [pr]}
         if case == "lock_only":
@@ -1286,7 +1286,7 @@ def test_alert_review_reads_live_default_tree_without_touching_release_checkout(
     assert run_git(checkout, "add", ".").returncode == 0
     assert run_git(checkout, "commit", "-m", "published dependency").returncode == 0
     published = run_git(checkout, "rev-parse", "HEAD").stdout.strip()
-    assert run_git(checkout, "checkout", "-b", "release/local").returncode == 0
+    assert run_git(checkout, "checkout", "-b", "integ").returncode == 0
     lock.unlink()
     assert run_git(checkout, "add", "-A").returncode == 0
     assert run_git(checkout, "commit", "-m", "local release no longer has old tooling").returncode == 0

@@ -487,12 +487,12 @@ def test_reporting_helper_edit_reuses_unrelated_original_passes(tmp_path, monkey
             ("config", "user.email", "fixture@example.invalid"),
             ("add", "."),
             ("commit", "-m", "Source under test"),
-            ("branch", "-M", "release/local"),
+            ("branch", "-M", "integ"),
         ):
             result = run_git(root, *arguments)
             assert result.returncode == 0, result.stderr
         checkout = tmp_path / "new-worktree"
-        result = run_git(root, "worktree", "add", "-b", "topic", str(checkout), "release/local")
+        result = run_git(root, "worktree", "add", "-b", "topic", str(checkout), "integ")
         assert result.returncode == 0, result.stderr
         summary = json.dumps(compact_results(list(references.values())))
         if history == "release-tag":
@@ -511,13 +511,13 @@ def test_reporting_helper_edit_reuses_unrelated_original_passes(tmp_path, monkey
             for arguments in (
                 ("update-index", "--add", "--cacheinfo", f"100644,{blob},{summary_path}"),
                 ("commit", "-m", "Record the completed checks"),
-                ("branch", "main", "release/local"),
+                ("branch", "main", "integ"),
             ):
                 result = run_git(root, *arguments)
                 assert result.returncode == 0, result.stderr
         before_ship = _level_store(checkout, level)
         assert before_ship.matching(nodes["a"], before_ship.inputs(nodes["a"])) is None
-        result = run_git(checkout, "merge", "--ff-only", "release/local")
+        result = run_git(checkout, "merge", "--ff-only", "integ")
         assert result.returncode == 0, result.stderr
         if history == "release-tag":
             for arguments in (("commit", "--allow-empty", "-m", "Another release source"), ("tag", "v2.0.0")):
@@ -1575,7 +1575,7 @@ def test_release_checkout_requests_beta_without_relabeling_alpha(test_runner_mod
     assert first.returncode == 0, first.stdout + first.stderr
     alpha = first.accepted_result_references[0]
     assert alpha["qualificationLevel"] == "alpha"
-    assert run_git(root, "symbolic-ref", "HEAD", "refs/heads/release/local").returncode == 0
+    assert run_git(root, "symbolic-ref", "HEAD", "refs/heads/integ").returncode == 0
     second = _acceptance_run(test_runner_module, root)
     assert second.returncode == 0, second.stdout + second.stderr
     reused = second.accepted_result_references[0]

@@ -818,11 +818,11 @@ def test_prepared_results_cannot_authorize_a_new_commit(tmp_path: pathlib.Path) 
 @pytest.mark.parametrize(
     ("base", "head", "source", "allowed"),
     [
-        ("main", "release/local", "owner/repo", True),
-        ("main", "release/local", "fork/repo", False),
-        ("main", "Release/local", "owner/repo", False),
+        ("main", "integ", "owner/repo", True),
+        ("main", "integ", "fork/repo", False),
+        ("main", "Integ", "owner/repo", False),
         ("main", "codex/task", "owner/repo", False),
-        ("release/local", "codex/task", "owner/repo", True),
+        ("integ", "codex/task", "owner/repo", True),
     ],
 )
 def test_ci_operation_rejects_invalid_sources_for_main(
@@ -850,7 +850,7 @@ def test_ci_operation_rejects_invalid_sources_for_main(
         )
         assert (result.returncode == 0) is allowed, result.stdout + result.stderr
         if not allowed:
-            assert "must come from this repository's release/local" in json.loads(result.stderr)["message"]
+            assert "must come from this repository's integ" in json.loads(result.stderr)["message"]
 
 
 def test_bootstrap_and_ci_handoffs_need_no_skill_runtime(

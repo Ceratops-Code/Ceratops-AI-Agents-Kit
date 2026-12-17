@@ -1251,8 +1251,8 @@ def require_release_source_for_ci() -> None:
         head_repository = head["repo"]["full_name"]
     except (KeyError, TypeError, OSError, ValueError) as exc:
         raise OperationError(f"Could not read the GitHub PR source from the event payload: {exc}") from exc
-    if head_ref != "release/local" or head_repository != repository:
-        raise OperationError("Pull requests to main must come from this repository's release/local.")
+    if head_ref != "integ" or head_repository != repository:
+        raise OperationError("Pull requests to main must come from this repository's integ.")
 
 
 def main(argv: list[str] | None = None) -> int:

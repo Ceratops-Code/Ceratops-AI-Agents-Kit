@@ -46,7 +46,7 @@ first.
   selection stops the command before publication.
 - Review with `--retarget-dependency-prs` moves eligible open Dependabot
   and Renovate PRs
-  from the default branch to the repository's published `release/local`.
+  from the default branch to the repository's published `integ`.
   It refreshes the moved PRs before collecting readiness evidence. Use this
   option when the caller authorizes the target changes.
   The weekly job passes this option explicitly. A manual review with only
@@ -57,7 +57,7 @@ first.
   also changes maintained files or whose paths are uncertain stays open.
 - Queue review owns dependency and exact-CI evidence. Finalization binds
   each approval to its exact PR head, stages eligible updates through
-  `release/local`, and delegates publication to the repository's shipping
+  `integ`, and delegates publication to the repository's shipping
   workflow. It preserves readiness and review gates, refreshes the queue,
   synchronizes checkouts, and reports completed effects and blockers.
 
@@ -144,11 +144,11 @@ first.
 
 #### 3. Re-check dependency posture
 
-- Publish dependency updates through `release/local` in every repository.
+- Publish dependency updates through `integ` in every repository.
   Preserve the source PR readiness and Codex review gates, then use the
   repository shipping workflow for the assembled release.
 - The task worktree receives the exact reviewed heads of selected open PRs.
-  A PR already merged into GitHub's `release/local` arrives with the staging
+  A PR already merged into GitHub's `integ` arrives with the staging
   history during shared release preparation. Publication completes when the
   approved changes reach the default branch and Ship finishes local cleanup.
   Repeating finalization after the merge uses the recorded acceptance to finish

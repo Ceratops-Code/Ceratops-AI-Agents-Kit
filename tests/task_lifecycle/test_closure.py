@@ -127,8 +127,8 @@ def test_closure_snapshot_composes_only_named_local_state(
     assert run_git(repo, "commit", "-m", "base").returncode == 0
     assert run_git(repo, "remote", "add", "origin", str(remote)).returncode == 0
     assert run_git(repo, "push", "-u", "origin", "main").returncode == 0
-    assert run_git(repo, "branch", "release/local").returncode == 0
-    assert run_git(repo, "push", "origin", "release/local").returncode == 0
+    assert run_git(repo, "branch", "integ").returncode == 0
+    assert run_git(repo, "push", "origin", "integ").returncode == 0
     (repo / "local.txt").write_text("local\n", encoding="utf-8", newline="\n")
     assert run_git(repo, "add", "local.txt").returncode == 0
     assert run_git(repo, "commit", "-m", "local").returncode == 0
@@ -140,7 +140,7 @@ def test_closure_snapshot_composes_only_named_local_state(
             "-b",
             "codex/closure-test",
             str(task_worktree),
-            "release/local",
+            "integ",
         ).returncode
         == 0
     )
@@ -150,7 +150,7 @@ def test_closure_snapshot_composes_only_named_local_state(
     assert run_git(task_worktree, "add", "task.txt").returncode == 0
     assert run_git(task_worktree, "commit", "-m", "task").returncode == 0
     assert (
-        run_git(repo, "branch", "-f", "release/local", "codex/closure-test").returncode
+        run_git(repo, "branch", "-f", "integ", "codex/closure-test").returncode
         == 0
     )
 
@@ -163,9 +163,9 @@ def test_closure_snapshot_composes_only_named_local_state(
             "--fetch-remote",
             "origin",
             "--release-branch",
-            "release/local",
+            "integ",
             "--release-upstream",
-            "origin/release/local",
+            "origin/integ",
             "--task-worktree",
             str(task_worktree),
             "--task-branch",
@@ -217,7 +217,7 @@ def test_closure_snapshot_composes_only_named_local_state(
             "--repo",
             str(repo),
             "--release-branch",
-            "release/local",
+            "integ",
         ],
         capture_output=True,
         text=True,
@@ -280,13 +280,13 @@ def create_worktree_status_repo(path: pathlib.Path) -> pathlib.Path:
     (path / "README.md").write_text("base\n", encoding="utf-8")
     assert run_git(path, "add", "README.md").returncode == 0
     assert run_git(path, "commit", "-m", "base status").returncode == 0
-    assert run_git(path, "branch", "release/local").returncode == 0
+    assert run_git(path, "branch", "integ").returncode == 0
     assert run_git(path, "checkout", "-b", "codex/status-fixture").returncode == 0
     return path
 
 
 def worktree_status_selection(repo: pathlib.Path, *, fetch: bool = False) -> dict[str, object]:
-    return {"path": str(repo), "release_ref": "release/local", "remote_base_ref": "origin/main", "fetch": fetch}
+    return {"path": str(repo), "release_ref": "integ", "remote_base_ref": "origin/main", "fetch": fetch}
 
 
 def test_worktree_status_enumerates_and_binds_fresh_shipping_state(
@@ -303,7 +303,7 @@ def test_worktree_status_enumerates_and_binds_fresh_shipping_state(
     (repo / "README.md").write_text("base\n", encoding="utf-8", newline="\n")
     assert run_git(repo, "add", "README.md").returncode == 0
     assert run_git(repo, "commit", "-m", "base status").returncode == 0
-    assert run_git(repo, "branch", "release/local").returncode == 0
+    assert run_git(repo, "branch", "integ").returncode == 0
     assert run_git(repo, "branch", "dormant").returncode == 0
     assert run_git(repo, "remote", "add", "origin", str(remote)).returncode == 0
     assert run_git(repo, "push", "-u", "origin", "main").returncode == 0
@@ -329,7 +329,7 @@ def test_worktree_status_enumerates_and_binds_fresh_shipping_state(
         assert run_git(repo, "update-ref", f"refs/remotes/upstream/{branch}", feature_commit).returncode == 0
         assert run_git(repo, "push", "origin", f"{feature_commit}:refs/heads/{branch}").returncode == 0
     assert run_git(repo, "push", "origin", f"{feature_commit}:refs/heads/renovate-lookalike").returncode == 0
-    assert run_git(repo, "update-ref", "refs/remotes/upstream/release/local", feature_commit).returncode == 0
+    assert run_git(repo, "update-ref", "refs/remotes/upstream/integ", feature_commit).returncode == 0
 
     paths = write_worktree_status_inputs(tmp_path, [worktree_status_selection(repo)], {
         "threads": [{"id": "full-task-id", "title": "Feature | task\nnext", "kind": "codex", "hostId": "local", "cwd": str(feature)}],
@@ -359,9 +359,9 @@ def test_worktree_status_enumerates_and_binds_fresh_shipping_state(
     assert ("main", str(repo.resolve())) not in keys
     assert ("codex/status-feature", str(feature.resolve())) in keys
     assert ("dormant", "-") in keys
-    assert ("release/local", "-") not in keys
+    assert ("integ", "-") not in keys
     assert ("origin/main", "-") not in keys
-    assert ("upstream/release/local", "-") not in keys
+    assert ("upstream/integ", "-") not in keys
     for branch in bot_branches:
         assert (branch, "-") in keys
         assert (f"upstream/{branch}", "-") in keys
@@ -448,7 +448,7 @@ def test_worktree_status_assessment_skips_integrated_and_bot_refs_and_bounds_rea
         (path / f"{name}.txt").write_text(name)
         assert run_git(path, "add", ".").returncode == 0
         assert run_git(path, "commit", "-m", name).returncode == 0
-    assert run_git(repo, "branch", "-f", "release/local", "codex/promoted-only").returncode == 0
+    assert run_git(repo, "branch", "-f", "integ", "codex/promoted-only").returncode == 0
     assert run_git(repo, "push", "origin", "codex/shipped-only:main").returncode == 0
     (repo / "untracked.py").write_text("print('untracked change')\n")
     helper = load_worktree_status_helper()
@@ -464,7 +464,7 @@ def test_worktree_status_assessment_skips_integrated_and_bot_refs_and_bounds_rea
     # The bot shares the eligible human commit; integrated human branches have
     # different commits. Only the eligible human work receives patch inspection.
     assert set(inspected) == {eligible_commit} and len(inspected) == 2
-    assert not {"main", "release/local", "origin/main"} & {r["branch"] for r in packet["records"]}
+    assert not {"main", "integ", "origin/main"} & {r["branch"] for r in packet["records"]}
     feature = next(r for r in packet["records"] if r["branch"] == "codex/status-fixture")
     assert "+print('real behavior" in feature["release_evidence"]["diff"]["patch"]
     assert feature["worktree_changes"]["untracked"]["items"] == ["untracked.py"]

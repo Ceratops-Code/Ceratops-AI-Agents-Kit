@@ -991,7 +991,7 @@ def build_parser() -> argparse.ArgumentParser:
     review_parser.add_argument("--automation-dir", type=pathlib.Path, help="Supply scope and required adapter/output paths from this directory; explicit options override defaults.")
     review_parser.add_argument(
         "--retarget-dependency-prs", action="store_true",
-        help="Move eligible open Dependabot PRs to published release/local before collecting PR evidence. The scheduled job supplies this flag explicitly.",
+        help="Move eligible open Dependabot PRs to published integ before collecting PR evidence. The scheduled job supplies this flag explicitly.",
     )
     review_parser.add_argument("--org", required=True)
     review_parser.add_argument("--exclude-repo", action="append", default=[])

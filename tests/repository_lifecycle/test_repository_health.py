@@ -212,7 +212,7 @@ class RepositoryHealthTests(unittest.TestCase):
             (f"(github.run_attempt > 1 || contains(needs.*.result, 'failure')) && ({author_guard})", True),
             (author_guard.replace("github.event.pull_request.user.login", "github.triggering_actor"), False),
             (f"({author_guard}) || github.base_ref == 'develop'", False),
-            ("github.head_ref == 'release/local'", False),
+            ("github.head_ref == 'integ'", False),
             ("'github.event.pull_request.user.login' != 'ignored'", False),
         ):
             source = header + job.replace("    runs-on:", "    if: >-\n      " + condition + "\n    runs-on:")
@@ -239,7 +239,7 @@ class RepositoryHealthTests(unittest.TestCase):
         api = "/repos/owner/repo"
         tree = {"tree": [{"type": "blob", "path": filename, "sha": "1" * 40}], "truncated": False}
         ci_workflow = ("on: pull_request\njobs:\n  repository-checks:\n"
-                  "    if: github.head_ref == 'release/local' && github.base_ref == 'main' && "
+                  "    if: github.head_ref == 'integ' && github.base_ref == 'main' && "
                   f"github.event.pull_request.head.repo.full_name == github.repository && {author_guard}\n"
                   "    runs-on: ubuntu-latest\n    steps: [{run: test}]\n")
         blob = ApiResult(True, "GET", "blob", {"encoding": "base64",
@@ -285,7 +285,7 @@ class RepositoryHealthTests(unittest.TestCase):
                 state = collect_repository(fetched, dict(parameters), {"texts": {}, "files": []}, workflows_only)
             observed = state["actions"]["pr_workflows"]
             for key in ("push", "bot_jobs"):
-                self.assertTrue(any(item.startswith("release/local:") for item in observed[key]))
+                self.assertTrue(any(item.startswith("integ:") for item in observed[key]))
                 self.assertEqual(any("GitHub-managed CodeQL" in item for item in observed[key]), violates)
             self.assertEqual(any("GitHub-managed CodeQL" in item for item in observed["unknown"]), unreadable)
 

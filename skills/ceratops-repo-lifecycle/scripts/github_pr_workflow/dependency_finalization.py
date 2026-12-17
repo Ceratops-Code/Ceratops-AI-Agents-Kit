@@ -1,4 +1,4 @@
-"""Publish approved dependency updates through guarded release/local batches."""
+"""Publish approved dependency updates through guarded integ batches."""
 
 from __future__ import annotations
 
@@ -346,18 +346,18 @@ def publish_dependency_batch(
         if not task or any(char not in "abcdefghijklmnopqrstuvwxyz0123456789-_" for char in task):
             raise WorkflowError("invalid dependency task name")
         worktree = primary.parent / "worktrees" / primary.name / task
-        result.update(worktree=str(worktree), release_branch="release/local")
+        result.update(worktree=str(worktree), release_branch="integ")
         dependency_command(primary, "git", "fetch", "--prune", "origin")
         base_ref = items[0]["default_branch"]
         if not base_ref or base_ref == RELEASE_BRANCH or any(
             item["default_branch"] != base_ref for item in items
         ):
-            raise WorkflowError("approved updates require one default branch distinct from release/local")
+            raise WorkflowError("approved updates require one default branch distinct from integ")
         base = dependency_command(primary, "git", "rev-parse", f"origin/{base_ref}")
         release = git_branches._local_branch_head(primary, RELEASE_BRANCH) or base
         allowed = [base]
         authorities = []
-        staging_ref = "refs/remotes/origin/release/local"
+        staging_ref = "refs/remotes/origin/integ"
         staging = git_branches._branch_head(primary, staging_ref) if git_branches._ref_exists(primary, staging_ref) else None
         for authority in getattr(args, "include_unpublished_release", []):
             identity, separator, commit = authority.partition("=")
@@ -423,13 +423,13 @@ def publish_dependency_batch(
                 original_state = item.get("live", {}).get("state")
                 if original_state and live.get("state") != original_state:
                     raise WorkflowError(f"PR #{item['pr']} changed from {original_state} to {live.get('state')}; prepare using its current state.")
-            body = "Publish approved dependency updates through release/local.\n\n" + "\n".join(
+            body = "Publish approved dependency updates through integ.\n\n" + "\n".join(
                 f"- https://github.com/{repo}/pull/{item['pr']} at {item['approved_head']}" for item in items
             )
             invocation = [
                 sys.executable, str(merge_helper_directory() / "promote-repository.py"),
                 "--repo-root", str(worktree), "--source-branch", branch,
-                "--main-branch", base_ref, "--release-branch", "release/local",
+                "--main-branch", base_ref, "--release-branch", "integ",
                 "--remote-name", "origin", "--ship-after-promotion",
                 "--title", "Update approved dependencies", "--body", body,
                 "--report-directory", str(report_directory),
@@ -704,7 +704,7 @@ def finalize(args: argparse.Namespace) -> int:
         if head_blocker is None and approved_live.get("base_ref") != RELEASE_BRANCH:
             head_blocker = {
                 "repo": repo, "pr": number, "check": "dependabot_release_target",
-                "message": "approval is missing review evidence against release/local",
+                "message": "approval is missing review evidence against integ",
             }
         if head_blocker:
             blockers.append(head_blocker)

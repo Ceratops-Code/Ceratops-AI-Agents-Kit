@@ -1231,7 +1231,7 @@ def dependency_resolution_evidence(
 ) -> dict[str, Any]:
     """Collect facts from the selected commit or explicit local context.
 
-    This is source evidence for the existing review and release/local flow,
+    This is source evidence for the existing review and integ flow,
     never permission to merge or a substitute for candidate checks.
     """
     package = update.get("package")

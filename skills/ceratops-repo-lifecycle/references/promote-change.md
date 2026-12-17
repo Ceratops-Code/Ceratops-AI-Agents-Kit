@@ -2,10 +2,9 @@
 
 ## Goal
 
-Merge the selected task commits with current `release/local` in the promoting
+Merge the selected task commits with current `integ` in the promoting
 chat's task worktree. Run the required SDLC checks and builds there, then advance
-release to that accepted commit. Reject `refs/heads/release` occupying the branch
-namespace. For `promote-and-deploy`, install the accepted files through the
+`integ` to that commit. For `promote-and-deploy`, install the files through the
 requested `deploy-local` actions after release advances. Composed shipping owns
 its GitHub gates, synchronization and shipped-task cleanup.
 
@@ -27,18 +26,16 @@ its GitHub gates, synchronization and shipped-task cleanup.
   `python
   "<skill-root>/scripts/promote-repository.py" --repo-root TASK_WORKTREE
   --source-branch BRANCH [--source-branch BRANCH...] --main-branch main
-  --release-branch release/local --remote-name origin --no-run-operation
+  --release-branch integ --remote-name origin --no-run-operation
   [--parameter name=value ...]`.
 - (D) Promotion plus deployment:
   `python
   "<skill-root>/scripts/promote-repository.py" --repo-root TASK_WORKTREE
   --source-branch BRANCH [--source-branch BRANCH...] --main-branch main
-  --release-branch release/local --remote-name origin
+  --release-branch integ --remote-name origin
   --run-operation ID [--run-operation ID...]
   [--parameter name=value ...]`.
-- When `refs/heads/release` exists, stop before mutation and report that the
-  repository must free the `release/local` branch namespace; never substitute a
-  different promotion branch.
+- Use `integ` as the only promotion branch.
 - (D) Promotion followed by terminal shipping uses the same command with
   `--ship-after-promotion` as its complete operation choice. Do not add
   `--run-operation` or `--no-run-operation`; Ship merges the accepted
@@ -51,7 +48,7 @@ its GitHub gates, synchronization and shipped-task cleanup.
   promotion or deployment:
   `python
   "<skill-root>/scripts/promote-repository.py" --repo-root PATH
-  --main-branch main --release-branch release/local --remote-name origin
+  --main-branch main --release-branch integ --remote-name origin
   --prepare-release-only`.
 
 ### Callable implementation and lock lifetime
@@ -139,8 +136,7 @@ output and supplies the task folder for other requested operations.
 ### Inputs To Capture
 
 - Repository checkout, selected committed source branches, main branch, local
-  `release/local` branch, and remote. Treat an existing `refs/heads/release` as
-  an incompatible repository state requiring an explicit repository repair.
+  `integ` branch, and remote.
 - Whether the selected action is `promote`, `promote-and-deploy`, or composed
   promotion and shipping.
 - Optional PR `--title` and `--body` require `--ship-after-promotion` and pass
@@ -151,7 +147,7 @@ output and supplies the task folder for other requested operations.
   from the request. Repeat `--parameter name=value` once per supplied name.
   Each build, pre-build check, post-build check and requested installer
   receives the values it declares. Promote reports a missing required value
-  or an unused name before advancing `release/local`.
+  or an unused name before advancing `integ`.
 - Optional ordered `--validation-operation LOCATION` flags name pre-build
   phases or groups. Required repository and deliverable groups remain included.
   The helper passes their complete locations to the operation runner.
@@ -176,7 +172,7 @@ output and supplies the task folder for other requested operations.
 1. Require clean selected worktrees and pass the promoting task's path.
    The helper merges submitted commits and current release, runs required
    checks and builds, and commits reusable repository passes to
-   `.ceratops/check_summary.json` before advancing `release/local`.
+   `.ceratops/check_summary.json` before advancing `integ`.
 2. For `promote`, run the helper with `--no-run-operation`.
    Supply parameters for the checks and builds this promotion will run.
 3. For `promote-and-deploy`, repeat `--run-operation LOCATION` in order.

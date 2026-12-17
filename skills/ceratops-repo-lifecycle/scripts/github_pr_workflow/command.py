@@ -77,7 +77,7 @@ def release_write_context(
     Foreground launchers finish their synchronous waits before this context
     exits. Stopped unsuccessful work clears the flag too; a launcher that did
     not establish shutdown keeps it. Protect the primary checkout even on main: a
-    promotion can switch it to release/local while another workflow is running.
+    promotion can switch it to integ while another workflow is running.
     Operations confined to other non-release worktrees need no lock.
     """
     locks = release_lock_module()

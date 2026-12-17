@@ -151,7 +151,7 @@ domain audits owned by other lifecycle actions.
   overlapping schedules or responsibilities, avoidable inbox items, memory and
   alert contracts, noisy output, broad refreshes, unnecessary live checks, and
   weak evidence or stopping budgets.
-- Check automation ignore coverage and task work merged into `release/local`
+- Check automation ignore coverage and task work merged into `integ`
   without explicit staging or preview intent.
 - Check claim-scope and verification-scope drift, including artifact-specific
   checks or end-to-end validation required beyond changed artifacts and claims.

@@ -554,7 +554,7 @@ def ship(args: argparse.Namespace) -> dict[str, Any]:
     """Keep release ownership across the existing GitHub gates and local sync."""
     owner_root, action = getattr(args, "diagnostic_owner", None) or (args.repo_root, "ship")
     with release_write_context(
-        args.repo_root, required=args.head_branch == "release/local",
+        args.repo_root, required=args.head_branch == "integ",
         operation="Ship", wait_seconds=60,
         confirm_stopped=getattr(args, "confirm_previous_commands_stopped", False),
     ), capture_failure_report(

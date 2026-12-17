@@ -26,7 +26,7 @@ from github_pr_workflow import (
 
 class EnsurePrTests(unittest.TestCase):
     def args(self) -> argparse.Namespace:
-        return argparse.Namespace(head_branch="release/local")
+        return argparse.Namespace(head_branch="integ")
 
     def test_main_requires_release_branch_before_publication(self) -> None:
         # Ship already holds the real checkout's lock while running these tests.
@@ -40,7 +40,7 @@ class EnsurePrTests(unittest.TestCase):
                 repo_root=repo_root, head_branch="task", base_branch="main",
             )
             with mock.patch.object(ensure_pr, "_publication_target") as bind:
-                with self.assertRaisesRegex(ensure_pr.EnsurePrError, "repository's release/local"):
+                with self.assertRaisesRegex(ensure_pr.EnsurePrError, "repository's integ"):
                     ensure_pr.ensure_pr(args)
                 bind.assert_not_called()
 
@@ -49,7 +49,7 @@ class EnsurePrTests(unittest.TestCase):
             with self.subTest(push_repo=push_repo):
                 args = argparse.Namespace(
                     repo_root=pathlib.Path.cwd(), remote_name="origin",
-                    base_branch="main", head_branch="release/local",
+                    base_branch="main", head_branch="integ",
                 )
                 with (
                     mock.patch.object(ensure_pr, "require_output", side_effect=[
@@ -60,21 +60,21 @@ class EnsurePrTests(unittest.TestCase):
                     if push_repo == "owner/repo":
                         ensure_pr._publication_target(args)
                         self.assertEqual(args.repo, push_repo)
-                        self.assertEqual(args.pr_head, "owner:release/local")
+                        self.assertEqual(args.pr_head, "owner:integ")
                         api.assert_called_once_with("GET", "/repos/owner/repo", args)
                     else:
-                        with self.assertRaisesRegex(ensure_pr.EnsurePrError, "repository's release/local"):
+                        with self.assertRaisesRegex(ensure_pr.EnsurePrError, "repository's integ"):
                             ensure_pr._publication_target(args)
                         api.assert_not_called()
 
     def test_main_readiness_requires_same_repository_release(self) -> None:
         for base, head, fork, blocked in (
-            (None, "release/local", False, True),
+            (None, "integ", False, True),
             ("main", "task", False, True),
-            ("main", "release/local", True, True),
-            ("main", "release/local", None, True),
-            ("main", "release/local", False, False),
-            ("release/local", "task", False, False),
+            ("main", "integ", True, True),
+            ("main", "integ", None, True),
+            ("main", "integ", False, False),
+            ("integ", "task", False, False),
         ):
             with self.subTest(base=base, head=head, fork=fork):
                 payload = {
@@ -402,9 +402,9 @@ class SyncTests(unittest.TestCase):
         self.assert_dirty_worktree_blocks(
             branch_owners={
                 "main": "caller",
-                "release/local": "release",
+                "integ": "release",
             },
-            align_branch=["release/local"],
+            align_branch=["integ"],
             dirty_owner="release",
         )
 
@@ -486,9 +486,9 @@ class SyncTests(unittest.TestCase):
         self.assert_stale_worktree_blocks(
             branch_owners={
                 "main": "caller",
-                "release/local": "missing",
+                "integ": "missing",
             },
-            align_branch=["release/local"],
+            align_branch=["integ"],
             stale_owner="missing",
         )
 
@@ -520,14 +520,14 @@ class ShipTests(unittest.TestCase):
     def args(self, repo_root: pathlib.Path) -> argparse.Namespace:
         # The public Ship operation uses its real native release lock.
         if not (repo_root / ".git").exists():
-            self.git(repo_root, "init", "-b", "release/local")
+            self.git(repo_root, "init", "-b", "integ")
             self.git(repo_root, "config", "user.email", "test@example.invalid")
             self.git(repo_root, "config", "user.name", "Ship Test")
             self.git(repo_root, "commit", "--allow-empty", "-m", "base")
         return argparse.Namespace(
             repo_root=repo_root,
             repo="owner/repo",
-            head_branch="release/local",
+            head_branch="integ",
             base_branch="main",
             remote_name="origin",
             commit=None,
@@ -557,7 +557,7 @@ class ShipTests(unittest.TestCase):
 
     def test_ship_cli_accepts_the_release_branch_alone(self) -> None:
         self.assertEqual(ship_pull_request.build_parser().parse_args(
-            ["--head-branch", "release/local"]).head_branch, "release/local")
+            ["--head-branch", "integ"]).head_branch, "integ")
 
     def test_ship_cli_reports_the_merged_commit(self) -> None:
         merged = {"status": "shipped", "commit": self.commit}
@@ -565,7 +565,7 @@ class ShipTests(unittest.TestCase):
             mock.patch.object(ship, "ship", return_value=merged),
             mock.patch("builtins.print") as output,
         ):
-            exit_code = ship_pull_request.main(["--head-branch", "release/local"])
+            exit_code = ship_pull_request.main(["--head-branch", "integ"])
 
         self.assertEqual(exit_code, 0)
         self.assertEqual(json.loads(output.call_args.args[0]), merged)
@@ -1012,7 +1012,7 @@ class ShipTests(unittest.TestCase):
                     ship.ship(args)
                 args.prepared_remote_heads = {args.head_branch: head, args.base_branch: head}
                 gates.side_effect = [answered, ship.ShipError("review head changed")]
-                with mock.patch.object(ship.git_branches, "remote_branch_heads", return_value={"release/local": "c" * 40}):
+                with mock.patch.object(ship.git_branches, "remote_branch_heads", return_value={"integ": "c" * 40}):
                     moved = ship.ship(args)
                 self.assertEqual((moved["status"], moved["branch"]), ("release_preparation_required", args.head_branch))
                 merge_pr.assert_not_called()
@@ -1024,7 +1024,7 @@ class ShipTests(unittest.TestCase):
             args = self.args(repo)
             head = self.git(repo, "rev-parse", "HEAD")
             record = {"number": 17, "url": "https://example.test/pr/17", "state": "MERGED",
-                      "mergeCommit": {"oid": "b" * 40}, "headRefOid": head, "headRefName": "release/local",
+                      "mergeCommit": {"oid": "b" * 40}, "headRefOid": head, "headRefName": "integ",
                       "baseRefName": "main", "headRepository": {"nameWithOwner": "Owner/Repo"},
                       "repository": {"nameWithOwner": "owner/repo"}}
             excluded = [{**record, **item} for item in (
@@ -1088,22 +1088,22 @@ class ShipTests(unittest.TestCase):
             result = ship.restore_reusable_branch(
                 pathlib.Path.cwd(),
                 remote_name="origin",
-                branch="release/local",
+                branch="integ",
                 shipped_commit=self.commit,
                 synchronized_head="b" * 40,
             )
 
         self.assertEqual(result["status"], "restored")
-        self.assertIn("release/local:release/local", push.call_args.args[0])
+        self.assertIn("integ:integ", push.call_args.args[0])
 
         with (
             mock.patch.object(ship, "require_output", return_value="b" * 40),
-            mock.patch.object(ship.git_branches, "remote_branch_heads", return_value={"release/local": "c" * 40}),
+            mock.patch.object(ship.git_branches, "remote_branch_heads", return_value={"integ": "c" * 40}),
             mock.patch.object(ship, "require_success") as push,
             self.assertRaisesRegex(ship.ShipError, "refusing to overwrite"),
         ):
             ship.restore_reusable_branch(
-                pathlib.Path.cwd(), remote_name="origin", branch="release/local",
+                pathlib.Path.cwd(), remote_name="origin", branch="integ",
                 shipped_commit="b" * 40, synchronized_head="b" * 40, merged_pr_head="a" * 40,
             )
         push.assert_not_called()

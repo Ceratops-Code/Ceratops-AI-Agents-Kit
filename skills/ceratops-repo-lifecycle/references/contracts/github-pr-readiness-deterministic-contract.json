@@ -41,7 +41,7 @@
     {
       "id": "pr.release_source",
       "level_on_drift": "ERROR",
-      "behavior_explanation": "A pull request targeting main must have the same repository's release/local as its source."
+      "behavior_explanation": "A pull request targeting main must have the same repository's integ as its source."
     },
     {
       "id": "pr.state_open",

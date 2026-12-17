@@ -142,9 +142,9 @@ missing commit by object ID without moving branches, the index or working
 files; local edits and symlinks cannot substitute other content. Read failures
 retain the command, target, exit status and both output streams. Alerts without
 a PR keep their local context. These facts feed the existing compatibility
-review and promotion through `release/local`; they do not grant merge approval.
+review and promotion through `integ`; they do not grant merge approval.
 
-Routine Dependabot PRs target `release/local`. Authorized dependency preflight
+Routine Dependabot PRs target `integ`. Authorized dependency preflight
 moves same-repository bot PRs from the default branch when the published
 release branch exists, and reads the new PR target before collecting checks.
 Finalization binds approval to the reviewed head and release target. It reads
@@ -360,7 +360,7 @@ The action's commands can use these whole-argument placeholders:
 | `{install_input_file}` | Optional JSON file containing these same values and the operation name. |
 
 `execute_build()` returns accepted receipt identities alongside output paths.
-After advancing `release/local`, Promote passes those identities to the same
+After advancing `integ`, Promote passes those identities to the same
 `prepare_operations()` call used by standalone Install. Standalone callers pass
 `--parameter version=VERSION` or `--parameter tag=TAG`, plus `target` and
 `destination`. No caller searches for the newest package. A wrong deliverable,
@@ -646,14 +646,14 @@ explicit `run-tests.py --consolidate-results` call, not startup discovery.
 Build reuse reads a committed receipt and its `check_summary.json` at an
 eligible completed-build tag reachable from the checkout's HEAD.
 Promote records portable repository check and test passes in the one tracked
-`.ceratops/check_summary.json` before advancing `release/local`. Ship merges
+`.ceratops/check_summary.json` before advancing `integ`. Ship merges
 the branch tip, which can also include direct commits. Release updates the same
 path with the Ubuntu results and tags the results commit. Each local runner
 reads this file's history on its own branch, so an Ubuntu snapshot does not
 discard earlier Windows passes.
 The repository summary is excluded from check and build sources.
 An applicable current failure blocks an older committed pass. Local calls record
-alpha unless a declared level applies; `release/local` requests at least beta.
+alpha unless a declared level applies; `integ` requests at least beta.
 Reusing a pass keeps its actual level and original result ID. The caller-owned
 `pytest-results.json` lives inside pytest's isolated temp directory,
 carries returned counts and original result references, and is removed by that
@@ -1176,11 +1176,11 @@ classes are preserved. Branch selection, remote fetches, PR handling, tests,
 receipts, deployment and lock acquisition remain with the workflows. The Git
 functions never acquire or release locks.
 
-Promotion uses an existing `release/local` as its starting commit. That route
+Promotion uses an existing `integ` as its starting commit. That route
 skips the preparatory remote fetch and leaves `main` and its worktree untouched;
 it also works with no local `main` or configured remote for ordinary fast-forward
 promotion. Task commits keep their history when release is merged into the
-task worktree. Only a missing `release/local` causes promotion
+task worktree. Only a missing `integ` causes promotion
 to fetch the remote, fast-forward local `main` and create the release branch.
 Failure restoration writes only the branches this preparation could change.
 
@@ -1264,7 +1264,7 @@ it does not create a permanent bypass.
 selection, candidate work or promotion checkpoints. Prepare-only promotion,
 release synchronization, PR preparation on release and direct-release skill
 changes also participate. Sync and PR preparation protect the primary checkout
-even while it is on `main`, because promotion may switch it to `release/local`.
+even while it is on `main`, because promotion may switch it to `integ`.
 Sync includes the worktrees owning the branches it updates, not just its caller's
 directory. Commands confined to other non-release worktrees stay unlocked.
 Promotion retains ownership through the current synchronous tests, release
@@ -1646,7 +1646,7 @@ target flow. Local promotion requires neither a remote nor GitHub: discover the
 common directory, local main/release refs and release checkout locally. Steps 9/22
 remove the current remote prerequisite; fetching, pushing and publication checks
 belong to Ship. Steps 2B/3/4 hold the shared release lock before selecting the
-`release/local` tip and throughout each automatic qualification attempt. If source
+`integ` tip and throughout each automatic qualification attempt. If source
 lacks release changes, merge that recorded release tip into the task worktree,
 resolve conflicts and commit prepared inputs before checks. This pre-test
 checkpoint is not acceptance. End the attempt and release the lock before model
@@ -1673,10 +1673,10 @@ active operations/rollback.
 Promote merges the task changes with the local release in a task worktree.
 After the required source checks and builds pass, it records reusable repository
 checks and tests in the tracked file .ceratops/check_summary.json. That results
-commit enters release/local with its tested source. The normal retry uses the
+commit enters integ with its tested source. The normal retry uses the
 existing per-worktree results file in the Git common directory.
 
-Ship takes the current `release/local` commit through the GitHub PR gates.
+Ship takes the current `integ` commit through the GitHub PR gates.
 Ordinary GitHub CI checks repository health and PR ancestry. If main has
 changes outside the selected release history, integrate them into the release
 branch before retrying. A successful merge preserves the shipped source in
@@ -1756,7 +1756,7 @@ categories retain their declared actions until their package conversion.
 The caller first invokes `store_artifacts.allocate_artifact_version`.
 The allocated path is
 `<git-common-dir>/ceratops/artifacts/worktrees/<checkout>/_in-test/<unit>/<version>/`.
-The checkout component is the Git worktree registration name, `release-local`
+The checkout component is the Git worktree registration name, `integ`
 for that branch, or `primary` for another primary checkout. The allocation
 lock covers only choosing a unique version and creating the directory. A
 collision in an exact version path or existing tag advances alpha/beta; builds
@@ -1768,9 +1768,9 @@ checked packages whose final receipt, retained copy or tag still needs completio
 Completion removes that version and older failed attempts; later attempts and
 other checkout folders remain untouched. After a
 crash, the next build of that item performs this cleanup; there is no background
-sweeper. Completed `release/local` files go directly to
+sweeper. Completed `integ` files go directly to
 `artifacts/beta-stable/<unit>/<version>/<target>/`. Only unfinished files use
-`worktrees/release-local/_in-test/`.
+`worktrees/integ/_in-test/`.
 
 The current build object carries repository, checkout, item/version, targets and
 acceptance identity in memory. The caller prepares source versions/pins, commits
@@ -1803,7 +1803,7 @@ a target subdirectory for separately qualified targets. Artifacts are produced
 inside that checkout's temporary directory. After the whole operation passes,
 completion copies them to `worktrees/<checkout>/<unit>/<version>/<target>/`
 for a task checkout or `beta-stable/<unit>/<version>/<target>/` for
-`release/local`, and writes the artifact receipt last. It removes temporary output
+`integ`, and writes the artifact receipt last. It removes temporary output
 after the result commit and all required tags exist. Copies retain their original
 checks and identity. Each version/target's bounded latest failure report is
 `<version>/.diagnostics/<target>.json`; receipt preparation ignores these
@@ -1995,7 +1995,7 @@ A local branch can be removed when its exact tip is in the freshly fetched
 default branch, even if it has no worktree. Cleanup preserves dirty, locked,
 in-use, unavailable or changed worktrees. A retry uses the merged Git history.
 The existing thread catalog is read-only and identifies exact task-temp owners.
-The primary checkout, main/master, reusable `release/local` and locked worktrees
+The primary checkout, main/master, reusable `integ` and locked worktrees
 remain protected. Current state is checked before removal, and expected-head Git
 transactions protect branch deletion.
 

@@ -50,7 +50,7 @@ from github_pr_workflow.command import (
 
 SCRIPT_ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_SDLC_CONTRACT = pathlib.Path(".ceratops/sdlc/sdlc.yml")
-RELEASE_BRANCH = "release/local"
+RELEASE_BRANCH = "integ"
 
 
 @dataclass
@@ -102,21 +102,6 @@ class RepositoryShipError(RuntimeError):
     ) -> None:
         super().__init__(message)
         self.payload = {"status": "error", "message": message, **(payload or {})}
-
-
-def _local_branch_exists(repo_root: pathlib.Path, branch: str) -> bool:
-    """Return whether one exact local branch exists, rejecting Git failures."""
-
-    result = subprocess.run(
-        ["git", "-C", str(repo_root), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode not in {0, 1}:
-        raise RepositoryShipError(f"Could not inspect local branch: {branch}")
-    return result.returncode == 0
 
 
 def _operation_ids(value: object, category: str) -> list[str]:
@@ -642,10 +627,6 @@ def ship_repository(args: ShipOptions) -> dict[str, object]:
     ):
         try:
             repo_root = args.repo_root.expanduser().resolve(strict=True)
-            if _local_branch_exists(repo_root, "release"):
-                raise RepositoryShipError(
-                    "refs/heads/release blocks the required release/local branch namespace."
-                )
             requested_commit = args.commit
             release_commit = None
             current_branch = _result_git(repo_root, "branch", "--show-current").decode().strip()

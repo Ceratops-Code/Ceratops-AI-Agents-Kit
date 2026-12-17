@@ -156,7 +156,7 @@ def _verify_task_worktree(repo_root: pathlib.Path) -> tuple[str, str]:
     branch = _git(repo_root, "branch", "--show-current").strip()
     if not branch:
         raise UpdateExecutionError("task worktree must not use detached HEAD")
-    if branch in {"main", "release/local"}:
+    if branch in {"main", "integ"}:
         raise UpdateExecutionError(f"protected branch is not a task branch: {branch}")
     return branch, _git(repo_root, "rev-parse", "HEAD").strip()
 

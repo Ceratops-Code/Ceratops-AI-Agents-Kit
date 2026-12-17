@@ -42,7 +42,7 @@ def test_release_builds_hold_lock_before_preparation_through_cleanup(tmp_path, m
     operations = importlib.import_module("repository_operation")
     builds = importlib.import_module("run_build_operations")
     references = _release_build_graph(tmp_path, monkeypatch)
-    assert run_git(tmp_path, "branch", "-m", "release/local").returncode == 0
+    assert run_git(tmp_path, "branch", "-m", "integ").returncode == 0
     original_prepare, original_execute = builds.prepare_build_operations, operations.execute_prepared_operation
     original_cleanup = operations.remove_operation_failures
     events = []
@@ -472,7 +472,7 @@ def install_skill(options):
             assert raised.value.payload["phase"] == "deployment"
             assert raised.value.payload["promotion"]["head"] == head
         assert (tmp_path / "installed.log").read_text().splitlines() == ["example"] * (attempt + 1)
-        assert run_git(repo, "rev-parse", "release/local").stdout.strip() == head
+        assert run_git(repo, "rev-parse", "integ").stdout.strip() == head
         assert workflow_command.release_lock_module().release_lock_path(repo).read_bytes() == b"0"
 
 
@@ -569,11 +569,11 @@ def test_release_commands_refuse_busy_before_candidate_work(tmp_path, command):
         "promote": [str(PROMOTE_REPOSITORY), "--source-branch", "approved",
                     "--no-run-operation", "--result-file", str(result_path)],
         "prepare": [str(PROMOTE_REPOSITORY), "--prepare-release-only"],
-        "ship": [str(SHIP_REPOSITORY), "--head-branch", "release/local"],
-        "github-ship": [str(PR_WORKFLOW_ENTRYPOINT), "ship", "--head-branch", "release/local"],
-        "sync": [str(PR_WORKFLOW_ENTRYPOINT), "sync", "--align-branch", "release/local"],
+        "ship": [str(SHIP_REPOSITORY), "--head-branch", "integ"],
+        "github-ship": [str(PR_WORKFLOW_ENTRYPOINT), "ship", "--head-branch", "integ"],
+        "sync": [str(PR_WORKFLOW_ENTRYPOINT), "sync", "--align-branch", "integ"],
         "sync-main": [str(PR_WORKFLOW_ENTRYPOINT), "sync"],
-        "pr": [str(PR_WORKFLOW_ENTRYPOINT), "ensure-pr", "--head-branch", "release/local"],
+        "pr": [str(PR_WORKFLOW_ENTRYPOINT), "ensure-pr", "--head-branch", "integ"],
         "pr-primary": [str(PR_WORKFLOW_ENTRYPOINT), "ensure-pr", "--head-branch", "main"],
     }
     if command == "fast-change":
@@ -606,8 +606,8 @@ def test_release_cli_waits_sixty_seconds_and_reports_owner(tmp_path, command):
     commands = {
         "promote": [str(PROMOTE_REPOSITORY), "--source-branch", "approved", "--no-run-operation"],
         "prepare": [str(PROMOTE_REPOSITORY), "--prepare-release-only"],
-        "ship": [str(SHIP_REPOSITORY), "--head-branch", "release/local"],
-        "github-ship": [str(PR_WORKFLOW_ENTRYPOINT), "ship", "--head-branch", "release/local"],
+        "ship": [str(SHIP_REPOSITORY), "--head-branch", "integ"],
+        "github-ship": [str(PR_WORKFLOW_ENTRYPOINT), "ship", "--head-branch", "integ"],
     }
     # Accelerate only Python's waiting clock. The actual public CLI and real
     # interprocess native contention still choose the full 60-second policy.
@@ -655,8 +655,8 @@ def test_release_timeout_result_preserves_owner_and_wait(tmp_path):
 @pytest.mark.parametrize("owner", ["promotion", "ship", "github-ship", "sync", "pr", "fast-change"])
 def test_workflow_owns_lock_for_preconditions_and_releases_on_failure(tmp_path, monkeypatch, owner):
     repo, _, _, _ = prepare_repository_lifecycle_repo(tmp_path)
-    args = argparse.Namespace(repo_root=repo, repo=None, head_branch="release/local", base_branch="main",
-                              main_branch="main", align_branch=["release/local"], patch="")
+    args = argparse.Namespace(repo_root=repo, repo=None, head_branch="integ", base_branch="main",
+                              main_branch="main", align_branch=["integ"], patch="")
     if owner == "promotion":
         module = runpy.run_path(str(PROMOTE_REPOSITORY))
         args = module["build_parser"]().parse_args(["--repo-root", str(repo), "--prepare-release-only"])
@@ -664,7 +664,7 @@ def test_workflow_owns_lock_for_preconditions_and_releases_on_failure(tmp_path, 
     elif owner == "ship":
         from github_pr_workflow import ship_repository
         args = runpy.run_path(str(SHIP_REPOSITORY))["build_parser"]().parse_args([
-            "--repo-root", str(repo), "--head-branch", "release/local",
+            "--repo-root", str(repo), "--head-branch", "integ",
         ])
         call, target, boundary = ship_repository.ship_repository, ship_repository, "_local_branch_exists"
     elif owner == "github-ship":
@@ -739,7 +739,7 @@ def test_installation_cannot_undo_completed_promotion(tmp_path, monkeypatch, end
         assert len(prepared) == 1
         assert prepared[0].operation == operation
         assert prepared[0].commit == approved_head
-        assert run_git(repo, "rev-parse", "release/local").stdout.strip() == approved_head
+        assert run_git(repo, "rev-parse", "integ").stdout.strip() == approved_head
         calls.append(prepared[0].commit)
         if ending == "before_install":
             raise OSError("installer did not start")
@@ -770,7 +770,7 @@ def test_installation_cannot_undo_completed_promotion(tmp_path, monkeypatch, end
             assert failure.value.payload["promotion"]["status"] == "ready"
         assert len(calls) == attempt + 1  # No automatic installation retry.
         assert len(installed) == (0 if ending == "before_install" else attempt + 1)
-        assert run_git(repo, "rev-parse", "release/local").stdout.strip() == approved_head
+        assert run_git(repo, "rev-parse", "integ").stdout.strip() == approved_head
         assert run_git(repo, "status", "--porcelain").stdout == ""
         assert workflow_command.release_lock_module().release_lock_path(repo).read_bytes() == b"0"
         with workflow_command.release_write_context(repo):
@@ -882,7 +882,7 @@ def test_nested_ship_retains_outer_promotion_lock(tmp_path, monkeypatch):
     promote = module["promote"]
     args = module["build_parser"]().parse_args([
         "--repo-root", str(task), "--source-branch", "approved", "--no-run-operation"])
-    ship_args = argparse.Namespace(repo_root=task, head_branch="release/local", repo="example/repository", base_branch="main", remote_name="origin", reusable_head=False)
+    ship_args = argparse.Namespace(repo_root=task, head_branch="integ", repo="example/repository", base_branch="main", remote_name="origin", reusable_head=False)
 
     def github_body(*_args):
         _compete(repo)
@@ -937,15 +937,15 @@ def test_ship_handoff_keeps_same_process_lock(tmp_path, monkeypatch, caller):
                 args, repo, target_commit="a" * 40,
             )
     else:
-        args = ship_repository.ShipOptions(repo_root=repo, head_branch="release/local",
-                                           prepared_remote_heads={"main": "b" * 40, "release/local": None})
+        args = ship_repository.ShipOptions(repo_root=repo, head_branch="integ",
+                                           prepared_remote_heads={"main": "b" * 40, "integ": None})
 
         def call():
             return ship_repository._call_github_ship(args, repo, "a" * 40)
 
     def child(request):
         assert request.repo_root == repo
-        assert request.head_branch == "release/local"
+        assert request.head_branch == "integ"
         assert request.commit == "a" * 40
         with locks.hold_write_lock(locks.release_lock_path(repo)) as nested:
             assert not nested.outermost
@@ -972,7 +972,7 @@ def test_ship_handoff_keeps_same_process_lock(tmp_path, monkeypatch, caller):
         (["--body", "Use explicit exclusions.\n\nPreserve deployment.\n"], None),
         (["--title", "Complete Dev Tools catalog", "--body", "Exact description"], None),
         (["--body", ""], None),
-        ([], "release/local"), ([], "main"),
+        ([], "integ"), ([], "main"),
         ([], "lockfile"), ([], "manifest-only"), ([], "standalone-main"), ([], "standalone-staging"),
     ],
     ids=["defaults", "title", "body", "both", "empty-body", "staging-moved", "main-moved",
@@ -990,7 +990,7 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
     dependency_args = []
     standalone = remote_change in {"standalone-main", "standalone-staging"}
     if standalone:
-        remote_change = "main" if remote_change == "standalone-main" else "release/local"
+        remote_change = "main" if remote_change == "standalone-main" else "integ"
     dependency_input = remote_change if remote_change in {"lockfile", "manifest-only"} else None
     if dependency_input:
         # The selected PR and the staged dependency declarations go through the ordinary combined release.
@@ -1004,7 +1004,7 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
         assert run_git(repo, "add", ".").returncode == 0
         assert run_git(repo, "commit", "-m", "Stage dependency inputs").returncode == 0
         staging_head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
-        assert run_git(repo, "push", "origin", "HEAD:refs/heads/release/local").returncode == 0
+        assert run_git(repo, "push", "origin", "HEAD:refs/heads/integ").returncode == 0
         assert run_git(repo, "switch", "main").returncode == 0
         dependency_args = ["--reviewed-pr-commit", approved_head, "--include-unpublished-release", staging_head]
     late_commit = None
@@ -1042,14 +1042,14 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
         "--main-branch",
         "main",
         "--release-branch",
-        "release/local",
+        "integ",
         "--remote-name",
         "origin",
         "--ship-after-promotion",
         *metadata,
         *dependency_args,
-        *(["--reviewed-pr-commit", run_git(task, "rev-parse", "HEAD").stdout.strip()] if remote_change == "release/local" else []),
-        *(["--include-unpublished-release", late_commit] if remote_change == "release/local" else []),
+        *(["--reviewed-pr-commit", run_git(task, "rev-parse", "HEAD").stdout.strip()] if remote_change == "integ" else []),
+        *(["--include-unpublished-release", late_commit] if remote_change == "integ" else []),
     ]
     parsed = parser.parse_args(arguments)
     assert parsed.ship_after_promotion is True
@@ -1103,11 +1103,11 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
             return {**shipped, "commit": request.commit}
         if remote_change:
             assert late_commit is not None
-            assert run_git(repo, "rev-parse", "release/local").stdout.strip() == request.commit
+            assert run_git(repo, "rev-parse", "integ").stdout.strip() == request.commit
             assert run_git(repo, "merge-base", "--is-ancestor", late_commit, request.commit).returncode == 0
             return original_ship(request)
         assert request.commit == approved_head
-        assert run_git(repo, "rev-parse", "release/local").stdout.strip() == (
+        assert run_git(repo, "rev-parse", "integ").stdout.strip() == (
             approved_head
         )
         return shipped
@@ -1127,21 +1127,21 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
                 # post-promotion fetch. The real Ship must only sync and retire.
                 assert late_commit is not None
                 owner = preparation if standalone else task
-                tip = run_git(repo, "rev-parse", "release/local").stdout.strip()
+                tip = run_git(repo, "rev-parse", "integ").stdout.strip()
                 assert run_git(owner, "rev-parse", "HEAD").stdout.strip() == tip
                 assert run_git(repo, "merge-base", "--is-ancestor", late_commit, tip).returncode == 0
-                assert run_git(repo, "push", "origin", "HEAD:refs/heads/main", "HEAD:refs/heads/release/local").returncode == 0
+                assert run_git(repo, "push", "origin", "HEAD:refs/heads/main", "HEAD:refs/heads/integ").returncode == 0
         return original_success(command, **options)
 
     monkeypatch.setitem(promote.__globals__, "require_success", fetch_release)
     if standalone:
         monkeypatch.chdir(repo)
-        assert run_git(repo, "switch", "-c", "release/local", "approved").returncode == 0
+        assert run_git(repo, "switch", "-c", "integ", "approved").returncode == 0
         cli = runpy.run_path(str(SHIP_REPOSITORY))
-        arguments = ["--repo-root", str(repo), "--head-branch", "release/local", "--reusable-head"]
+        arguments = ["--repo-root", str(repo), "--head-branch", "integ", "--reusable-head"]
         original_tip = run_git(repo, "rev-parse", "HEAD").stdout.strip()
         assert late_commit is not None
-        if remote_change == "release/local":
+        if remote_change == "integ":
             assert cli["main"](arguments) == 1
             assert json.loads(capsys.readouterr().err)["status"] == "release_authority_required"
             arguments.extend(["--include-unpublished-release", late_commit])
@@ -1186,7 +1186,7 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
     assert len(ship_requests) == 1
     request = ship_requests[0]
     assert request.repo_root == repo.resolve()
-    assert request.head_branch == "release/local"
+    assert request.head_branch == "integ"
     assert request.base_branch == "main"
     assert request.remote_name == "origin"
     assert request.commit == approved_head
@@ -1229,7 +1229,7 @@ def test_promote_repository_ship_after_promotion_preserves_blocked_state(
     }
 
     def call_ship(request):
-        assert request.commit == run_git(repo, "rev-parse", "release/local").stdout.strip()
+        assert request.commit == run_git(repo, "rev-parse", "integ").stdout.strip()
         raise loaded["repository_ship"].RepositoryShipError(blocker["message"], blocker)
 
     promote = loaded["promote"]
@@ -1263,7 +1263,7 @@ def test_promote_repository_ship_after_promotion_preserves_blocked_state(
         original_ship_after_promotion(
             args,
             repo.resolve(),
-            target_commit=run_git(repo, "rev-parse", "release/local").stdout.strip(),
+            target_commit=run_git(repo, "rev-parse", "integ").stdout.strip(),
         )
 
     conflict_root = tmp_path / "promotion-blocker"
@@ -1289,7 +1289,7 @@ def test_promote_repository_ship_after_promotion_preserves_blocked_state(
     )
     with pytest.raises(conflict_loaded["PromotionError"]):
         conflict_promote(conflict_args)
-    assert run_git(conflict_repo, "rev-parse", "release/local").stdout.strip() == (
+    assert run_git(conflict_repo, "rev-parse", "integ").stdout.strip() == (
         conflict_release_head
     )
 
@@ -1314,7 +1314,7 @@ def test_repository_ship_metadata_reaches_shared_pr_producer(
     repository_ship = load_pr_workflow_module(monkeypatch, "ship_repository")
     assert run_git(tmp_path, "init").returncode == 0
     args = loaded["build_parser"]().parse_args(
-        ["--repo-root", str(tmp_path), "--head-branch", "release/local", *metadata]
+        ["--repo-root", str(tmp_path), "--head-branch", "integ", *metadata]
     )
     if not metadata:
         smoke = subprocess.run(
@@ -1328,9 +1328,9 @@ def test_repository_ship_metadata_reaches_shared_pr_producer(
     events: list[str] = []
     monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", lambda *args: "example/repository")
     monkeypatch.setattr(ship, "_resolve_commit", lambda *args: "a" * 40)
-    args.prepared_remote_heads = {"main": "b" * 40, "release/local": None}
+    args.prepared_remote_heads = {"main": "b" * 40, "integ": None}
     monkeypatch.setattr(ship.git_branches, "_is_ancestor", lambda *args: False)
-    monkeypatch.setattr(ship, "require_output", lambda argv, **kwargs: "release/local" if "--show-current" in argv else "a"*40)
+    monkeypatch.setattr(ship, "require_output", lambda argv, **kwargs: "integ" if "--show-current" in argv else "a"*40)
     monkeypatch.setattr(
         ship,
         "_enforce_actions_availability",
@@ -1344,7 +1344,7 @@ def test_repository_ship_metadata_reaches_shared_pr_producer(
         assert events == ["availability"]
         assert arguments.title == args.title
         assert arguments.body == args.body
-        assert arguments.head_branch == "release/local"
+        assert arguments.head_branch == "integ"
         assert arguments.base_branch == "main"
         assert arguments.remote_name == "origin"
         events.append("producer")
@@ -1415,8 +1415,8 @@ def test_ship_cli_and_callable_share_inputs_results_and_clean_exit(tmp_path, mon
     module = importlib.reload(importlib.import_module("github_pr_workflow.ship_repository"))
     cli = runpy.run_path(str(SHIP_REPOSITORY))
     repo, _, _, _ = prepare_repository_lifecycle_repo(tmp_path)
-    options = module.ShipOptions(repo_root=repo, head_branch="release/local")
-    arguments = ["--repo-root", str(repo), "--head-branch", "release/local"]
+    options = module.ShipOptions(repo_root=repo, head_branch="integ")
+    arguments = ["--repo-root", str(repo), "--head-branch", "integ"]
     parsed_options = vars(cli["build_parser"]().parse_args(arguments))
     assert parsed_options.pop("diagnostic_action") == "ship"
     assert parsed_options.pop("diagnostic_repo_root") is None
@@ -1508,7 +1508,7 @@ def test_expected_release_commit_blocks_external_changes(tmp_path, monkeypatch, 
     target = branches.merge_release_into_task(task, release_head)
     if boundary == "after-ref":
         # Exactly the durable state left after update-ref and before read-tree.
-        assert run_git(repo, "update-ref", "refs/heads/release/local", target, release_head).returncode == 0
+        assert run_git(repo, "update-ref", "refs/heads/integ", target, release_head).returncode == 0
         for _ in range(2):
             branches.fast_forward_branch(repo, target, expected_old_commit=release_head)
         assert run_git(repo, "status", "--porcelain").stdout == ""

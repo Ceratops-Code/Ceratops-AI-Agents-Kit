@@ -410,7 +410,7 @@ def test_selected_cleanup_converges_after_each_effect_interruption(
     temp = repository.parent / "tmp" / repository.name / selected.name
     temp.mkdir(parents=True)
     (temp / "scratch.txt").write_text("owned scratch", encoding="utf-8")
-    git(repository, "branch", "release/local")
+    git(repository, "branch", "integ")
     orphan = effect.startswith("orphan-")
     if orphan:
         git(repository, "worktree", "remove", str(selected))
@@ -495,7 +495,7 @@ def test_selected_cleanup_converges_after_each_effect_interruption(
         monkeypatch.setattr(github.merge, "merge_verified_pr", pytest.fail)
         ship = wrapper["ship_repository"]
         monkeypatch.setitem(ship.__globals__, "retire_shipped_work", cleanup.retire_shipped_work)
-        request = wrapper["ShipOptions"](repo_root=repository, head_branch="release/local")
+        request = wrapper["ShipOptions"](repo_root=repository, head_branch="integ")
         with pytest.raises(wrapper["RepositoryShipError"]) as failure:
             ship(request)
         assert fired and failure.value.payload["phase"] == "finalization"
@@ -943,7 +943,7 @@ def test_cleanup_respects_published_history_and_live_owners(
     earlier = task(repository, "earlier")
     git(earlier, "branch", "-m", "maintenance/earlier")
     git(repository, "branch", "topic/earlier")
-    git(repository, "branch", "release/local")
+    git(repository, "branch", "integ")
     git(repository, "switch", "-c", "trunk")
     git(repository, "commit", "--allow-empty", "-m", "current shipment")
     git(repository, "push", "origin", "trunk")
@@ -983,7 +983,7 @@ def test_cleanup_respects_published_history_and_live_owners(
     else:
         wrapper = shipping_cases._load_ship()
         ship = wrapper["ship_repository"]
-        args = wrapper["ShipOptions"](repo_root=repository, head_branch="release/local", base_branch="trunk")
+        args = wrapper["ShipOptions"](repo_root=repository, head_branch="integ", base_branch="trunk")
         monkeypatch.setitem(ship.__globals__, "_call_github_ship", lambda *args: {
             "status": "already_shipped", "commit": head, "synchronized_head": head})
         assert ship(args)["finalization"]["status"] == "completed"
@@ -993,7 +993,7 @@ def test_cleanup_respects_published_history_and_live_owners(
     assert mismatched_results.read_bytes() == mixed_records
     for name in ("topic/earlier", "maintenance/earlier"):
         assert run_git(repository, "show-ref", "--verify", "--quiet", "refs/heads/" + name).returncode == 1
-    for name in ("trunk", "main", "release/local", "codex/not-shipped", "codex/locked",
+    for name in ("trunk", "main", "integ", "codex/not-shipped", "codex/locked",
                  "codex/dirty", "codex/in-use", "codex/offline"):
         assert git(repository, "rev-parse", name)
     assert dirty.is_dir() and locked.is_dir() and in_use.is_dir() and kept.is_file()
@@ -1039,7 +1039,7 @@ def test_cli_rejects_removed_worktree_retention_option_before_effects(
     repository: pathlib.Path, entrypoint: str,
 ) -> None:
     script, arguments = {
-        "ship": (SHIP_REPOSITORY, ["--head-branch", "release/local"]),
+        "ship": (SHIP_REPOSITORY, ["--head-branch", "integ"]),
         "promote": (PROMOTE_REPOSITORY, ["--source-branch", "codex/selected", "--ship-after-promotion"]),
         "cleanup": (SCRIPTS / "retire_shipped_work.py", ["cleanup", "--shipped-ref", "main", "--apply"]),
     }[entrypoint]
@@ -1078,7 +1078,7 @@ def test_callable_interfaces_reject_removed_worktree_retention_parameter(
         with pytest.raises(TypeError, match="unexpected keyword argument"):
             if operation == "request":
                 wrapper["ShipOptions"](
-                    repo_root=repository, head_branch="release/local", preserve_worktree=[repository],
+                    repo_root=repository, head_branch="integ", preserve_worktree=[repository],
                 )
             elif operation == "plan":
                 cleanup.plan_cleanup(repository, "main", preserve_worktrees=(repository,))
@@ -1112,7 +1112,7 @@ def test_repository_ship_missing_contract_blocks_remote_work(
     args.review_replies_request = tmp_path / "review-replies.json"
     # Exercise the prepared handoff separately from the missing-contract gate.
     tip = git(repo, "rev-parse", "HEAD")
-    args.prepared_remote_heads = {"main": "b" * 40, "release/local": tip}
+    args.prepared_remote_heads = {"main": "b" * 40, "integ": tip}
     loaded["_call_github_ship"](args, repo, tip)
     assert received[0].commit == tip
     assert received[0].review_replies_request == args.review_replies_request

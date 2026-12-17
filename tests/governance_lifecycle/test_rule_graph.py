@@ -827,7 +827,7 @@ class RuleGraphTests(unittest.TestCase):
             parent = run_git(main_project, "rev-parse", "HEAD").stdout.strip()
             release = run_git(main_project, "commit-tree", tree, "-p", parent, "-m", "pending release")
             self.assertEqual(release.returncode, 0, release.stderr)
-            update = run_git(main_project, "update-ref", "refs/heads/release/local", release.stdout.strip())
+            update = run_git(main_project, "update-ref", "refs/heads/integ", release.stdout.strip())
             self.assertEqual(update.returncode, 0, update.stderr)
 
             snapshot_run_git = GOVERNANCE_SNAPSHOT["run_git"]
@@ -844,7 +844,7 @@ class RuleGraphTests(unittest.TestCase):
                 inventory = agents_rule_graph_inventory(projects_root, codex_home)
                 git_state = repo_git_state(main_project, "project")
                 self.assertEqual(git_state["branch"], "main")
-                self.assertEqual(git_state["release_local_commits_outside_main"], [release.stdout.strip()])
+                self.assertEqual(git_state["integ_commits_outside_main"], [release.stdout.strip()])
 
         reported_paths = {stack["path"] for stack in inventory["stacks"]}
         self.assertEqual(

@@ -139,7 +139,7 @@ def require_authorized_checkout(
     # detached revision or arbitrary branch. It never changes the branch.
     for arguments, expected in (
         (["rev-parse", "--show-toplevel"], {repo_root.resolve().as_posix().casefold()}),
-        (["symbolic-ref", "--short", "HEAD"], {"main", "release/local"}),
+        (["symbolic-ref", "--short", "HEAD"], {"main", "integ"}),
     ):
         command = ["git", "-C", str(repo_root), *arguments]
         result = subprocess.run(command, capture_output=True, text=True, check=False)
@@ -863,7 +863,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target-repo-root", required=True, type=pathlib.Path)
     parser.add_argument("--runtime-source-id")
     parser.add_argument("--allow-primary-checkout", action="store_true",
-                        help="Permit an explicitly authorized primary main or release/local checkout.")
+                        help="Permit an explicitly authorized primary main or integ checkout.")
     parser.add_argument("--test-support-only", action="store_true",
                         help="Refresh owned test support without changing application, skill or CI configuration.")
     parser.add_argument("--dependency-policy-only", action="store_true",

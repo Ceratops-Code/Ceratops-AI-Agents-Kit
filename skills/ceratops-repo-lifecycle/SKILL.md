@@ -107,9 +107,7 @@ and publication.
   `repo-contracts-review`, `codeql-disposition`, `health-audit`, or
   `dependency-maintenance` for their named repository surfaces.
 - Use `promote` when selected committed branches should join local
-  `release/local` without deployment. If `refs/heads/release` occupies that
-  branch namespace, stop and report the repository as incompatible; do not
-  create or use another promotion branch.
+  `integ` without deployment. Do not create or use another promotion branch.
 - Use `promote-and-deploy` when promotion should run explicitly selected
   `deploy-local` entries and use their advisory routing for domain work.
 - Use composed promotion and shipping when selected committed branches should
@@ -146,5 +144,5 @@ Report only:
 
 ### Example Invocation
 
-`Use $ceratops-repo-lifecycle to promote these task branches into release/local
+`Use $ceratops-repo-lifecycle to promote these task branches into integ
 without deployment.`
