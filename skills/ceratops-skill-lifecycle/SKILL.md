@@ -119,11 +119,6 @@ surface for standards refresh, repository consistency, creation, and mutation.
 
 ## Done When
 
-### Completion Gate
-
-- Source, runtime, and validation claims are limited to the checks and state
-  actually verified.
-
 ### Output Contract
 
 Report only:
