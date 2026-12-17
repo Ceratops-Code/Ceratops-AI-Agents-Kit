@@ -154,8 +154,9 @@ assigned to skills whose primary output is evidence-backed findings, while
 `bounded-model-analysis` is assigned to skills that invoke bounded
 analysis-only child models.
 The `skills/` tree is authoritative skill source for this repository.
-`.ceratops/sdlc/sdlc.yml` declares repository setup, checks, and deliverable actions
-and the tools they require. SDLC v5 calls these prerequisites `tools`.
+`.ceratops/sdlc/sdlc.yml` declares repository setup, checks, and deliverable
+actions. See the [SDLC syntax reference](docs/sdlc-reference.md) for the
+fields, defaults and complete YAML examples.
 Executable tool requirements in SDLC declare versions only through
 `version-from`: `file` names repository-relative native metadata, and `key`
 names its dotted field when the file is a structured manifest. A single-value
@@ -354,7 +355,7 @@ Promotion requires a configured remote and uses only `integ`.
 
 Operations are identified by their YAML location, such as
 `repository.actions.pre-build-checks.check-groups.source` or
-`deliverables.skills.ceratops-managed.actions.install`.
+`deliverables.skills.ceratops-managed.actions.deploy`.
 There are no extra IDs, defaults or full flows in the contract. Prerequisites
 are setup metadata; declaring them does not install dependencies. Bootstrap
 operations perform declared setup, and uv prepares the environment for commands
@@ -395,10 +396,10 @@ checks at
 `deliverables.skills.<name>.actions.pre-build-checks.check-groups.source`
 hand off to
 `ceratops-skill-lifecycle/source-validate`; its skill-owned binding invokes the
-validator. The corresponding `actions.install` handoff runs the transactional
+validator. The corresponding `actions.deploy` handoff runs the transactional
 installer. The compatible-repository producer adds these actions only for
-source skills in v4 contracts;
-the generic template declares repository setup, checks and an explicit test no-op.
+source skills. The generic template declares repository setup, checks and an
+explicit test no-op.
 SDLC supports packages, apps, MCP servers, skills, and hooks. The operation
 runner's `--prepare-only` reports `build-after`, tool capabilities, and artifact
 requirements separately. The runner completes or reuses required builds before
@@ -527,7 +528,7 @@ candidate on an already chosen alpha/beta base increments its suffix.
 A declared check can pause for an answer by printing a JSON result with
 `schema: "ceratops-check-decision"`, `status: "decision_required"`, `question`
 and an `answer_schema` (JSON Schema), then exiting successfully. Its optional
-`payload` is returned unchanged. It declares `check-results` so the question
+`payload` is returned unchanged. It declares `result-reusal` so the question
 is bound to its source, package and check inputs, and must not save a passing
 result while awaiting an answer. Build, Promote and Ship return the question,
 `decision_id` and `next_command`, with exit code 2 and no release update or
@@ -897,7 +898,7 @@ by its Git registration name. The action is `promote` or `deploy`.
 
 Each report holds the original redacted errors and references to existing test
 and build results. Promote clears its report as soon as it accepts the release
-commit. Successful deployment, including a standalone repository Install,
+commit. Successful deployment, including a standalone repository Deploy,
 clears that checkout's deployment report even if another package failed earlier.
 Passing individual checks and requests for a version or runtime leave the
 reports in place. Empty report directories are removed. Ship retires both
@@ -1035,7 +1036,7 @@ file. A later owning run overwrites an interrupted or different file; it does
 not create a sibling publication file or move another copy into place.
 
 MCP server deployment at
-`deliverables.mcp-servers.<name>.actions.install` routes to
+`deliverables.mcp-servers.<name>.actions.deploy` routes to
 `ceratops-mcp-server-lifecycle/install`. That skill's installed executable
 binding calls the installed MCP server manager with `--source` set to the
 selected repository.
@@ -1212,16 +1213,15 @@ additional receipt, application log or background cleanup process is created.
 
 Each repository owns one lifecycle contract:
 
-- Applying current compatibility creates `.ceratops/sdlc/sdlc.yml` version 4
-  from the
-  repository-neutral schema and template under
+- Applying current compatibility creates `.ceratops/sdlc/sdlc.yml` version 6
+  from the repository-neutral schema and template under
   `skills/ceratops-repo-lifecycle/references/`. It separates package build
   outputs from MCP servers and skills, places structured lifecycle handoffs in
   ordered steps, and exposes declared package prerequisites without executing
   their build or installation actions. MCP server installation can also run a
   repository-owned script directly. An MCP server may declare one package prerequisite
-  or none. Version 5 adds release-bundle declarations. The shared loader supports
-  only v4 and v5; v1 through v3 require an explicit repository-owned upgrade.
+  or none. The shared loader accepts only SDLC version 6. See the
+  [SDLC syntax reference](docs/sdlc-reference.md) for release bundles.
 - Operation `status: completed` records command completion. A successful step
   whose entire stdout is a JSON object with nonempty string `schema` and
   `status` fields is retained unchanged in `step_results` as
@@ -1346,9 +1346,8 @@ inventory counts and samples for PRs, branches, tags, releases, and local path
 references when present. It also reports the observed community-profile health
 percentage and its 100% contract target; inventory alone is not a finding.
 Local health validates each present `.ceratops/sdlc/sdlc.yml` against its
-installed schema
-and checks generic repository compatibility. It rejects v1 through v3 instead
-of proposing an in-place migration. Ship prepares selected Install
+installed schema and checks generic repository compatibility. It rejects
+other SDLC versions. Ship prepares selected deploy
 operations before remote mutation. Local health records structural
 compatibility and validation readiness, but does not execute repository
 validators, SDLC actions, or tests.
@@ -1482,8 +1481,8 @@ Repeat `--operation LOCATION` to name a whole phase or one group, such as
 groups run; group names do not imply scan or test behavior. A build or delivery
 request still brings in its required checks and prerequisite builds. Promote
 requests its check groups explicitly. Ship uses the PR's required GitHub checks.
-Repository Install calls the installer named by its YAML step. If that installer
-cannot run, Install reports the cause and the command to retry the installation.
+Repository Deploy calls the installer named by its YAML step. If that installer
+cannot run, Deploy reports the cause and the command to retry the installation.
 The repository's pull-request workflow runs its own checks.
 New repository validators never select test runners. Conventional Python tests
 or pytest configuration generate `scripts/run-tests.py` from its template when
@@ -1715,10 +1714,10 @@ When the last operation succeeds, the writer removes the file and its empty
 report directories. Stopped writers' unpublished staging files are also removed.
 Cleanup errors identify the affected path. The operation CLI's separate
 `--evidence-file` remains a caller-selected failure export.
-Install uses the result returned by the installer it called. A successful
+Deploy reads the result returned by the installer. A successful
 installation clears matching pending and failed reports in the requesting task.
 If installation fails after promotion, fix the reported cause and run the returned
-Install command. It identifies the checkout, operation and reporting scope.
+Deploy command. It identifies the checkout, operation and reporting scope.
 A separately invoked installer manages only its own files.
 
 The compatibility review `ND.COMPATIBILITY.TEST_RESULT_REUSE` checks observed
@@ -1952,7 +1951,7 @@ including the pinned MCP SDK, search helper, and isolated ripgrep executable.
 The installed release runs without its source checkout. Register its stable
 launcher with Codex before deploying the guard; installation, client
 registration, and hook deployment are separate steps. The repository's hook
-install action is `deliverables.hooks.codex-hooks.actions.install` in
+deploy action is `deliverables.hooks.codex-hooks.actions.deploy` in
 `.ceratops/sdlc/sdlc.yml`. See [hook interfaces and installation](hooks/README.md#bounded-source-search)
 for the exact commands and retention boundaries.
 
@@ -2312,15 +2311,15 @@ executed in 12.44 seconds. After an unrelated test-file edit, all 33 original
 passes were reused: 0.17 seconds collection, 0.002 seconds execution. These are
 local observations, not a whole-suite speed guarantee.
 
-SDLC v5 declares executable prerequisites under `tools` and
+SDLC v6 declares executable prerequisites under `tools` and
 `requires.tools`. Declare each applicable source check in its own
-`pre-build-checks` group. With `check-results.result-owner: operation`,
+`pre-build-checks` group. With `result-reusal` and its default reporting,
 Ceratops runs that command as written and saves its outcome and JUnit case.
 A failing source check blocks the dependent build and tests. Select one check
 by its group address, or select the pre-build action to run all its groups.
 
-A test runner that reports individual cases keeps the existing five-argument
-result interface. Later promotion and build calls reuse eligible passes with
+Set `command-reports-results: true` for a runner that takes the five result
+arguments. Later promotion and build calls reuse eligible passes with
 matching inputs. Corrupt evidence blocks the operation. Actual Ceratops-owned
 source attempts remain in `<git-common-dir>/ceratops/results/test-history/`
 for 30 days, pruned when Ceratops records another source attempt.
