@@ -594,7 +594,7 @@ def test_direct_workflows_save_errors_at_selected_path(report_repo, monkeypatch,
         args = argparse.Namespace(repo_root=repo, report_directory=path.parents[2])
         monkeypatch.setattr(promote, "_promotion_inputs", lambda _args: (repo, [], False, {}))
     elif workflow == "ship":
-        module, public, private = ship_repository, ship_repository.ship_repository, "_local_branch_exists"
+        module, public, private = ship_repository, ship_repository.ship_repository, "_result_git"
         path = path.parent.with_name("ship") / path.name
         args = ship_repository.ShipOptions(repo_root=repo, head_branch="integ", report_directory=path.parents[2])
     else:

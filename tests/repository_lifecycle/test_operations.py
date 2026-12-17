@@ -820,7 +820,7 @@ def test_prepared_results_cannot_authorize_a_new_commit(tmp_path: pathlib.Path) 
     [
         ("main", "integ", "owner/repo", True),
         ("main", "integ", "fork/repo", False),
-        ("main", "Release/local", "owner/repo", False),
+        ("main", "Integ", "owner/repo", False),
         ("main", "codex/task", "owner/repo", False),
         ("integ", "codex/task", "owner/repo", True),
     ],
