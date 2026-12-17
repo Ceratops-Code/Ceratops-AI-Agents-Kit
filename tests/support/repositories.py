@@ -163,15 +163,15 @@ def write_sdlc_contract(
     contract = repo / ".ceratops/sdlc" / "sdlc.yml"
     contract.parent.mkdir(parents=True, exist_ok=True)
     document: dict[str, object] = {
-        "version": 4,
+        "version": 6,
         "kind": "ceratops-sdlc",
         "repository": {
-            "capabilities": {},
+            "tools": {},
             "actions": {"pre-build-checks": {"check-groups": {'source': {
-                    "requires": {"capabilities": []},
+                    "requires": {"tools": []},
                     "no-op": "No repository validation in this fixture.",
                 }, 'tests': {
-                    "requires": {"capabilities": []},
+                    "requires": {"tools": []},
                     "no-op": "No repository tests in this fixture.",
                 }}}, },
         },
@@ -263,10 +263,10 @@ def create_compatible_repo(
                     "build-after": [],
                     "actions": {
                         "pre-build-checks": {"check-groups": {"source": {
-                            "requires": {"capabilities": []}, "steps": [{"handoff": {
+                            "requires": {"tools": []}, "steps": [{"handoff": {
                                 "lifecycle": "ceratops-skill-lifecycle", "action": "source-validate", "inputs": {"skill": name}}}],
                         }}},
-                        "install": {"requires": {"capabilities": []}, "steps": [{"handoff": {
+                        "deploy": {"requires": {"tools": []}, "steps": [{"handoff": {
                             "lifecycle": "ceratops-skill-lifecycle", "action": "deploy", "inputs": {"skill": name}}}]},
                     },
                 }

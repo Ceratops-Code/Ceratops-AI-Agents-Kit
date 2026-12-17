@@ -46,11 +46,11 @@ def test_sdlc_command_environment_stays_scoped_across_fresh_calls(
     runner = importlib.import_module("repository_operation")
     repo, _, _, _ = prepare_repository_lifecycle_repo(tmp_path)
     write_sdlc_contract(repo, repository={
-        "capabilities": {},
+        "tools": {},
         "actions": {"pre-build-checks": {"check-groups": {'source': {
-                "requires": {"capabilities": []}, "steps": [{"run": argv}],
+                "requires": {"tools": []}, "steps": [{"run": argv}],
             }, 'tests': {
-                "requires": {"capabilities": []}, "no-op": "Environment boundary fixture.",
+                "requires": {"tools": []}, "no-op": "Environment boundary fixture.",
             }}}, },
     })
     prepared = runner.prepare_operations(
@@ -203,9 +203,9 @@ def test_promotion_streams_real_pytest_progress_through_every_parent(
         encoding="utf-8",
     )
     write_sdlc_contract(repo, repository={
-        "capabilities": {},
-        "actions": {"pre-build-checks": {"check-groups": {'source': {"requires": {"capabilities": []}, "no-op": "No check in fixture."}, 'tests': {
-                "requires": {"capabilities": []},
+        "tools": {},
+        "actions": {"pre-build-checks": {"check-groups": {'source': {"requires": {"tools": []}, "no-op": "No check in fixture."}, 'tests': {
+                "requires": {"tools": []},
                 "steps": [{"run": [sys.executable, "scripts/testing/run-tests.py", "tests/test_probe.py"]}],
             }}}, },
     })

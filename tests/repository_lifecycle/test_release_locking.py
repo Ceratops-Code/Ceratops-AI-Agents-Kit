@@ -71,7 +71,7 @@ def test_release_builds_hold_lock_before_preparation_through_cleanup(tmp_path, m
     monkeypatch.setattr(builds, "prepare_build_operations", prepare)
     monkeypatch.setattr(operations, "execute_prepared_operation", execute)
     monkeypatch.setattr(operations, "remove_operation_failures", cleanup)
-    request = operations.OperationRequest(references["desktop"] + ".actions.install", {"target": "one"})
+    request = operations.OperationRequest(references["desktop"] + ".actions.deploy", {"target": "one"})
     for attempt in range(2):
         result = operations.execute_build(tmp_path, [request])
         assert result["status"] == ("result_invalid" if interrupt and attempt == 0 else "completed"), result
@@ -417,7 +417,7 @@ def test_local_promotion_executes_declared_selected_skill_installer(tmp_path, mo
     )
     contract = repo / ".ceratops/sdlc/sdlc.yml"
     document = yaml.safe_load(contract.read_text())
-    document["deliverables"]["apps"]["sample"]["actions"]["install"]["steps"][-1]["handoff"]["inputs"] = {"skill": "example"}
+    document["deliverables"]["apps"]["sample"]["actions"]["deploy"]["steps"][-1]["handoff"]["inputs"] = {"skill": "example"}
     contract.write_text(yaml.safe_dump(document))
     assert run_git(repo, "add", ".ceratops/sdlc/sdlc.yml").returncode == 0
     assert run_git(repo, "commit", "-m", "Select installation").returncode == 0
@@ -455,7 +455,7 @@ def install_skill(options):
     monkeypatch.setenv("INSTALL_TEST_LOG", str(tmp_path / "installed.log"))
     monkeypatch.setenv("INSTALL_TEST_ENDING", ending)
     module = runpy.run_path(str(PROMOTE_REPOSITORY))
-    operation = "deliverables.apps.sample.actions.install"
+    operation = "deliverables.apps.sample.actions.deploy"
     args = module["build_parser"]().parse_args([
         "--repo-root", str(task), "--source-branch", "approved", "--run-operation", operation,
     ])
@@ -726,7 +726,7 @@ def test_installation_cannot_undo_completed_promotion(tmp_path, monkeypatch, end
     assert run_git(repo, "worktree", "add", str(task), "approved").returncode == 0
     module = runpy.run_path(str(PROMOTE_REPOSITORY))
     promote = module["promote"]
-    operation = "deliverables.apps.sample.actions.install"
+    operation = "deliverables.apps.sample.actions.deploy"
     args = module["build_parser"]().parse_args([
         "--repo-root", str(task), "--source-branch", "approved",
         "--run-operation", operation,
@@ -1017,14 +1017,14 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
         assert run_git(repo, "switch", "main").returncode == 0
         (task / "dependency.lock").write_text("selected")
         contract = task / ".ceratops/sdlc/sdlc.yml"
-        doc = json.loads(contract.read_text().replace('"capabilities"', '"tools"'))
-        doc["version"] = 5
+        doc = json.loads(contract.read_text())
+        doc["version"] = 6
         doc["repository"]["actions"]["bootstrap"] = {"requires": {"tools": []}, "steps": [{"run": [
             sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(pathlib.Path('dependency.lock').read_text())",
             str(tmp_path / "installed")]}]}
         doc["repository"]["actions"]["pre-build-checks"] = {"check-groups": {"installed": {"requires": {"tools": []},
-            "check-results": {"result-owner": "operation", "product-inputs": ["*.txt", "*.lock"],
-                              "check-inputs": [".ceratops/sdlc/sdlc.yml"]},
+            "result-reusal": {"tracked-files": ["*.txt", "*.lock"],
+                              "tracked-setup-files": [".ceratops/sdlc/sdlc.yml"]},
             "steps": [{"run": [sys.executable, "-c",
                 "import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_text()=='selected'; "
                 "open(sys.argv[2],'a').write(str(pathlib.Path('remote-input.txt').exists())+'\\n')",
@@ -1056,7 +1056,7 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
     assert parsed.run_operation is None
     assert parsed.no_run_operation is False
     for conflicting in (
-        ["--run-operation", "deliverables.apps.sample.actions.install"],
+        ["--run-operation", "deliverables.apps.sample.actions.deploy"],
         ["--no-run-operation"],
     ):
         with pytest.raises(SystemExit):
@@ -1078,7 +1078,7 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
         },
         "deployment": {
             "status": "completed",
-            "operation": "deliverables.apps.sample.actions.install",
+            "operation": "deliverables.apps.sample.actions.deploy",
             "steps": ["install"],
         },
         "finalization": {"status": "finalized"},

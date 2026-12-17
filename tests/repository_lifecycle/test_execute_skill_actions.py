@@ -602,7 +602,7 @@ if __name__ == '__main__':
         (installed / script).write_text(probe)
     fixture = _typed_contract(repo)
     skill = fixture["deliverables"]["skills"]["claims-catalog-invoice"]
-    for action in [*skill["actions"]["pre-build-checks"]["check-groups"].values(), skill["actions"]["install"]]:
+    for action in [*skill["actions"]["pre-build-checks"]["check-groups"].values(), skill["actions"]["deploy"]]:
         action["steps"][-1]["handoff"]["inputs"]["prerequisite-packages"] = ["claims"]
     (repo / ".ceratops/sdlc").mkdir(parents=True)
     (repo / ".ceratops/sdlc/sdlc.yml").write_text(json.dumps(fixture))
@@ -612,7 +612,7 @@ if __name__ == '__main__':
     return repo
 
 @pytest.mark.parametrize("mode", ["skill", "ci"])
-@pytest.mark.parametrize("action", ["pre-build-checks.check-groups.source", "install"])
+@pytest.mark.parametrize("action", ["pre-build-checks.check-groups.source", "deploy"])
 def test_typed_registered_skill_handoff_preserves_selection_prerequisites_and_receipt(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -646,7 +646,7 @@ def test_typed_registered_skill_handoff_preserves_selection_prerequisites_and_re
         "skill": "claims-catalog-invoice",
         "prerequisite-packages": ["claims"],
     }
-    if action == "install":
+    if action == "deploy":
         # Source checking belongs inside the real installer, not a second
         # executor step. This fixture observes only the public command call.
         assert result["steps"] == [1]
@@ -670,7 +670,7 @@ def test_typed_skill_handoff_rejects_unsafe_or_unhandled_work_before_deployment(
     problem: str,
 ) -> None:
     repo = _registered_skill_fixture(tmp_path, monkeypatch)
-    location = "deliverables.skills.claims-catalog-invoice.actions.install"
+    location = "deliverables.skills.claims-catalog-invoice.actions.deploy"
     prepared = runner.prepare_operations(
         repo, [runner.OperationRequest(location)], context="skill"
     )[0]

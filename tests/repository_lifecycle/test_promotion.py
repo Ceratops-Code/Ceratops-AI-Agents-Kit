@@ -44,7 +44,7 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
 
     def operation(name: str, parameter: str | None = None) -> dict[str, Any]:
         selected: dict[str, Any] = {
-            "requires": {"capabilities": []},
+            "requires": {"tools": []},
             "steps": [
                 {
                     "run": [
@@ -52,21 +52,20 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
                         "ordered-operation.py",
                         name,
                         str(log),
-                        *(["{" + parameter + "}"] if parameter else []),
+                        *(["{{parameters." + parameter + "}}"] if parameter else []),
                     ]
                 }
             ],
         }
-        if parameter:
-            selected["parameters"] = [parameter]
+        selected["parameters"] = [parameter] if parameter else []
         return selected
 
     no_op = {
-        "requires": {"capabilities": []},
+        "requires": {"tools": []},
         "no-op": "No action in this fixture.",
     }
     repository: dict[str, Any] = {
-        "capabilities": {},
+        "tools": {},
         "actions": {"pre-build-checks": {"check-groups": {'source': no_op, 'tests': no_op}}, },
     }
     deliverables: dict[str, Any] = {
@@ -75,7 +74,7 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
                 "root-dir": ".",
                 "manifest": "ordered-operation.py",
                 "build-after": [],
-                "actions": {"pre-build-checks": {"check-groups": {'source': no_op}}, "install": operation(
+                "actions": {"pre-build-checks": {"check-groups": {'source': no_op}}, "deploy": operation(
                         name,
                         ("generation_id" if name == "promotion-check" else "destination_id")
                         if validation_mode == "parameter" else None,
@@ -104,7 +103,7 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
             selection.extend(["--parameter", "check_profile=full"])
             checks[0] = "repository-check:full"
     elif validation_mode == "invalid-selection":
-        selection = ["--run-operation", "deliverables.apps.missing.actions.install"]
+        selection = ["--run-operation", "deliverables.apps.missing.actions.deploy"]
     elif validation_mode == "parameter":
         selection = ["--parameter", "generation_id=generation-123", "--parameter", "destination_id=local",
                      "--parameter", "check_profile=full"]
@@ -140,7 +139,7 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
                 "--source-branch",
                 "approved",
                 "--run-operation",
-                "deliverables.apps.custom-deploy.actions.install",
+                "deliverables.apps.custom-deploy.actions.deploy",
                 "--parameter",
                 "generation_id",
             ],
@@ -156,8 +155,8 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
         )
         assert not log.exists()
     operation_choice = ["--no-run-operation"] if validation_mode == "checks-only" else [
-        "--run-operation", "deliverables.apps.promotion-check.actions.install",
-        "--run-operation", "deliverables.apps.custom-deploy.actions.install",
+        "--run-operation", "deliverables.apps.promotion-check.actions.deploy",
+        "--run-operation", "deliverables.apps.custom-deploy.actions.deploy",
     ]
     promoted = subprocess.run(
         [
@@ -181,7 +180,7 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
         assert promoted.returncode == 1
         failure = json.loads(promoted.stderr)
         assert failure["phase"] == "promotion_checks"
-        assert "deliverables.apps.missing.actions.install" in failure["message"]
+        assert "deliverables.apps.missing.actions.deploy" in failure["message"]
         assert not log.exists()
         return
     assert promoted.returncode == 0, promoted.stderr
@@ -201,8 +200,8 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
     )
     assert "pending_work_scope" not in result
     assert result["operations"]["completed_operations"] == [
-        "deliverables.apps.promotion-check.actions.install",
-        "deliverables.apps.custom-deploy.actions.install",
+        "deliverables.apps.promotion-check.actions.deploy",
+        "deliverables.apps.custom-deploy.actions.deploy",
     ]
     assert log.read_text(encoding="utf-8").splitlines() == [
         *checks,
@@ -561,7 +560,7 @@ def test_promote_preserves_structured_operation_failure_evidence(
             "--source-branch",
             "approved",
             "--run-operation",
-            "deliverables.apps.sample.actions.install",
+            "deliverables.apps.sample.actions.deploy",
         ],
         capture_output=True,
         text=True,
@@ -578,7 +577,7 @@ def test_promote_preserves_structured_operation_failure_evidence(
     )
     assert "pending_work_scope" not in result
     assert result["status"] == "operation_failed"
-    assert result["operation"] == "deliverables.apps.sample.actions.install"
+    assert result["operation"] == "deliverables.apps.sample.actions.deploy"
     assert result["commit"] == target_commit
     assert result["failed_step"] == 1
     assert result["diagnostic"]["exit_code"] == 6
@@ -614,12 +613,12 @@ def test_promotion_checks_corrected_task_and_blocks_later_changes(
     write_sdlc_contract(
         repo,
         repository={
-            "capabilities": {},
+            "tools": {},
             "actions": {"pre-build-checks": {"check-groups": {'source': {
-                    "requires": {"capabilities": []},
+                    "requires": {"tools": []},
                     "steps": [{"run": [sys.executable, "custom-quality.py"]}],
                 }, 'tests': {
-                    "requires": {"capabilities": []},
+                    "requires": {"tools": []},
                     "no-op": "Fixture has no test command.",
                 }}}, },
         },
@@ -634,7 +633,7 @@ def test_promotion_checks_corrected_task_and_blocks_later_changes(
         groups = document["repository"]["actions"]["pre-build-checks"]["check-groups"]
         groups["tests"] = groups["source"]
         groups["source"] = {
-            "requires": {"capabilities": []},
+            "requires": {"tools": []},
             "no-op": "Fixture has no validation command.",
         }
         path.write_text(yaml.safe_dump(document))
@@ -652,7 +651,7 @@ def test_promotion_checks_corrected_task_and_blocks_later_changes(
         "--source-branch",
         "approved",
         "--run-operation",
-        "deliverables.apps.sample.actions.install",
+        "deliverables.apps.sample.actions.deploy",
     ]
     failed = subprocess.run(
         command, env=environment, capture_output=True, text=True, check=False
@@ -928,7 +927,7 @@ def test_checks_finish_before_release_moves(tmp_path, case, monkeypatch):
                 }}},
                 "build": {"requires": {"tools": []}, "parameters": ["build_dir"],
                           "steps": [{"run": [sys.executable, "-c", "raise AssertionError('builder was invoked')", "{build_dir}"]}]},
-                "install": {"requires": {"tools": []}, "no-op": "No installation side effect in this case."},
+                "deploy": {"requires": {"tools": []}, "no-op": "No installation side effect in this case."},
             },
         }
         write_sdlc_contract(repo, deliverables={"apps": {"sample": optional_builder}})
@@ -966,17 +965,17 @@ def test_checks_finish_before_release_moves(tmp_path, case, monkeypatch):
     )
     path = task / ".ceratops/sdlc/sdlc.yml"
     contract = {
-        "version": 5, "kind": "ceratops-sdlc",
+        "version": 6, "kind": "ceratops-sdlc",
         "repository": {"tools": {}, "actions": {"pre-build-checks": {"check-groups": {"release-still-unchanged": {
             "requires": {"tools": []},
-            "check-results": {"result-owner": "operation", "product-inputs": ["*.md"],
-                              "check-inputs": [".ceratops/sdlc/sdlc.yml"]},
+            "result-reusal": {"tracked-files": ["*.md"],
+                              "tracked-setup-files": [".ceratops/sdlc/sdlc.yml"]},
             "steps": [{"run": [sys.executable, "-c", code, str(repo), release_head, str(log), str(int(fails)), case]}],
         }}}}}, "deliverables": {"apps": {"sample": {
             "root-dir": ".", "manifest": "README.md", "build-after": [],
             "actions": {"pre-build-checks": {"check-groups": {"source": {
                 "requires": {"tools": []}, "no-op": "The repository check covers these sources."
-            }}}, "install": {"requires": {"tools": []}, "no-op": "No installation in this check fixture."}}
+            }}}, "deploy": {"requires": {"tools": []}, "no-op": "No installation in this check fixture."}}
         }}},
     }
     if optional_builder is not None:
@@ -1000,7 +999,7 @@ def test_checks_finish_before_release_moves(tmp_path, case, monkeypatch):
         contract["repository"]["actions"]["pre-build-checks"]["check-groups"] = {
             "not-needed": {"requires": {"tools": []}, "no-op": "This fixture requires no checks."}}
     if case == "missing-result":
-        contract["repository"]["actions"]["pre-build-checks"]["check-groups"]["release-still-unchanged"]["check-results"].pop("result-owner")
+        contract["repository"]["actions"]["pre-build-checks"]["check-groups"]["release-still-unchanged"]["result-reusal"]["command-reports-results"] = True
     path.write_text(json.dumps(contract))
     if case == "missing-contract":
         path.unlink()
@@ -1012,7 +1011,7 @@ def test_checks_finish_before_release_moves(tmp_path, case, monkeypatch):
     module = runpy.run_path(str(PROMOTE_REPOSITORY))
     args = module["build_parser"]().parse_args([
         "--repo-root", str(task), "--source-branch", "approved", *(
-            ["--run-operation", "deliverables.apps.sample.actions.install"]
+            ["--run-operation", "deliverables.apps.sample.actions.deploy"]
             if case == "install-required" else ["--no-run-operation"])])
     if case == "unreadable-contract":
         monkeypatch.setattr("repository_operation.load_contract", Mock(side_effect=PermissionError("contract cannot be read")))

@@ -30,26 +30,29 @@ CHECK_ACTIONS = frozenset({"pre-build-checks", "post-build-checks"})
 OPERATION_RE = re.compile(
     rf"^(?:repository\.actions\.(?P<repository>bootstrap|pre-build-checks|post-build-checks|test-selection)|"
     rf"deliverables\.(?P<kind>packages|apps|mcp-servers|skills|hooks)\."
-    rf"(?P<name>{MCP_NAME})\.actions\.(?P<action>pre-build-checks|post-build-checks|build|install|publish|verify-publish))"
+    rf"(?P<name>{MCP_NAME})\.actions\.(?P<action>pre-build-checks|post-build-checks|build|deploy|publish|verify-publish))"
     rf"(?:\.check-groups\.(?P<group>{NAME}))?$"
 )
 ACTIONS_BY_KIND = {
-    "packages": CHECK_ACTIONS | {"build", "install", "publish", "verify-publish"},
-    "apps": CHECK_ACTIONS | {"build", "install", "publish", "verify-publish"},
-    "mcp-servers": CHECK_ACTIONS | {"build", "install", "publish", "verify-publish"},
-    "skills": CHECK_ACTIONS | {"build", "install"},
-    "hooks": CHECK_ACTIONS | {"build", "install"},
+    "packages": CHECK_ACTIONS | {"build", "deploy", "publish", "verify-publish"},
+    "apps": CHECK_ACTIONS | {"build", "deploy", "publish", "verify-publish"},
+    "mcp-servers": CHECK_ACTIONS | {"build", "deploy", "publish", "verify-publish"},
+    "skills": CHECK_ACTIONS | {"build", "deploy"},
+    "hooks": CHECK_ACTIONS | {"build", "deploy"},
 }
 ACTION_CATEGORIES = {
     "bootstrap": "bootstrap", "test-selection": "test-selection",
     "pre-build-checks": "pre-build-checks", "post-build-checks": "post-build-checks",
-    "build": "build", "install": "deploy-local", "publish": "publish", "verify-publish": "verify-publish",
+    "build": "build", "deploy": "deploy-local", "publish": "publish", "verify-publish": "verify-publish",
 }
+# These values can only come from the accepted receipt, never caller text.
+DEPLOY_ARTIFACT_INPUTS = frozenset({"artifact_path", "artifact_receipt", "installer_dependencies", "artifacts"})
+DEPLOY_TOKEN = re.compile(r"\{\{parameters\.([a-z][a-z0-9_]*)\}\}")
 RESULT_SCHEMAS = {
     "pre-build-checks": ("ceratops-repository-stage-result.v1",),
     "post-build-checks": ("ceratops-repository-stage-result.v1",),
     "build": ("ceratops-builder-output", "ceratops-build-result.v4"),
-    "install": ("ceratops-deployment-result.v1",),
+    "deploy": ("ceratops-deployment-result.v1",),
 }
 
 
@@ -57,19 +60,9 @@ class SdlcContractError(RuntimeError):
     """Raised when an SDLC contract or its schema is invalid."""
 
 
-def tools_key(version: int) -> str:
-    """Use the spelling defined by the selected schema version."""
-    return "tools" if version >= 5 else "capabilities"
-
-
 @lru_cache(maxsize=1)
 def sdlc_schema_paths() -> dict[int, pathlib.Path]:
-    """Read supported SDLC versions from this installed skill's schema files.
-
-    Schema data owns format differences; all formats use the same readers and
-    semantic checks. The immutable installed payload permits one cached catalog.
-    No checkout, remote download, or version-specific Python implementation is used.
-    """
+    """Require exactly one SDLC schema in the lifecycle bundle."""
 
     paths: dict[int, pathlib.Path] = {}
     try:
@@ -83,6 +76,8 @@ def sdlc_schema_paths() -> dict[int, pathlib.Path]:
         raise SdlcContractError(f"Cannot read installed SDLC schemas: {exc}") from exc
     if not paths:
         raise SdlcContractError("The installed skill contains no SDLC schemas.")
+    if len(paths) != 1:
+        raise SdlcContractError("The installed skill must contain exactly one SDLC schema.")
     return paths
 
 
@@ -126,7 +121,7 @@ def operation_entries(
         # Only repository groups declaring what they check belong on pull requests.
         # Product test commands remain available to Build and Promote.
         groups = contract.get("repository", {}).get("actions", {}).get("pre-build-checks", {}).get("check-groups", {})
-        declared_tools = "validation-" + tools_key(contract.get("version", 5))
+        declared_tools = "validation-tools"
         return {f"repository.actions.pre-build-checks.check-groups.{name}": group
                 for name, group in groups.items() if group.get(declared_tools)}
     entries: dict[str, Mapping[str, Any]] = {}
@@ -134,7 +129,7 @@ def operation_entries(
     for kind, deliverables in contract.get("deliverables", {}).items():
         owners.update({f"deliverables.{kind}.{name}": value for name, value in deliverables.items()})
     order = {name: index for index, name in enumerate(
-        ("bootstrap", "test-selection", "pre-build-checks", "build", "post-build-checks", "install", "publish", "verify-publish"))}
+        ("bootstrap", "test-selection", "pre-build-checks", "build", "post-build-checks", "deploy", "publish", "verify-publish"))}
     for owner, record in owners.items():
         for action, operation in sorted(record.get("actions", {}).items(), key=lambda pair: order.get(pair[0], 99)):
             location = f"{owner}.actions.{action}"
@@ -240,7 +235,7 @@ def operation_prerequisites(
     owner = location.split(".actions.", 1)[0]
     record = _deliverable_records(contract).get(owner, {})
     phase = match.group("repository") or match.group("action")
-    key = tools_key(contract["version"])
+    key = "tools"
     tools = contract.get("repository", {}).get(key, {})
     build_after = list(record.get("build-after", []))
     builder = list(operation.get("uses-artifacts", [])) if phase == "build" else []
@@ -375,9 +370,9 @@ def _find_sdlc_declaration_errors(
 
     errors: list[str] = []
     repository = value["repository"]
-    key = tools_key(value["version"])
+    key = "tools"
     tools = repository[key]
-    tool_label = "tool" if key == "tools" else "capability"
+    tool_label = "tool"
     for name, capability in tools.items():
         version_source = capability.get("version-from")
         if version_source and (
@@ -421,13 +416,13 @@ def _find_sdlc_declaration_errors(
         for position, step in enumerate(action.get("steps", []), 1):
             if "{build_receipt}" in step.get("run", []) and (action_name != "build" or position != len(action["steps"])):
                 errors.append(f"{location}: only the final build command may write {{build_receipt}}")
-        if "temporary_root" in action.get("parameters", []):
+        if action_name != "deploy" and "temporary_root" in action.get("parameters", []):
             errors.append(f"{location}.parameters cannot declare temporary_root; SDLC supplies the task temp directory")
         for tool in action["requires"][key]:
             if tool not in tools:
                 errors.append(f"unknown {tool_label} {tool} at {location}.requires.{key}")
         steps = action.get("steps", [])
-        if key == "tools" and action_name == "bootstrap":
+        if action_name == "bootstrap":
             for position, step in enumerate(steps, 1):
                 command = step.get("run", [])
                 if command and command[0].casefold() in {"npm", "npm.cmd", "pnpm", "pnpm.cmd"}:
@@ -438,16 +433,16 @@ def _find_sdlc_declaration_errors(
         handoff_positions = [position for position, step in enumerate(steps, 1) if "handoff" in step]
         if handoff_positions and handoff_positions != [len(steps)]:
             errors.append(f"handoff must be the single final step at {location}")
-        if action.get("install-inputs") is not None:
-            if action_name != "install" or owner not in records:
-                errors.append(f"{location}.install-inputs is supported only on a deliverable Install action")
-            if (not steps or handoff_positions or action.get("result-schema") != "ceratops-deployment-result.v1"):
-                errors.append(f"{location}.install-inputs requires commands returning ceratops-deployment-result.v1")
+        if action_name == "deploy":
             declared = set(action.get("parameters", []))
-            if not {"target", "destination"}.issubset(declared):
-                errors.append(f"{location}.install-inputs requires target and destination parameters")
-            if declared & {"version", "tag", "artifact_receipt", "package_file", "installer_dependencies", "install_input_file"}:
-                errors.append(f"{location}.install-inputs supplies receipt/package fields and optional version/tag selectors itself")
+            for step in steps:
+                for argument in step.get("run", []):
+                    for token in DEPLOY_TOKEN.finditer(argument):
+                        if token[1] not in declared:
+                            errors.append(f"{location} uses undeclared parameter {token[1]}")
+                    literal = DEPLOY_TOKEN.sub("", argument)
+                    if "{{" in literal or re.search(r"\{[a-z][a-z0-9_]*\}", literal):
+                        errors.append(f"{location}: deploy arguments require {{{{parameters.name}}}} tokens")
         groups = action.get("checks", {})
         if groups and action_name != "build":
             errors.append(f"{location}.checks is supported only inside a build")
@@ -471,14 +466,17 @@ def _find_sdlc_declaration_errors(
                     errors.append(f"{field}.uses-artifacts requires an unknown or non-producing artifact: {reference}")
                 if action_name in {"build", "pre-build-checks"} and reference == owner:
                     errors.append(f"{field}.uses-artifacts cannot require its own unfinished artifact")
-        check_results = action.get("check-results")
-        if check_results is not None:
+        reuse = action.get("result-reusal")
+        if reuse is not None:
             if action_name not in CHECK_ACTIONS or len(steps) != 1 or "run" not in steps[0]:
-                errors.append(f"check-results requires one check runner command at {location}")
-            for field in ("product-inputs", "check-inputs", "dependencies"):
-                for input_path in check_results.get(field, []):
-                    if not _relative_path(input_path):
-                        errors.append(f"check-results {field} must be repository-relative at {location}")
+                errors.append(f"result-reusal requires one check runner command at {location}")
+            for field in ("tracked-files", "tracked-setup-files"):
+                values = reuse[field]
+                if isinstance(values, list):
+                    for entry in values:
+                        path = entry["required"] if isinstance(entry, dict) else entry
+                        if not _relative_path(path):
+                            errors.append(f"result-reusal {field} must be repository-relative at {location}")
         if action.get("result-commit-field") is not None:
             if action_name != "build" or not steps or "run" not in steps[-1] or handoff_positions:
                 errors.append(f"result-commit-field requires a build ending in a run step at {location}")
@@ -548,7 +546,7 @@ def _find_sdlc_declaration_errors(
                        for group, action in source_groups.items() if any("handoff" in step for step in action.get("steps", []))]
             if kind == "skills" and not actions:
                 errors.append(f"{kind}.{name}.actions.pre-build-checks must include a source-check handoff")
-            actions.append(("install", record["actions"]["install"]))
+            actions.append(("deploy", record["actions"]["deploy"]))
             for action_name, action in actions:
                 handoffs = [step["handoff"] for step in action.get("steps", []) if "handoff" in step]
                 if not handoffs:

@@ -21,7 +21,6 @@ import pytest
 
 from tests.repository_lifecycle.support import (
     ROOT,
-    fixture_with_tools,
     run_git,
     write_sdlc_contract,
 )
@@ -85,12 +84,12 @@ print(json.dumps({'schema':'ceratops-builder-output','status':'passed',
 
     def action(verb, name):
         return {"requires": {"tools": []}, "parameters": ["target"],
-                "steps": [{"run": [sys.executable, "scripts/product.py", verb, name, "{target}"]}]}
+                "steps": [{"run": [sys.executable, "scripts/product.py", verb, name, "{{parameters.target}}" if verb == "install" else "{target}"]}]}
 
     test = action("check", "bundle")
     test["uses-artifacts"] = [references["desktop"], references["widget"]]
-    data: dict[str, Any] = {"version": 5, "kind": "ceratops-sdlc", "repository": {"tools": {},
-            "actions": {"pre-build-checks": {"check-groups": {"source": fixture_with_tools(_no_op())}},
+    data: dict[str, Any] = {"version": 6, "kind": "ceratops-sdlc", "repository": {"tools": {},
+            "actions": {"pre-build-checks": {"check-groups": {"source": _no_op()}},
                         "post-build-checks": {"check-groups": {"joint": test}}}}, "deliverables": {}}
     for name, reference in references.items():
         kind = reference.split('.')[1]
@@ -103,7 +102,7 @@ print(json.dumps({'schema':'ceratops-builder-output','status':'passed',
         build["uses-artifacts"] = [references[dependency] for dependency in dependencies[name] if name != "desktop"]
         record: dict[str, Any] = {"root-dir": name, "additional-source-files": ["scripts/product.py"], "build-after": [references["bridge"]] if name == "desktop" else [],
                   "artifact": {"type": "archive", "output-directory": ".outputs", "filename-pattern": "*.bin"},
-                  "actions": {"pre-build-checks": {"check-groups": {'source': fixture_with_tools(_no_op()), 'tests': fixture_with_tools(_no_op())}}, "build": build}}
+                  "actions": {"pre-build-checks": {"check-groups": {'source': _no_op(), 'tests': _no_op()}}, "build": build}}
         record["version"] = {"file": f"{name}/pyproject.toml", "field": "project.version"}
         (root / name).mkdir()
         (root / name / "pyproject.toml").write_text(f'[project]\nname="{name}"\nversion="1.0.0b1"\n'.replace("\n", chr(10)))
@@ -111,12 +110,12 @@ print(json.dumps({'schema':'ceratops-builder-output','status':'passed',
             record["project"] = f"{name}/pyproject.toml"
             (root / record["project"]).write_text(f'[project]\nname="{name}"\nversion="1.0.0b1"\n')
         else:
-            record["actions"]["install"] = action("install", name) if name == "desktop" else fixture_with_tools(_no_op())
+            record["actions"]["deploy"] = action("install", name) if name == "desktop" else _no_op()
         if kind == "mcp-servers":
-            record["actions"]["install"] = {"requires": {"tools": []},
+            record["actions"]["deploy"] = {"requires": {"tools": []}, "parameters": [],
                                                 "steps": [{"run": [sys.executable, "-c", "pass"]}]}
         if kind == "skills":
-            for category, name_of_action in (("source", "source-validate"), ("install", "deploy")):
+            for category, name_of_action in (("source", "source-validate"), ("deploy", "deploy")):
                 owner = record["actions"]["pre-build-checks"]["check-groups"] if category == "source" else record["actions"]
                 owner[category] = {"requires": {"tools": []}, "steps": [{"handoff": {
                     "lifecycle": "ceratops-skill-lifecycle", "action": name_of_action, "inputs": {"skill": name}}}]}
@@ -131,14 +130,14 @@ print(json.dumps({'schema':'ceratops-builder-output','status':'passed',
 
 
 def _no_op():
-    return {"requires": {"capabilities": []}, "no-op": "Covered in this fixture."}
+    return {"requires": {"tools": []}, "no-op": "Covered in this fixture."}
 
 
 @pytest.mark.parametrize("entry", ["callable", "cli", "promotion"])
 def test_release_builds_expand_all_kinds_and_pass_exact_outputs(tmp_path, monkeypatch, entry):
     references = _release_build_graph(tmp_path, monkeypatch)
     assert run_git(tmp_path, "branch", "-m", "integ").returncode == 0
-    name = references["desktop"] + ".actions.install"
+    name = references["desktop"] + ".actions.deploy"
     if entry == "cli":
         process = subprocess.run([sys.executable, str(ROOT / "skills/ceratops-repo-lifecycle/scripts/repository_operation.py"),
                                   "--repo-root", str(tmp_path), "--operation", name, "--parameter", "target=one"],
@@ -195,7 +194,7 @@ def test_release_builds_expand_all_kinds_and_pass_exact_outputs(tmp_path, monkey
 @pytest.mark.parametrize("point", ["before", "after"])
 def test_release_build_failure_ignores_stale_output_and_can_repeat(tmp_path, monkeypatch, point):
     references = _release_build_graph(tmp_path, monkeypatch)
-    request = runner.OperationRequest(references["desktop"] + ".actions.install", {"target": "one"})
+    request = runner.OperationRequest(references["desktop"] + ".actions.deploy", {"target": "one"})
     (tmp_path / ".outputs/one").mkdir(parents=True)
     (tmp_path / ".outputs/one/bridge.bin").write_text("stale earlier output")
     (tmp_path / ".fault").write_text("bridge:" + point)
@@ -218,7 +217,7 @@ def test_release_build_failure_ignores_stale_output_and_can_repeat(tmp_path, mon
 
 def test_release_builds_keep_different_target_outputs_separate(tmp_path, monkeypatch):
     references = _release_build_graph(tmp_path, monkeypatch)
-    requests = [runner.OperationRequest(references["desktop"] + ".actions.install", {"target": target})
+    requests = [runner.OperationRequest(references["desktop"] + ".actions.deploy", {"target": target})
                 for target in ("one", "two")]
     result = runner.execute_build(tmp_path, requests)
     assert result["status"] == "completed", result
@@ -298,8 +297,8 @@ def _fixture(root: pathlib.Path):
     shutil.copy2(ROOT / "scripts/testing/read_check_environment.py", root / "scripts/testing/read_check_environment.py")
     probe = "from pathlib import Path; p=Path('source-checks.txt'); p.write_text(p.read_text()+'x' if p.exists() else 'x')"
     check = {
-        "requires": {"capabilities": []},
-        "check-results": {"product-inputs": ["source.py"], "check-inputs": ["scripts/check.py"]},
+        "requires": {"tools": []},
+        "result-reusal": {"command-reports-results": True, "tracked-files": ["source.py"], "tracked-setup-files": ["scripts/check.py"]},
         "steps": [{"run": [sys.executable, "scripts/check.py", "--temporary-root", ".git/test-scratch", "--probe-command", json.dumps([sys.executable, "-c", probe])]}],
     }
     build = (
@@ -311,13 +310,13 @@ def _fixture(root: pathlib.Path):
         "p=Path('artifact-checks.txt'); p.write_text(p.read_text()+'x' if p.exists() else 'x')"
     )
     document = {
-        "version": 4, "kind": "ceratops-sdlc",
-        "repository": {"capabilities": {}, "actions": {"pre-build-checks": {"check-groups": {'source': _no_op(), 'tests': check}}, }},
+        "version": 6, "kind": "ceratops-sdlc",
+        "repository": {"tools": {}, "actions": {"pre-build-checks": {"check-groups": {'source': _no_op(), 'tests': check}}, }},
         "deliverables": {"packages": {"sample": {
             "root-dir": ".", "project": "source.py", "build-after": [],
             "artifact": {"type": "python-wheel", "distribution": "sample",
                          "output-directory": "dist", "filename-pattern": "*.whl"},
-            "actions": {"pre-build-checks": {"check-groups": {'source': _no_op(), 'tests': _no_op()}}, "build": {"requires": {"capabilities": []}, "steps": [
+            "actions": {"pre-build-checks": {"check-groups": {'source': _no_op(), 'tests': _no_op()}}, "build": {"requires": {"tools": []}, "steps": [
                     {"run": [sys.executable, "-c", build]},
                     {"run": [sys.executable, "-c", artifact_check]},
                 ]}},
@@ -342,8 +341,7 @@ def _phased_repository(root, *, source_failure=None, fail_build_check=False):
     _fixture(root)
     contract = root / runner.DEFAULT_CONTRACT
     document = json.loads(contract.read_text())
-    document = fixture_with_tools(document)
-    document["version"] = 5
+    document["version"] = 6
     reference = "deliverables.packages.sample"
     source = '''import argparse, hashlib, json, os, pathlib, sys
 p = argparse.ArgumentParser()
@@ -525,19 +523,15 @@ def test_check_phases_pass_every_stored_artifact_and_block_partial_output(tmp_pa
             assert not run_git(tmp_path, "tag", "--list").stdout.strip()
 
 
-@pytest.mark.parametrize("contract_version", [4, 5])
 @pytest.mark.parametrize("schema", ["ceratops-builder-output", "ceratops-build-result.v4"])
-def test_build_action_accepts_current_build_reports(tmp_path, contract_version, schema):
+def test_build_action_accepts_current_build_reports(tmp_path, schema):
     _fixture(tmp_path)
     path = tmp_path / runner.DEFAULT_CONTRACT
     document = json.loads(path.read_text())
-    if contract_version == 5:
-        document = fixture_with_tools(document)
-    document["version"] = contract_version
     if schema == "ceratops-builder-output":
         document["deliverables"]["packages"]["sample"]["version"] = {"mode": "receipt-only"}
     document["deliverables"]["packages"]["sample"]["actions"]["build"]["result-schema"] = schema
-    path.write_text(json.dumps(fixture_with_tools(document) if document["version"] == 5 else document))
+    path.write_text(json.dumps(document))
     prepared = runner.prepare_operations(tmp_path, [
         runner.OperationRequest("deliverables.packages.sample.actions.build"),
     ])
@@ -569,7 +563,7 @@ def test_check_phases_orders_selected_build_dependencies_and_joint_tests(tmp_pat
         "paths = json.loads(a.artifacts)",
         "assert pathlib.Path(json.loads(a.artifacts)['deliverables.packages.dependency'][0]).read_bytes() == b'current build'\n    paths = json.loads(a.artifacts)")
     (tmp_path / "scripts/phases.py").write_text(program)
-    path.write_text(json.dumps(fixture_with_tools(data) if data["version"] == 5 else data))
+    path.write_text(json.dumps(data))
     assert run_git(tmp_path, "add", ".").returncode == 0
     assert run_git(tmp_path, "commit", "-m", "dependent builds").returncode == 0
     requests.append(runner.OperationRequest("deliverables.packages.dependency.actions.build"))
@@ -612,7 +606,7 @@ def test_check_phase_conflicts_name_the_group(tmp_path, problem):
         group["uses-artifacts"] = ["deliverables.packages.missing"]
     else:
         group["phase"] = "during-build"
-    path.write_text(json.dumps(fixture_with_tools(document) if document["version"] == 5 else document))
+    path.write_text(json.dumps(document))
     with pytest.raises(runner.OperationError, match="scan-a"):
         runner.prepare_operations(tmp_path, requests)
     assert not (tmp_path / "order.log").exists()
@@ -624,10 +618,10 @@ def test_phase_group_runs_only_its_native_command_without_added_flags(tmp_path):
     document = json.loads(path.read_text())
     native = "import argparse; argparse.ArgumentParser().parse_args(); print('native scan passed')"
     document["repository"]["actions"] = {"pre-build-checks": {"check-groups": {
-        "scan": {"requires": {"capabilities": []}, "steps": [{"run": [sys.executable, "-c", native]}]},
-        "other": {"requires": {"capabilities": []}, "steps": [{"run": [sys.executable, "-c", "raise AssertionError('wrong group')"]}]},
+        "scan": {"requires": {"tools": []}, "steps": [{"run": [sys.executable, "-c", native]}]},
+        "other": {"requires": {"tools": []}, "steps": [{"run": [sys.executable, "-c", "raise AssertionError('wrong group')"]}]},
     }}}
-    path.write_text(json.dumps(fixture_with_tools(document) if document["version"] == 5 else document))
+    path.write_text(json.dumps(document))
     request = runner.OperationRequest("repository.actions.pre-build-checks.check-groups.scan")
     for _ in range(2):
         prepared = runner.prepare_operations(tmp_path, [request, request])
@@ -641,8 +635,8 @@ def test_phase_group_runs_only_its_native_command_without_added_flags(tmp_path):
 def test_native_source_check_records_junit_and_reuses_only_passes(tmp_path, exit_code, monkeypatch):
     _fixture(tmp_path)
     path = tmp_path / runner.DEFAULT_CONTRACT
-    data = fixture_with_tools(json.loads(path.read_text()))
-    data["version"] = 5
+    data = json.loads(path.read_text())
+    data["version"] = 6
     (tmp_path / "source.txt").write_text(str(exit_code))
     source = """import argparse, pathlib
 argparse.ArgumentParser().parse_args()
@@ -655,10 +649,10 @@ raise SystemExit(int(pathlib.Path('source.txt').read_text()))
         "version": {"read": ["{python}", "-c", "print('8.1.3')"]}}
     data["repository"]["actions"]["pre-build-checks"]["check-groups"] = {
         "scan": {"requires": {"tools": ["scanner"]}, "steps": [{"run": [sys.executable, "-c", source]}],
-                 "check-results": {"result-owner": "operation", "product-inputs": ["source.txt"],
-                                   "check-inputs": [".ceratops/sdlc/sdlc.yml"], "tools": [tool_name]}},
+                 "result-reusal": {"tracked-files": ["source.txt"],
+                                   "tracked-setup-files": [".ceratops/sdlc/sdlc.yml"], "tracked-tools": [tool_name]}},
     }
-    path.write_text(json.dumps(fixture_with_tools(data) if data["version"] == 5 else data))
+    path.write_text(json.dumps(data))
     request = runner.OperationRequest("repository.actions.pre-build-checks.check-groups.scan")
     prepared, = runner.prepare_operations(tmp_path, [request])
     check = reuse.collect_check_inputs(prepared, prepared.check_results)
@@ -702,6 +696,45 @@ raise SystemExit(int(pathlib.Path('source.txt').read_text()))
         assert case is not None
         assert case.attrib["name"] == request.operation
         assert [item.tag for item in case] == (["error"] if exit_code == 130 else ["failure"] if exit_code else [])
+
+    if exit_code == 0:
+        # Select through Git rather than the worktree inventory. Start with
+        # one tracked name containing a space and an untracked peer.
+        monkeypatch.undo()
+        scripts = ["first file.sh", "next script.sh"]
+        for name in scripts:
+            (tmp_path / name).write_text("true\n")
+        assert run_git(tmp_path, "add", "--", scripts[0]).returncode == 0
+        group = data["repository"]["actions"]["pre-build-checks"]["check-groups"]["scan"]
+        rules = group["result-reusal"]
+        rules["tracked-files"] = {"run": ["git", "ls-files", "-z", "--", "*.sh"]}
+        rules["tracked-setup-files"].append({"required": "scripts/check.py"})
+        path.write_text(json.dumps(data))
+        prepared, = runner.prepare_operations(tmp_path, [request])
+        assert set(reuse.collect_check_inputs(prepared, prepared.check_results)["productInputs"]) == {scripts[0]}
+        for expected in ("executed", "reused"):
+            assert runner.execute_prepared_operation(prepared)["check_decision"] == expected
+        (tmp_path / scripts[0]).write_text("false\n")
+        assert runner.execute_prepared_operation(prepared)["check_decision"] == "executed"
+        assert run_git(tmp_path, "add", "--", scripts[1]).returncode == 0
+        assert runner.execute_prepared_operation(prepared)["check_decision"] == "executed"
+        assert runner.execute_prepared_operation(prepared)["check_decision"] == "reused"
+        previous = (tmp_path / "native-attempts.txt").read_text()
+        for broken in (["git", "not-a-command"], [sys.executable, "-c", "print('not NUL terminated')"]):
+            blocked = runner.replace(prepared, check_results={**rules, "tracked-files": {"run": broken}})
+            assert runner.execute_prepared_operation(blocked)["status"] == "result_invalid"
+        (tmp_path / "scripts/check.py").unlink()
+        assert runner.execute_prepared_operation(prepared)["status"] == "result_invalid"
+        assert (tmp_path / "native-attempts.txt").read_text() == previous
+        (tmp_path / "scripts/check.py").write_text("changed setup")
+        # The successful command changes the selection during execution.
+        group["steps"][0]["run"] = ["git", "rm", "--cached", "--", scripts[1]]
+        path.write_text(json.dumps(data))
+        changed, = runner.prepare_operations(tmp_path, [request])
+        for _ in range(2):
+            assert run_git(tmp_path, "add", "--", scripts[1]).returncode == 0
+            outcome = runner.execute_prepared_operation(changed)
+            assert outcome["status"] == "result_invalid" and "changed" in outcome["message"], outcome
 
 
 def test_moving_a_check_keeps_its_original_success_and_result_id(tmp_path):
@@ -756,7 +789,7 @@ def test_direct_after_build_checks_build_and_receive_their_implicit_own_files(tm
     after = document["repository"]["actions"].pop("post-build-checks")
     after["check-groups"]["unit-tests"].pop("uses-artifacts")
     document["deliverables"]["packages"]["sample"]["actions"]["post-build-checks"] = after
-    path.write_text(json.dumps(fixture_with_tools(document) if document["version"] == 5 else document))
+    path.write_text(json.dumps(document))
     assert run_git(tmp_path, "add", ".").returncode == 0
     assert run_git(tmp_path, "commit", "-m", "own output is implicit").returncode == 0
     name = "deliverables.packages.sample.actions.post-build-checks.check-groups.unit-tests"
@@ -783,7 +816,7 @@ def test_changed_own_artifact_prevents_reusing_an_after_build_pass(tmp_path):
     document = json.loads(path.read_text())
     check = document["repository"]["actions"]["pre-build-checks"]["check-groups"]["tests"]
     document["deliverables"]["packages"]["sample"]["actions"]["post-build-checks"] = {"check-groups": {"output": check}}
-    path.write_text(json.dumps(fixture_with_tools(document) if document["version"] == 5 else document))
+    path.write_text(json.dumps(document))
     artifact = tmp_path / "wheel.bin"
     artifact.write_bytes(b"first build")
     name = "deliverables.packages.sample.actions.post-build-checks.check-groups.output"
@@ -845,7 +878,7 @@ def test_phase_declarations_reject_wrong_routes_and_artifact_requirements(tmp_pa
         group.pop("uses-artifacts")
     else:
         document["deliverables"]["packages"]["sample"]["actions"]["build"] = _no_op()
-    path.write_text(json.dumps(fixture_with_tools(document) if document["version"] == 5 else document))
+    path.write_text(json.dumps(document))
     with pytest.raises(runner.OperationError):
         runner.prepare_operations(tmp_path, [runner.OperationRequest("repository.actions.pre-build-checks")])
     assert not (tmp_path / "order.log").exists()
@@ -1003,7 +1036,7 @@ def test_unrelated_changes_keep_original_provenance_and_changed_inputs_execute(t
     path = tmp_path / runner.DEFAULT_CONTRACT
     contract = json.loads(path.read_text())
     tests = contract["repository"]["actions"]["pre-build-checks"]["check-groups"]["tests"]
-    tests["check-results"]["product-inputs"].append(".ceratops/*.json")
+    tests["result-reusal"]["tracked-files"].append(".ceratops/*.json")
     path.write_text(json.dumps(contract))
     assert run_git(tmp_path, "add", str(runner.DEFAULT_CONTRACT)).returncode == 0
     assert run_git(tmp_path, "commit", "-m", "Include generated results in the check glob").returncode == 0
@@ -1034,7 +1067,7 @@ def test_incomplete_ownership_blocks_its_check_and_keeps_earlier_results(
     _fixture(repo)
     valid = _check(repo)
     invalid = runner.replace(valid, operation=valid.operation + "-invalid",
-                             check_results={"product-inputs": ["unknown/*.py"], "check-inputs": ["scripts/check.py"]})
+                             check_results={"tracked-files": ["unknown/*.py"], "tracked-setup-files": ["scripts/check.py"]})
     monkeypatch.setenv("CERATOPS_TASK_TEMP_ROOT", str(tmp_path / "tmp"))
     task_reports = tmp_path / "tmp" / repo.name / repo.name
     report_path = repo / ".git/ceratops/_operation-reports/primary/promote/failures.json"
@@ -1141,15 +1174,15 @@ def test_pass_survives_interruption_before_build_and_a_fresh_request_reuses_it(t
 
 
 @pytest.mark.parametrize("declaration", [
-    {"product-inputs": ["../source.py"], "check-inputs": ["scripts/check.py"]},
-    {"product-inputs": ["source.py"], "check-inputs": ["scripts/check.py"], "unknown": True},
+    {"tracked-files": ["../source.py"], "tracked-setup-files": ["scripts/check.py"]},
+    {"tracked-files": ["source.py"], "tracked-setup-files": ["scripts/check.py"], "unknown": True},
 ])
 def test_sdlc_refuses_unsafe_or_unconsumed_check_declarations(tmp_path, declaration):
     _fixture(tmp_path)
     path = tmp_path / ".ceratops/sdlc/sdlc.yml"
     data = json.loads(path.read_text())
-    data["repository"]["actions"]["pre-build-checks"]["check-groups"]["tests"]["check-results"] = declaration
-    path.write_text(json.dumps(fixture_with_tools(data) if data["version"] == 5 else data))
+    data["repository"]["actions"]["pre-build-checks"]["check-groups"]["tests"]["result-reusal"] = declaration
+    path.write_text(json.dumps(data))
     with pytest.raises(runner.OperationError):
         runner.prepare_operations(tmp_path, [runner.OperationRequest("repository.actions.pre-build-checks.check-groups.tests")])
 
@@ -1206,8 +1239,9 @@ def test_locked_child_path_tools_and_python_match_the_actual_producer(tmp_path, 
     operation = _check(tmp_path)
     original = operation.steps[0]
     argv = ("uv", "run", "--locked", *original.argv[1:])
-    declaration = {**operation.check_results, "dependencies": ["scripts/uv.lock"],
-                   "environment": ["PATH"], "tools": ["uv", "python", "git"]}
+    declaration = {**operation.check_results,
+                   "tracked-setup-files": [*operation.check_results["tracked-setup-files"], {"required": "scripts/uv.lock"}],
+                   "tracked-env-variables": ["PATH"], "tracked-tools": ["uv", "python", "git"]}
     operation = runner.replace(operation, steps=(runner.replace(original, argv=argv),), check_results=declaration)
     result = runner.execute_prepared_operation(operation)
     assert result["status"] == "completed", result
@@ -1226,9 +1260,9 @@ def _path_scoped_operation(root, *, tools=None):
     (root / ".git/tool.bin").write_bytes(b"declared tool")
     (root / ".git/dependency.lock").write_text("locked dependency")
     declaration = {
-        **operation.check_results, "environment": ["PATH", "CHECK_MODE"],
-        "tools": tools if tools is not None else [sys.executable, "git"],
-        "dependencies": [".git/dependency.lock"],
+        **operation.check_results, "tracked-env-variables": ["PATH", "CHECK_MODE"],
+        "tracked-tools": tools if tools is not None else [sys.executable, "git"],
+        "tracked-setup-files": [*operation.check_results["tracked-setup-files"], {"required": ".git/dependency.lock"}],
     }
     return runner.replace(operation, check_results=declaration)
 
@@ -1308,7 +1342,7 @@ def test_path_equivalence_does_not_hide_other_changed_inputs(tmp_path, monkeypat
     elif change == "dependency":
         (tmp_path / ".git/dependency.lock").write_text("changed lock")
     elif change == "tool":
-        operation = runner.replace(operation, check_results={**operation.check_results, "tools": [sys.executable, "unavailable-test-command"]})
+        operation = runner.replace(operation, check_results={**operation.check_results, "tracked-tools": [sys.executable, "unavailable-test-command"]})
     elif change == "variable":
         monkeypatch.setenv("CHECK_MODE", "changed")
     else:
@@ -1387,15 +1421,8 @@ def test_declared_build_reports_final_commit_and_repeats_without_new_effects(tmp
     assert (tmp_path / "source-checks.txt").read_text() == "x"
 
 
-def test_sdlc_v5_build_reports_its_clean_final_commit(tmp_path, capsys):
+def test_build_reports_its_clean_final_commit(tmp_path, capsys):
     _committing_build(tmp_path)
-    contract = tmp_path / ".ceratops/sdlc/sdlc.yml"
-    data = json.loads(contract.read_text())
-    data = fixture_with_tools(data)
-    data["version"] = 5
-    contract.write_text(json.dumps(data))
-    assert run_git(tmp_path, "add", ".").returncode == 0
-    assert run_git(tmp_path, "commit", "-m", "use SDLC v5").returncode == 0
     code, result = _native_build(tmp_path, capsys)
     assert code == 0, result
     assert result["results"][-1]["result_commit"] == run_git(tmp_path, "rev-parse", "HEAD").stdout.strip()
@@ -1408,12 +1435,12 @@ def test_commit_reporting_requires_starting_git_before_any_build_effect(tmp_path
         "p.write_text('built') if not p.exists() else None; "
         "print(json.dumps({'schema':'native-build-result.v1','status':'OK','resultCommit':'a'*40}))"
     )
-    build = {"requires": {"capabilities": []}, "steps": [{"run": [sys.executable, "-c", program]}]}
+    build = {"requires": {"tools": []}, "steps": [{"run": [sys.executable, "-c", program]}]}
     if declared:
         build["result-commit-field"] = "resultCommit"
     document = {
-        "version": 4, "kind": "ceratops-sdlc",
-        "repository": {"capabilities": {}, "actions": {"pre-build-checks": {"check-groups": {'source': _no_op(), 'tests': _no_op()}}, }},
+        "version": 6, "kind": "ceratops-sdlc",
+        "repository": {"tools": {}, "actions": {"pre-build-checks": {"check-groups": {'source': _no_op(), 'tests': _no_op()}}, }},
         "deliverables": {"packages": {"sample": {
             "root-dir": ".", "project": ".ceratops/sdlc/sdlc.yml", "build-after": [],
             "artifact": {"type": "python-wheel", "distribution": "sample",
@@ -1486,15 +1513,11 @@ def test_returned_commit_must_descend_from_prepared_commit(tmp_path, monkeypatch
     assert result["commit"] == initial
 
 
-@pytest.mark.parametrize("version", [4, 5])
 @pytest.mark.parametrize("change", ["non-build", "handoff", "bad-field", "later-operation"])
-def test_commit_declaration_blocks_unsafe_flow_before_effects(tmp_path, version, change):
+def test_commit_declaration_blocks_unsafe_flow_before_effects(tmp_path, change):
     _committing_build(tmp_path)
     path = tmp_path / ".ceratops/sdlc/sdlc.yml"
     data = json.loads(path.read_text())
-    if version == 5:
-        data = fixture_with_tools(data)
-    data["version"] = version
     actions = data["deliverables"]["packages"]["sample"]["actions"]
     if change == "non-build":
         actions["test"] = actions.pop("build")
@@ -1502,7 +1525,7 @@ def test_commit_declaration_blocks_unsafe_flow_before_effects(tmp_path, version,
         actions["build"]["steps"] = [{"handoff": {"lifecycle": "ceratops-skill-lifecycle", "action": "deploy", "inputs": {"skill": "sample"}}}]
     elif change == "bad-field":
         actions["build"]["result-commit-field"] = "nested.commit"
-    path.write_text(json.dumps(fixture_with_tools(data) if data["version"] == 5 else data))
+    path.write_text(json.dumps(data))
     requests = [runner.OperationRequest(BUILD_OPERATION)]
     if change == "later-operation":
         requests.append(runner.OperationRequest("repository.actions.pre-build-checks.check-groups.tests"))
@@ -1529,7 +1552,7 @@ def test_explicit_phase_and_group_cli_requests_do_not_guess_group_kind(tmp_path,
             f"p=Path('{name}'); p.write_text(p.read_text()+'x' if p.exists() else 'x')",
         ]}]}
     path = write_sdlc_contract(tmp_path)
-    path.write_text(json.dumps({"version": 5, "kind": "ceratops-sdlc",
+    path.write_text(json.dumps({"version": 6, "kind": "ceratops-sdlc",
                                "repository": {"tools": {}, "actions": {
                                    "pre-build-checks": {"check-groups": groups}}}}))
     one = phase + ".check-groups.lint-and-unit"

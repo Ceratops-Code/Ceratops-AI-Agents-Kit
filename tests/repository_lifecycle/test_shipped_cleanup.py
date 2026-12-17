@@ -367,7 +367,7 @@ def test_selected_worktree_preserves_unrelated_unfinished_removal(
         "record",
         "worktree",
         "worktree-parent",
-        "check-results",
+        "result-reusal",
         "check-results-pending",
         "check-results-directory",
         "task-temp",
@@ -449,8 +449,8 @@ def test_selected_cleanup_converges_after_each_effect_interruption(
         return at_boundary(perform) if kind == effect else perform()
 
     monkeypatch.setattr(cleanup, "_git", native_git)
-    if effect in {"worktree-parent", "check-results", "check-results-pending", "check-results-directory"}:
-        target = {"check-results": results, "check-results-pending": pending,
+    if effect in {"worktree-parent", "result-reusal", "check-results-pending", "check-results-directory"}:
+        target = {"result-reusal": results, "check-results-pending": pending,
                   "check-results-directory": results.parent, "worktree-parent": selected.parent}[effect]
         method = "rmdir" if effect in {"check-results-directory", "worktree-parent"} else "unlink"
         original_path_effect = getattr(pathlib.Path, method)
@@ -1141,12 +1141,12 @@ def test_composed_promotion_and_shipping_run_checks_only_in_promotion(
     write_sdlc_contract(
         repo,
         repository={
-            "capabilities": {},
+            "tools": {},
             "actions": {"pre-build-checks": {"check-groups": {'source': {
-                    "requires": {"capabilities": []},
+                    "requires": {"tools": []},
                     "steps": [{"run": [sys.executable, "other-verifier.py"]}],
                 }, 'tests': {
-                    "requires": {"capabilities": []},
+                    "requires": {"tools": []},
                     "no-op": "Fixture has no test command.",
                 }}}, },
         },

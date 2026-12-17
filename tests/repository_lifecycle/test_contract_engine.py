@@ -274,15 +274,15 @@ class GHContractStateEngineTests(unittest.TestCase):
             contract.write_text(
                 json.dumps(
                     {
-                        "version": 4,
+                        "version": 6,
                         "kind": "ceratops-sdlc",
                         "repository": {
-                            "capabilities": {},
+                            "tools": {},
                             "actions": {"pre-build-checks": {"check-groups": {'source': {
-                                    "requires": {"capabilities": []},
+                                    "requires": {"tools": []},
                                     "steps": [{"run": "python -V"}],
                                 }, 'tests': {
-                                    "requires": {"capabilities": []},
+                                    "requires": {"tools": []},
                                     "no-op": "No tests in this fixture.",
                                 }}}, },
                         },
@@ -304,13 +304,13 @@ class GHContractStateEngineTests(unittest.TestCase):
             contract.write_text(
                 json.dumps(
                     {
-                        "version": 4,
+                        "version": 6,
                         "kind": "ceratops-sdlc",
                         "repository": {
-                            "capabilities": {},
+                            "tools": {},
                             "actions": {"pre-build-checks": {"check-groups": {
                                 action: {
-                                    "requires": {"capabilities": []},
+                                    "requires": {"tools": []},
                                     "no-op": f"No {action} in this fixture.",
                                 }
                                 for action in ("source", "tests")
@@ -427,7 +427,7 @@ class GHContractStateEngineTests(unittest.TestCase):
             contract.write_text(
                 json.dumps(
                     {
-                        "version": 5,
+                        "version": 6,
                         "kind": "ceratops-sdlc",
                         "repository": {
                             "tools": {},
@@ -560,13 +560,13 @@ class GHContractStateEngineTests(unittest.TestCase):
             (sdlc_root / "sdlc.yml").write_text(
                 json.dumps(
                     {
-                        "version": 4,
+                        "version": 6,
                         "kind": "ceratops-sdlc",
                         "repository": {
-                            "capabilities": {},
+                            "tools": {},
                             "actions": {"pre-build-checks": {"check-groups": {
                                 action: {
-                                    "requires": {"capabilities": []},
+                                    "requires": {"tools": []},
                                     "no-op": f"No {action} in this fixture.",
                                 }
                                 for action in ("source", "tests")

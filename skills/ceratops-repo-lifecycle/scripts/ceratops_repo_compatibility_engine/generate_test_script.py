@@ -54,7 +54,7 @@ def test_operation(runner: str) -> dict[str, Any]:
 
     project = load_compatibility_contract()["runtime"]["project"]
     return {
-        "requires": {"capabilities": ["uv"]},
+        "requires": {"tools": ["uv"]},
         "steps": [{"run": [
             "uv", "run", "--project", project, "--locked", "python", runner, "--temporary-root",
             load_validation_contract()["test_temporary_root"],

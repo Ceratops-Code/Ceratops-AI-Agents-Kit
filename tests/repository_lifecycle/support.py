@@ -141,19 +141,18 @@ def prepare_repository_lifecycle_repo(
         newline="\n",
     )
     operation: dict[str, Any] = {
-        "requires": {"capabilities": []},
+        "requires": {"tools": []},
         "steps": [
             {
                 "run": [
                     sys.executable,
                     "deploy-probe.py",
-                    *(["{base_revision}"] if declares_base_revision else []),
+                    *(["{{parameters.base_revision}}"] if declares_base_revision else []),
                 ],
             }
         ],
     }
-    if declares_base_revision:
-        operation["parameters"] = ["base_revision"]
+    operation["parameters"] = ["base_revision"] if declares_base_revision else []
     if handoff is not None:
         lifecycle, action = handoff.split("/", 1)
         operation["steps"].append(
@@ -170,9 +169,9 @@ def prepare_repository_lifecycle_repo(
                     "manifest": "README.md",
                     "build-after": [],
                     "actions": {"pre-build-checks": {"check-groups": {'source': {
-                            "requires": {"capabilities": []},
+                            "requires": {"tools": []},
                             "no-op": "Repository validation covers this fixture.",
-                        }}}, "install": operation},
+                        }}}, "deploy": operation},
                 }
             }
         },
@@ -264,13 +263,3 @@ def prepare_divergent_promotion_repo(
     assert run_git(repo, "commit", "-m", "release change").returncode == 0
     release_head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
     return repo, source_worktree, source_head, release_head, environment
-
-
-def fixture_with_tools(document):
-    """Express a shared lifecycle fixture with the v5 tool keys."""
-    if isinstance(document, dict):
-        fields = {"capabilities": "tools", "validation-capabilities": "validation-tools"}
-        return {fields.get(key, key): fixture_with_tools(value) for key, value in document.items()}
-    if isinstance(document, list):
-        return [fixture_with_tools(value) for value in document]
-    return document

@@ -151,7 +151,7 @@ def _prepare_operation_batch(
         values = parse_parameters(parameter or [])
         prepared = prepare_operations(
             repo_root, [OperationRequest(name, parameters_if_declared=values)
-                        for name in dict.fromkeys(operations)], contract, defer_install_inputs=True,
+                        for name in dict.fromkeys(operations)], contract, defer_deploy_inputs=True,
         )
         return {item.operation: OperationRequest(item.operation, parameters=dict(item.parameters))
                 for item in prepared}

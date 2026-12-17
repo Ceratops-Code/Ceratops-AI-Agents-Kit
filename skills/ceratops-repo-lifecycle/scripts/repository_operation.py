@@ -33,6 +33,8 @@ import reuse_operation_checks
 import sdlc_results
 import store_artifacts
 from ceratops_repo_compatibility_engine.sdlc_contract_validation import (
+    DEPLOY_ARTIFACT_INPUTS,
+    DEPLOY_TOKEN,
     SdlcContractError,
     deliverable_source_files,
     load_contract,
@@ -140,9 +142,8 @@ class PreparedOperation:
     automatic_check: bool = False
     current_version: str | None = None
     version_explicit: bool = False
-    install_from_build: bool = False
+    deploy_from_build: bool = False
     installation: Mapping[str, Any] | None = None
-    install_input_file: pathlib.Path | None = None
     build_receipt_file: pathlib.Path | None = None
     deferred_parameters: tuple[str, ...] = ()
     check_answers: Mapping[str, Any] | None = None
@@ -249,8 +250,12 @@ def _collect_operation_parameters(
 ) -> dict[str, str]:
     """Collect caller values; accepted-package selectors are optional until Build finishes."""
     declared = set(selected.get("parameters", []))
-    selectors = {"version", "tag"} if selected.get("install-inputs") == "accepted-build" else set()
-    allowed = declared | selectors
+    deployment = request.operation.endswith(".actions.deploy")
+    builtins = declared & DEPLOY_ARTIFACT_INPUTS if deployment else set()
+    selectors = {"version", "tag", "target"} if builtins else set()
+    if deployment:
+        builtins.update(declared & {"temporary_root"})
+    allowed = (declared - builtins) | selectors
     supplied = dict(request.parameters or {})
     conditional = dict(request.parameters_if_declared or {})
     duplicated = sorted(set(supplied) & set(conditional))
@@ -261,7 +266,7 @@ def _collect_operation_parameters(
     supplied.update(
         (name, value) for name, value in conditional.items() if name in allowed
     )
-    missing = sorted(declared - set(supplied))
+    missing = sorted(declared - supplied.keys() - builtins - selectors)
     extra = sorted(set(request.parameters or {}) - allowed)
     if (missing and require_all) or extra:
         detail = []
@@ -287,14 +292,27 @@ def _prepared_step(
     step: Mapping[str, Any],
     position: int,
     parameters: Mapping[str, str],
+    *, deployment: bool = False,
 ) -> PreparedStep:
     """Bind one schema-validated step without dispatching lifecycle work."""
 
     if "handoff" in step:
         return PreparedStep(position, None, repo_root, dict(step["handoff"]))
+    if deployment:
+        # Expand each token once. Paths, quotes and shell punctuation are data
+        # inside the original argv element, never a new command line.
+        expanded = []
+        for argument in step["run"]:
+            parts = DEPLOY_TOKEN.split(argument)
+            for index in range(1, len(parts), 2):
+                parts[index] = parameters[parts[index]]
+            expanded.append("".join(parts))
+        argv = tuple(expanded)
+    else:
+        argv = _substitute_command_parameters(step["run"], parameters, error_type=OperationError)
     return PreparedStep(
         step.get("id", position),
-        _substitute_command_parameters(step["run"], parameters, error_type=OperationError),
+        argv,
         _working_directory(repo_root, step.get("cwd", ".")),
     )
 
@@ -338,7 +356,7 @@ def prepare_operations(
     context: str = "skill",
     artifacts: Mapping[str, list[str]] | None = None,
     accepted_builds: Sequence[Mapping[str, Any]] = (),
-    defer_install_inputs: bool = False,
+    defer_deploy_inputs: bool = False,
     defer_build_parameters: bool = False,
 ) -> list[PreparedOperation]:
     """Prepare declared commands, arguments and working directories.
@@ -376,18 +394,25 @@ def prepare_operations(
             defer_builder = defer_build_parameters and category == "build"
             parameters = _collect_operation_parameters(selected, request, require_all=not defer_builder)
             deferred_parameters = tuple(sorted(set(selected.get("parameters", [])) - parameters.keys()))
-            install_from_build = selected.get("install-inputs") == "accepted-build"
+            deployment = category == "deploy-local"
+            declared = set(selected.get("parameters", []))
+            deploy_from_build = deployment and bool(DEPLOY_ARTIFACT_INPUTS & declared)
             installation: dict[str, Any] | None = None
-            input_file = None
+            available = dict(artifacts or {})
             build_receipt_file = None
             derived_parameters: dict[str, str] = {}
-            if install_from_build and not defer_install_inputs:
+            if deploy_from_build and not defer_deploy_inputs:
                 reference = location.rsplit(".actions.", 1)[0]
-                target = parameters["target"]
+                if reference + ".actions.build" not in entries:
+                    producers = operation_prerequisites(contract, location)["build-after"]
+                    if len(producers) != 1:
+                        raise OperationError(f"{location} requires a single accepted artifact producer.")
+                    reference = producers[0]
+                target = parameters.get("target")
                 key = sdlc_results.artifact_storage_key(deliverable=reference)
                 records = [record for record in accepted_builds
                            if record["operation"] == reference + ".actions.build"
-                           and record["identity"]["target"] == target]
+                           and (target is None or record["identity"]["target"] == target)]
                 if len(records) > 1:
                     raise OperationError(f"More than one accepted build supplied for {reference} on {target}.")
                 record = records[0] if records else None
@@ -396,76 +421,74 @@ def prepare_operations(
                 if record is not None:
                     if ((tag is not None and tag != record["tag"])
                             or (version is not None and version != record["identity"]["version"])):
-                        raise OperationError(f"Requested Install version differs from the accepted build of {reference}.")
+                        raise OperationError(f"Requested deploy version differs from the accepted build of {reference}.")
                     tag = record["tag"]
                     version = record["identity"]["version"]
                 elif tag is not None:
                     prefix = key + "/"
                     if not tag.startswith(prefix) or (version is not None and tag != prefix + version):
-                        raise OperationError(f"Install tag does not identify the requested version of {reference}.")
+                        raise OperationError(f"Deploy tag does not identify the requested version of {reference}.")
                     version = tag[len(prefix):]
                 if version is None:
-                    raise OperationError(f"Install requires an explicit version or tag for {reference}.")
+                    raise OperationError(f"Deploy requires an explicit version or tag for {reference}.")
                 if not store_artifacts.FULL_VERSION_RE.fullmatch(version):
-                    raise OperationError(f"Invalid Install version: {version}")
+                    raise OperationError(f"Invalid deploy version: {version}")
                 tag = tag or key + "/" + version
                 if record is None:
                     # Find the exact version in this checkout's committed
                     # records, then use its own Git reference for the tag.
                     directory = f".ceratops/build/{tag}"
-                    expected_paths = {
-                        f"{directory}/build_receipt.json",
-                        f"{directory}/{target}/build_receipt.json",
-                    }
                     paths = sdlc_results._result_git(
                         root, "ls-tree", "-r", "-z", "--name-only", "HEAD",
                         "--", f":(literal){directory}",
                     ).decode().split("\0")
-                    paths = [path for path in paths if path in expected_paths]
+                    paths = [path for path in paths if path == f"{directory}/build_receipt.json" or (
+                        path.endswith("/build_receipt.json") and path.count("/") == directory.count("/") + 2
+                        and (target is None or path == f"{directory}/{target}/build_receipt.json"))]
                     if len(paths) != 1:
-                        raise OperationError(f"Install receipt is missing or ambiguous for {tag} on {target}.")
+                        raise OperationError(f"Deploy receipt is missing or ambiguous for {tag} on {target}.")
                     saved = sdlc_results.read_build_check_summary(root, tag, paths[0])
                     identity = saved["receipt"]["identity"]
                 else:
                     identity = record["identity"]
-                if identity.get("storageKey") != key or identity["target"] != target:
-                    raise OperationError(f"Install receipt belongs to a different deliverable or target: {reference}.")
+                if (identity.get("storageKey") != key or identity["version"] != version
+                        or (target is not None and identity["target"] != target)):
+                    raise OperationError(f"Deploy receipt belongs to a different deliverable or target: {reference}.")
                 accepted = sdlc_results.read_artifact_receipt_chain(root, tag=tag, expected=identity)
                 receipt = accepted.build_receipt.value
                 if receipt["commandsAndSettings"]["operation"] != reference + ".actions.build":
-                    raise OperationError(f"Install receipt does not belong to {reference}.")
-                if accepted.installation_artifact is None:
-                    raise OperationError(f"Build {tag} has no installation package.")
+                    raise OperationError(f"Deploy receipt does not belong to {reference}.")
+                package = accepted.installation_artifact
+                if package is None and len(accepted.artifacts) == 1:
+                    package = accepted.artifacts[0]
+                if "artifact_path" in declared and package is None:
+                    raise OperationError(f"Build {tag} has no unambiguous deployment artifact.")
                 supplied_files = (artifacts or {}).get(reference)
                 if supplied_files is not None and {str((root / name).resolve()) for name in supplied_files} != {
                         str(path.resolve()) for path in accepted.artifacts}:
-                    raise OperationError(f"Install files differ from the accepted receipt for {reference}.")
-                destination = str((root / parameters["destination"]).resolve())
+                    raise OperationError(f"Deploy files differ from the accepted receipt for {reference}.")
+                available[reference] = [str(path) for path in accepted.artifacts]
                 installation = {
-                    "operation": location, "tag": tag, "version": version, "target": target,
+                    "operation": location, "tag": tag, "version": version, "target": identity["target"],
                     "artifact_receipt": str(accepted.receipt_path),
-                    "package_file": str(accepted.installation_artifact),
                     "installer_dependencies": [str(path) for path in accepted.dependencies],
-                    "destination": destination,
                 }
+                if package is not None:
+                    installation["artifact_path"] = str(package)
+                if "destination" in parameters:
+                    installation["destination"] = str((root / parameters["destination"]).resolve())
                 derived_parameters = {name: json.dumps(value, ensure_ascii=False) if isinstance(value, list) else value
-                                      for name, value in installation.items() if name != "operation"}
-                if any("{install_input_file}" in step.get("run", []) for step in selected.get("steps", [])):
-                    # One replaceable command-input document per checkout/action.
-                    # It is not progress or a receipt. A fresh preparation replaces
-                    # an interrupted write; command execution removes it in finally.
-                    checkout_key = hashlib.sha256(str(root).encode()).hexdigest()
-                    operation_key = hashlib.sha256(location.encode()).hexdigest()
-                    input_file = store_artifacts._git_common_path(root) / "ceratops" / "install-inputs" / checkout_key / (operation_key + ".json")
-                    derived_parameters["install_input_file"] = str(input_file)
+                                      for name, value in installation.items() if name in declared}
+                if "artifacts" in declared:
+                    derived_parameters["artifacts"] = json.dumps({reference: available[reference]}, ensure_ascii=False)
             group = location.split(".check-groups.", 1)[1] if ".check-groups." in location else None
-            # Artifact paths become known after prerequisite builds. Only explicit
-            # whole-argument placeholders are supplied; native scans get no extra flags.
-            command_parameters = {**parameters, **derived_parameters, "artifacts": "{artifacts}"}
+            command_parameters = {**parameters, **derived_parameters}
+            if not deployment:
+                command_parameters["artifacts"] = "{artifacts}"
             if defer_builder:
                 command_parameters.update({name: "{" + name + "}" for name in deferred_parameters})
             arguments = {arg for step in selected.get("steps", []) for arg in step.get("run", [])}
-            if {"{temporary_root}", "{build_receipt}"} & arguments:
+            if {"{temporary_root}", "{build_receipt}"} & arguments or (deployment and "temporary_root" in declared):
                 if temporary_root is None:
                     # Linked worktrees share the primary repository's temp base;
                     # their own folder names keep test scratch in separate tasks.
@@ -485,8 +508,11 @@ def prepare_operations(
                     command_parameters["build_receipt"] = str(build_receipt_file)
             if group:
                 command_parameters["check_group"] = group
-            steps = () if install_from_build and defer_install_inputs else tuple(
-                _prepared_step(root, step, position, command_parameters)
+            deferred = deploy_from_build and defer_deploy_inputs
+            if deployment and not deferred and (missing := declared - command_parameters.keys()):
+                raise OperationError(f"{location}: missing " + ", ".join(sorted(missing)))
+            steps = () if deferred else tuple(
+                _prepared_step(root, step, position, command_parameters, deployment=deployment)
                 for position, step in enumerate(selected.get("steps", []), 1))
             prerequisites = operation_prerequisites(contract, location)
             owner = location.split(".actions.", 1)[0].split(".")
@@ -494,26 +520,19 @@ def prepare_operations(
             item = PreparedOperation(
                 root, location, category, commit, steps, prerequisites, selected.get("no-op"),
                 context, contract_path, tuple(sorted(parameters.items())),
-                result_schema=selected.get("result-schema"), check_results=selected.get("check-results"),
+                result_schema=selected.get("result-schema"), check_results=selected.get("result-reusal"),
                 result_commit_field=selected.get("result-commit-field"),
                 mcp_source=deliverable.get("root-dir") if owner[:2] == ["deliverables", "mcp-servers"] else None,
                 check_group=group,
-                install_from_build=install_from_build, installation=installation, install_input_file=input_file,
+                deploy_from_build=deploy_from_build, installation=installation,
                 deferred_parameters=deferred_parameters, build_receipt_file=build_receipt_file,
                 check_phase=category.removesuffix("-checks") if category in {"pre-build-checks", "post-build-checks"} else None,
                 build_source_files=tuple(deliverable_source_files(root, deliverable))
                 if category == "build" and commit else (),
             )
-            prepared.append(item.with_artifacts(artifacts or {}))
+            prepared.append(item.with_artifacts(available))
     if any(item.result_commit_field for item in prepared[:-1]):
         raise OperationError("A build returning its final commit must be the last selected operation.")
-    # All receipts and commands must be ready before producing any command-input
-    # file. These bounded, disposable files live only in the Git common directory.
-    for item in prepared:
-        if item.install_input_file is not None:
-            assert item.installation is not None
-            store_artifacts._write_transaction_record(item.install_input_file, item.installation,
-                                                      replace=True, label="Install command input")
     return prepared
 
 
@@ -611,8 +630,8 @@ def execute_prepared_operation(
             "parameters": dict(prepared.parameters),
             "steps": [],
         }
-        if prepared.install_from_build and prepared.installation is None:
-            raise OperationError("Install has no accepted package; prepare it after Build completes.")
+        if prepared.deploy_from_build and prepared.installation is None:
+            raise OperationError("Deploy has no accepted package; prepare it after Build completes.")
         if prepared.installation is not None:
             base["installation"] = dict(prepared.installation)
         if prepared.check_group is not None:
@@ -700,7 +719,8 @@ def execute_prepared_operation(
             return report_failure({**base, "status": "result_invalid", "message": str(exc)}, **report_options)
         completed: list[int | str] = []
         step_results: list[dict[str, Any]] = []
-        operation_records_check = (prepared.check_results or {}).get("result-owner") == "operation"
+        operation_records_check = (prepared.check_results is not None
+                                   and not prepared.check_results.get("command-reports-results", False))
         if prepared.build_receipt_file is not None:
             # One build runs per checkout. A fresh attempt discards its abandoned report.
             prepared.build_receipt_file.parent.mkdir(parents=True, exist_ok=True)
@@ -829,7 +849,7 @@ def execute_prepared_operation(
             try:
                 assert step.argv is not None
                 argv = [json.dumps(dict(prepared.selected_artifacts or {}), sort_keys=True)
-                        if argument == "{artifacts}" else argument for argument in step.argv]
+                        if prepared.category != "deploy-local" and argument == "{artifacts}" else argument for argument in step.argv]
                 if check_plan is not None and not operation_records_check:
                     argv.extend(check_plan.arguments())
                 # CreateProcess does not apply PATHEXT to bare npm/pnpm commands.
@@ -887,7 +907,7 @@ def execute_prepared_operation(
                         sdlc_results._operation_result_validator("checkDecision").validate(request)
                         sdlc_results.jsonschema.Draft202012Validator.check_schema(request["answer_schema"])
                         if check_plan is None:
-                            raise ValueError("A check requesting a decision must declare check-results and its relevant input files.")
+                            raise ValueError("A check requesting a decision must declare result-reusal and its relevant input files.")
                         if check_plan.inputs_changed(prepared):
                             raise ValueError("Check inputs changed while the decision request was being produced.")
                         record = {"operation": prepared.operation, "question": request["question"],
@@ -910,6 +930,20 @@ def execute_prepared_operation(
                         check_plan.record_tool_result(prepared, argv, started, reported_code)
                         if inputs_changed:
                             raise ValueError("Source check inputs changed during execution.")
+                    elif code == 0 and "selector" in check_plan.context["scope"]["inputRules"]:
+                        # A reporting command writes into the shared store itself.
+                        # Revoke only its own new outcome on selector drift or error.
+                        try:
+                            if check_plan.inputs_changed(prepared):
+                                raise ValueError("Selected check inputs changed during execution.")
+                        except (OSError, ValueError):
+                            current = check_plan.store.current
+                            check_target = {key: value for key, value in check_plan.context["scope"].items()
+                                            if key not in {"worktree", "inputRules", "artifacts"}}
+                            if any(record["result_id"] == check_plan.result_id
+                                   for record in current.records("repository-check", target=check_target)):
+                                current.remove_deleted("repository-check", {prepared.operation}, check_target)
+                            raise
                     base["check_result"] = check_plan.completed(prepared, passed=code == 0)
                     base["check_outcome"] = check_plan.outcome
                     if check_plan.summary is not None:
@@ -991,7 +1025,8 @@ def execute_prepared_operation(
                 )
                 if receipt_file is not None and "result" not in captured:
                     raise StepResultError(f"The builder must write its JSON result to {prepared.build_receipt_file}.")
-                if prepared.installation is not None and step is prepared.steps[-1]:
+                if (prepared.installation is not None and "destination" in prepared.installation
+                        and prepared.result_schema is not None and step is prepared.steps[-1]):
                     installed = captured.get("result", {})
                     if any(installed.get(name) != prepared.installation[name] for name in ("version", "destination")):
                         raise StepResultError("Installer result must report the requested version and destination; installation may have completed.")
@@ -1050,8 +1085,6 @@ def execute_prepared_operation(
     finally:
         if prepared.build_receipt_file is not None:
             prepared.build_receipt_file.unlink(missing_ok=True)
-        if prepared.install_input_file is not None:
-            prepared.install_input_file.unlink(missing_ok=True)
         active_error = sys.exception()
         if results_owner is not None:
             try:

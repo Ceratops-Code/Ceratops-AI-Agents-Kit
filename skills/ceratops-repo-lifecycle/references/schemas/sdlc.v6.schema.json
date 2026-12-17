@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/Ceratops-Code/Ceratops-AI-Agents-Kit/schemas/sdlc.v4.schema.json",
-  "title": "Ceratops repository SDLC v4 contract",
+  "$id": "https://github.com/Ceratops-Code/Ceratops-AI-Agents-Kit/schemas/sdlc.v6.schema.json",
+  "title": "Ceratops repository SDLC v6 contract",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -11,7 +11,7 @@
   ],
   "properties": {
     "version": {
-      "const": 4
+      "const": 6
     },
     "kind": {
       "const": "ceratops-sdlc"
@@ -34,7 +34,7 @@
         "requires": {
           "$ref": "#/$defs/requirements"
         },
-        "validation-capabilities": {
+        "validation-tools": {
           "description": "Validation behavior supplied by this action and consumed by repository coverage requirements.",
           "type": "array",
           "minItems": 1,
@@ -71,68 +71,102 @@
           "minLength": 1,
           "pattern": "\\S"
         },
-        "check-results": {
-          "description": "Declared relevant inputs and execution scope for one durable check runner command.",
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "product-inputs",
-            "check-inputs"
-          ],
-          "properties": {
-            "product-inputs": {
-              "type": "array",
-              "uniqueItems": true,
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            "check-inputs": {
-              "type": "array",
-              "uniqueItems": true,
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            "dependencies": {
-              "type": "array",
-              "uniqueItems": true,
-              "minItems": 0,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            "environment": {
-              "type": "array",
-              "uniqueItems": true,
-              "minItems": 0,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            "tools": {
-              "type": "array",
-              "uniqueItems": true,
-              "minItems": 0,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            }
-          }
-        },
         "uses-artifacts": {
           "description": "Deliverables whose built files are passed to this check.",
           "type": "array",
           "uniqueItems": true,
           "items": {
             "$ref": "#/$defs/deliverableReference"
+          }
+        },
+        "result-reusal": {
+          "description": "Inputs used to decide if a previous check still applies.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "tracked-files",
+            "tracked-setup-files"
+          ],
+          "properties": {
+            "tracked-files": {
+              "oneOf": [
+                {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "minItems": 1,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "run"
+                  ],
+                  "properties": {
+                    "run": {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  },
+                  "description": "Run in the checkout. Output NUL-terminated relative filenames."
+                }
+              ]
+            },
+            "tracked-setup-files": {
+              "type": "array",
+              "uniqueItems": true,
+              "minItems": 1,
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "required"
+                    ],
+                    "properties": {
+                      "required": {
+                        "$ref": "#/$defs/relativePath"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "tracked-env-variables": {
+              "type": "array",
+              "uniqueItems": true,
+              "minItems": 0,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "tracked-tools": {
+              "type": "array",
+              "uniqueItems": true,
+              "minItems": 0,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "command-reports-results": {
+              "type": "boolean",
+              "default": false,
+              "description": "The executable supplies structured check results. Otherwise Ceratops records the observed exit."
+            }
           }
         }
       },
@@ -168,10 +202,6 @@
         }
       }
     },
-    "deliverableReference": {
-      "type": "string",
-      "pattern": "^deliverables\\.(?:(?:packages|apps|skills|hooks)\\.[a-z][a-z0-9]*(?:-[a-z0-9]+)*|mcp-servers\\.[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*)$"
-    },
     "identifier": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
@@ -187,9 +217,16 @@
     "relativePath": {
       "type": "string",
       "minLength": 1,
-      "pattern": "^(?![A-Za-z]:)(?![/\\\\])(?!.*(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$)).+$"
+      "pattern": "^(?![A-Za-z]:)(?![/\\\\])(?!.*(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$)).+$",
+      "allOf": [
+        {
+          "not": {
+            "pattern": "[\\\\\\u0000-\\u001f]"
+          }
+        }
+      ]
     },
-    "capability": {
+    "tool": {
       "description": "Executable used by the action. version-from points to the required version. Optional version.read observes the installed version in the action environment.",
       "type": "object",
       "additionalProperties": false,
@@ -274,10 +311,10 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "capabilities"
+        "tools"
       ],
       "properties": {
-        "capabilities": {
+        "tools": {
           "type": "array",
           "uniqueItems": true,
           "items": {
@@ -359,7 +396,7 @@
         "requires": {
           "$ref": "#/$defs/requirements"
         },
-        "validation-capabilities": {
+        "validation-tools": {
           "description": "Validation behavior supplied by this action and consumed by repository coverage requirements.",
           "type": "array",
           "minItems": 1,
@@ -401,62 +438,6 @@
           "minLength": 1,
           "pattern": "\\S"
         },
-        "check-results": {
-          "description": "Declared relevant inputs and execution scope for one durable check runner command.",
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "product-inputs",
-            "check-inputs"
-          ],
-          "properties": {
-            "product-inputs": {
-              "type": "array",
-              "uniqueItems": true,
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            "check-inputs": {
-              "type": "array",
-              "uniqueItems": true,
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            "dependencies": {
-              "type": "array",
-              "uniqueItems": true,
-              "minItems": 0,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            "environment": {
-              "type": "array",
-              "uniqueItems": true,
-              "minItems": 0,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            "tools": {
-              "type": "array",
-              "uniqueItems": true,
-              "minItems": 0,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            }
-          }
-        },
         "uses-artifacts": {
           "$ref": "#/$defs/buildAfter"
         },
@@ -490,10 +471,6 @@
               }
             }
           }
-        },
-        "install-inputs": {
-          "description": "Install consumes one accepted build, supplying its receipt, package, recorded dependencies and destination to declared command arguments.",
-          "const": "accepted-build"
         }
       },
       "oneOf": [
@@ -594,8 +571,8 @@
         "verify-publish": {
           "$ref": "#/$defs/nonBuildAction"
         },
-        "install": {
-          "$ref": "#/$defs/nonBuildAction"
+        "deploy": {
+          "$ref": "#/$defs/deployAction"
         }
       }
     },
@@ -604,17 +581,20 @@
       "additionalProperties": false,
       "required": [
         "pre-build-checks",
-        "install"
+        "deploy"
       ],
       "properties": {
         "pre-build-checks": {
           "$ref": "#/$defs/checkPhaseAction"
         },
+        "build": {
+          "$ref": "#/$defs/action"
+        },
         "post-build-checks": {
           "$ref": "#/$defs/checkPhaseAction"
         },
-        "install": {
-          "$ref": "#/$defs/nonBuildAction"
+        "deploy": {
+          "$ref": "#/$defs/deployAction"
         },
         "publish": {
           "$ref": "#/$defs/nonBuildAction"
@@ -629,22 +609,25 @@
       "additionalProperties": false,
       "required": [
         "pre-build-checks",
-        "install"
+        "deploy"
       ],
       "properties": {
         "pre-build-checks": {
           "$ref": "#/$defs/checkPhaseAction"
         },
+        "build": {
+          "$ref": "#/$defs/action"
+        },
         "post-build-checks": {
           "$ref": "#/$defs/checkPhaseAction"
         },
-        "install": {
-          "$ref": "#/$defs/nonBuildAction"
+        "deploy": {
+          "$ref": "#/$defs/deployAction"
         }
       }
     },
     "artifact": {
-      "description": "A package build output. Publication identity remains in the repository artifact contract until a later schema unifies those concerns.",
+      "description": "One declared build output, identified and consumed by release-bundle readers and the later artifact builder.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -664,7 +647,8 @@
         },
         "filename-pattern": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "pattern": "^[^/\\\\:\\u0000-\\u001f]+$"
         }
       },
       "allOf": [
@@ -814,11 +798,41 @@
         "actions": {
           "$ref": "#/$defs/installedActions"
         },
+        "project": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "artifact": {
+          "$ref": "#/$defs/artifact"
+        },
         "version": {
           "$ref": "#/$defs/declaredVersion"
         }
       },
       "allOf": [
+        {
+          "if": {
+            "required": [
+              "artifact"
+            ],
+            "properties": {
+              "artifact": {
+                "properties": {
+                  "type": {
+                    "const": "python-wheel"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "project"
+            ]
+          }
+        },
         {
           "if": {
             "required": [
@@ -882,11 +896,41 @@
         "actions": {
           "$ref": "#/$defs/installedActions"
         },
+        "project": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "artifact": {
+          "$ref": "#/$defs/artifact"
+        },
         "version": {
           "$ref": "#/$defs/declaredVersion"
         }
       },
       "allOf": [
+        {
+          "if": {
+            "required": [
+              "artifact"
+            ],
+            "properties": {
+              "artifact": {
+                "properties": {
+                  "type": {
+                    "const": "python-wheel"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "project"
+            ]
+          }
+        },
         {
           "if": {
             "required": [
@@ -945,11 +989,41 @@
         "actions": {
           "$ref": "#/$defs/skillActions"
         },
+        "project": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "artifact": {
+          "$ref": "#/$defs/artifact"
+        },
         "version": {
           "$ref": "#/$defs/declaredVersion"
         }
       },
       "allOf": [
+        {
+          "if": {
+            "required": [
+              "artifact"
+            ],
+            "properties": {
+              "artifact": {
+                "properties": {
+                  "type": {
+                    "const": "python-wheel"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "project"
+            ]
+          }
+        },
         {
           "if": {
             "required": [
@@ -1008,11 +1082,41 @@
         "actions": {
           "$ref": "#/$defs/skillActions"
         },
+        "project": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "artifact": {
+          "$ref": "#/$defs/artifact"
+        },
         "version": {
           "$ref": "#/$defs/declaredVersion"
         }
       },
       "allOf": [
+        {
+          "if": {
+            "required": [
+              "artifact"
+            ],
+            "properties": {
+              "artifact": {
+                "properties": {
+                  "type": {
+                    "const": "python-wheel"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "project"
+            ]
+          }
+        },
         {
           "if": {
             "required": [
@@ -1100,21 +1204,24 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "capabilities",
+        "tools",
         "actions"
       ],
       "properties": {
-        "capabilities": {
+        "tools": {
           "type": "object",
           "propertyNames": {
             "$ref": "#/$defs/identifier"
           },
           "additionalProperties": {
-            "$ref": "#/$defs/capability"
+            "$ref": "#/$defs/tool"
           }
         },
         "actions": {
           "$ref": "#/$defs/repositoryActions"
+        },
+        "release-bundles": {
+          "$ref": "#/$defs/releaseBundles"
         }
       }
     },
@@ -1138,6 +1245,42 @@
         "hooks": {
           "$ref": "#/$defs/namedHooks"
         }
+      }
+    },
+    "releaseBundle": {
+      "description": "Deliverables versioned and released together. Dependencies retain their own owners and are never inferred as members.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "members",
+        "version"
+      ],
+      "properties": {
+        "members": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/deliverableReference"
+          }
+        },
+        "version": {
+          "$ref": "#/$defs/declaredVersion"
+        }
+      }
+    },
+    "deliverableReference": {
+      "type": "string",
+      "pattern": "^deliverables\\.(?:(?:packages|apps|skills|hooks)\\.[a-z][a-z0-9]*(?:-[a-z0-9]+)*|mcp-servers\\.[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*)$"
+    },
+    "releaseBundles": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "$ref": "#/$defs/identifier"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/releaseBundle"
       }
     },
     "versionReadCommand": {
@@ -1216,6 +1359,36 @@
           }
         }
       ]
+    },
+    "deployAction": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/nonBuildAction"
+        },
+        {
+          "if": {
+            "required": [
+              "steps"
+            ],
+            "properties": {
+              "steps": {
+                "contains": {
+                  "required": [
+                    "run"
+                  ],
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "parameters"
+            ]
+          }
+        }
+      ]
     }
-  }
+  },
+  "description": "Opt-in release-bundle declarations. Membership and package prerequisites are resolved by sdlc_contract_validation; loading this data never builds or deploys."
 }

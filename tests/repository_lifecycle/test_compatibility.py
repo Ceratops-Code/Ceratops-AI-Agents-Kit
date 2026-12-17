@@ -269,7 +269,7 @@ def test_compatibility_materializer_supplies_target_identity_and_assignments(
             "root-dir": "mcp-servers/custom-mcp-server",
             "manifest": "mcp-servers/custom-mcp-server/mcp-server.json",
             "build-after": [],
-            "actions": {"pre-build-checks": {"check-groups": {'source': {"requires": {"tools": []}, "no-op": "Covered by repository source checks."}}}, "install": {"requires": {"tools": []}, "steps": [{"run": [sys.executable, "-V"]}]}, "publish": {"requires": {"tools": []}, "steps": [{"run": [sys.executable, "-V"]}]}},
+            "actions": {"pre-build-checks": {"check-groups": {'source': {"requires": {"tools": []}, "no-op": "Covered by repository source checks."}}}, "deploy": {"requires": {"tools": []}, "steps": [{"run": [sys.executable, "-V"]}]}, "publish": {"requires": {"tools": []}, "steps": [{"run": [sys.executable, "-V"]}]}},
         }}},
     )
     if primary:
@@ -363,7 +363,7 @@ def test_compatibility_materializer_supplies_target_identity_and_assignments(
     contract = yaml.safe_load(
         (repo / ".ceratops/sdlc" / "sdlc.yml").read_text(encoding="utf-8")
     )
-    assert contract["version"] == 5
+    assert contract["version"] == 6
     assert contract["kind"] == "ceratops-sdlc"
     alpha_actions = contract["deliverables"]["skills"]["alpha-tool"]["actions"]
     assert alpha_actions["pre-build-checks"]["check-groups"]["source"]["steps"][0]["handoff"] == {
@@ -371,7 +371,7 @@ def test_compatibility_materializer_supplies_target_identity_and_assignments(
         "action": "source-validate",
         "inputs": {"skill": "alpha-tool"},
     }
-    assert alpha_actions["install"]["steps"][0]["handoff"] == {
+    assert alpha_actions["deploy"]["steps"][0]["handoff"] == {
         "lifecycle": "ceratops-skill-lifecycle",
         "action": "deploy",
         "inputs": {"skill": "alpha-tool"},
@@ -571,8 +571,8 @@ def test_compatibility_materializer_supplies_target_identity_and_assignments(
 def test_compatibility_materializer_preserves_existing_bundle_contract(
     tmp_path: pathlib.Path,
 ) -> None:
-    repo = tmp_path / "compatible-v5"
-    create_compatible_repo(repo, "v5/source", ["alpha-tool"])
+    repo = tmp_path / "compatible-v6"
+    create_compatible_repo(repo, "v6/source", ["alpha-tool"])
     _write_current_sdlc(repo)
     prepare_linked_worktree(repo)
     prepared = run_compatibility_engine(
@@ -581,7 +581,7 @@ def test_compatibility_materializer_preserves_existing_bundle_contract(
         "--target-repo-root",
         str(repo),
         "--runtime-source-id",
-        "v5/source",
+        "v6/source",
     )
     assert prepared.returncode == 0, prepared.stdout + prepared.stderr
     workflow = repo / ".github/workflows/validate.yml"
@@ -613,7 +613,7 @@ def test_compatibility_materializer_preserves_existing_bundle_contract(
         "--target-repo-root",
         str(repo),
         "--runtime-source-id",
-        "v5/source",
+        "v6/source",
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
@@ -626,7 +626,7 @@ def test_compatibility_materializer_preserves_existing_bundle_contract(
     )
     assert setup_node["with"]["node-version"] == package_node
     updated = yaml.safe_load(sdlc_path.read_text(encoding="utf-8"))
-    assert updated["version"] == 5
+    assert updated["version"] == 6
     assert updated["repository"]["release-bundles"] == contract["repository"][
         "release-bundles"
     ]
@@ -641,12 +641,12 @@ def test_compatibility_materializer_preserves_existing_bundle_contract(
     groups = updated["repository"]["actions"]["pre-build-checks"]["check-groups"]
     source_groups = [name for name, group in groups.items() if group.get("validation-tools")]
     assert source_groups and list(groups)[:len(source_groups)] == source_groups
-    assert all(groups[name]["check-results"]["result-owner"] == "operation" for name in source_groups)
+    assert all(groups[name]["result-reusal"].get("command-reports-results", False) is False for name in source_groups)
     ruff_group = next(group for group in groups.values() if "ruff" in group.get("validation-tools", []))
     ruff_group["steps"][0]["run"].insert(0, "echo")
     sdlc_path.write_text(yaml.safe_dump(updated, sort_keys=False), encoding="utf-8")
     result = compatibility.validate_ceratops_compatibility(repo)
-    assert "SDLC v5 requires a recorded source check for ruff" in result["errors"]
+    assert "SDLC v6 requires a recorded source check for ruff" in result["errors"]
 
 
 def _interrupt_policy_write(path, content, *args, selected, after, original, **kwargs):
@@ -871,7 +871,7 @@ def test_explicit_app_test_ownership_does_not_generate_python_test_runner(
                         }, 'tests': {
                             "requires": {"tools": ["python"]},
                             "steps": [{"run": ["python", "-V"]}],
-                        }}}, "install": {
+                        }}}, "deploy": {
                             "requires": {"tools": []},
                             "no-op": "Fixture has no installation side effect.",
                         }},
@@ -1354,7 +1354,7 @@ def test_workflow_planning_failure_blocks_compatibility_before_target_writes(
 
 def _capability_contract(version, capabilities):
     """Supply ordinary actions so capability tests exercise the real SDLC reader."""
-    key = "tools" if version >= 5 else "capabilities"
+    key = "tools"
     return {
         "version": version,
         "kind": "ceratops-sdlc",
@@ -1368,7 +1368,7 @@ def _capability_contract(version, capabilities):
     }
 
 
-@pytest.mark.parametrize("schema_version", [4, 5])
+@pytest.mark.parametrize("schema_version", [6])
 @pytest.mark.parametrize("tool", ["python", "node", "git", "custom-tool"])
 @pytest.mark.parametrize("inline", [{"version": ">=2"}, {"channel": "stable"}])
 @pytest.mark.parametrize("with_reference", [False, True])
@@ -1384,7 +1384,7 @@ def test_sdlc_capabilities_reject_inline_requirements(
             "file": "tooling/package.json", "key": "engines.node",
         }
     errors = reader.validation_errors(_capability_contract(schema_version, {tool: capability}))
-    collection = "tools" if schema_version == 5 else "capabilities"
+    collection = "tools"
     location = f"repository.{collection}.{tool}"
     if "version" in inline:
         assert any(f"{location}.version" in error and "object" in error for error in errors), errors
@@ -1392,7 +1392,7 @@ def test_sdlc_capabilities_reject_inline_requirements(
         assert any(location in error and "channel" in error for error in errors), errors
 
 
-@pytest.mark.parametrize("schema_version", [4, 5])
+@pytest.mark.parametrize("schema_version", [6])
 @pytest.mark.parametrize("source", [
     None, "3.14", [], {},
     {"file": "scripts/pyproject.toml"},
@@ -1423,7 +1423,7 @@ def test_sdlc_capabilities_reject_malformed_version_references(schema_version, s
     assert reader.validation_errors(contract)
 
 
-@pytest.mark.parametrize("schema_version", [4, 5])
+@pytest.mark.parametrize("schema_version", [6])
 @pytest.mark.parametrize("node_metadata", ["manifest", "single-value"])
 def test_sdlc_capabilities_preserve_native_references_and_unversioned_tools(
     tmp_path, schema_version, node_metadata
@@ -1470,23 +1470,19 @@ def test_sdlc_capabilities_preserve_native_references_and_unversioned_tools(
     original = {path: path.read_bytes() for path in (sdlc, *native_paths)}
     for _ in range(2):
         assert reader.validation_errors(contract) == []
-        if schema_version == 5:
-            candidate = materializer.prepare_sdlc_configuration(
-                tmp_path, skill_names=[], apply_contract=True,
-            )
-            assert candidate["version"] == schema_version
-            for tool, capability in capabilities.items():
-                assert candidate["repository"]["tools"][tool] == capability
-        else:
-            with pytest.raises(RuntimeError, match="current version"):
-                materializer.prepare_sdlc_configuration(tmp_path, skill_names=[], apply_contract=True)
+        candidate = materializer.prepare_sdlc_configuration(
+            tmp_path, skill_names=[], apply_contract=True,
+        )
+        assert candidate["version"] == schema_version
+        for tool, capability in capabilities.items():
+            assert candidate["repository"]["tools"][tool] == capability
         prepared = run_operation_cli(tmp_path, "repository.actions.pre-build-checks.check-groups.tests", prepare_only=True)
         assert prepared.returncode == 0, prepared.stderr
-        assert json.loads(prepared.stdout)["prerequisites"][reader.tools_key(schema_version)] == capabilities
+        assert json.loads(prepared.stdout)["prerequisites"]["tools"] == capabilities
         assert {path: path.read_bytes() for path in original} == original
 
 
-@pytest.mark.parametrize("schema_version", [4, 5])
+@pytest.mark.parametrize("schema_version", [6])
 def test_sdlc_invalid_capability_stops_public_runner_before_effects(tmp_path, schema_version):
     contract = _capability_contract(schema_version, {
         "git": {"executable": "git", "channel": "stable"},
@@ -1500,10 +1496,10 @@ def test_sdlc_invalid_capability_stops_public_runner_before_effects(tmp_path, sc
     for _ in range(2):
         blocked = run_operation_cli(tmp_path, "repository.actions.pre-build-checks.check-groups.tests")
         assert blocked.returncode != 0
-        assert ("repository.tools.git" if schema_version == 5 else "repository.capabilities.git") in blocked.stderr
+        assert "repository.tools.git" in blocked.stderr
         assert "channel" in blocked.stderr
         assert not (tmp_path / "ran").exists()
-    contract["repository"]["tools" if schema_version == 5 else "capabilities"]["git"].pop("channel")
+    contract["repository"]["tools"]["git"].pop("channel")
     sdlc.write_text(yaml.safe_dump(contract), encoding="utf-8")
     completed = run_operation_cli(tmp_path, "repository.actions.pre-build-checks.check-groups.tests")
     assert completed.returncode == 0, completed.stderr
@@ -1564,7 +1560,7 @@ def test_sdlc_schema_catalog_supports_new_metadata_without_new_code(installed_sd
     future_version = max(versions) + 11
     schema = json.loads(versions[max(versions)].read_text(encoding="utf-8"))
     schema["properties"]["version"]["const"] = future_version
-    (directory / "sdlc.future.schema.json").write_text(json.dumps(schema), encoding="utf-8")
+    (directory / versions[max(versions)].name).write_text(json.dumps(schema), encoding="utf-8")
     document = _bundle_contract()
     document["version"] = future_version
     original = json.dumps(document, sort_keys=True)
@@ -1579,8 +1575,7 @@ def test_sdlc_schema_catalog_supports_new_metadata_without_new_code(installed_sd
                 assert metadata["artifact"]
         assert json.dumps(document, sort_keys=True) == original
     older = _capability_contract(min(versions), {"git": {"executable": "git"}})
-    assert reader.validation_errors(older) == []
-    assert reader.release_bundle_entries(older) == {}
+    assert "unsupported SDLC version" in reader.validation_errors(older)[0]
 
 
 def test_new_configuration_uses_latest_installed_schema_without_rewriting_old_files(
@@ -1590,10 +1585,7 @@ def test_new_configuration_uses_latest_installed_schema_without_rewriting_old_fi
     materializer = importlib.import_module(
         "ceratops_repo_compatibility_engine.apply_ceratops_compatibility"
     )
-    newest = max(versions) + 7
-    schema = json.loads(versions[max(versions)].read_text(encoding="utf-8"))
-    schema["properties"]["version"]["const"] = newest
-    (directory / "sdlc.next.schema.json").write_text(json.dumps(schema), encoding="utf-8")
+    newest = max(versions)
     repo = tmp_path / "repository"
     repo.mkdir()
     for _ in range(2):
@@ -1603,13 +1595,13 @@ def test_new_configuration_uses_latest_installed_schema_without_rewriting_old_fi
         assert document["version"] == newest
         assert reader.validation_errors(document) == []
         assert not (repo / ".ceratops/sdlc/sdlc.yml").exists()
-    document = _capability_contract(min(versions), {})
+    document = _capability_contract(newest - 1, {})
     path = repo / ".ceratops/sdlc/sdlc.yml"
     path.parent.mkdir(parents=True)
     path.write_text(yaml.safe_dump(document), encoding="utf-8")
     original = path.read_bytes()
     for _ in range(2):
-        with pytest.raises(RuntimeError, match="current version"):
+        with pytest.raises(RuntimeError, match="unsupported SDLC version"):
             materializer.prepare_sdlc_configuration(repo, skill_names=[], apply_contract=True)
         assert path.read_bytes() == original
 

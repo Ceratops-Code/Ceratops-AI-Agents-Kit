@@ -104,7 +104,7 @@ def _package_mcp_case(tmp_path, monkeypatch, problem=None):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
     _repository(repo)
     return SimpleNamespace(repo=repo, source=source, wheel=wheel, lock=lock, name=server_name,
-                           operation=f"deliverables.mcp-servers.{server_name}.actions.install",
+                           operation=f"deliverables.mcp-servers.{server_name}.actions.deploy",
                            target=tmp_path / "installed-selection.json")
 
 
@@ -185,30 +185,24 @@ def test_source_only_mcp_keeps_existing_install_arguments(tmp_path, monkeypatch)
     assert calls == [["--repo-root", str(case.repo), "--mcp-server-name", case.name]] * 2
 
 
-@pytest.mark.parametrize("version", [4, 5])
 @pytest.mark.parametrize("name", ["source_search_mcp", "ceratops-mcp-server-manager"])
-def test_mcp_identity_survives_contract_preparation(tmp_path, version, name):
+def test_mcp_identity_survives_contract_preparation(tmp_path, name):
     fixture = _typed_contract(tmp_path)
-    if version == 5:
-        from tests.repository_lifecycle.support import fixture_with_tools
-
-        fixture = fixture_with_tools(fixture)
-    fixture["version"] = version
     server = fixture["deliverables"]["mcp-servers"].pop("insurance-claims-mcp-server")
     fixture["deliverables"]["mcp-servers"][name] = server
     server["build-after"] = []
-    server["actions"]["install"]["steps"][0]["handoff"]["inputs"]["mcp-server"] = name
+    server["actions"]["deploy"]["steps"][0]["handoff"]["inputs"]["mcp-server"] = name
     assert contracts.validation_errors(fixture) == []
     (tmp_path / ".ceratops/sdlc").mkdir(parents=True)
     (tmp_path / ".ceratops/sdlc/sdlc.yml").write_text(json.dumps(fixture), encoding="utf-8")
     _repository(tmp_path)
-    location = f"deliverables.mcp-servers.{name}.actions.install"
+    location = f"deliverables.mcp-servers.{name}.actions.deploy"
     for _ in range(2):
         prepared = runner.prepare_operations(tmp_path, [runner.OperationRequest(location)])[0]
         assert prepared.steps[0].handoff["inputs"]["mcp-server"] == name
         assert runner.operation_category(location) == "deploy-local"
     with pytest.raises(runner.OperationError):
-        runner.operation_category("deliverables.apps.not_an_mcp.actions.install")
+        runner.operation_category("deliverables.apps.not_an_mcp.actions.deploy")
 
 
 @pytest.mark.parametrize("name", ["_server", "server_", "server__name", "Server", "../server"])
@@ -276,7 +270,7 @@ def _make_mcp_receipt_case(tmp_path, name):
     commit = _repository(repo)
     task = tmp_path / "projects/tmp/repo/task"
     task.mkdir(parents=True)
-    operation = f"deliverables.mcp-servers.{name}.actions.install"
+    operation = f"deliverables.mcp-servers.{name}.actions.deploy"
     record = task / "promotion.json"
     promotion = {"status": "ready", "head": commit, "release_branch": "integ",
                  "operations": {"status": "completed", "pending_operations": [],

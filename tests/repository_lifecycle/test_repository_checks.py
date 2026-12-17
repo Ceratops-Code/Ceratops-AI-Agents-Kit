@@ -391,9 +391,9 @@ def test_ecosystem_coverage_requires_declared_repository_checks(
             f"python scripts/{coverage_id}-check.py",
             f"shellcheck --severity=error -- {marker_path}",
         ), encoding="utf-8")
-        check_operation["check-results"] = {
-            "result-owner": "operation", "product-inputs": ["**/*.sh"],
-            "check-inputs": [".ceratops/sdlc/sdlc.yml"],
+        check_operation["result-reusal"] = {
+            "tracked-files": ["**/*.sh"],
+            "tracked-setup-files": [".ceratops/sdlc/sdlc.yml"],
         }
     groups["ecosystem-source"] = check_operation
     sdlc_path.write_text(
@@ -428,7 +428,7 @@ def test_native_cpp_solutions_do_not_require_dotnet_checks(tmp_path: pathlib.Pat
     contracts = importlib.import_module(
         "ceratops_repo_compatibility_engine.repository_validation_contract"
     )
-    sdlc = {"version": 4, "repository": {"capabilities": {}, "actions": {}}}
+    sdlc = {"version": 6, "repository": {"tools": {}, "actions": {}}}
     for _ in range(2):
         assert compatibility._validation_coverage_errors(
             native, sdlc, contracts.load_validation_contract()
@@ -482,7 +482,7 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
         )
         shell = next(item for item in generator.contract_checks(repo) if item["id"] == "shellcheck")
         assert check["steps"][0]["run"] == shell["command"] == ["shellcheck", "--severity=error", "--", "build.sh"]
-        assert check["check-results"]["result-owner"] == "operation"
+        assert check["result-reusal"].get("command-reports-results", False) is False
     workflow = repo / ".github/workflows/validate.yml"
     current = workflow.read_text()
     generated_workflow = yaml.safe_load(current)
@@ -634,7 +634,7 @@ def test_language_checks_respect_git_vendor_and_generated_attributes(tmp_path: p
         shell = next(item for item in generator.contract_checks(repo) if item["id"] == "shellcheck")
         assert shell["command"] == ["shellcheck", "--severity=error", "--", "owned/build.sh"]
         errors = compatibility._validation_coverage_errors(
-            repo, {"version": 4, "repository": {"capabilities": {}, "actions": {}}},
+            repo, {"version": 6, "repository": {"tools": {}, "actions": {}}},
             generator.load_validation_contract(),
         )
         assert len(errors) == 1 and "coverage shell" in errors[0]
@@ -1029,7 +1029,7 @@ def test_compatibility_materializer_supports_repositories_without_skills(
     groups = contract["repository"]["actions"]["pre-build-checks"]["check-groups"]
     expected = ["npm-lint", "ruff", "mypy", "actionlint"]
     assert list(groups) == [*(f"source-{name}" for name in expected), "tests"]
-    assert all(groups[f"source-{name}"]["check-results"]["result-owner"] == "operation" for name in expected)
+    assert all(groups[f"source-{name}"]["result-reusal"].get("command-reports-results", False) is False for name in expected)
     assert "deliverables" not in contract
     assert not (repo / "scripts" / "deploy-skills.py").exists()
     assert output["repository_validation"] == {
@@ -1073,7 +1073,7 @@ def test_compatibility_materializer_supports_repositories_without_skills(
         repository = generated["repository"]
         operation = repository["actions"]["pre-build-checks"]["check-groups"][f"source-{manager}-lint"]
         assert operation["requires"]["tools"] == ["node", manager]
-        assert operation["check-results"]["tools"] == ["node", manager]
+        assert operation["result-reusal"]["tracked-tools"] == ["node", manager]
         assert repository["tools"]["node"] == {"executable": "node"}
         assert materializer.repository_checks.default_markdown_files(nested) == {}
         workflow = materializer.repository_checks.repository_workflow(
@@ -1344,8 +1344,8 @@ def test_compatibility_materializer_supports_repositories_without_skills(
     groups["custom"] = {
         "requires": {"tools": ["uv"]}, "validation-tools": ["project-check"],
         "steps": [{"run": ["uv", "run", "--project", "scripts", "--locked", "python", "scripts/check_project.py"]}],
-        "check-results": {"result-owner": "operation", "product-inputs": ["scripts/check_project.py"],
-                          "check-inputs": [".ceratops/sdlc/sdlc.yml"]},
+        "result-reusal": {"tracked-files": ["scripts/check_project.py"],
+                          "tracked-setup-files": [".ceratops/sdlc/sdlc.yml"]},
     }
     authoritative_sdlc.write_text(yaml.safe_dump(document, sort_keys=False))
     _write_tooling_settings(authoritative_repo, '[tool.mypy]\npython_version = "3.12"\n')

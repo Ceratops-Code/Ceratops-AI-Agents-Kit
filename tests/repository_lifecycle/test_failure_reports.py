@@ -777,8 +777,8 @@ def test_operation_cli_forwards_report_path_without_high_level_receipt(report_re
     path = path.parent.with_name("operation") / path.name
 
     write_sdlc_contract(repo, repository={
-        "capabilities": {},
-        "actions": {"pre-build-checks": {"check-groups": {'source': {"requires": {"capabilities": []}, "no-op": "No source scans in this fixture."}, 'tests': {"requires": {"capabilities": []}, "steps": [{"run": [sys.executable, "-c", "import sys; print('complete error'); sys.exit(1)"]}]}}}, },
+        "tools": {},
+        "actions": {"pre-build-checks": {"check-groups": {'source': {"requires": {"tools": []}, "no-op": "No source scans in this fixture."}, 'tests': {"requires": {"tools": []}, "steps": [{"run": [sys.executable, "-c", "import sys; print('complete error'); sys.exit(1)"]}]}}}, },
     })
     result = subprocess.run([
         sys.executable, str(OPERATION_RUNNER), "--repo-root", str(repo),
@@ -907,7 +907,7 @@ def test_completed_handoff_uses_selected_operation_failure_identity(report_repo,
 
 def test_ship_retires_saved_delivery_failure_without_repeating_effect(report_repo, monkeypatch):
     repo, path = report_repo
-    operation = "deliverables.apps.sample.actions.install"
+    operation = "deliverables.apps.sample.actions.deploy"
     save(repo, path, {operation + ":1": "old install failure"})
     result = {"operation": operation, "status": "completed", "steps": [1]}
     monkeypatch.setattr(ship_repository, "_operation_checkpoint_path", lambda *_args: repo / "stored.json")
@@ -1261,7 +1261,7 @@ def test_review_cleanup_error_reaches_gate_caller(report_repo, monkeypatch):
     ("repository.actions.pre-build-checks.check-groups.tests", "tests"),
     ("deliverables.packages.example.actions.build", "build"),
     ("deliverables.packages.example.actions.publish", "publish"),
-    ("deliverables.mcp-servers.example.actions.install", "deploy-local"),
+    ("deliverables.mcp-servers.example.actions.deploy", "deploy-local"),
 ])
 def test_passing_suboperations_keep_failure_until_promotion_finishes(report_repo, operation, category):
     repo, _ = report_repo
@@ -1279,7 +1279,7 @@ def test_passing_suboperations_keep_failure_until_promotion_finishes(report_repo
 
 def test_runtime_decision_creates_no_deployment_or_promotion_failure(report_repo):
     repo, _ = report_repo
-    action = "deliverables.apps.example.actions.install"
+    action = "deliverables.apps.example.actions.deploy"
     for name in ("promote", "deploy"):
         assert command.write_operation_report(None, {"status": "handoff_required", "pending_operations": [action]},
                                               repo_root=repo, action=name) is None
@@ -1380,7 +1380,7 @@ def test_attempt_report_keeps_failure_while_writers_are_active_or_unknown(report
 
 def test_successful_shipping_report_with_noop_is_never_an_unsuccessful_attempt(report_repo):
     repo, anchor = report_repo
-    operation = "deliverables.apps.example.actions.install"
+    operation = "deliverables.apps.example.actions.deploy"
     path = command.write_operation_report(anchor.parents[2], {
         "status": "shipped", "operations": {"status": "completed", "pending_operations": [],
         "completed_operations": [operation], "results": [{"operation": operation, "status": "no_op"}]},

@@ -168,7 +168,7 @@ Owner diagnostics do not replace interrupted-operation recovery requirements.
    the task and local release still match it and it contains both remote tips.
    Reuse unchanged results when new remote commits require more preparation.
    Reuse an open PR for this release or open one. Read its current checks.
-3. Use the selected release commit for the PR. Prepare any requested Install
+3. Use the selected release commit for the PR. Prepare any requested Deploy
    declarations before opening it.
 4. (D) The delegated GitHub workflow must resolve exact-head gates with bounded,
    shell-safe evidence. A confirmed Actions outage must stop shipping with
