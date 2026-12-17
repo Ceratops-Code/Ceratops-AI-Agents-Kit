@@ -39,11 +39,9 @@ from .generate_test_script import discover_python_tests
 from .python_tool_configuration import ruff_policy_errors
 from .repository_validation_contract import load_validation_contract
 from .sdlc_contract_validation import (
-    latest_sdlc_version,
     operation_category,
     operation_entries,
     read_contract,
-    tools_key,
 )
 from .validation_environment import (
     detected_python_skills,
@@ -113,7 +111,7 @@ def _validation_coverage_errors(
     """Require detected repository types to declare checks with the required capabilities."""
 
     entries = operation_entries(sdlc)
-    key = tools_key(sdlc["version"])
+    key = "tools"
     errors: list[str] = []
     owned_paths = repository_owned_paths(root)
     for requirement in validation_contract["coverage_requirements"]:
@@ -138,8 +136,9 @@ def _validation_coverage_errors(
             and (
                 not requirement["require_repository_entrypoint"]
                 or _repository_entrypoint(root, operation)
-                or (sdlc["version"] >= 5 and requirement["id"] == "shell"
-                    and operation.get("check-results", {}).get("result-owner") == "operation")
+                or (requirement["id"] == "shell"
+                    and "result-reusal" in operation
+                    and not operation["result-reusal"].get("command-reports-results", False))
             )
             for location, operation in entries.items()
         )
@@ -176,12 +175,13 @@ def _direct_source_errors(root: pathlib.Path, entries: Mapping[str, Mapping[str,
         identity = command[:identity_length]
         if not any(
             name in group.get("validation-tools", [])
-            and group.get("check-results", {}).get("result-owner") == "operation"
+            and "result-reusal" in group
+            and not group["result-reusal"].get("command-reports-results", False)
             and len(group.get("steps", [])) == 1
             and group["steps"][0].get("run", [])[:len(identity)] == identity
             for group in groups
         ):
-            errors.append(f"SDLC v5 requires a recorded source check for {name}")
+            errors.append(f"SDLC v6 requires a recorded source check for {name}")
     return errors
 
 
@@ -562,10 +562,7 @@ def validate_ceratops_compatibility(
         if sdlc:
             errors.extend(_validation_coverage_errors(root, sdlc, validation_contract))
             errors.extend(_test_temporary_root_errors(entries, test_runner_relative))
-            if sdlc["version"] == latest_sdlc_version():
-                errors.extend(_direct_source_errors(root, entries))
-            else:
-                errors.append("Ceratops compatibility requires the current SDLC version.")
+            errors.extend(_direct_source_errors(root, entries))
             tests = [
                 entry
                 for name, entry in entries.items()

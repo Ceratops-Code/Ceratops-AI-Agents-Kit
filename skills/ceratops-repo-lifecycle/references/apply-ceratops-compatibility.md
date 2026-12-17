@@ -177,7 +177,7 @@ Infer the source identity from stable repository evidence before asking.
   target tools and separate source/test commands in `pre-build-checks`
   groups. For each source skill, add `deliverables.skills.<name>` with
   `actions.pre-build-checks.check-groups.source` handing off to
-  `ceratops-skill-lifecycle/source-validate` and `actions.install` handing off
+  `ceratops-skill-lifecycle/source-validate` and `actions.deploy` handing off
   to `ceratops-skill-lifecycle/deploy`. Preserve target-owned entries;
   deployment alternatives are not automatic defaults.
 - When skills exist, make every source `SKILL.md` delta-only, add or align

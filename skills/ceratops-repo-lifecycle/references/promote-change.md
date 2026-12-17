@@ -124,7 +124,7 @@ by its Git registration name. The action is `promote` or `deploy`.
 
 Each report holds the original redacted errors and references to existing test
 and build results. Promote clears its report as soon as it accepts the release
-commit. Successful deployment, including a standalone repository Install,
+commit. Successful deployment, including a standalone repository Deploy,
 clears that checkout's deployment report even if another package failed earlier.
 Passing individual checks and requests for a version or runtime leave the
 reports in place. Empty report directories are removed. Ship retires both
@@ -176,28 +176,25 @@ output and supplies the task folder for other requested operations.
 2. For `promote`, run the helper with `--no-run-operation`.
    Supply parameters for the checks and builds this promotion will run.
 3. For `promote-and-deploy`, repeat `--run-operation LOCATION` in order.
-   Each location names a `deliverables.<kind>.<name>.actions.install` action.
+   Each location names a `deliverables.<kind>.<name>.actions.deploy` action.
    The helper completes the checks and builds in the task worktree
    and installs only after the guarded release update. Installation uses the
-   accepted commit and exact returned artifacts. For an Install action
-   declaring `install-inputs: accepted-build`, Build also returns the accepted
-   receipt identity. Promotion passes it to Install automatically along with
-   `--parameter target=TARGET --parameter destination=DESTINATION`; these values
-   come from the requested build platform and installation directory. The
-   installer receives that receipt's package and recorded dependency files.
-   A standalone installation of the same version uses `uv run --no-project
+   accepted commit and exact returned artifacts. For a deploy command, read
+   its one `parameters` list. Supply caller values with `--parameter NAME=VALUE`.
+   Ceratops resolves built-in values from the checkout and accepted build.
+   The runner expands `{{parameters.name}}` inside each parsed argument.
+   Handoffs retain the receiving lifecycle's own action name.
+   For standalone deployment of an accepted package, run `uv run --no-project
    --python "PYTHON_RUNTIME" python "SKILL_ROOT/scripts/repository_operation.py"
-   --repo-root REPO --operation INSTALL --parameter version=VERSION
-   --parameter target=TARGET --parameter destination=DESTINATION`, with
-   `PYTHON_RUNTIME` from this skill's runtime manifest, `INSTALL` from the
-   repository's Install declaration, and `VERSION` from the requested completed
-   build. `--parameter tag=TAG` can replace `version=VERSION`. This path consumes
-   accepted files without invoking a builder or test runner. An unavailable or
-   mismatched receipt stops before the destination changes. Installer results
-   include the installed version and destination; failure to report them does
-   not establish that installation failed.
-   Explicit missing locations are errors;
-   v4/v5 tests require declared commands, handoffs, or reasoned no-ops.
+   --repo-root REPO --operation LOCATION --parameter version=VERSION` with
+   `PYTHON_RUNTIME` from this skill's runtime manifest, `LOCATION` from the
+   deploy declaration and `VERSION` from the requested accepted build.
+   A matching `--parameter tag=TAG` can replace the version selector. Include
+   the requested target if needed and each declared caller input, such as
+   `--parameter destination=DESTINATION` for a requested installation folder.
+   An unavailable or mismatched receipt stops the command before deployment.
+   No build or test is repeated. A plain command returns its exit outcome.
+   A missing required structured result can follow a completed installation.
 4. For composed shipping, use `--ship-after-promotion` and optional repeated
    `--deploy-operation LOCATION` for requested installation after merge.
    Promote passes its accepted commit directly to Ship. After merge and synchronization,
@@ -243,10 +240,10 @@ Build receipts and saved check results retain their existing identities.
 
 For a skill or MCP installation declared with `handoff`, Promote calls the
 installer and receives its result directly. If the installer fails or cannot
-start, fix the reported cause and run the Install command in `next_command`.
+start, fix the reported cause and run the Deploy command in `next_command`.
 It uses the original checkout, commit and installation inputs.
 The remaining operations in `pending_operations` still need to run.
-A successful repository Install clears the deployment report for that checkout.
+A successful repository Deploy clears the deployment report for that checkout.
 An independently run installer
 returns its result to its own caller.
 

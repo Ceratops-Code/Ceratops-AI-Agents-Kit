@@ -286,7 +286,7 @@ def _worktree_build_case(tmp_path, *, linked=False):
     _write_fixture_bytes(repository, "unrelated.txt", b"original")
     _write_fixture_bytes(repository, ".gitignore", b".build-count\n.fail-build\n")
     check = {"requires": {"tools": []}, "steps": [{"run": [sys.executable, "-c", "print('OK')"]}]}
-    contract: dict[str, Any] = {"version": 5, "kind": "ceratops-sdlc", "repository": {"tools": {}, "actions": {
+    contract: dict[str, Any] = {"version": 6, "kind": "ceratops-sdlc", "repository": {"tools": {}, "actions": {
         "bootstrap": check,
         "pre-build-checks": {"check-groups": {"source": check}}}},
         "deliverables": {"packages": {"claims": {
@@ -326,19 +326,8 @@ def _worktree_build_case(tmp_path, *, linked=False):
 
 @pytest.mark.parametrize("checkout", ["primary", "integ", "task-worktree"])
 @pytest.mark.parametrize("deletion", ["unstaged", "staged"])
-@pytest.mark.parametrize("schema_version", [4, 5])
-def test_worktree_build_commits_selected_source_and_finishes_once(tmp_path, capsys, checkout, deletion, schema_version):
+def test_worktree_build_commits_selected_source_and_finishes_once(tmp_path, capsys, checkout, deletion):
     repository, options = _worktree_build_case(tmp_path)
-    if schema_version == 4:
-        contract_path = repository / runner.DEFAULT_CONTRACT
-        contract = json.loads(contract_path.read_text())
-        contract["version"] = schema_version
-        contract["repository"]["capabilities"] = contract["repository"].pop("tools")
-        for action in runner.operation_entries(contract).values():
-            action["requires"]["capabilities"] = action["requires"].pop("tools")
-        contract_path.write_text(json.dumps(contract))
-        assert run_git(repository, "add", ".ceratops/sdlc/sdlc.yml").returncode == 0
-        assert run_git(repository, "commit", "--only", "-m", "declared build version", "--", ".ceratops/sdlc/sdlc.yml").returncode == 0
     if checkout == "integ":
         assert run_git(repository, "branch", "-m", "integ").returncode == 0
     elif checkout == "task-worktree":
@@ -348,7 +337,7 @@ def test_worktree_build_commits_selected_source_and_finishes_once(tmp_path, caps
         (repository / "unrelated.txt").write_bytes(b"keep staged change")
         assert run_git(repository, "add", "unrelated.txt").returncode == 0
     unusual_paths = []
-    if checkout == "task-worktree" and schema_version == 5 and deletion == "staged":
+    if checkout == "task-worktree" and deletion == "staged":
         for index in range(19790):
             path = repository / "src" / (f"source-{index:04d}-" + "x" * 78 + ".py")
             path.write_text("value = 1\n")
@@ -364,7 +353,7 @@ def test_worktree_build_commits_selected_source_and_finishes_once(tmp_path, caps
     (repository / "src/claims.py").unlink()
     if deletion == "staged":
         assert run_git(repository, "add", "src/claims.py").returncode == 0
-    if (checkout, deletion, schema_version) == ("integ", "unstaged", 5):
+    if (checkout, deletion) == ("integ", "unstaged"):
         contract_path = repository / runner.DEFAULT_CONTRACT
         contract = json.loads(contract_path.read_text())
         package = contract["deliverables"]["packages"]["claims"]
@@ -459,8 +448,8 @@ def test_release_build_consumes_existing_tagged_receipt_without_starting_builder
     for group, check_input in (("contents", "scripts/build.py"), ("harness", harness)):
         groups[group] = {
             "requires": {"tools": []},
-            "check-results": {"result-owner": "operation", "product-inputs": ["src/claims.py"],
-                              "check-inputs": [check_input]},
+            "result-reusal": {"tracked-files": ["src/claims.py"],
+                              "tracked-setup-files": [check_input]},
             "steps": [{"run": [sys.executable, "-c", "import pathlib, sys\n"
                 "with open('.git/review-count', 'a') as count: print(sys.argv[1], file=count)\n"
                 "assert pathlib.Path(sys.argv[2]).read_bytes()\n"
@@ -665,8 +654,8 @@ def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path,
         contract = json.loads(contract_path.read_text())
         check = contract["deliverables"]["packages"]["claims"]["actions"]["post-build-checks"]["check-groups"]["contents"]
         check.update(steps=[{"run": [sys.executable, "scripts/review.py", str(review_count)]}],
-            **{"check-results": {"result-owner": "operation", "product-inputs": ["src/**", "pyproject.toml"],
-                                 "check-inputs": ["scripts/review.py"]}})
+            **{"result-reusal": {"tracked-files": ["src/**", "pyproject.toml"],
+                                 "tracked-setup-files": ["scripts/review.py"]}})
         contract_path.write_text(json.dumps(contract))
         assert run_git(repository, "add", "scripts/review.py", runner.DEFAULT_CONTRACT.as_posix()).returncode == 0
         assert run_git(repository, "commit", "--only", "-m", "declare package review", "--",
@@ -681,9 +670,9 @@ def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path,
             github = importlib.import_module("github_pr_workflow.ship")
             repo = repository
             assert run_git(repo, "restore", "--staged", "--worktree", "unrelated.txt").returncode == 0
-            contract["deliverables"]["packages"]["claims"]["actions"]["install"] = {
+            contract["deliverables"]["packages"]["claims"]["actions"]["deploy"] = {
                 "requires": {"tools": []}, "parameters": ["destination"],
-                "steps": [{"run": [sys.executable, "-c", "raise AssertionError('premature install')", "{destination}"]}],
+                "steps": [{"run": [sys.executable, "-c", "raise AssertionError('premature install')", "{{parameters.destination}}"]}],
             }
             contract_path.write_text(json.dumps(contract))
             assert run_git(repo, "commit", "-am", "Declare the installer destination").returncode == 0
@@ -700,7 +689,7 @@ def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path,
             assert run_git(repo, "commit", "-am", "Local release work").returncode == 0
             original = run_git(repo, "rev-parse", "HEAD").stdout.strip()
             ship_args = ["--repo-root", str(repo), "--head-branch", "integ",
-                         "--deploy-operation", "deliverables.packages.claims.actions.install",
+                         "--deploy-operation", "deliverables.packages.claims.actions.deploy",
                          "--parameter", "destination=local path", "--parameter", "version=1.2.20b1"]
             task = tmp_path / "worktrees" / repo.name / "ship-release"
             with monkeypatch.context() as early:
@@ -1676,7 +1665,7 @@ def test_build_recipe_and_independent_member_versions(tmp_path, capsys, monkeypa
     tool["actions"]["build"]["uses-artifacts"] = [reference]
     tool["actions"]["post-build-checks"]["check-groups"]["packages"] = {
         "requires": {"tools": []}, "uses-artifacts": [reference],
-        "check-results": {"result-owner": "operation", "product-inputs": ["src/claims.py"], "check-inputs": ["unrelated.txt"]},
+        "result-reusal": {"tracked-files": ["src/claims.py"], "tracked-setup-files": ["unrelated.txt"]},
         "steps": [{"run": [sys.executable, "-c", "import json,pathlib,sys; packages=json.loads(sys.argv[1]); "
                             "assert len(packages)==2 and all(pathlib.Path(p).read_bytes() for paths in packages.values() for p in paths)",
                             "{artifacts}"]}],
@@ -1742,8 +1731,8 @@ def test_grouped_completion_interruption(tmp_path, monkeypatch, effect):
         "suite": {"version": {"mode": "receipt-only"}, "members": ["deliverables.packages.claims"]}}
     producer = "deliverables.packages.claims"
     content_check = contract["deliverables"]["packages"]["claims"]["actions"]["post-build-checks"]["check-groups"]["contents"]
-    content_check["check-results"] = {"result-owner": "operation", "product-inputs": ["src/claims.py"],
-                                      "check-inputs": ["scripts/build.py"]}
+    content_check["result-reusal"] = {"tracked-files": ["src/claims.py"],
+                                      "tracked-setup-files": ["scripts/build.py"]}
     choices = {"repository.release-bundles.suite": {"version": "2.0.0b1"}}
     consumer = effect in {"downstream-check", "promote-decision", "zero-post-checks"}
     reject_check = tmp_path / "reject-desktop-check"
@@ -1768,8 +1757,8 @@ def test_grouped_completion_interruption(tmp_path, monkeypatch, effect):
             # Keep observations outside the linked checkout, where .git is a file.
             _write_fixture_bytes(repository, "scripts/review.py", PACKAGE_REVIEW.encode())
             desktop_check["steps"] = [{"run": [sys.executable, "scripts/review.py", str(review_count)]}]
-            desktop_check["check-results"] = {"result-owner": "operation", "product-inputs": ["desktop/pyproject.toml"],
-                                              "check-inputs": ["scripts/review.py"]}
+            desktop_check["result-reusal"] = {"tracked-files": ["desktop/pyproject.toml"],
+                                              "tracked-setup-files": ["scripts/review.py"]}
             content_check["steps"] = [{"run": [sys.executable, "-c",
                 "import sys\nwith open(sys.argv[1], 'a') as count: count.write('x')", str(claims_checks)]}]
         elif effect == "downstream-check":

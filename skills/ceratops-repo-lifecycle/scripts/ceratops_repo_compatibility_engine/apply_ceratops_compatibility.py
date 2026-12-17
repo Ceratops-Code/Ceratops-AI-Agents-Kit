@@ -39,7 +39,6 @@ from .generate_test_script import (
     test_operation,
 )
 from .sdlc_contract_validation import (
-    latest_sdlc_version,
     load_contract,
     validation_errors,
 )
@@ -235,19 +234,13 @@ def prepare_sdlc_configuration(
 
     if not apply_contract:
         raise RuntimeError("SDLC is required for current Ceratops compatibility")
-    reusable = load_contract(template_path("sdlc"))
     target = repo_root / surface_path("sdlc")
-    contract = (
-        load_contract(target, repo_root=repo_root) if target.is_file()
-        else {**reusable, "version": latest_sdlc_version()}
-    )
-    if contract["version"] != latest_sdlc_version():
-        raise RuntimeError("Update the repository's SDLC to the current version before applying compatibility.")
+    template = load_contract(template_path("sdlc"))
+    contract = load_contract(target, repo_root=repo_root) if target.is_file() else template
     candidate = dict(contract)
     repository = dict(candidate.get("repository", {}))
-    key = "tools"
-    capabilities = dict(repository.get(key, {}))
-    capabilities.setdefault("uv", {"executable": "uv"})
+    tools = dict(repository.get("tools", {}))
+    tools.setdefault("uv", {"executable": "uv"})
     actions = dict(repository.get("actions", {}))
     checks = dict(actions.get("pre-build-checks", {}).get("check-groups", {}))
     for check in generated_checks if generated_checks is not None else repository_checks.contract_checks(repo_root):
@@ -257,39 +250,39 @@ def prepare_sdlc_configuration(
         tool, command = repository_checks.direct_source_check(check)
         check_tools = ["node", tool] if tool in {"npm", "pnpm"} else [tool]
         for check_tool in check_tools:
-            capabilities.setdefault(check_tool, {"executable": check_tool})
+            tools.setdefault(check_tool, {"executable": check_tool})
         checks[f"source-{name}"] = {
-            "requires": {key: check_tools},
+            "requires": {"tools": check_tools},
             "validation-tools": [name],
             "steps": [{"run": command}],
-            "check-results": repository_checks.source_check_results(check, tool),
+            "result-reusal": repository_checks.source_check_results(check, tool),
         }
     checks = {**{name: group for name, group in checks.items() if group.get("validation-tools")}, **checks}
-    bootstrap = {**reusable["repository"]["actions"]["bootstrap"], "requires": {key: ["uv"]}}
+    bootstrap = {**template["repository"]["actions"]["bootstrap"], "requires": {"tools": ["uv"]}}
     actions.setdefault("bootstrap", bootstrap)
-    if key == "tools" and actions["bootstrap"] == bootstrap:
+    if actions["bootstrap"] == bootstrap:
         node_setup = repository_checks.node_package_bootstrap(repo_root, planned_markdown=planned_markdown)
         if node_setup is not None:
             node_manager, command = node_setup
             for dependency_tool in ("node", node_manager):
-                capabilities.setdefault(dependency_tool, {"executable": dependency_tool})
+                tools.setdefault(dependency_tool, {"executable": dependency_tool})
             actions["bootstrap"] = {
-                "requires": {key: ["uv", "node", node_manager]},
+                "requires": {"tools": ["uv", "node", node_manager]},
                 "steps": [*bootstrap["steps"], {"run": command}],
             }
     existing_test = checks.get("tests")
-    owned_test = reusable["repository"]["actions"]["pre-build-checks"]["check-groups"]["tests"]
-    owned_test = {**owned_test, "requires": {key: []}}
+    owned_test = template["repository"]["actions"]["pre-build-checks"]["check-groups"]["tests"]
+    owned_test = {**owned_test, "requires": {"tools": []}}
     infer_tests = existing_test is None or existing_test == owned_test
     test_steps: list[dict[str, list[str]]] = []
-    test_capabilities: list[str] = []
+    test_tools: list[str] = []
     detected = discover_python_tests(
         repo_root, load_compatibility_contract()["python_test_detection"]
     )
     if detected and infer_tests:
         generated = test_operation(surface_path("python_test_runner").as_posix())
         test_steps.extend(generated["steps"])
-        test_capabilities.extend(generated["requires"]["capabilities"])
+        test_tools.extend(generated["requires"]["tools"])
     package = repository_checks._package_manifest(repo_root)
     manager, _ = repository_checks._package_manager(repo_root, package)
     if "test" in repository_checks._package_scripts(package) and infer_tests:
@@ -299,16 +292,16 @@ def prepare_sdlc_configuration(
             else ["--dir" if manager == "pnpm" else "--prefix", "scripts"]
         )
         executable = manager or "npm"
-        capabilities.setdefault(executable, {"executable": executable})
-        test_capabilities.append(executable)
+        tools.setdefault(executable, {"executable": executable})
+        test_tools.append(executable)
         test_steps.append({"run": [executable, *binding, "test"]})
     if (repo_root / "go.mod").is_file() and infer_tests:
-        capabilities.setdefault("go", {"executable": "go"})
-        test_capabilities.append("go")
+        tools.setdefault("go", {"executable": "go"})
+        test_tools.append("go")
         test_steps.append({"run": ["go", "test", "./..."]})
     if (repo_root / "Cargo.toml").is_file() and infer_tests:
-        capabilities.setdefault("cargo", {"executable": "cargo"})
-        test_capabilities.append("cargo")
+        tools.setdefault("cargo", {"executable": "cargo"})
+        test_tools.append("cargo")
         test_steps.append({"run": ["cargo", "test"]})
     if infer_tests:
         if not test_steps:
@@ -318,20 +311,20 @@ def prepare_sdlc_configuration(
             # one requested Python group launch Node/Go/Rust tests as well.
             for index, step in enumerate(test_steps):
                 name = "tests" if index == 0 else str(step["run"][0]) + "-tests"
-                checks[name] = {"requires": {key: [test_capabilities[index]]}, "steps": [step]}
+                checks[name] = {"requires": {"tools": [test_tools[index]]}, "steps": [step]}
     actions["pre-build-checks"] = {"check-groups": checks}
-    order = ("bootstrap", "test-selection", "pre-build-checks", "build", "post-build-checks", "install", "publish", "verify-publish")
+    order = ("bootstrap", "test-selection", "pre-build-checks", "build", "post-build-checks", "deploy", "publish", "verify-publish")
     actions = {name: actions[name] for name in order if name in actions}
-    repository[key] = capabilities
+    repository["tools"] = tools
     repository["actions"] = actions
     candidate["repository"] = repository
     deliverables = dict(candidate.get("deliverables", {}))
     skills = dict(deliverables.get("skills", {}))
     selected = set(skill_names)
     for name in sorted(selected):
-        skills.setdefault(name, managed_skill_record(name, int(candidate["version"])))
+        skills.setdefault(name, managed_skill_record(name))
     for name in list(skills):
-        if name not in selected and skills[name] == managed_skill_record(name, int(candidate["version"])):
+        if name not in selected and skills[name] == managed_skill_record(name):
             skills.pop(name)
     if skills:
         deliverables["skills"] = skills

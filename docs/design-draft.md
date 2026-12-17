@@ -183,7 +183,7 @@ skill installer; review packets select the installed source checker. Their
 supporting modules come from the selected installed bundle. First-install
 bootstrap remains a repository-owned workflow because no installation exists yet.
 
-For SDLC v5 repositories with a matching npm or pnpm lockfile, compatibility
+For SDLC v6 repositories with a matching npm or pnpm lockfile, compatibility
 adds locked Node dependency setup to the default bootstrap. The launcher uses
 the locked Python project to find the package manager on PATH, including Windows
 command shims, and returns its exit status. The SDLC loader rejects direct npm
@@ -206,7 +206,7 @@ version or template pin becomes a target requirement. The live Python requiremen
 remains in `scripts/pyproject.toml`; Node's LTS requirement lives once in
 `scripts/.nvmrc`. Package/release `version` and `channel` fields are unaffected.
 
-Supported SDLC v4 and v5 place tests in explicit actions. A deliverable may declare
+SDLC v6 places tests in explicit actions. A deliverable may declare
 a no-op with a reason, including coverage by repository-wide tests. Different
 deliverables can name different test entrypoints. Promote runs the applicable
 checks and tests. Ship uses GitHub's required PR checks for the selected release
@@ -325,7 +325,7 @@ candidate on an already chosen alpha/beta base increments its suffix.
 A declared check can pause for an answer by printing a JSON result with
 `schema: "ceratops-check-decision"`, `status: "decision_required"`, `question`
 and an `answer_schema` (JSON Schema), then exiting successfully. Its optional
-`payload` is returned unchanged. It declares `check-results` so the question
+`payload` is returned unchanged. It declares `result-reusal` so the question
 is bound to its source, package and check inputs, and must not save a passing
 result while awaiting an answer. Build, Promote and Ship return the question,
 `decision_id` and `next_command`, with exit code 2 and no release update or
@@ -343,56 +343,29 @@ can be applied. Required checks must pass before the package is accepted.
 Completion removes the pending entries and temporary package; abandonment
 lets the next build replace only that item's unfinished output.
 
-An Install action opts into package consumption with `install-inputs:
-accepted-build`. It declares `target` and `destination` in `parameters` and
-returns the existing `ceratops-deployment-result.v1` result with `version` and
-`destination`. `target` identifies the built platform; `destination` identifies
-where to install it. Package deliverables can declare this Install action too.
-The action's commands can use these whole-argument placeholders:
-
-| Argument | Value supplied by `prepare_operations()` |
-| --- | --- |
-| `{artifact_receipt}` | The retained receipt for the requested accepted build. |
-| `{package_file}` | Its `installationArtifactPath` file. |
-| `{installer_dependencies}` | A JSON array of the receipt's recorded dependency file paths. |
-| `{version}`, `{tag}`, `{target}` | The accepted build's exact version, tag and platform. |
-| `{destination}` | The requested installation directory, made absolute from the repository root. |
-| `{install_input_file}` | Optional JSON file containing these same values and the operation name. |
+An `actions.deploy` command declares a single `parameters` list. The SDLC
+runner binds caller values and accepted artifacts before starting any command.
+It substitutes `{{parameters.name}}` in each argument once, preserving spaces.
+See the [SDLC syntax reference](sdlc-reference.md) for parameter sources.
 
 `execute_build()` returns accepted receipt identities alongside output paths.
 After advancing `integ`, Promote passes those identities to the same
-`prepare_operations()` call used by standalone Install. Standalone callers pass
-`--parameter version=VERSION` or `--parameter tag=TAG`, plus `target` and
-`destination`. No caller searches for the newest package. A wrong deliverable,
-target, tag or package file stops preparation before an installer writes its
-destination. The existing receipt reader checks the saved files once at this
-boundary; it does not repeat their tests.
-
-The optional command-input file has one stable location per checkout/action:
-`<git-common>/ceratops/install-inputs/<checkout-hash>/<operation-hash>.json`.
-The operation runner owns it. Preparation replaces any interrupted document;
-execution removes it in `finally`, including failed commands. Prepare-only
-removes it before returning. It is neither history nor recovery progress.
-Installer commands inspect their destination on each call and finish missing
-effects. An unsuccessful or malformed result reports that installation may have
-completed; the runner never repeats the command merely to recover its report.
-Current source-based skill/MCP installer declarations remain unchanged until
-their package producers and installers adopt this interface together.
+`prepare_operations()` call used by standalone Deploy. Standalone artifact
+deployments select an exact version or tag. The receipt reader checks the
+owner, target, version, dependencies and package bytes without rerunning tests.
+Plain commands report through their exit code. A declared structured result
+is required even on exit zero. A missing report leaves the side effect
+uncertain, so the runner does not repeat the command to recover the report.
+Skill and MCP deployments retain their own lifecycle handoffs.
 
 The final direction removes generated repository `sdlc.py`, a local copy of the
 operation engine, and `scripts/runtime`. Those proposed extra layers were
 rejected. Installed skill bindings remain in the skills; target repositories
 receive configuration and their own entrypoints.
 
-CI runs the repository's declared check and test commands. Ship executes
-registered skill handoffs separately.
-
-This repository currently declares SDLC v4 and a repository-wide test action;
-the shared loader no longer supports v1–3. Its runner supports individual
-test paths or node IDs and optional automatic selection: all tests locally and
-on pushes, with impact selection from the exact pull-request base/head in CI.
-That impact-selection implementation is repository-specific, not a requirement
-imposed on every compatible repository.
+The Kit uses SDLC v6. Its pull request workflow runs source checks. Product
+tests run through the repository test command during local preparation.
+Ship dispatches requested deployment handoffs separately.
 
 ## Bounded source search
 
@@ -456,7 +429,7 @@ here-strings are outside that contract. Direct searches and the existing
 The MCP lifecycle skill and manager own release packaging, installation,
 version selection, and bounded retention. Codex registration selects the stable
 launcher and startup boundary. Hook deployment is independently declared in
-`.ceratops/sdlc/sdlc.yml` as `deliverables.hooks.codex-hooks.actions.install`;
+`.ceratops/sdlc/sdlc.yml` as `deliverables.hooks.codex-hooks.actions.deploy`;
 it copies
 definitions without granting trust or restarting Codex. Register and connect
 the MCP server before relying on the guard, then review changed hook trust as
@@ -692,7 +665,7 @@ generated files; the mode neither creates another environment nor changes locks.
 
 `repository_operation.prepare_operations()` expands phase actions into their
 individual `check-groups`. Each group owns its `steps`, `requires`, optional
-`check-results` and `result-schema`. This replaces the completed 6G declaration
+`result-reusal` and `result-schema`. This replaces the completed 6G declaration
 layout; the existing scheduler and saved results remain in use.
 `execute_sdlc_operations()` runs `pre-build-checks`, dependency-ordered `build`
 actions, and `post-build-checks`, regardless of YAML key order. It stops at the
@@ -1300,7 +1273,7 @@ by its Git registration name. The action is `promote` or `deploy`.
 
 Each report holds the original redacted errors and references to existing test
 and build results. Promote clears its report as soon as it accepts the release
-commit. Successful deployment, including a standalone repository Install,
+commit. Successful deployment, including a standalone repository Deploy,
 clears that checkout's deployment report even if another package failed earlier.
 Passing individual checks and requests for a version or runtime leave the
 reports in place. Empty report directories are removed. Ship retires both
@@ -2156,10 +2129,10 @@ complete `maintenance` object (`removed`, `deferred`, `errors`).
 
 Promote returns the accepted commit, check outcomes and elapsed times to its caller.
 
-Repository Install dispatches the skill or MCP installer named by the SDLC
+Repository Deploy dispatches the skill or MCP installer named by the SDLC
 declaration. A failed installation returns its cause and the command for the
 same checkout, commit and package. A completed Deploy or standalone repository
-Install retires that checkout's deployment failures. The installer owns the
+Deploy retires that checkout's deployment failures. The installer owns the
 installed runtime and its own diagnostics.
 
 An optional MCP `--evidence-output` is a caller-owned installation result, not a
@@ -2404,20 +2377,20 @@ means the thread's decision is recorded, not that the whole system was audited.
 
 ## Durable unchanged-input check reuse (implemented)
 
-Declared SDLC check operations can provide `check-results` with owned
-`product-inputs` and `check-inputs` patterns, dependency files, environment names
-and executable tools. The shared operation executor reads these inputs before
-callbacks. SDLC v5 requires direct source-check groups for applicable shared
+Declared SDLC check operations can provide `result-reusal` with owned
+`tracked-files` patterns or a selector command, `tracked-setup-files`,
+`tracked-env-variables` and `tracked-tools`. The executor reads these inputs
+before callbacks. SDLC v6 requires direct source-check groups for applicable shared
 checks such as Ruff, mypy and the configured package and workflow linters.
 `validation-tools` identifies the shared check the command performs.
-For `result-owner: operation`, the executor passes the declared command
-unchanged, checks that inputs held stable, and records its exit result. It also
+With `command-reports-results` false or omitted, the command runs
+unchanged. The executor checks input stability and records the exit. It also
 writes one JUnit case per attempt under the Git common directory's
 `ceratops/results/test-history/` and prunes its reports older than 30 days
 when recording a new source attempt. History is separate from acceptance.
 
 The executor supplies the existing five result arguments to a test runner
-that owns its report. Commands without `check-results` retain their existing
+that owns its report. Commands without `result-reusal` retain their existing
 interface.
 
 Under `<git-common-dir>/ceratops/`, the runner writes actual outcomes to

@@ -40,7 +40,7 @@ def _write_generated_runner(root, targets):
     project.parent.mkdir(parents=True, exist_ok=True)
     if not project.exists():
         project.write_text('[project]\nname = "runner-tests"\nversion = "0.0.0"\ndependencies = ["pytest", "packaging"]\n')
-    sdlc = {"version": 4, "repository": {"actions": {"pre-build-checks": {"check-groups": {'tests': {"steps": [{"run": ["uv", "run", "--locked", "scripts/run-tests.py"]}]}}}, }}}
+    sdlc = {"version": 6, "repository": {"actions": {"pre-build-checks": {"check-groups": {'tests': {"steps": [{"run": ["uv", "run", "--locked", "scripts/run-tests.py"]}]}}}, }}}
     content = generator.generated_test_runner(root, contract, sdlc, targets)
     assert content is not None
     planned: dict[pathlib.Path, str] = {}
@@ -110,7 +110,7 @@ def test_custom_runner_keeps_behavior_and_can_select_generated_support(tmp_path,
     manifest.write_text('{"custom": true}\n')
     sdlc = tmp_path / ".ceratops/sdlc/sdlc.yml"
     sdlc.parent.mkdir(parents=True)
-    sdlc.write_text('version: 5\nrepository:\n  actions: {}\n')
+    sdlc.write_text('version: 6\nrepository:\n  actions: {}\n')
     baseline = {path: path.read_bytes() for path in tmp_path.rglob('*') if path.is_file()}
     arguments = ["--target-repo-root", str(tmp_path), "--test-support-only"]
     monkeypatch.setattr(application, "setup_runtime", Mock(side_effect=AssertionError("unrelated environment setup")))
@@ -266,9 +266,9 @@ def test_generated_runner_requires_explicit_temporary_root(tmp_path, monkeypatch
         "assert pathlib.Path(found.stdout.strip()).resolve() == scratch.resolve(); "
         "pathlib.Path(sys.argv[1]).write_text(json.dumps([tempfile.gettempdir(), str(scratch)]))"
     )
-    write_sdlc_contract(root, repository={"capabilities": {}, "actions": {
+    write_sdlc_contract(root, repository={"tools": {}, "actions": {
         "pre-build-checks": {"check-groups": {"tests": {
-            "requires": {"capabilities": []}, "steps": [{"run": [
+            "requires": {"tools": []}, "steps": [{"run": [
                 sys.executable, "scripts/run-tests.py", "--temporary-root", "{temporary_root}",
                 *_result_arguments(result_file), "--probe-command",
                 json.dumps([sys.executable, "-c", probe, str(marker)]),
@@ -772,7 +772,7 @@ def test_runner_ownership_is_explicit_and_custom_sources_are_preserved(tmp_path:
     root, runner, _ = _result_runner(tmp_path)
     module = importlib.import_module("ceratops_repo_compatibility_engine.generate_test_script")
     contract = importlib.import_module("ceratops_repo_compatibility_engine.compatibility_contract").load_compatibility_contract()
-    sdlc = {"version": 4, "repository": {"actions": {"pre-build-checks": {"check-groups": {'tests': {"steps": [{"run": ["uv", "run", "--locked", "scripts/run-tests.py"]}]}}}, }}}
+    sdlc = {"version": 6, "repository": {"actions": {"pre-build-checks": {"check-groups": {'tests': {"steps": [{"run": ["uv", "run", "--locked", "scripts/run-tests.py"]}]}}}, }}}
     original = runner.read_bytes()
     (root / "scripts/pyproject.toml").write_text('[tool.ceratops.test-runner]\nmanaged = false\n')
     assert module.generated_test_runner(root, contract, sdlc, ["test_probe.py"]) is None

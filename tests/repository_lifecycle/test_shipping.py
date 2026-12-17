@@ -18,7 +18,7 @@ from tests.repository_lifecycle.support import (
 )
 from tests.support.repositories import run_git, write_sdlc_contract
 
-LOCAL = "deliverables.apps.fixture.actions.install"
+LOCAL = "deliverables.apps.fixture.actions.deploy"
 
 
 def _load_ship() -> dict[str, Any]:
@@ -72,12 +72,12 @@ def _setup(
         write_sdlc_contract(
             repo,
             repository={
-                "capabilities": {},
+                "tools": {},
                 "actions": {"pre-build-checks": {"check-groups": {'source': {
-                        "requires": {"capabilities": []},
+                        "requires": {"tools": []},
                         "steps": [{"run": [sys.executable, "quality-check.py"]}],
                     }, 'tests': {
-                        "requires": {"capabilities": []},
+                        "requires": {"tools": []},
                         "no-op": "No repository tests in this fixture.",
                     }}}, },
             },
@@ -88,10 +88,10 @@ def _setup(
                         "manifest": "code.txt",
                         "build-after": [],
                         "actions": {"pre-build-checks": {"check-groups": {'source': {
-                                "requires": {"capabilities": []},
+                                "requires": {"tools": []},
                                 "no-op": "Repository validation covers this fixture.",
-                            }}}, "install": {
-                                "requires": {"capabilities": []},
+                            }}}, "deploy": {"parameters": [],
+                                "requires": {"tools": []},
                                 "steps": [
                                     {"run": [sys.executable, "install-local.py"]}
                                 ],
@@ -281,9 +281,9 @@ def test_repository_ship_deploy_failure_preserves_merge_and_cleanup_scope(
     repo, loaded, args, log, state, _ = _setup(tmp_path)
     contract_path = repo / ".ceratops/sdlc/sdlc.yml"
     contract = json.loads(contract_path.read_text())
-    install = contract["deliverables"]["apps"]["fixture"]["actions"]["install"]
+    install = contract["deliverables"]["apps"]["fixture"]["actions"]["deploy"]
     install["parameters"] = ["destination"]
-    install["steps"][0]["run"].append("{destination}")
+    install["steps"][0]["run"].append("{{parameters.destination}}")
     contract_path.write_text(json.dumps(contract))
     with (repo / "install-local.py").open("a", encoding="utf-8") as stream:
         stream.write("assert sys.argv[1:] == ['local path=one']\n")
@@ -364,9 +364,9 @@ def test_repository_ship_checkpoints_each_operation_before_the_next(
     if capture_receipt:
         path = repo / ".ceratops/sdlc/sdlc.yml"
         contract = json.loads(path.read_text())
-        install = contract["deliverables"]["apps"]["fixture"]["actions"]["install"]
+        install = contract["deliverables"]["apps"]["fixture"]["actions"]["deploy"]
         install["parameters"] = ["destination"]
-        install["steps"][0]["run"].append("{destination}")
+        install["steps"][0]["run"].append("{{parameters.destination}}")
         path.write_text(json.dumps(contract))
         args.parameter = ["destination=first"]
         with (repo / "install-local.py").open("a", encoding="utf-8") as stream:
@@ -998,13 +998,13 @@ def _saved_stage_fixture(
     # Groups within one phase follow their declared order. Their names do not
     # classify the commands or move source scans ahead of tests automatically.
     contract = {
-        "version": 4,
+        "version": 6,
         "kind": "ceratops-sdlc",
         "repository": {
-            "capabilities": {},
+            "tools": {},
             "actions": {"pre-build-checks": {"check-groups": {
-                "source": {**command("validation"), "requires": {"capabilities": []}},
-                "tests": {**command("tests"), "requires": {"capabilities": []}},
+                "source": {**command("validation"), "requires": {"tools": []}},
+                "tests": {**command("tests"), "requires": {"tools": []}},
             }}},
         },
         "deliverables": {
@@ -1014,14 +1014,14 @@ def _saved_stage_fixture(
                     "manifest": "apps/fixture/app.json",
                     "build-after": [],
                     "actions": {"pre-build-checks": {"check-groups": {'tests': {
-                            "requires": {"capabilities": []},
+                            "requires": {"tools": []},
                             "no-op": "Repository tests cover this deliverable.",
                         }, 'source': {
-                            "requires": {"capabilities": []},
+                            "requires": {"tools": []},
                             "no-op": "Repository validation covers this deliverable.",
-                        }}}, "install": {
+                        }}}, "deploy": {"parameters": [],
                             **command("deploy"),
-                            "requires": {"capabilities": []},
+                            "requires": {"tools": []},
                         }},
                 }
             }
@@ -1049,7 +1049,7 @@ def _saved_stage_fixture(
         ).returncode
         == 0
     )
-    return repo, "deliverables.apps.fixture.actions.install"
+    return repo, "deliverables.apps.fixture.actions.deploy"
 
 
 @pytest.mark.parametrize(

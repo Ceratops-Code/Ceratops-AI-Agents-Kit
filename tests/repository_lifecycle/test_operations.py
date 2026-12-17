@@ -134,15 +134,15 @@ def test_live_sdlc_selects_validation_and_tests_for_every_install() -> None:
     document = contracts.load_contract(ROOT / ".ceratops/sdlc/sdlc.yml")
     assert document["version"] in contracts.sdlc_schema_paths()
     installs = (
-        "deliverables.skills.ceratops-repo-lifecycle.actions.install",
-        "deliverables.hooks.codex-hooks.actions.install",
-        "deliverables.mcp-servers.ceratops-mcp-server-manager.actions.install",
+        "deliverables.skills.ceratops-repo-lifecycle.actions.deploy",
+        "deliverables.hooks.codex-hooks.actions.deploy",
+        "deliverables.mcp-servers.ceratops-mcp-server-manager.actions.deploy",
     )
     for install in installs:
         locations = runner.validation_operations(ROOT, [install])
         assert "repository.actions.pre-build-checks.check-groups.ruff" in locations
         assert "repository.actions.pre-build-checks.check-groups.tests" in locations
-        assert install.replace(".install", ".pre-build-checks.check-groups.source") in locations
+        assert install.replace(".deploy", ".pre-build-checks.check-groups.source") in locations
     requests = [runner.OperationRequest("repository.actions.pre-build-checks")]
     operations = runner.prepare_operations(ROOT, requests, context="ci")
     assert [operation.check_group for operation in operations] == [
@@ -151,7 +151,7 @@ def test_live_sdlc_selects_validation_and_tests_for_every_install() -> None:
     ]
     for operation in operations[:-1]:
         assert operation.check_results is not None
-        assert operation.check_results["result-owner"] == "operation"
+        assert operation.check_results.get("command-reports-results", False) is False
         assert len(operation.steps) == 1
     assert operations[-1].steps[0].argv[:-2] == (
         "uv",
@@ -166,19 +166,21 @@ def test_live_sdlc_selects_validation_and_tests_for_every_install() -> None:
 
 def _step(script: str, *arguments: str) -> dict[str, object]:
     return {
-        "requires": {"capabilities": []},
+        "requires": {"tools": []},
         "steps": [{"run": [sys.executable, script, *arguments]}],
     }
 
 
 def _no_op(reason: str = "No action in this fixture.") -> dict[str, object]:
-    return {"requires": {"capabilities": []}, "no-op": reason}
+    return {"requires": {"tools": []}, "no-op": reason}
 
 
 def _app(actions: dict[str, object]) -> dict[str, object]:
     """Return one complete typed application around the selected test actions."""
 
-    complete = {"pre-build-checks": {"check-groups": {"source": _no_op()}}, "install": _no_op(), **actions}
+    complete = {"pre-build-checks": {"check-groups": {"source": _no_op()}}, "deploy": _no_op(), **actions}
+    if isinstance(complete["deploy"], dict) and "steps" in complete["deploy"]:
+        complete["deploy"].setdefault("parameters", [])
     return {
         "root-dir": ".",
         "manifest": ".ceratops/sdlc/sdlc.yml",
@@ -209,14 +211,14 @@ def test_sdlc_template_is_a_schema_valid_empty_skeleton(tmp_path: pathlib.Path) 
     assert "no-op" in groups["tests"]
     assert "deliverables" not in document
     live = contracts.load_contract(ROOT / ".ceratops/sdlc" / "sdlc.yml")
-    assert live["version"] == 5
+    assert live["version"] == 6
     entries = contracts.operation_entries(live)
     expected = {
         "deliverables.skills.ceratops-repo-lifecycle.actions.pre-build-checks.check-groups.source": (
             "ceratops-skill-lifecycle",
             "source-validate",
         ),
-        "deliverables.skills.ceratops-repo-lifecycle.actions.install": (
+        "deliverables.skills.ceratops-repo-lifecycle.actions.deploy": (
             "ceratops-skill-lifecycle",
             "deploy",
         ),
@@ -279,7 +281,7 @@ def test_optional_operation_requires_an_existing_sdlc_contract(tmp_path: pathlib
     assert result.returncode == 1
     assert "Required SDLC contract is missing" in json.loads(result.stderr)["message"]
     write_sdlc_contract(tmp_path)
-    missing_operation = "deliverables.apps.missing.actions.install"
+    missing_operation = "deliverables.apps.missing.actions.deploy"
     missing = run_operation_cli(tmp_path, missing_operation)
     assert missing.returncode == 1
     optional = run_operation_cli(tmp_path, missing_operation, if_declared=True)
@@ -303,14 +305,14 @@ def test_deploy_operation_preserves_argv_without_a_shell(
             "apps": {
                 "sample": _app(
                     {
-                        "install": operation,
+                        "deploy": operation,
                         "publish": operation,
                     }
                 )
             }
         },
     )
-    for name in (DEPLOY + "install", DEPLOY + "publish"):
+    for name in (DEPLOY + "deploy", DEPLOY + "publish"):
         result = run_operation_cli(tmp_path, name)
         assert result.returncode == 0, result.stderr
         payload = json.loads(result.stdout)
@@ -330,19 +332,19 @@ def test_deploy_operation_requires_and_expands_exact_declared_parameters(
         encoding="utf-8",
     )
     strict = {
-        **_step("parameter.py", "{base_revision}"),
+        **_step("parameter.py", "{{parameters.base_revision}}"),
         "parameters": ["base_revision"],
     }
     values = runner._collect_operation_parameters(strict, runner.OperationRequest(
-        "deliverables.apps.strict.actions.install", {"base_revision": "a b;literal"}))
+        "deliverables.apps.strict.actions.deploy", {"base_revision": "a b;literal"}))
     assert runner._substitute_command_parameters(["tool", "{base_revision}", "prefix-{base_revision}"], values) == (
         "tool", "a b;literal", "prefix-{base_revision}")
     write_sdlc_contract(
         tmp_path,
         deliverables={
             "apps": {
-                "strict": _app({"install": strict}),
-                "plain": _app({"install": _step("parameter.py", "literal")}),
+                "strict": _app({"deploy": strict}),
+                "plain": _app({"deploy": _step("parameter.py", "literal")}),
             }
         },
     )
@@ -355,7 +357,7 @@ def test_deploy_operation_requires_and_expands_exact_declared_parameters(
     ):
         result = run_operation_cli(
             tmp_path,
-            "deliverables.apps.strict.actions.install",
+            "deliverables.apps.strict.actions.deploy",
             parameters=parameters,
             parameters_if_declared=conditional,
         )
@@ -363,30 +365,30 @@ def test_deploy_operation_requires_and_expands_exact_declared_parameters(
         assert message in json.loads(result.stderr)["message"]
     result = run_operation_cli(
         tmp_path,
-        "deliverables.apps.strict.actions.install",
+        "deliverables.apps.strict.actions.deploy",
         parameters_if_declared=("base_revision=a b;literal",),
     )
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "value.txt").read_text() == "a b;literal"
     result = run_operation_cli(
         tmp_path,
-        "deliverables.apps.plain.actions.install",
+        "deliverables.apps.plain.actions.deploy",
         parameters=("base_revision=x",),
     )
     assert result.returncode == 1
     result = run_operation_cli(
         tmp_path,
-        "deliverables.apps.plain.actions.install",
+        "deliverables.apps.plain.actions.deploy",
         parameters_if_declared=("base_revision=x",),
     )
     assert result.returncode == 0
     assert (tmp_path / "value.txt").read_text() == "literal"
-    write_sdlc_contract(tmp_path, deliverables={"apps": {"strict": _app({"install": {
-        **_step("parameter.py", "{temporary_root}"), "parameters": ["temporary_root"],
+    write_sdlc_contract(tmp_path, deliverables={"apps": {"strict": _app({"deploy": {
+        **_step("parameter.py", "{{parameters.temporary_root}}"), "parameters": ["temporary_root"],
     }})}})
-    result = run_operation_cli(tmp_path, "deliverables.apps.strict.actions.install",
+    result = run_operation_cli(tmp_path, "deliverables.apps.strict.actions.deploy",
                                parameters=("temporary_root=outside",))
-    assert result.returncode == 1 and "cannot declare temporary_root" in result.stderr
+    assert result.returncode == 1 and "temporary_root" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -475,7 +477,7 @@ def test_deploy_runs_repository_command_once_from_repository_directory(
             "apps": {
                 "sample": _app(
                     {
-                        "install": _step("unrelated-name.py"),
+                        "deploy": _step("unrelated-name.py"),
                     }
                 )
             }
@@ -488,7 +490,7 @@ def test_deploy_runs_repository_command_once_from_repository_directory(
             "--repo-root",
             str(repo),
             "--operation",
-            DEPLOY + "install",
+            DEPLOY + "deploy",
         ],
         cwd=elsewhere,
         capture_output=True,
@@ -500,7 +502,7 @@ def test_deploy_runs_repository_command_once_from_repository_directory(
     payload = json.loads(result.stdout)
     assert payload["status"] == "completed"
     operation = payload["results"][0]
-    assert operation["operation"] == DEPLOY + "install"
+    assert operation["operation"] == DEPLOY + "deploy"
     assert operation["status"] == "completed"
     assert operation["steps"] == [1]
     assert operation.get("step_results", []) == (
@@ -515,32 +517,32 @@ def test_deploy_runs_repository_command_once_from_repository_directory(
     [{"version": version, "kind": "ceratops-sdlc"} for version in (1, 2, 3)]
     + [
         {
-            "version": 4,
+            "version": 6,
             "kind": "ceratops-sdlc",
             "repository": {
-                "capabilities": {},
+                "tools": {},
                 "actions": {"pre-build-checks": {"check-groups": {'source': {
-                        "requires": {"capabilities": []},
+                        "requires": {"tools": []},
                         "steps": [{"run": "python -V"}],
                     }, 'tests': _no_op()}}, },
             },
         },
         {
-            "version": 4,
+            "version": 6,
             "kind": "ceratops-sdlc",
             "repository": {
-                "capabilities": {},
+                "tools": {},
                 "actions": {"pre-build-checks": {"check-groups": {'source': {
-                        "requires": {"capabilities": ["missing"]},
+                        "requires": {"tools": ["missing"]},
                         "steps": [{"run": ["python", "-V"]}],
                     }, 'tests': _no_op()}}, },
             },
         },
         {
-            "version": 4,
+            "version": 6,
             "kind": "ceratops-sdlc",
             "repository": {
-                "capabilities": {
+                "tools": {
                     "python": {
                         "executable": "python",
                         "version-from": {"file": "../outside.toml", "key": "x"},
@@ -568,15 +570,15 @@ def test_prepare_operations_validates_the_whole_sequence_before_execution(
             "apps": {
                 "first": _app(
                     {
-                        "install": _step(
+                        "deploy": _step(
                             "-c", "import pathlib; pathlib.Path('marker').touch()"
                         )
                     }
                 ),
                 "escape": _app(
                     {
-                        "install": {
-                            "requires": {"capabilities": []},
+                        "deploy": {
+                            "requires": {"tools": []},
                             "steps": [
                                 {"run": [sys.executable, "-V"], "cwd": "../outside"}
                             ],
@@ -590,22 +592,22 @@ def test_prepare_operations_validates_the_whole_sequence_before_execution(
         runner.prepare_operations(
             repo,
             [
-                runner.OperationRequest("deliverables.apps.first.actions.install"),
-                runner.OperationRequest("deliverables.apps.escape.actions.install"),
+                runner.OperationRequest("deliverables.apps.first.actions.deploy"),
+                runner.OperationRequest("deliverables.apps.escape.actions.deploy"),
             ],
         )
     result = run_operation_cli(
         repo,
         (
-            "deliverables.apps.first.actions.install",
-            "deliverables.apps.escape.actions.install",
+            "deliverables.apps.first.actions.deploy",
+            "deliverables.apps.escape.actions.deploy",
         ),
     )
     assert result.returncode == 1
     assert not (repo / "marker").exists()
     escaped = run_operation_cli(
         repo,
-        "deliverables.apps.first.actions.install",
+        "deliverables.apps.first.actions.deploy",
         contract=outside / "sdlc.yml",
     )
     assert escaped.returncode == 1
@@ -623,21 +625,21 @@ def test_operation_cli_prevalidates_and_runs_explicit_ids_in_order(
     write_sdlc_contract(
         tmp_path,
         repository={
-            "capabilities": {},
+            "tools": {},
             "actions": {"pre-build-checks": {"check-groups": {'source': _step("a-different-check.py", "check-one"), 'tests': _step("a-different-check.py", "check-two")}}, },
         },
         deliverables={
             "apps": {
                 "sample": _app(
                     {
-                        "install": _step("deploy-other.py", "deployment"),
+                        "deploy": _step("deploy-other.py", "deployment"),
                         "publish": _step("publish-other.py", "publication"),
                     }
                 )
             }
         },
     )
-    names = (DEPLOY + "install", DEPLOY + "publish", DEPLOY + "install")
+    names = (DEPLOY + "deploy", DEPLOY + "publish", DEPLOY + "deploy")
     prepared = run_operation_cli(tmp_path, names, prepare_only=True)
     assert prepared.returncode == 0, prepared.stderr
     assert not (tmp_path / "order.txt").exists()
@@ -724,9 +726,9 @@ def test_execute_prepared_operations_stops_after_failure_with_a_ledger(
     write_sdlc_contract(
         tmp_path,
         repository={
-            "capabilities": {},
+            "tools": {},
             "actions": {"pre-build-checks": {"check-groups": {'source': {
-                    "requires": {"capabilities": []},
+                    "requires": {"tools": []},
                     "steps": [
                         {
                             "run": [
@@ -743,7 +745,7 @@ def test_execute_prepared_operations_stops_after_failure_with_a_ledger(
             "apps": {
                 "sample": _app(
                     {
-                        "install": _step(
+                        "deploy": _step(
                             "-c", "import pathlib; pathlib.Path('deployed').touch()"
                         ),
                     }
@@ -752,7 +754,7 @@ def test_execute_prepared_operations_stops_after_failure_with_a_ledger(
         },
     )
     commit = _repository(tmp_path)
-    failure = run_operation_cli(tmp_path, (CHECK + "pre-build-checks.check-groups.source", DEPLOY + "install"))
+    failure = run_operation_cli(tmp_path, (CHECK + "pre-build-checks.check-groups.source", DEPLOY + "deploy"))
     assert failure.returncode == 1
     evidence = json.loads(failure.stderr)
     assert evidence["status"] == "validation_failed"
@@ -782,7 +784,7 @@ def test_execute_prepared_operations_stops_after_failure_with_a_ledger(
     (tmp_path / "fixed").touch()
     assert run_git(tmp_path, "add", "fixed").returncode == 0
     assert run_git(tmp_path, "commit", "-m", "repair").returncode == 0
-    repaired = run_operation_cli(tmp_path, (CHECK + "pre-build-checks.check-groups.source", DEPLOY + "install"))
+    repaired = run_operation_cli(tmp_path, (CHECK + "pre-build-checks.check-groups.source", DEPLOY + "deploy"))
     assert repaired.returncode == 0, repaired.stderr
     assert len(repaired.stdout) < 2500
     assert "line-" not in repaired.stdout and "xxxx" not in repaired.stdout
@@ -796,7 +798,7 @@ def test_prepared_results_cannot_authorize_a_new_commit(tmp_path: pathlib.Path) 
             "apps": {
                 "sample": _app(
                     {
-                        "install": _step(
+                        "deploy": _step(
                             "-c", "import pathlib; pathlib.Path('deployed').touch()"
                         ),
                     }
@@ -806,7 +808,7 @@ def test_prepared_results_cannot_authorize_a_new_commit(tmp_path: pathlib.Path) 
     )
     _repository(tmp_path)
     prepared = runner.prepare_operations(
-        tmp_path, [runner.OperationRequest(DEPLOY + "install")]
+        tmp_path, [runner.OperationRequest(DEPLOY + "deploy")]
     )
     (tmp_path / "repair").touch()
     assert run_git(tmp_path, "add", "repair").returncode == 0
@@ -840,7 +842,7 @@ def test_ci_operation_rejects_invalid_sources_for_main(
     write_sdlc_contract(
         tmp_path,
         repository={
-            "capabilities": {},
+            "tools": {},
             "actions": {"pre-build-checks": {"check-groups": {"source": _no_op()}}},
         },
     )
@@ -860,7 +862,7 @@ def test_bootstrap_and_ci_handoffs_need_no_skill_runtime(
 
     def skill_handoff(action):
         return {
-            "requires": {"capabilities": []},
+            "requires": {"tools": []},
             "steps": [
                 {
                     "handoff": {
@@ -874,7 +876,7 @@ def test_bootstrap_and_ci_handoffs_need_no_skill_runtime(
     write_sdlc_contract(
         tmp_path,
         repository={
-            "capabilities": {
+            "tools": {
                 "python": {
                     "executable": "not-an-installed-command",
                     "version-from": {
@@ -884,7 +886,7 @@ def test_bootstrap_and_ci_handoffs_need_no_skill_runtime(
                 }
             },
             "actions": {"pre-build-checks": {"check-groups": {'source': _no_op(), 'tests': _no_op()}}, "bootstrap": {
-                    "requires": {"capabilities": ["python"]},
+                    "requires": {"tools": ["python"]},
                     "steps": [{"run": [sys.executable, "-c", "print('setup')"]}],
                 }},
         },
@@ -893,7 +895,7 @@ def test_bootstrap_and_ci_handoffs_need_no_skill_runtime(
                 "ceratops-managed": {
                     "root-dir": "skills/ceratops-managed",
                     "build-after": [],
-                    "actions": {"pre-build-checks": {"check-groups": {'source': skill_handoff("source-validate")}}, "install": skill_handoff("deploy")},
+                    "actions": {"pre-build-checks": {"check-groups": {'source': skill_handoff("source-validate")}}, "deploy": skill_handoff("deploy")},
                 }
             }
         },
@@ -902,11 +904,11 @@ def test_bootstrap_and_ci_handoffs_need_no_skill_runtime(
         tmp_path, "repository.actions.bootstrap", prepare_only=True
     )
     assert result.returncode == 0, result.stderr
-    assert "python" in json.loads(result.stdout)["prerequisites"]["capabilities"]
+    assert "python" in json.loads(result.stdout)["prerequisites"]["tools"]
     result = run_operation_cli(tmp_path, "repository.actions.bootstrap")
     assert result.returncode == 0, result.stderr
     source_check = "deliverables.skills.ceratops-managed.actions.pre-build-checks.check-groups.source"
-    install = "deliverables.skills.ceratops-managed.actions.install"
+    install = "deliverables.skills.ceratops-managed.actions.deploy"
     assert runner.validation_operations(tmp_path, [install]) == [
         "repository.actions.pre-build-checks.check-groups.source",
         "repository.actions.pre-build-checks.check-groups.tests",
@@ -924,10 +926,10 @@ def test_duplicate_yaml_operations_are_rejected_before_execution(
 ) -> None:
     contract = write_sdlc_contract(tmp_path)
     contract.write_text(
-        "version: 4\nkind: ceratops-sdlc\nrepository:\n  capabilities: {}\n"
-        "  actions:\n    validate:\n      requires: {capabilities: []}\n"
+        "version: 6\nkind: ceratops-sdlc\nrepository:\n  tools: {}\n"
+        "  actions:\n    validate:\n      requires: {tools: []}\n"
         "      steps:\n        - run: [python, -V]\n"
-        "    validate:\n      requires: {capabilities: []}\n"
+        "    validate:\n      requires: {tools: []}\n"
         "      no-op: duplicate\n",
         encoding="utf-8",
     )
@@ -941,7 +943,7 @@ def test_validation_selection_rejects_non_gate_action(
 ) -> None:
     write_sdlc_contract(
         tmp_path,
-        deliverables={"apps": {"sample": _app({"install": _step("-V")})}},
+        deliverables={"apps": {"sample": _app({"deploy": _step("-V")})}},
     )
     result = subprocess.run(
         [
@@ -950,7 +952,7 @@ def test_validation_selection_rejects_non_gate_action(
             "--repo-root",
             str(tmp_path),
             "--validation-operation",
-            DEPLOY + "install",
+            DEPLOY + "deploy",
         ],
         capture_output=True,
         text=True,
@@ -964,7 +966,7 @@ def test_validation_parameters_remain_strict(tmp_path: pathlib.Path) -> None:
     write_sdlc_contract(
         tmp_path,
         repository={
-            "capabilities": {},
+            "tools": {},
             "actions": {"pre-build-checks": {"check-groups": {'source': _step("-V"), 'tests': _no_op()}}, },
         },
     )
@@ -1003,8 +1005,8 @@ def test_source_changes_between_steps_prevent_later_mutations(
             "apps": {
                 "sample": _app(
                     {
-                        "install": {
-                            "requires": {"capabilities": []},
+                        "deploy": {
+                            "requires": {"tools": []},
                             "steps": [
                                 {"run": [sys.executable, "-c", mutation]},
                                 {
@@ -1022,7 +1024,7 @@ def test_source_changes_between_steps_prevent_later_mutations(
         },
     )
     _repository(tmp_path)
-    result = run_operation_cli(tmp_path, DEPLOY + "install")
+    result = run_operation_cli(tmp_path, DEPLOY + "deploy")
     assert result.returncode == 1
     assert json.loads(result.stderr)["status"] == "state_changed"
     assert json.loads(result.stderr)["step_results"] == [{"step": 1, "result": RECEIPT}]
@@ -1241,9 +1243,9 @@ def test_tests_only_cli_preserves_declared_parameters(
     write_sdlc_contract(
         tmp_path,
         repository={
-            "capabilities": {},
+            "tools": {},
             "actions": {"pre-build-checks": {"check-groups": {'source': _no_op(), 'tests': {
-                    "requires": {"capabilities": []},
+                    "requires": {"tools": []},
                     "parameters": ["suite"],
                     "steps": [
                         {
@@ -1280,7 +1282,7 @@ def test_completed_validation_binding_is_not_returned_as_pending_handoff(
                 "service": _app(
                     {
                         "pre-build-checks": {"check-groups": {"source": {
-                            "requires": {"capabilities": []},
+                            "requires": {"tools": []},
                             "steps": [
                                 {
                                     "handoff": {
@@ -1291,7 +1293,7 @@ def test_completed_validation_binding_is_not_returned_as_pending_handoff(
                                 }
                             ],
                         }}},
-                        "install": _step("-c", "pass"),
+                        "deploy": _step("-c", "pass"),
                     }
                 )
             }
@@ -1312,7 +1314,7 @@ def test_completed_validation_binding_is_not_returned_as_pending_handoff(
                 "--repo-root",
                 str(tmp_path),
                 "--operation",
-                "deliverables.apps.service.actions.install",
+                "deliverables.apps.service.actions.deploy",
             ]
         )
         == 0
@@ -1337,9 +1339,9 @@ def test_sdlc_launches_native_package_manager_test_command(
     write_sdlc_contract(
         tmp_path,
         repository={
-            "capabilities": {},
+            "tools": {},
             "actions": {"pre-build-checks": {"check-groups": {'source': _no_op(), 'tests': {
-                    "requires": {"capabilities": []},
+                    "requires": {"tools": []},
                     "steps": [{"run": ["npm", "test"]}],
                 }}}, },
         },
@@ -1582,12 +1584,12 @@ def test_sdlc_test_selection_requires_executable_commit_context(
     operation: dict[str, object],
 ) -> None:
     document = {
-        "version": 4,
+        "version": 6,
         "kind": "ceratops-sdlc",
         "repository": {
-            "capabilities": {},
+            "tools": {},
             "actions": {"pre-build-checks": {"check-groups": {'source': _no_op(), 'tests': _no_op()}}, "test-selection": {
-                    "requires": {"capabilities": []},
+                    "requires": {"tools": []},
                     **operation,
                 }},
         },
@@ -1706,16 +1708,15 @@ def test_repository_path_rename_saves_a_failure_report_before_returning(
 
 
 INSTALLER_PROBE = """import hashlib,json,os,pathlib,sys
-if sys.argv[1] == 'file':
-    values=json.loads(pathlib.Path(sys.argv[2]).read_text())
-else:
-    values=dict(zip(('artifact_receipt','package_file','installer_dependencies','destination','version','tag','target'),sys.argv[2:],strict=True))
-    values['installer_dependencies']=json.loads(values['installer_dependencies'])
-    values['operation']='deliverables.packages.claims.actions.install'
+values=dict(zip(('artifact_receipt','artifact_path','installer_dependencies','destination','version','tag','target'),sys.argv[1:],strict=True))
+assert values['destination'].startswith('/DIR=')
+values['destination']=values['destination'][5:]
+values['installer_dependencies']=json.loads(values['installer_dependencies'])
+values['operation']='deliverables.packages.claims.actions.deploy'
 fault=os.environ.get('CERATOPS_TEST_INSTALL_FAILURE')
 if fault == 'before':
     print('interrupted before installation',file=sys.stderr); sys.exit(17)
-package=pathlib.Path(values['package_file']); content=package.read_bytes()
+package=pathlib.Path(values['artifact_path']); content=package.read_bytes()
 assert pathlib.Path(values['artifact_receipt']).is_file()
 assert all(pathlib.Path(name).is_file() for name in values['installer_dependencies'])
 destination=pathlib.Path(values['destination']); destination.mkdir(parents=True,exist_ok=True)
@@ -1734,10 +1735,9 @@ print(json.dumps({'schema':'ceratops-deployment-result.v1','status':'passed',
 """
 
 
-@pytest.mark.parametrize("input_mode", ["arguments", "file"])
 @pytest.mark.parametrize("entrypoint", ["callable", "cli"])
-def test_accepted_package_install_inputs(tmp_path, monkeypatch, input_mode, entrypoint):
-    """Install consumes the requested receipt, including dependencies, without Build."""
+def test_accepted_package_deploy_parameters(tmp_path, monkeypatch, entrypoint):
+    """Deploy consumes the requested receipt, including dependencies, without Build."""
     import hashlib
     from unittest.mock import Mock, patch
     from tests.repository_lifecycle.test_sdlc_handoffs import (
@@ -1746,27 +1746,26 @@ def test_accepted_package_install_inputs(tmp_path, monkeypatch, input_mode, entr
 
     repo, _commit = _versioned_repository(tmp_path)
     reference = "deliverables.packages.claims"
-    operation = reference + ".actions.install"
+    operation = reference + ".actions.deploy"
     key, target = "members/packages/claims", "python-3.14-windows"
     _write_fixture_bytes(repo, "scripts/install.py", INSTALLER_PROBE.encode())
-    arguments = (["{install_input_file}"] if input_mode == "file" else [
-        "{artifact_receipt}", "{package_file}", "{installer_dependencies}",
-        "{destination}", "{version}", "{tag}", "{target}"])
+    names = ["artifact_receipt", "artifact_path", "installer_dependencies", "destination", "version", "tag", "target"]
+    arguments = ["/DIR={{parameters.destination}}" if name == "destination"
+                 else "{{parameters." + name + "}}" for name in names]
     forbidden = {"requires": {"tools": []}, "steps": [{"run": [sys.executable, "-c", "raise SystemExit('Install must not build or test')"]}]}
-    install = {"requires": {"tools": []}, "install-inputs": "accepted-build",
-               "parameters": ["target", "destination"], "result-schema": "ceratops-deployment-result.v1",
-               "steps": [{"run": [sys.executable, "scripts/install.py", input_mode, *arguments]}]}
-    contract = {"version": 5, "kind": "ceratops-sdlc", "repository": {"tools": {},
+    deploy = {"requires": {"tools": []}, "parameters": names, "result-schema": "ceratops-deployment-result.v1",
+              "steps": [{"run": [sys.executable, "scripts/install.py", *arguments]}]}
+    contract = {"version": 6, "kind": "ceratops-sdlc", "repository": {"tools": {},
                 "actions": {"pre-build-checks": {"check-groups": {"source": forbidden}}}},
                 "deliverables": {"packages": {"claims": {
                     "root-dir": "src", "project": "pyproject.toml", "build-after": [],
                     "artifact": {"type": "python-wheel", "distribution": "claims", "output-directory": "dist", "filename-pattern": "*.whl"},
-                    "actions": {"build": forbidden, "post-build-checks": {"check-groups": {"contents": forbidden}}, "install": install}}}}}
+                    "actions": {"build": forbidden, "post-build-checks": {"check-groups": {"contents": forbidden}}, "deploy": deploy}}}}}
     _write_fixture_bytes(repo, ".ceratops/sdlc/sdlc.yml", json.dumps(contract).encode())
     assert not contracts.validation_errors(contract)
     for field, value in [("install-inputs", True), ("parameters", ["target"]), ("result-schema", "ceratops-builder-output")]:
         changed = json.loads(json.dumps(contract))
-        changed["deliverables"]["packages"]["claims"]["actions"]["install"][field] = value
+        changed["deliverables"]["packages"]["claims"]["actions"]["deploy"][field] = value
         assert contracts.validation_errors(changed)
     assert run_git(repo, "add", ".").returncode == 0
     assert run_git(repo, "commit", "-m", "package installer").returncode == 0
@@ -1826,15 +1825,16 @@ def test_accepted_package_install_inputs(tmp_path, monkeypatch, input_mode, entr
     assert expected["tag"] == older["tag"] and len(expected["installer_dependencies"]) == 1
     assert expected == runner.prepare_operations(repo, [runner.OperationRequest(operation, {
         "target": target, "destination": str(destination)})], accepted_builds=[older])[0].installation
-    # An interrupted command-input write is discarded on fresh preparation.
-    if prepared.install_input_file:
-        prepared.install_input_file.write_bytes(b'{unfinished')
-        prepared = runner.prepare_operations(repo, [request])[0]
-        assert json.loads(prepared.install_input_file.read_text()) == expected
-        with patch.object(runner, "run_progress_command", Mock(side_effect=KeyboardInterrupt)):
-            with pytest.raises(KeyboardInterrupt):
-                runner.execute_prepared_operation(prepared)
-        assert not prepared.install_input_file.exists() and not destination.exists()
+    assert prepared.steps[0].argv is not None
+    assert f"/DIR={destination}" in prepared.steps[0].argv
+    with patch.object(runner, "run_progress_command", Mock(side_effect=KeyboardInterrupt)):
+        with pytest.raises(KeyboardInterrupt):
+            runner.execute_prepared_operation(prepared)
+    assert not destination.exists()
+    with pytest.raises(runner.OperationError, match="missing destination"):
+        runner.prepare_operations(repo, [runner.OperationRequest(operation, {"version": parameters["version"]})])
+    with pytest.raises(runner.OperationError, match="unexpected artifact_path"):
+        runner.prepare_operations(repo, [runner.OperationRequest(operation, {**parameters, "artifact_path": "untrusted"})])
 
     from github_pr_workflow.command import write_failure_report
     old_deploy = write_failure_report(None, repo_root=repo, action="deploy", failures={"other.install": "failed"})
@@ -1854,8 +1854,6 @@ def test_accepted_package_install_inputs(tmp_path, monkeypatch, input_mode, entr
         else:
             assert json.loads((destination / "inputs.json").read_text()) == expected
             assert (destination / "effects").read_text() == "x"
-        if input_mode == "file":
-            assert not prepared.install_input_file.exists()
     missing_destination = tmp_path / "must not be created"
     base = {"target": target, "destination": str(missing_destination)}
     with pytest.raises((runner.OperationError, results.StepResultError), match="explicit version"):
@@ -1866,7 +1864,7 @@ def test_accepted_package_install_inputs(tmp_path, monkeypatch, input_mode, entr
         runner.prepare_operations(repo, [request], accepted_builds=[accepted[1]])
     with pytest.raises(runner.OperationError, match="files differ"):
         runner.prepare_operations(repo, [request], artifacts={reference: ["unrelated.txt"]})
-    package = pathlib.Path(expected["package_file"])
+    package = pathlib.Path(expected["artifact_path"])
     original = package.read_bytes()
     package.write_bytes(b"changed package")
     with pytest.raises(results.StepResultError):

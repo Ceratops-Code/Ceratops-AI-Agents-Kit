@@ -340,16 +340,8 @@ def install_bundle_manifest(bundle_root: pathlib.Path) -> None:
         / "schemas"
     )
     installed_schemas.mkdir(parents=True, exist_ok=True)
-    for schema_name in ("sdlc.v4.schema.json", "sdlc.v5.schema.json"):
-        shutil.copy2(
-            ROOT
-            / "skills"
-            / "ceratops-repo-lifecycle"
-            / "references"
-            / "schemas"
-            / schema_name,
-            installed_schemas / schema_name,
-        )
+    schema = ROOT / "skills/ceratops-repo-lifecycle/references/schemas/sdlc.v6.schema.json"
+    shutil.copy2(schema, installed_schemas / schema.name)
 
     (bundle_root / RUNTIME_MANIFEST).write_text(
         json.dumps(

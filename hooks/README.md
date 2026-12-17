@@ -110,7 +110,7 @@ uses ripgrep from its own environment.
 Use the skill's create action to lock, review, and package
 `mcp-servers/source_search_mcp/` through the installed manager. Use its install
 action for that registered release.
-The repository's `deliverables.mcp-servers.source_search_mcp.actions.install`
+The repository's `deliverables.mcp-servers.source_search_mcp.actions.deploy`
 entry routes local delivery through that same lifecycle action.
 MCP server identifiers keep the exact project name, including underscores;
 other SDLC deliverable names remain hyphenated.

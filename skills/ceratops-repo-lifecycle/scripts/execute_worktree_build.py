@@ -245,7 +245,7 @@ def prepare_package_versions(root, contract, declarations, versions, *, targets,
         if candidate.name == 'pyproject.toml' and candidate.is_file():
             projects[reference] = candidate.resolve()
             manifests.add(candidate.resolve())
-    for tool in contract.get('repository', {}).get('tools', contract.get('repository', {}).get('capabilities', {})).values():
+    for tool in contract.get('repository', {}).get('tools', {}).values():
         source = tool.get('version-from', {})
         if isinstance(source, Mapping) and str(source.get('file', '')).endswith('pyproject.toml'):
             manifests.add((root / source['file']).resolve())
@@ -590,16 +590,14 @@ def execute_build(
                                 **(promotion_parameters or {}), 'target': target}))
             requested_operations = [item.operation for item in requests]
             if run_delivery and requests and all(
-                    entries.get(request.operation, {}).get("install-inputs") == "accepted-build" for request in requests):
-                # Standalone Install consumes an explicit accepted version. It is
+                    request.operation.endswith(".actions.deploy") and operations.DEPLOY_ARTIFACT_INPUTS.intersection(
+                        entries.get(request.operation, {}).get("parameters", [])) for request in requests):
+                # Standalone Deploy consumes an explicit accepted version. It is
                 # never a request for prerequisite builds or source/test checks.
                 installs = operations.prepare_operations(root, requests, contract_path, context=context, artifacts=artifacts)
                 if expected_commit is not None:
                     operations.require_clean_commit(root, expected_commit)
                 if prepare_only:
-                    for item in installs:
-                        if item.install_input_file is not None:
-                            item.install_input_file.unlink(missing_ok=True)
                     return {"status": "prepared", "operations": requested_operations}
                 result = operations.execute_prepared_operations(installs, report_directory=report_directory,
                     diagnostic_owner=diagnostic_owner, successful_results=successful_results)

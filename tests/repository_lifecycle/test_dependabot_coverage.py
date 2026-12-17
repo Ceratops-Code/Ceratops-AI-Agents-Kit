@@ -81,7 +81,7 @@ class DependabotCoverageTests(unittest.TestCase):
                 target.write_text("fixture", encoding="utf-8")
             subprocess.run(["git", "add", "code/asar/node_modules/vendor/build.sln"], cwd=root, check=True)
             contract = load_validation_contract()
-            sdlc = {"version": 4, "repository": {"actions": {}}, "deliverables": {}}
+            sdlc = {"version": 6, "repository": {"actions": {}}, "deliverables": {}}
             for _ in range(2):
                 self.assertEqual(_validation_coverage_errors(root, sdlc, contract), [])
             (root / "owned.sh").write_text("echo owned\n", encoding="utf-8")

@@ -104,7 +104,7 @@
       "additionalProperties": false,
       "required": [
         "pre-build-checks",
-        "install"
+        "deploy"
       ],
       "properties": {
         "pre-build-checks": {
@@ -128,7 +128,7 @@
             }
           }
         },
-        "install": {
+        "deploy": {
           "$ref": "#/$defs/managed_skill_action"
         }
       }

@@ -10,9 +10,7 @@ import sys
 import time
 
 import pytest
-import yaml
 
-from tests.repository_lifecycle.support import fixture_with_tools
 
 from tests.skill_lifecycle.support import (
     BOOTSTRAP,
@@ -77,18 +75,8 @@ def test_bootstrap_full_install_materializes_lifecycle_bundle_with_source_runtim
         assert (installed_sections / "core.md").is_file()
         assert (installed_sections / "multi-action-skill.md").is_file()
         assert not (installed_skill / "skills" / "sections").exists()
-    assert (
-        installed_lifecycle
-        / "references"
-        / "schemas"
-        / "sdlc.v4.schema.json"
-    ).is_file()
-    assert (
-        installed_lifecycle
-        / "references"
-        / "schemas"
-        / "sdlc.v5.schema.json"
-    ).is_file()
+    schemas = installed_lifecycle / "references" / "schemas"
+    assert [path.name for path in schemas.glob("sdlc.*.schema.json")] == ["sdlc.v6.schema.json"]
     assert (
         installed_lifecycle / "scripts" / COMPATIBILITY_ENGINE / "__main__.py"
     ).is_file()
@@ -127,11 +115,6 @@ def test_bootstrap_full_install_materializes_lifecycle_bundle_with_source_runtim
         assert checked.returncode == 0, checked.stderr
     target_repo = tmp_path / "installed-bundle-target"
     create_compatible_repo(target_repo, "stale/source", ["alpha-tool"])
-    contract_path = target_repo / ".ceratops/sdlc/sdlc.yml"
-    contract = fixture_with_tools(yaml.safe_load(contract_path.read_text(encoding="utf-8")))
-    template = REPOSITORY_LIFECYCLE_SOURCE / "references/templates/sdlc.yml.tmpl"
-    contract["version"] = yaml.safe_load(template.read_text(encoding="utf-8"))["version"]
-    contract_path.write_text(yaml.safe_dump(contract, sort_keys=False), encoding="utf-8")
     prepare_script_environment(target_repo)
     prepare_linked_worktree(target_repo)
     shutil.rmtree(target_repo / "skills" / "sections")
@@ -228,11 +211,6 @@ def test_lifecycle_only_installed_bundle_materializes_compatible_repo(
     )
     assert installed.returncode == 0, installed.stderr
     create_compatible_repo(target_repo, "stale/source", ["alpha-tool"])
-    contract_path = target_repo / ".ceratops/sdlc/sdlc.yml"
-    contract = fixture_with_tools(yaml.safe_load(contract_path.read_text(encoding="utf-8")))
-    template = REPOSITORY_LIFECYCLE_SOURCE / "references/templates/sdlc.yml.tmpl"
-    contract["version"] = yaml.safe_load(template.read_text(encoding="utf-8"))["version"]
-    contract_path.write_text(yaml.safe_dump(contract, sort_keys=False), encoding="utf-8")
     prepare_script_environment(target_repo)
     prepare_linked_worktree(target_repo)
     shutil.rmtree(target_repo / "skills" / "sections")
@@ -403,13 +381,13 @@ def test_shared_skill_python_environment_reuses_lock_and_repairs_missing_package
     )
     (repository / ".ceratops/sdlc").mkdir(parents=True)
     (repository / ".ceratops/sdlc/sdlc.yml").write_text(json.dumps({
-        "version": 4, "kind": "ceratops-sdlc", "repository": {
-            "capabilities": {},
+        "version": 6, "kind": "ceratops-sdlc", "repository": {
+            "tools": {},
             "actions": {"pre-build-checks": {"check-groups": {'source': {
-                    "requires": {"capabilities": []},
+                    "requires": {"tools": []},
                     "steps": [{"run": [uv, "run", "--project", "scripts", "--locked", "python", "scripts/probe.py"]}],
                 }, 'tests': {
-                    "requires": {"capabilities": []},
+                    "requires": {"tools": []},
                     "no-op": "Environment boundary fixture.",
                 }}}, },
         },

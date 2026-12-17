@@ -28,6 +28,7 @@ import sdlc_results
 import store_artifacts
 import yaml
 from ceratops_repo_compatibility_engine.sdlc_contract_validation import (
+    DEPLOY_ARTIFACT_INPUTS,
     deliverable_source_files,
     load_contract,
     operation_entries,
@@ -130,7 +131,7 @@ def prepare_build_operations(root, requests, contract_path=None, *, context="ski
             request = replace(request, parameters_if_declared={key: value for key, value in parameters.items()
                               if key not in (request.parameters or {})})
         items = operations.prepare_operations(root, [request], contract_path, context=context, artifacts=artifacts,
-                                               defer_install_inputs=True, defer_build_parameters=True)
+                                               defer_deploy_inputs=True, defer_build_parameters=True)
         required_checks = {name for name in entries
                            if operations.operation_category(name) in {"pre-build-checks", "post-build-checks"}
                            and (name == request.operation or name.startswith(request.operation + ".check-groups."))}
@@ -165,7 +166,8 @@ def prepare_build_operations(root, requests, contract_path=None, *, context="ski
                 caller_values = {**(request.parameters_if_declared or {}), **(request.parameters or {})}
                 request_parameters = {key: value for key, value in caller_values.items()
                                       if key not in {"version", "artifact_directory"}}
-                if (action.get("install-inputs") == "accepted-build"
+                if (request.operation.endswith(".actions.deploy")
+                        and DEPLOY_ARTIFACT_INPUTS.intersection(action.get("parameters", []))
                         and reference == request.operation.rsplit(".actions.", 1)[0]
                         and "version" in caller_values):
                     request_parameters["version"] = caller_values["version"]
@@ -384,7 +386,7 @@ def collect_build_details(item, *, recorded_parameters=None):
 
     contract = operations.read_repository_contract(item.repo_root, item.contract_path)
     action = operation_entries(contract)[item.operation]
-    required = item.prerequisites.get("tools", item.prerequisites.get("capabilities", {}))
+    required = item.prerequisites.get("tools", {})
     declaration = {
         "tools": list(required),
         "tool-declarations": required,
@@ -520,7 +522,7 @@ def recorded_build(item, inputs, *, supplier_results=(), require_artifacts=True,
             build = product.get("actions", {}).get("build", {})
             pending_sources.extend(build.get("uses-artifacts", []))
             prerequisites = operations.operation_prerequisites(contract, provider + ".actions.build")
-            required = prerequisites.get("tools", prerequisites.get("capabilities", {}))
+            required = prerequisites.get("tools", {})
             sources = set(deliverable_source_files(root, product, include_deleted=True))
             sources.update(tool["version-from"]["file"] for tool in required.values() if "version-from" in tool)
             if "root-dir" in old_product:
@@ -1099,7 +1101,7 @@ def execute_sdlc_operations(
                 else:
                     target_key = (reference, item.build_target or dict(item.parameters).get("target", "native"))
                     records_receipt = build_context is not None and target_key in build_context["prepared"]
-                    required_tools = item.prerequisites.get("tools", item.prerequisites.get("capabilities", {}))
+                    required_tools = item.prerequisites.get("tools", {})
                     if records_receipt or any("version" in tool for tool in required_tools.values()):
                         # Bind the measured compiler to this attempt before it produces files.
                         item = replace(item, build_details=collect_build_details(item))

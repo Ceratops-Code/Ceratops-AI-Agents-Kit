@@ -898,11 +898,12 @@ def direct_source_check(check: dict[str, object]) -> tuple[str, list[str]]:
 def source_check_results(check: dict[str, object], tool: str) -> dict[str, object]:
     """Bind generated check receipts to the files and tools the command reads."""
     return {
-        "result-owner": "operation",
-        "product-inputs": check["result-inputs"],
-        "check-inputs": [".ceratops/sdlc/sdlc.yml", ".gitattributes"],
-        "dependencies": ["scripts/pyproject.toml", "scripts/uv.lock"] if tool == "uv" else [],
-        "tools": ["node", tool] if tool in {"npm", "pnpm"} else [tool],
+        "tracked-files": check["result-inputs"],
+        "tracked-setup-files": [
+            ".ceratops/sdlc/sdlc.yml", ".gitattributes",
+            *([{"required": "scripts/pyproject.toml"}, {"required": "scripts/uv.lock"}] if tool == "uv" else []),
+        ],
+        "tracked-tools": ["node", tool] if tool in {"npm", "pnpm"} else [tool],
     }
 
 

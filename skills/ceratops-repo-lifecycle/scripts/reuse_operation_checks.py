@@ -1,6 +1,6 @@
 """Plan unchanged-input check reuse and bind declared runners to durable results.
 
-SDLC's optional ``check-results`` declaration binds one command to its input
+SDLC's optional ``result-reusal`` declaration binds one command to its input
 map. A runner can report its own results, or the operation owner can record
 the observed exit status and a JUnit case for an unmodified tool command.
 """
@@ -67,16 +67,34 @@ def _matches(path: str, pattern: str) -> bool:
         pattern.startswith("**/") and fnmatch.fnmatchcase(path, pattern[3:]))
 
 
-def _inventory(root: pathlib.Path, patterns: list[str], files: list[str]) -> dict[str, Any]:
-    selected = {path for path in files if any(_matches(path, rule) for rule in patterns)}
-    selected.update(rule for rule in patterns if not any(char in rule for char in "*?["))
+def _inventory(root: pathlib.Path, selection: list[str] | dict[str, Any], files: list[str]) -> dict[str, Any]:
+    """Expand patterns or read literal NUL-separated paths before hashing."""
+    if isinstance(selection, dict):
+        command = selection["run"]
+        try:
+            result = subprocess.run(command, cwd=root, capture_output=True, check=False)
+        except OSError as exc:
+            raise ValueError(f"Cannot start tracked-files selector {command!r} in {root}: {exc}") from exc
+        if result.returncode:
+            raise ValueError(
+                f"tracked-files selector {command!r} in {root} exited {result.returncode}: "
+                f"stdout={result.stdout[:512] or '<absent>'!r}, stderr={result.stderr[-1024:] or '<absent>'!r}")
+        if result.stdout and not result.stdout.endswith(b"\0"):
+            raise ValueError("tracked-files selector must terminate each path with NUL.")
+        selected = {os.fsdecode(value) for value in result.stdout.split(b"\0")[:-1]}
+    else:
+        selected = {path for path in files if any(_matches(path, rule) for rule in selection)}
+        selected.update(rule for rule in selection if not any(char in rule for char in "*?["))
     selected.discard(REPOSITORY_CHECK_SUMMARY_PATH)
     output = {}
     for name in sorted(selected):
         path = root / name
-        if not path.resolve().is_relative_to(root):
-            raise ValueError("Check input escapes its repository.")
+        if (not name or pathlib.PureWindowsPath(name).anchor or ".." in pathlib.PurePath(name).parts
+                or path.resolve() != path or not path.is_relative_to(root)):
+            raise ValueError(f"Check input escapes its repository or is redirected: {name!r}")
         output[name] = _digest(path)
+        if isinstance(selection, dict) and output[name] is None:
+            raise ValueError(f"Selected check input is missing: {name}")
     if not output:
         raise ValueError("Declared check inputs have no owned files; input ownership is incomplete.")
     return output
@@ -124,29 +142,50 @@ def collect_check_inputs(prepared: Any, declaration: dict[str, Any]) -> dict[str
     """Capture the complete declared operation identity before its callback."""
     root = prepared.repo_root.resolve()
     if len(prepared.steps) != 1 or prepared.steps[0].argv is None:
-        raise ValueError("check-results requires exactly one declared runner command.")
+        raise ValueError("result-reusal requires exactly one declared runner command.")
     argv = prepared.steps[0].argv
     files = sorted(set(_git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0")) - {""})
-    products = _inventory(root, declaration["product-inputs"], files)
-    checks = _inventory(root, declaration["check-inputs"], files)
-    dependencies = {name: _digest(root / name) for name in declaration.get("dependencies", [])}
+    selection = declaration["tracked-files"]
+    products = _inventory(root, selection, files)
+    setup = declaration["tracked-setup-files"]
+    patterns = [item for item in setup if isinstance(item, str)]
+    required = [item["required"] for item in setup if isinstance(item, dict)]
+    checks = _inventory(root, patterns or required, files)
+    if any((root / name).resolve() != root / name for name in required):
+        raise ValueError("A required setup file is redirected outside its declared path.")
+    dependencies = {name: _digest(root / name) for name in required}
     if any(value is None for value in dependencies.values()):
         raise ValueError("Declared check dependency is unavailable.")
+    # The result protocol is independent of YAML syntax. Keep the exact evidence
+    # shape used by repository reporters and previous accepted builds.
+    rules: dict[str, Any] = {
+        "product-inputs": sorted(products) if isinstance(selection, dict) else selection,
+        "check-inputs": patterns or required,
+    }
+    if isinstance(selection, dict):
+        rules["selector"] = selection["run"]
+    if required:
+        rules["dependencies"] = required
+    for field, key in (("tracked-env-variables", "environment"), ("tracked-tools", "tools")):
+        if field in declaration:
+            rules[key] = declaration[field]
+    if not declaration.get("command-reports-results", False):
+        rules["result-owner"] = "operation"
     # The repository runner reuses these rules when it observes the selected tools.
     requirements = getattr(prepared, "prerequisites", {})
-    required_tools = requirements.get("tools", requirements.get("capabilities", {}))
+    required_tools = requirements.get("tools", {})
     observation_rules = {name: {"executable": tool["executable"], "version": tool["version"]}
                          for name, tool in required_tools.items() if "version" in tool}
     if observation_rules:
-        declaration = {**declaration, "tool-declarations": observation_rules}
-    environment = _environment(root, argv, declaration)
+        rules["tool-declarations"] = observation_rules
+    environment = _environment(root, argv, rules)
     qualification = prepared.qualification_level
     context = {
         "schema": CONTEXT_SCHEMA, "group": prepared.operation,
         "scope": {"operation": prepared.operation, "stage": prepared.category,
                   "worktree": hashlib.sha256(str(root).encode()).hexdigest(),
                   "cwd": prepared.steps[0].cwd.relative_to(root).as_posix(),
-                  "inputRules": declaration},
+                  "inputRules": rules},
         "qualificationLevel": qualification,
         "workVersion": prepared.commit or _git(root, "rev-parse", "HEAD").strip(),
         "checkVersion": hashlib.sha256(canonical({"files": checks, "argv": argv})).hexdigest(),

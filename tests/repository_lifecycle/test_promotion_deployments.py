@@ -11,7 +11,6 @@ import pytest
 
 from tests.repository_lifecycle.support import (
     PROMOTE_REPOSITORY,
-    fixture_with_tools,
     prepare_divergent_promotion_repo,
     prepare_repository_lifecycle_repo,
 )
@@ -160,13 +159,13 @@ def test_promotion_repeats_interrupted_git_effects(
     [
         (["--no-run-operation"], False, False, None, None, None, None, None),
         (
-            ["--run-operation", "deliverables.apps.sample.actions.install"],
+            ["--run-operation", "deliverables.apps.sample.actions.deploy"],
             False,
             False,
             None,
             {
                 "status": "completed",
-                "operation": "deliverables.apps.sample.actions.install",
+                "operation": "deliverables.apps.sample.actions.deploy",
                 "steps": [1],
             },
             False,
@@ -174,13 +173,13 @@ def test_promotion_repeats_interrupted_git_effects(
             False,
         ),
         (
-            ["--run-operation", "deliverables.apps.sample.actions.install"],
+            ["--run-operation", "deliverables.apps.sample.actions.deploy"],
             False,
             True,
             None,
             {
                 "status": "completed",
-                "operation": "deliverables.apps.sample.actions.install",
+                "operation": "deliverables.apps.sample.actions.deploy",
                 "steps": [1],
             },
             True,
@@ -188,13 +187,13 @@ def test_promotion_repeats_interrupted_git_effects(
             False,
         ),
         (
-            ["--run-operation", "deliverables.apps.sample.actions.install"],
+            ["--run-operation", "deliverables.apps.sample.actions.deploy"],
             False,
             True,
             "ceratops-skill-lifecycle/deploy",
             {
                 "status": "completed",
-                "operation": "deliverables.apps.sample.actions.install",
+                "operation": "deliverables.apps.sample.actions.deploy",
                 "steps": [1],
                 "handoff": "ceratops-skill-lifecycle/deploy",
                 "handoff_inputs": {},
@@ -255,7 +254,7 @@ def test_promote_repository_requires_an_explicit_deployment_choice(
         assert "operation_report" not in failure
         assert failure["completed_operations"] == []
         assert failure["pending_operations"] == [
-            "deliverables.apps.sample.actions.install"
+            "deliverables.apps.sample.actions.deploy"
         ]
         assert failure["results"][0]["steps"] == [1]
         assert not failure["results"][0].get("handoff_completed")
@@ -360,7 +359,7 @@ def test_promote_and_deploy_does_not_inject_base_revision(
             "--source-branch",
             "approved-second",
             "--run-operation",
-            "deliverables.apps.sample.actions.install",
+            "deliverables.apps.sample.actions.deploy",
         ],
         capture_output=True,
         text=True,
@@ -451,7 +450,7 @@ def test_promote_and_deploy_rejects_operation_created_repository_work(
             "--source-branch",
             "approved",
             "--run-operation",
-            "deliverables.apps.sample.actions.install",
+            "deliverables.apps.sample.actions.deploy",
         ],
         capture_output=True,
         text=True,
@@ -483,7 +482,7 @@ def test_composed_shipping_preserves_caller_identity_at_delegation(tmp_path, mon
     requested = repo if caller == "primary" else nested if caller == "subdirectory" else workspace
     args = module["build_parser"]().parse_args([
         "--repo-root", str(requested), "--source-branch", "active-task", "--ship-after-promotion",
-        "--deploy-operation", "deliverables.apps.sample.actions.install", "--parameter", "destination=local path",
+        "--deploy-operation", "deliverables.apps.sample.actions.deploy", "--parameter", "destination=local path",
     ])
     commit = run_git(workspace, "rev-parse", "HEAD").stdout.strip()
     original_branch = run_git(workspace, "branch", "--show-current").stdout.strip()
@@ -496,7 +495,7 @@ def test_composed_shipping_preserves_caller_identity_at_delegation(tmp_path, mon
         assert request.diagnostic_owner == (requested, "ship")
         assert not hasattr(request, "preserve_worktree")
         with request.deployment_timer():
-            assert request.deploy_operation == ["deliverables.apps.sample.actions.install"]
+            assert request.deploy_operation == ["deliverables.apps.sample.actions.deploy"]
             assert request.parameter == ["destination=local path"]
         if outcome == "failed":
             raise owner.RepositoryShipError("remote gate refused")
@@ -536,19 +535,19 @@ def _prepare_failed_install(tmp_path, monkeypatch, *, linked=False, action="depl
     command = importlib.import_module("github_pr_workflow.command")
     primary = _registered_skill_fixture(tmp_path, monkeypatch)
     contract = primary / ".ceratops/sdlc/sdlc.yml"
-    data = fixture_with_tools(json.loads(contract.read_bytes()))
-    data["version"] = 5
+    data = json.loads(contract.read_bytes())
+    data["version"] = 6
     skill = data["deliverables"]["skills"]["claims-catalog-invoice"]
     skill["build-after"] = []
-    del skill["actions"]["install"]["steps"][0]["handoff"]["inputs"]["prerequisite-packages"]
+    del skill["actions"]["deploy"]["steps"][0]["handoff"]["inputs"]["prerequisite-packages"]
     config_path = ".ceratops/sdlc/sdlc.yml"
     del skill["actions"]["pre-build-checks"]["check-groups"]["source"]["steps"][0]["handoff"]["inputs"]["prerequisite-packages"]
     data["repository"]["actions"]["pre-build-checks"]["check-groups"]["source"] = {
         "requires": {"tools": []},
         "steps": [{"run": [sys.executable, "-c",
                            "from pathlib import Path; p = Path('ran.txt'); p.write_text(p.read_text() + 'x' if p.exists() else 'x')"]}],
-        "check-results": {"result-owner": "operation", "product-inputs": [config_path],
-                          "check-inputs": [config_path], "tools": []},
+        "result-reusal": {"tracked-files": [config_path],
+                          "tracked-setup-files": [config_path], "tracked-tools": []},
     }
     contract.write_text(json.dumps(data))
     assert run_git(primary, "commit", "-am", "Use a standalone skill installer").returncode == 0
@@ -557,11 +556,11 @@ def _prepare_failed_install(tmp_path, monkeypatch, *, linked=False, action="depl
         source = tmp_path / "worktrees" / primary.name / "installer-source"
         assert run_git(primary, "worktree", "add", "-b", "installer-source", str(source)).returncode == 0
         _typed_contract(source)  # Git omits empty fixture directories.
-        del skill["actions"]["install"]
+        del skill["actions"]["deploy"]
         contract.write_text(json.dumps(data))
         assert run_git(primary, "commit", "-am", "Change the primary checkout only").returncode == 0
 
-    operation = "deliverables.skills.claims-catalog-invoice.actions.install"
+    operation = "deliverables.skills.claims-catalog-invoice.actions.deploy"
     task = tmp_path / "tmp" / primary.name / source.name
     task.mkdir(parents=True)
     monkeypatch.setenv("CERATOPS_TASK_TEMP_ROOT", str(tmp_path / "tmp"))
@@ -582,11 +581,11 @@ def _prepare_failed_install(tmp_path, monkeypatch, *, linked=False, action="depl
     assert not (source / "calls.jsonl").exists()
     assert command.write_operation_report(task, failed, repo_root=source, action=action) is None
     report = command.write_operation_report(task, {
-        "status": "operation_failed", "operation": "deliverables.skills.previous.actions.install",
+        "status": "operation_failed", "operation": "deliverables.skills.previous.actions.deploy",
         "message": "Earlier deployment failed",
     }, repo_root=source, action=action)
     unrelated = command.write_operation_report(task, {
-        "status": "operation_failed", "operation": "deliverables.skills.other.actions.install",
+        "status": "operation_failed", "operation": "deliverables.skills.other.actions.deploy",
     }, repo_root=source, action="promote")
     assert report != unrelated
     binding.write_bytes(original)
@@ -675,8 +674,8 @@ def test_standalone_success_cannot_clear_a_later_install_failure(tmp_path, monke
     assert unrelated.read_bytes() == retained
 
 
-def test_promotion_passes_accepted_package_to_install(tmp_path, monkeypatch):
-    """Plain Promote builds; deployment and standalone Install use that receipt."""
+def test_promotion_passes_accepted_package_to_deploy(tmp_path, monkeypatch):
+    """Plain Promote builds; deployment and standalone Deploy use that receipt."""
     from unittest.mock import Mock
 
     from tests.repository_lifecycle.support import run_operation_cli
@@ -691,7 +690,7 @@ def test_promotion_passes_accepted_package_to_install(tmp_path, monkeypatch):
     (repo / "scripts/install.py").write_text(INSTALLER_PROBE, encoding="utf-8")
     contract_path = repo / ".ceratops/sdlc/sdlc.yml"
     contract = json.loads(contract_path.read_text())
-    operation = "deliverables.packages.claims.actions.install"
+    operation = "deliverables.packages.claims.actions.deploy"
     package_actions = contract["deliverables"]["packages"]["claims"]["actions"]
     for action, parameter, expected_value in (
         (contract["repository"]["actions"]["pre-build-checks"]["check-groups"]["source"], "source_profile", "lint"),
@@ -701,27 +700,29 @@ def test_promotion_passes_accepted_package_to_install(tmp_path, monkeypatch):
         action.setdefault("parameters", []).append(parameter)
         action["steps"].insert(0, {"run": [sys.executable, "-c", "import sys; assert sys.argv[1] == sys.argv[2]",
                                            "{" + parameter + "}", expected_value]})
-    package_actions["install"] = {
-        "requires": {"tools": []}, "install-inputs": "accepted-build",
-        "parameters": ["target", "destination"], "result-schema": "ceratops-deployment-result.v1",
-        "steps": [{"run": [sys.executable, "scripts/install.py", "file", "{install_input_file}"]}],
+    inputs = ["artifact_receipt", "artifact_path", "installer_dependencies", "destination", "version", "tag", "target"]
+    package_actions["deploy"] = {
+        "requires": {"tools": []}, "parameters": inputs, "result-schema": "ceratops-deployment-result.v1",
+        "steps": [{"run": [sys.executable, "scripts/install.py", *[
+            "/DIR={{parameters.destination}}" if name == "destination" else "{{parameters." + name + "}}"
+            for name in inputs]]}],
     }
-    app_install = "deliverables.apps.viewer.actions.install"
+    app_install = "deliverables.apps.viewer.actions.deploy"
     contract["deliverables"].setdefault("apps", {})["viewer"] = {
         "root-dir": "src", "manifest": "pyproject.toml",
         "build-after": ["deliverables.packages.claims"],
         "actions": {
             "pre-build-checks": {"check-groups": {
                 "source": {"requires": {"tools": []}, "no-op": "The package build checks the source."}}},
-            "install": {
-                "requires": {"tools": []}, "parameters": ["target", "destination"],
+            "deploy": {
+                "requires": {"tools": []}, "parameters": ["artifacts", "destination"],
                 "steps": [{"run": [sys.executable, "-c",
                     "import json,pathlib,sys\n"
                     "files=json.loads(sys.argv[1])\n"
                     "inputs=json.loads((pathlib.Path(sys.argv[2])/'inputs.json').read_text())\n"
-                    "assert files == {'deliverables.packages.claims': [inputs['package_file']]}, files\n"
-                    "assert pathlib.Path(inputs['package_file']).is_file()",
-                    "{artifacts}", "{destination}"]}],
+                    "assert files == {'deliverables.packages.claims': [inputs['artifact_path']]}, files\n"
+                    "assert pathlib.Path(inputs['artifact_path']).is_file()",
+                    "{{parameters.artifacts}}", "{{parameters.destination}}"]}],
             },
         },
     }
@@ -773,13 +774,10 @@ def test_promotion_passes_accepted_package_to_install(tmp_path, monkeypatch):
     assert payload["status"] == "ready"
     assert app_install in payload["operations"]["completed_operations"]
     expected = json.loads((destination / "inputs.json").read_text())
-    installer_files = ["installer.exe", "installer-manifest.json"]
-    prepared_app, = runner.prepare_operations(task, [runner.OperationRequest(
-        app_install, {"target": "native", "destination": str(destination)})], artifacts={
-        "deliverables.packages.claims": installer_files,
-        "deliverables.packages.unrelated": ["other.exe"],
-    })
-    assert prepared_app.selected_artifacts == {"deliverables.packages.claims": installer_files}
+    prepared_app, = runner.prepare_operations(repo, [runner.OperationRequest(
+        app_install, {"target": "native", "version": expected["version"], "destination": str(destination)})],
+        artifacts={"deliverables.packages.unrelated": ["other.exe"]})
+    assert prepared_app.selected_artifacts == {"deliverables.packages.claims": [expected["artifact_path"]]}
     assert expected["version"] == "1.2.19b1"
     assert (task / ".build-count").read_text() == "x"
     assert (destination / "effects").read_text() == "x"

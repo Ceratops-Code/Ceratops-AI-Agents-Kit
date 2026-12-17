@@ -16,7 +16,6 @@ import pytest
 
 from tests.repository_lifecycle.support import (
     REPOSITORY_LIFECYCLE_SCRIPTS,
-    fixture_with_tools,
     run_operation_cli,
 )
 from tests.support.processes import run_compatibility_engine
@@ -43,22 +42,22 @@ def _repository(repo: pathlib.Path) -> str:
     return run_git(repo, "rev-parse", "HEAD").stdout.strip()
 
 
-@pytest.mark.parametrize("schema_version,owner", [(4, "member"), (5, "member"), (5, "bundle")])
+@pytest.mark.parametrize("owner", ["member", "bundle"])
 @pytest.mark.parametrize("source", [
     {"file": "package.json", "field": "version"},
     {"file": "pyproject.toml", "field": "project.version"},
     {"read": ["pwsh", "read-version.ps1"], "write": ["pwsh", "write-version.ps1", "{version}"], "files": ["release.psd1"]},
     {"mode": "receipt-only"},
 ])
-def test_deliverable_version_declarations(tmp_path, owner, source, schema_version):
-    document = _typed_contract() if schema_version == 4 else _bundle_contract()
+def test_deliverable_version_declarations(tmp_path, owner, source):
+    document = _typed_contract() if owner == "member" else _bundle_contract()
     product = (document["deliverables"]["packages"]["claims"] if owner == "member"
                else document["repository"]["release-bundles"]["claims"])
     if owner == "member":
         product["actions"]["build"]["result-schema"] = "ceratops-builder-output"
     product["version"] = source
     tool = {"executable": "compiler", "version": {"read": ["compiler", "--product-version"]}}
-    document["repository"][contracts.tools_key(schema_version)]["compiler"] = tool
+    document["repository"]["tools"]["compiler"] = tool
     assert contracts.validation_errors(document) == []
     invalid_tool_versions: tuple[dict[str, Any], ...] = (
         {"read": []}, {"read": "compiler --version"}, {"read": ["compiler"], "write": ["upgrade"]})
@@ -83,16 +82,11 @@ def test_deliverable_version_declarations(tmp_path, owner, source, schema_versio
     _repository(tmp_path)
     # Use a minimal real repository for path ownership; unrelated bundle
     # declarations in the schema cases above need no physical fixture tree.
-    minimal: dict[str, Any] = {"version": 5, "kind": "ceratops-sdlc", "repository": {"tools": {}, "actions": {
+    minimal: dict[str, Any] = {"version": 6, "kind": "ceratops-sdlc", "repository": {"tools": {}, "actions": {
         "pre-build-checks": {"check-groups": {"source": {"requires": {"tools": []}, "no-op": "No source checks in this declaration case."}}}}}, "deliverables": {"packages": {
         "sample": {"root-dir": ".", "build-after": [], "artifact": {"type": "zip", "output-directory": "dist", "filename-pattern": "*.zip"},
                    "version": {"file": "package.json", "field": "version"},
                    "actions": {"build": {"requires": {"tools": []}, "steps": [{"run": ["builder"]}]}}}}}}
-    if schema_version == 4:
-        minimal["version"] = schema_version
-        minimal["repository"]["capabilities"] = minimal["repository"].pop("tools")
-        for action in contracts.operation_entries(minimal).values():
-            action["requires"]["capabilities"] = action["requires"].pop("tools")
     assert contracts.validation_errors(minimal, repo_root=tmp_path) == []
     (tmp_path / "untracked.json").write_text('{"version":"1.0.0"}')
     minimal["deliverables"]["packages"]["sample"]["version"]["file"] = "untracked.json"
@@ -107,7 +101,7 @@ def test_explicit_group_requests_and_whole_phase_run_the_named_commands(tmp_path
         sys.executable, "-c", ("from pathlib import Path; "
         f"p=Path('{name}'); p.write_text(p.read_text()+'x' if p.exists() else 'x')"),
     ]}]} for name in ("source", "interactive")}
-    (repo / ".ceratops/sdlc/sdlc.yml").write_text(json.dumps({"version": 5, "kind": "ceratops-sdlc",
+    (repo / ".ceratops/sdlc/sdlc.yml").write_text(json.dumps({"version": 6, "kind": "ceratops-sdlc",
         "repository": {"tools": {}, "actions": {"pre-build-checks": {"check-groups": groups}}}}))
     phase = "repository.actions.pre-build-checks"
     for locations, source_count, interactive_count in (
@@ -214,15 +208,15 @@ def test_typed_tests_gate_mutations_and_ci_never_dispatches_handoffs(
 ) -> None:
     """Real subprocess failure must stop the batch before a later mutation."""
     declaration = {
-        "version": 4,
+        "version": 6,
         "kind": "ceratops-sdlc",
         "repository": {
-            "capabilities": {},
+            "tools": {},
             "actions": {"pre-build-checks": {"check-groups": {'source': {
-                    "requires": {"capabilities": []},
+                    "requires": {"tools": []},
                     "no-op": "No extra structural checks.",
                 }, 'tests': {
-                    "requires": {"capabilities": []},
+                    "requires": {"tools": []},
                     "no-op": "No repository tests.",
                 }}}, },
         },
@@ -242,7 +236,7 @@ def test_typed_tests_gate_mutations_and_ci_never_dispatches_handoffs(
                                     "inputs": {},
                                 }
                             }
-                        )}}, "install": _run_action(
+                        )}}, "deploy": _run_action(
                             {
                                 "run": [
                                     sys.executable,
@@ -258,7 +252,7 @@ def test_typed_tests_gate_mutations_and_ci_never_dispatches_handoffs(
     (tmp_path / "apps/service").mkdir(parents=True)
     (tmp_path / ".ceratops/sdlc").mkdir(parents=True)
     (tmp_path / ".ceratops/sdlc/sdlc.yml").write_text(json.dumps(declaration))
-    location = "deliverables.apps.service.actions.install"
+    location = "deliverables.apps.service.actions.deploy"
     selected = runner.validation_operations(
         tmp_path, [location], ["repository.actions.pre-build-checks.check-groups.source",
                             "deliverables.apps.service.actions.pre-build-checks.check-groups.source"]
@@ -316,15 +310,15 @@ def test_external_runner_reports_failures_and_handoffs_without_repository_copies
             f"raise SystemExit({7 if failure == name else 0})"
         )
         return {
-            "requires": {"capabilities": []},
+            "requires": {"tools": []},
             "steps": [{"run": [sys.executable, "-c", program]}],
         }
 
     declaration = {
-        "version": 4,
+        "version": 6,
         "kind": "ceratops-sdlc",
         "repository": {
-            "capabilities": {},
+            "tools": {},
             "actions": {"pre-build-checks": {"check-groups": {'source': command("validation"), 'tests': command("tests")}}, },
         },
         "deliverables": {
@@ -340,7 +334,7 @@ def test_external_runner_reports_failures_and_handoffs_without_repository_copies
                                     "inputs": {"skill": "service"},
                                 }
                             }
-                        )}}, "install": _run_action(
+                        )}}, "deploy": _run_action(
                             {
                                 "handoff": {
                                     "lifecycle": "ceratops-skill-lifecycle",
@@ -377,20 +371,20 @@ def test_external_runner_reports_failures_and_handoffs_without_repository_copies
     assert not (repo / "scripts/runtime").exists()
 
 
-def _run_action(*steps: dict[str, object], tool_key: str = "capabilities") -> dict[str, object]:
-    return {"requires": {tool_key: []}, "steps": list(steps)}
+def _run_action(*steps: dict[str, object]) -> dict[str, object]:
+    return {"requires": {"tools": []}, "parameters": [], "steps": list(steps)}
 
 
 def _typed_contract(repo_root: pathlib.Path | None = None) -> dict[str, Any]:
     """Exercise package dependency records and separate lifecycle ownership."""
 
     document: dict[str, Any] = {
-        "version": 4,
+        "version": 6,
         "kind": "ceratops-sdlc",
         "repository": {
-            "capabilities": {"uv": {"executable": "uv"}},
+            "tools": {"uv": {"executable": "uv"}},
             "actions": {"pre-build-checks": {"check-groups": {'source': _run_action({"run": [sys.executable, "-c", "pass"]}), 'tests': {
-                    "requires": {"capabilities": []},
+                    "requires": {"tools": []},
                     "no-op": "No repository tests.",
                 }}}, },
         },
@@ -431,9 +425,9 @@ def _typed_contract(repo_root: pathlib.Path | None = None) -> dict[str, Any]:
                     "manifest": "packages/claims/mcp-server.json",
                     "build-after": ["deliverables.packages.claims"],
                     "actions": {"pre-build-checks": {"check-groups": {'source': {
-                            "requires": {"capabilities": []},
+                            "requires": {"tools": []},
                             "no-op": "Package tests cover the MCP server.",
-                        }}}, "install": _run_action(
+                        }}}, "deploy": _run_action(
                             {
                                 "handoff": {
                                     "lifecycle": "ceratops-mcp-server-lifecycle",
@@ -450,9 +444,9 @@ def _typed_contract(repo_root: pathlib.Path | None = None) -> dict[str, Any]:
                     "manifest": "apps/claims/AndroidManifest.xml",
                     "build-after": ["deliverables.packages.claims"],
                     "actions": {"pre-build-checks": {"check-groups": {'source': {
-                            "requires": {"capabilities": []},
+                            "requires": {"tools": []},
                             "no-op": "Repository checks cover the app.",
-                        }}}, "install": _run_action(
+                        }}}, "deploy": _run_action(
                             {
                                 "run": [
                                     sys.executable,
@@ -475,7 +469,7 @@ def _typed_contract(repo_root: pathlib.Path | None = None) -> dict[str, Any]:
                                     "inputs": {"skill": "claims-catalog-invoice"},
                                 }
                             }
-                        )}}, "install": _run_action(
+                        )}}, "deploy": _run_action(
                             {
                                 "handoff": {
                                     "lifecycle": "ceratops-skill-lifecycle",
@@ -502,7 +496,19 @@ def test_typed_template_and_typed_operation_index(tmp_path: pathlib.Path) -> Non
     path = tmp_path / "sdlc.yml"
     shutil.copyfile(template, path)
     document = contracts.load_contract(path)
-    assert document["version"] == contracts.latest_sdlc_version()
+    assert document["version"] == contracts.latest_sdlc_version() == 6
+    for retired in (4, 5):
+        assert contracts.validation_errors({**document, "version": retired})
+    reference = (ROOT / "docs/sdlc-reference.md").read_text(encoding="utf-8")
+    examples = reference.split("```yaml\n")[1:]
+    assert len(examples) >= 3
+    for example in examples:
+        path.write_text(example.split("```", 1)[0], encoding="utf-8")
+        assert contracts.load_contract(path)["version"] == 6
+    retired_action = _typed_contract()
+    actions = retired_action["deliverables"]["apps"]["claims-mobile"]["actions"]
+    actions["install"] = actions.pop("deploy")
+    assert contracts.validation_errors(retired_action)
     assert list(contracts.operation_entries(document)) == [
         "repository.actions.bootstrap",
         "repository.actions.pre-build-checks.check-groups.tests",
@@ -517,23 +523,23 @@ def test_typed_template_and_typed_operation_index(tmp_path: pathlib.Path) -> Non
         "deliverables.packages.core.actions.build",
         "deliverables.packages.claims.actions.build",
         "deliverables.apps.claims-mobile.actions.pre-build-checks.check-groups.source",
-        "deliverables.apps.claims-mobile.actions.install",
+        "deliverables.apps.claims-mobile.actions.deploy",
         "deliverables.mcp-servers.insurance-claims-mcp-server.actions.pre-build-checks.check-groups.source",
-        "deliverables.mcp-servers.insurance-claims-mcp-server.actions.install",
+        "deliverables.mcp-servers.insurance-claims-mcp-server.actions.deploy",
         "deliverables.skills.claims-catalog-invoice.actions.pre-build-checks.check-groups.source",
-        "deliverables.skills.claims-catalog-invoice.actions.install",
+        "deliverables.skills.claims-catalog-invoice.actions.deploy",
     }
     assert (
         runner.operation_category("deliverables.packages.claims.actions.build")
         == "build"
     )
     assert (
-        runner.operation_category("deliverables.apps.claims-mobile.actions.install")
+        runner.operation_category("deliverables.apps.claims-mobile.actions.deploy")
         == "deploy-local"
     )
     assert (
         runner.operation_category(
-            "deliverables.mcp-servers.insurance-claims-mcp-server.actions.install"
+            "deliverables.mcp-servers.insurance-claims-mcp-server.actions.deploy"
         )
         == "deploy-local"
     )
@@ -550,7 +556,7 @@ def test_typed_prerequisites_are_exposed_without_build_or_install(
     (tmp_path / ".ceratops/sdlc/sdlc.yml").write_text(json.dumps(fixture))
     _repository(tmp_path)
     (tmp_path / "uncommitted.txt").write_text("inspection must remain read-only")
-    location = "deliverables.skills.claims-catalog-invoice.actions.install"
+    location = "deliverables.skills.claims-catalog-invoice.actions.deploy"
     prepared = runner.prepare_operations(tmp_path, [runner.OperationRequest(location)])[
         0
     ]
@@ -565,14 +571,14 @@ def test_typed_prerequisites_are_exposed_without_build_or_install(
         "deliverables.skills.claims-catalog-invoice.actions.pre-build-checks.check-groups.source",
     ]
     assert runner.validation_operations(
-        tmp_path, ["deliverables.apps.claims-mobile.actions.install"]
+        tmp_path, ["deliverables.apps.claims-mobile.actions.deploy"]
     ) == [
         "repository.actions.pre-build-checks.check-groups.source",
         "repository.actions.pre-build-checks.check-groups.tests",
         "deliverables.apps.claims-mobile.actions.pre-build-checks.check-groups.source",
     ]
     assert runner.validation_operations(
-        tmp_path, ["deliverables.mcp-servers.insurance-claims-mcp-server.actions.install"]
+        tmp_path, ["deliverables.mcp-servers.insurance-claims-mcp-server.actions.deploy"]
     ) == [
         "repository.actions.pre-build-checks.check-groups.source",
         "repository.actions.pre-build-checks.check-groups.tests",
@@ -583,7 +589,7 @@ def test_typed_prerequisites_are_exposed_without_build_or_install(
     payload = json.loads(result.stdout)
     assert list(payload["prerequisites"]["deliverables"]) == ["deliverables.packages.core", "deliverables.packages.claims"]
 
-    app_location = "deliverables.apps.claims-mobile.actions.install"
+    app_location = "deliverables.apps.claims-mobile.actions.deploy"
     app_prepared = runner.prepare_operations(
         tmp_path, [runner.OperationRequest(app_location)]
     )[0]
@@ -604,7 +610,7 @@ def test_typed_source_installed_mcp_server_needs_no_package_artifact(
     (tmp_path / ".ceratops/sdlc").mkdir(parents=True)
     (tmp_path / ".ceratops/sdlc/sdlc.yml").write_text(json.dumps(fixture))
     _repository(tmp_path)
-    location = "deliverables.mcp-servers.insurance-claims-mcp-server.actions.install"
+    location = "deliverables.mcp-servers.insurance-claims-mcp-server.actions.deploy"
     prepared = runner.prepare_operations(tmp_path, [runner.OperationRequest(location)])[
         0
     ]
@@ -616,7 +622,7 @@ def test_typed_source_installed_mcp_server_needs_no_package_artifact(
 def test_typed_mcp_server_install_can_run_standalone_script(tmp_path: pathlib.Path) -> None:
     fixture = _typed_contract(tmp_path)
     mcp_server = fixture["deliverables"]["mcp-servers"]["insurance-claims-mcp-server"]
-    mcp_server["actions"]["install"] = _run_action(
+    mcp_server["actions"]["deploy"] = _run_action(
         {
             "run": [
                 sys.executable,
@@ -632,7 +638,7 @@ def test_typed_mcp_server_install_can_run_standalone_script(tmp_path: pathlib.Pa
         tmp_path,
         [
             runner.OperationRequest(
-                "deliverables.mcp-servers.insurance-claims-mcp-server.actions.install",
+                "deliverables.mcp-servers.insurance-claims-mcp-server.actions.deploy",
             )
         ],
     )[0]
@@ -651,7 +657,7 @@ def test_typed_app_install_can_run_standalone_script(tmp_path: pathlib.Path) -> 
         tmp_path,
         [
             runner.OperationRequest(
-                "deliverables.apps.claims-mobile.actions.install",
+                "deliverables.apps.claims-mobile.actions.deploy",
             )
         ],
     )[0]
@@ -663,7 +669,7 @@ def test_typed_app_install_can_run_standalone_script(tmp_path: pathlib.Path) -> 
 
 def test_typed_declared_operation_result_is_validated(tmp_path: pathlib.Path) -> None:
     fixture = _typed_contract(tmp_path)
-    action = fixture["deliverables"]["apps"]["claims-mobile"]["actions"]["install"]
+    action = fixture["deliverables"]["apps"]["claims-mobile"]["actions"]["deploy"]
     action["result-schema"] = "ceratops-deployment-result.v1"
     payload = {
         "schema": "ceratops-deployment-result.v1",
@@ -692,7 +698,7 @@ def test_typed_declared_operation_result_is_validated(tmp_path: pathlib.Path) ->
         tmp_path,
         [
             runner.OperationRequest(
-                "deliverables.apps.claims-mobile.actions.install",
+                "deliverables.apps.claims-mobile.actions.deploy",
             )
         ],
     )[0]
@@ -706,7 +712,7 @@ def test_typed_invalid_required_result_retains_completed_side_effect(
     tmp_path: pathlib.Path,
 ) -> None:
     fixture = _typed_contract(tmp_path)
-    action = fixture["deliverables"]["apps"]["claims-mobile"]["actions"]["install"]
+    action = fixture["deliverables"]["apps"]["claims-mobile"]["actions"]["deploy"]
     action["result-schema"] = "ceratops-deployment-result.v1"
     action["steps"] = [
         {
@@ -724,7 +730,7 @@ def test_typed_invalid_required_result_retains_completed_side_effect(
         tmp_path,
         [
             runner.OperationRequest(
-                "deliverables.apps.claims-mobile.actions.install",
+                "deliverables.apps.claims-mobile.actions.deploy",
             )
         ],
     )[0]
@@ -744,7 +750,7 @@ def test_typed_runs_commands_then_returns_structured_handoff(
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "unregistered"))
     fixture = _typed_contract(tmp_path)
     action = fixture["deliverables"]["skills"]["claims-catalog-invoice"]["actions"][
-        "install"
+        "deploy"
     ]
     action["steps"].insert(
         0,
@@ -758,7 +764,7 @@ def test_typed_runs_commands_then_returns_structured_handoff(
     )
     (tmp_path / ".ceratops/sdlc").mkdir(parents=True)
     (tmp_path / ".ceratops/sdlc/sdlc.yml").write_text(json.dumps(fixture))
-    location = "deliverables.skills.claims-catalog-invoice.actions.install"
+    location = "deliverables.skills.claims-catalog-invoice.actions.deploy"
     prepared = runner.prepare_operations(
         tmp_path,
         [runner.OperationRequest(location)],
@@ -818,7 +824,7 @@ def test_typed_package_build_waits_for_declared_test_gate(tmp_path: pathlib.Path
         ),
         (
             lambda x: x["deliverables"]["mcp-servers"]["insurance-claims-mcp-server"]["actions"][
-                "install"
+                "deploy"
             ]["steps"][0]["handoff"].update(lifecycle="ceratops-skill-lifecycle"),
             "must hand off to ceratops-mcp-server-lifecycle",
         ),
@@ -826,16 +832,16 @@ def test_typed_package_build_waits_for_declared_test_gate(tmp_path: pathlib.Path
             lambda x: x["deliverables"]["mcp-servers"]["insurance-claims-mcp-server"][
                 "actions"
             ].update(
-                install={
-                    "requires": {"capabilities": []},
-                    "no-op": "Cannot install without lifecycle.",
+                deploy={
+                    "requires": {"tools": []},
+                    "no-op": "Cannot deploy without lifecycle.",
                 }
             ),
             "must end with a handoff",
         ),
         (
             lambda x: x["deliverables"]["skills"]["claims-catalog-invoice"]["actions"][
-                "install"
+                "deploy"
             ].update(
                 steps=[
                     {
@@ -854,18 +860,18 @@ def test_typed_package_build_waits_for_declared_test_gate(tmp_path: pathlib.Path
             lambda x: x["deliverables"]["packages"]["claims"]["artifact"].update(
                 **{"filename-pattern": "../wrong.whl"}
             ),
-            "filename-pattern must be a filename pattern",
+            "deliverables.packages.claims.artifact.filename-pattern",
         ),
         (
             lambda x: x["deliverables"]["mcp-servers"]["insurance-claims-mcp-server"]["actions"][
-                "install"
+                "deploy"
             ]["steps"][0]["handoff"]["inputs"].update(
                 **{"prerequisite-packages": ["core"]}
             ),
             "prerequisite-packages differ from declared package requirements",
         ),
         (
-            lambda x: x["repository"]["capabilities"]["uv"].update(
+            lambda x: x["repository"]["tools"]["uv"].update(
                 **{
                     "version-from": {
                         "file": "folder\\tool.toml",
@@ -873,23 +879,23 @@ def test_typed_package_build_waits_for_declared_test_gate(tmp_path: pathlib.Path
                     }
                 }
             ),
-            "capability uv version-from.file must be repository-relative",
+            "repository.tools.uv.version-from.file",
         ),
         (
-            lambda x: x["repository"]["capabilities"]["uv"].update(
+            lambda x: x["repository"]["tools"]["uv"].update(
                 version="1.0", channel="stable"
             ),
             "Additional properties are not allowed",
         ),
         (
             lambda x: x["deliverables"]["apps"]["claims-mobile"]["actions"][
-                "install"
+                "deploy"
             ].update(**{"result-schema": "ceratops-builder-output"}),
             "result-schema must be ceratops-deployment-result.v1",
         ),
         (
             lambda x: x["deliverables"]["skills"]["claims-catalog-invoice"]["actions"][
-                "install"
+                "deploy"
             ].update(**{"result-schema": "ceratops-deployment-result.v1"}),
             "result-schema requires a final run step",
         ),
@@ -903,24 +909,16 @@ def test_typed_rejects_invalid_dependency_or_lifecycle_boundary(
     assert any(expected in error for error in contracts.validation_errors(fixture))
 
 
-@pytest.mark.parametrize("version", [4, 5])
-@pytest.mark.parametrize("operation", ["bootstrap", "install", "publish", "verify-publish"])
-def test_artifact_references_require_a_build_or_check_consumer(version, operation):
+@pytest.mark.parametrize("operation", ["bootstrap", "deploy", "publish", "verify-publish"])
+def test_artifact_references_require_a_build_or_check_consumer(operation):
     fixture = _typed_contract()
-    fixture["version"] = version
     if operation == "bootstrap":
         actions = fixture["repository"]["actions"]
-    elif operation == "install":
+    elif operation == "deploy":
         actions = fixture["deliverables"]["apps"]["claims-mobile"]["actions"]
     else:
         actions = fixture["deliverables"]["packages"]["claims"]["actions"]
     actions.setdefault(operation, _run_action({"run": ["uv", "--version"]}))
-    if version == 5:
-        fixture = fixture_with_tools(fixture)
-        actions = fixture["repository"]["actions"] if operation == "bootstrap" else (
-            fixture["deliverables"]["apps"]["claims-mobile"]["actions"] if operation == "install"
-            else fixture["deliverables"]["packages"]["claims"]["actions"]
-        )
     assert not contracts.validation_errors(fixture)
     actions[operation]["uses-artifacts"] = ["deliverables.packages.core"]
     errors = contracts.validation_errors(fixture)
@@ -931,7 +929,7 @@ def test_artifact_references_require_a_build_or_check_consumer(version, operatio
     "change",
     [
         lambda x: x["deliverables"]["apps"]["claims-mobile"]["actions"].update(
-            build=_run_action({"run": ["python"]})
+            bootstrap=_run_action({"run": ["python"]})
         ),
         lambda x: x["deliverables"]["mcp-servers"]["insurance-claims-mcp-server"].update(
             package="claims"
@@ -940,14 +938,14 @@ def test_artifact_references_require_a_build_or_check_consumer(version, operatio
             **{"build-after": ["deliverables.packages.claims", "deliverables.packages.claims"]}
         ),
         lambda x: x["deliverables"]["skills"]["claims-catalog-invoice"]["actions"][
-            "install"
+            "deploy"
         ].update(**{"no-op": "nothing to install"}),
         lambda x: x["deliverables"]["skills"]["claims-catalog-invoice"]["actions"][
-            "install"
+            "deploy"
         ]["steps"][0].update(run=["python"]),
         lambda x: x["deliverables"]["skills"]["claims-catalog-invoice"][
             "actions"
-        ].update(build=_run_action({"run": ["python"]})),
+        ].update(publish=_run_action({"run": ["python"]})),
     ],
 )
 def test_typed_schema_rejects_ambiguous_steps_or_wrong_deliverable_actions(change) -> None:
@@ -956,14 +954,10 @@ def test_typed_schema_rejects_ambiguous_steps_or_wrong_deliverable_actions(chang
     assert contracts.validation_errors(fixture)
 
 
-def _run_v5_action(*steps: dict[str, object]) -> dict[str, object]:
-    return _run_action(*steps, tool_key="tools")
-
-
 def _bundle_contract() -> dict[str, Any]:
     """Two release bundles independently consume one separately owned package."""
-    document = fixture_with_tools(_typed_contract())
-    document["version"] = 5
+    document = _typed_contract()
+    document["version"] = 6
     document["repository"]["release-bundles"] = {
         "core": {"version": {"mode": "receipt-only"}, "members": ["deliverables.packages.core"]},
         "claims": {
@@ -983,7 +977,7 @@ def _bundle_contract() -> dict[str, Any]:
         "output-directory": "dist/claims-mcp-server",
         "filename-pattern": "insurance_claims_mcp_server-*.whl",
     }
-    mcp_server["actions"]["build"] = _run_v5_action(
+    mcp_server["actions"]["build"] = _run_action(
         {"run": ["build-claims-mcp-server"]}
     )
     app = document["deliverables"]["apps"]["claims-mobile"]
@@ -993,7 +987,7 @@ def _bundle_contract() -> dict[str, Any]:
         "output-directory": "dist/desktop",
         "filename-pattern": "desktop-*.zip",
     }
-    app["actions"]["build"] = _run_v5_action({"run": ["build-desktop"]})
+    app["actions"]["build"] = _run_action({"run": ["build-desktop"]})
     return document
 
 
@@ -1073,7 +1067,7 @@ def test_bundle_requirements_keep_three_check_phases_and_unbundled_producers_sep
     action["pre-build-checks"]["check-groups"]["source"]["uses-artifacts"] = [core]
     action["build"]["uses-artifacts"] = [claims]
     action["build"]["checks"] = {"archive": {"uses-artifacts": [core]}}
-    action["post-build-checks"] = {"check-groups": {"smoke": _run_v5_action({"run": ["smoke"]})}}
+    action["post-build-checks"] = {"check-groups": {"smoke": _run_action({"run": ["smoke"]})}}
     assert contracts.validation_errors(document) == []
     entries = contracts.release_bundle_entries(document)["desktop"]
     member = entries["members"][owner]
@@ -1124,7 +1118,7 @@ def test_bundle_release_members_support_non_python_artifacts(kind: str, name: st
                 "actions": {"pre-build-checks": {"check-groups": {'source': {
                         "requires": {"tools": []},
                         "no-op": "Covered by repository validation.",
-                    }}}, "install": _run_v5_action({"run": ["install-hook"]})},
+                    }}}, "deploy": _run_action({"run": ["install-hook"]})},
             }
         }
     record = document["deliverables"][kind][name]
@@ -1134,7 +1128,7 @@ def test_bundle_release_members_support_non_python_artifacts(kind: str, name: st
         "output-directory": f"dist/{name}",
         "filename-pattern": f"{name}-*.zip",
     }
-    record["actions"]["build"] = _run_v5_action({"run": ["build-archive"]})
+    record["actions"]["build"] = _run_action({"run": ["build-archive"]})
     reference = f"deliverables.{kind}.{name}"
     units = document["repository"]["release-bundles"]
     if kind in {"skills", "hooks"}:
@@ -1203,7 +1197,7 @@ def test_bundle_rejects_invalid_release_declarations(
             "no-op": "No build.",
         }
     elif problem == "handoff_build":
-        mcp_server["actions"]["build"] = _run_v5_action(
+        mcp_server["actions"]["build"] = _run_action(
             {
                 "handoff": {
                     "lifecycle": "some-builder",
@@ -1294,7 +1288,7 @@ def test_bundle_reader_preserves_older_schema_constraints() -> None:
 def test_bundle_duplicate_yaml_unit_names_are_rejected(tmp_path: pathlib.Path) -> None:
     path = tmp_path / "sdlc.yml"
     path.write_text(
-        "version: 5\nrepository:\n  release-bundles:\n"
+        "version: 6\nrepository:\n  release-bundles:\n"
         "    duplicate: {}\n    duplicate: {}\n",
         encoding="utf-8",
     )
@@ -1310,14 +1304,14 @@ def test_bundle_prepare_and_gates_keep_typed_deliverable_selection(
     mcp_servers["other-mcp-server"] = deepcopy(
         mcp_servers["insurance-claims-mcp-server"]
     )
-    mcp_servers["other-mcp-server"]["actions"]["install"]["steps"][0]["handoff"]["inputs"][
+    mcp_servers["other-mcp-server"]["actions"]["deploy"]["steps"][0]["handoff"]["inputs"][
         "mcp-server"
     ] = "other-mcp-server"
-    mcp_servers["other-mcp-server"]["actions"]["pre-build-checks"]["check-groups"]["tests"] = _run_v5_action(
+    mcp_servers["other-mcp-server"]["actions"]["pre-build-checks"]["check-groups"]["tests"] = _run_action(
         {"run": ["other-tests"]}
     )
     selected_mcp_server = mcp_servers["insurance-claims-mcp-server"]
-    selected_mcp_server["actions"]["pre-build-checks"]["check-groups"]["tests"] = _run_v5_action(
+    selected_mcp_server["actions"]["pre-build-checks"]["check-groups"]["tests"] = _run_action(
         {"run": ["selected-tests"]}
     )
     for group in document["deliverables"].values():
