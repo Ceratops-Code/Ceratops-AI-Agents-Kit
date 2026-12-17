@@ -57,6 +57,9 @@ and publication.
   `--repo-root PATH --sdlc-contract PATH --operation LOCATION`; repeat the last
   flag in order. Locations use `repository.actions.ACTION` or
   `deliverables.KIND.NAME.actions.ACTION`.
+- When writing SDLC `run` lists, group command arguments on readable lines and
+  wrap between arguments as needed. Use one argument per line when it improves
+  readability.
 - Treat `--prepare-only` as preparation only. Follow pending handoffs through
   the named lifecycle before reporting the requested domain action complete.
 - When Build or Promote returns `version_decision_required`, recommend
