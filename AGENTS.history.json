@@ -375,6 +375,18 @@
       "decision": "Remove the obsolete gate classification from SKILLS-GOV-02 and express its unchanged advisory scope through governing instructions and their helper contracts. This narrows only gate inventory metadata from the earlier decision moving live approval-gate classification into AGENTS.md; preserve the decision Keep governance recommendations advisory without a rule-local user-authorization clause.",
       "reason": "The local rule classifies recommendations and does not itself request approval. Global authorization rules own permission decisions. Their defined instruction category preserves the original scope without a four-member enumeration.",
       "regression": "Keep recommendations advisory for instruction, automation, skill, and helper-contract changes. Advice alone must not mutate state. Preserve all actual global and local approval gates and every unrelated rule and relation."
+    },
+    {
+      "rules": [
+        "SKILLS-CHECKOUT-01",
+        "SKILLS-FAST-01",
+        "SKILLS-PROMOTE-01",
+        "SKILLS-SHIP-01",
+        "SKILLS-BATCH-01"
+      ],
+      "decision": "Use integ as the single local and remote branch for promotion and shipping. This supersedes the branch name in the earlier decision narrowing the release batch to release/local.",
+      "reason": "The GitHub branch and local tracking branches have one new name. The same name must govern checkout selection, fast changes, promotion, shipping and batch authorization.",
+      "regression": "Keep main tracking origin/main. Retain worktree isolation, existing direct-change exceptions, the explicit promotion gate, the single allowed shipping branch and the scope of an authorized batch."
     }
   ]
 }

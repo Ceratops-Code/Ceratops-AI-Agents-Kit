@@ -571,8 +571,8 @@ def test_wrapped_command_failure_keeps_original_output_and_cleanup_cause(report_
 
 
 @pytest.mark.parametrize("module,extra", [
-    (promote, []), (ship_cli, ["--head-branch", "release/local"]),
-    (ship_pull_request, ["--head-branch", "release/local"]),
+    (promote, []), (ship_cli, ["--head-branch", "integ"]),
+    (ship_pull_request, ["--head-branch", "integ"]),
 ])
 def test_all_public_parsers_accept_selected_diagnostic_path(report_repo, module, extra):
     _, path = report_repo
@@ -596,11 +596,11 @@ def test_direct_workflows_save_errors_at_selected_path(report_repo, monkeypatch,
     elif workflow == "ship":
         module, public, private = ship_repository, ship_repository.ship_repository, "_local_branch_exists"
         path = path.parent.with_name("ship") / path.name
-        args = ship_repository.ShipOptions(repo_root=repo, head_branch="release/local", report_directory=path.parents[2])
+        args = ship_repository.ShipOptions(repo_root=repo, head_branch="integ", report_directory=path.parents[2])
     else:
         module, public, private = ship.wait_pr_checks, ship.ship, "resolve_repository_name"
         path = path.parent.with_name("ship") / path.name
-        args = argparse.Namespace(repo_root=repo, repo=None, head_branch="release/local", report_directory=path.parents[2])
+        args = argparse.Namespace(repo_root=repo, repo=None, head_branch="integ", report_directory=path.parents[2])
     monkeypatch.setitem(public.__globals__, "release_write_context", lambda *_args, **_kwargs: nullcontext())
     monkeypatch.setattr(module, private, fail)
     with pytest.raises(command.CommandError) as caught:
@@ -740,8 +740,8 @@ def test_promote_returns_error_and_keeps_one_failure_report(report_repo, monkeyp
 
 def test_ship_forwards_selected_path_and_owner_to_github_gates(report_repo, monkeypatch):
     repo, path = report_repo
-    args = ship_repository.ShipOptions(repo_root=repo, head_branch="release/local", report_directory=path.parents[2])
-    args.prepared_remote_heads = {"main": "b" * 40, "release/local": None}
+    args = ship_repository.ShipOptions(repo_root=repo, head_branch="integ", report_directory=path.parents[2])
+    args.prepared_remote_heads = {"main": "b" * 40, "integ": None}
     receive = Mock(return_value={"status": "shipped"})
     monkeypatch.setattr(ship_repository.github_ship, "ship", receive)
     ship_repository._call_github_ship(args, repo, "a" * 40)
@@ -755,7 +755,7 @@ def test_composed_ship_retry_keeps_original_report_ownership(report_repo, monkey
     repo, path = report_repo
     primary = report_primary_checkout(repo)
     args = ship_repository.ShipOptions(
-        repo_root=primary, head_branch="release/local",
+        repo_root=primary, head_branch="integ",
         report_directory=path.parents[2] if select_directory else None, diagnostic_owner=(repo, "operation"),
     )
     argv = ship_repository._resume_ship_command(args, primary, "a" * 40)
@@ -917,7 +917,7 @@ def test_ship_retires_saved_delivery_failure_without_repeating_effect(report_rep
     code, outcome, _ = ship_repository._checkpointed_operation_batch(
         repo_root=repo, contract=repo / "sdlc.yml", operations=[operation],
         requests={operation: ship_repository.OperationRequest(operation)},
-        phase="deployment", target_branch="release/local", target_commit="a" * 40,
+        phase="deployment", target_branch="integ", target_commit="a" * 40,
         synchronized_commit="b" * 40, report_directory=path.parents[2], diagnostic_owner=(repo, "operation"),
     )
     assert code == 0 and outcome["results"] == [result]
@@ -979,7 +979,7 @@ def test_terminal_workflow_cleans_only_its_matching_failure(report_repo, monkeyp
     if workflow == "promote":
         public, failure_id, status = promote.promote, "promote", "ready"
         primary = report_primary_checkout(repo)
-        assert run_git(primary, "switch", "-c", "release/local").returncode == 0
+        assert run_git(primary, "switch", "-c", "integ").returncode == 0
         args = promote.build_parser().parse_args([
             "--repo-root", str(repo), "--source-branch", "report-task", "--no-run-operation",
             "--report-directory", str(path.parents[2])])
@@ -987,7 +987,7 @@ def test_terminal_workflow_cleans_only_its_matching_failure(report_repo, monkeyp
             "status": "completed", "accepted_commit": head, "results": []}))
     elif workflow == "ship":
         public, failure_id, status = ship_repository.ship_repository, "ship_repository", "shipped"
-        args = ship_repository.ShipOptions(repo_root=repo, head_branch="release/local",
+        args = ship_repository.ShipOptions(repo_root=repo, head_branch="integ",
             report_directory=path.parents[2], diagnostic_owner=(repo, "ship"))
         monkeypatch.setattr(ship_repository, "_prepare_operation_batch", Mock())
         monkeypatch.setattr(ship_repository, "_call_github_ship", Mock(return_value={
@@ -995,7 +995,7 @@ def test_terminal_workflow_cleans_only_its_matching_failure(report_repo, monkeyp
         monkeypatch.setattr(ship_repository, "retire_shipped_work", Mock(return_value={"status": "completed"}))
     else:
         public, failure_id, status = ship.ship, "github_ship", "already_shipped"
-        args = argparse.Namespace(repo_root=repo, head_branch="release/local", repo="example/repository", base_branch="main", remote_name="origin", reusable_head=False,
+        args = argparse.Namespace(repo_root=repo, head_branch="integ", repo="example/repository", base_branch="main", remote_name="origin", reusable_head=False,
             report_directory=path.parents[2], diagnostic_owner=(repo, "ship"))
         monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", Mock(return_value="example/repository"))
         monkeypatch.setattr(ship, "_resolve_commit", Mock(return_value=head))
@@ -1047,7 +1047,7 @@ def test_ship_report_cleanup_after_worktree_removal(report_repo, monkeypatch, re
         "status": "shipped", "commit": head, "synchronized_head": head}))
     monkeypatch.setattr(ship_repository, "retire_shipped_work", finalize)
     args = ship_repository.ShipOptions(
-        repo_root=primary, head_branch="release/local",
+        repo_root=primary, head_branch="integ",
         diagnostic_owner=None if caller == "primary" else (repo, "ship"),
         report_directory=None if caller == "worktree_default" else path.parents[2],
     )

@@ -12,7 +12,7 @@ jobs:
   repository-checks:
     if: >-
       github.event_name == 'pull_request' && github.base_ref == 'main' &&
-      github.head_ref == 'release/local' && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'integ' && github.event.pull_request.head.repo.full_name == github.repository &&
       !contains(fromJSON('["dependabot","dependabot[bot]","renovate","renovate[bot]"]'), github.event.pull_request.user.login)
     name: validate-repository
     runs-on: ubuntu-latest

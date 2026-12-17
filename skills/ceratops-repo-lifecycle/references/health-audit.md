@@ -28,7 +28,7 @@ credential-bound fixes precisely.
   contract and required validation files; missing or invalid required files
   remain findings. External-only health runs no local commands.
 - Workflow findings name the branch, workflow and job. The audit reads workflow
-  definitions on the default branch and `release/local`, follows local reusable
+  definitions on the default branch and `integ`, follows local reusable
   workflows, and checks PR authors across all matching target branches. It also
   reports GitHub-managed CodeQL default setup, which can start scans on pushes
   and bot PRs without a workflow file. Unreadable settings and job conditions

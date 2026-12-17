@@ -19,7 +19,7 @@ from tests.support.repositories import run_git
 
 
 @pytest.mark.parametrize("main_state", ["remote-advanced", "missing", "other-worktree", "offline"])
-@pytest.mark.parametrize("initial_branch", ["parked", "release/local"])
+@pytest.mark.parametrize("initial_branch", ["parked", "integ"])
 def test_existing_release_promotes_without_refreshing_main(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
     main_state: str, initial_branch: str,
@@ -29,7 +29,7 @@ def test_existing_release_promotes_without_refreshing_main(
     assert run_git(repo, "switch", "-c", "parked", "main").returncode == 0
     task = tmp_path / "task"
     assert run_git(repo, "worktree", "add", str(task), "approved").returncode == 0
-    assert run_git(repo, "branch", "release/local", "main").returncode == 0
+    assert run_git(repo, "branch", "integ", "main").returncode == 0
     main_worktree = tmp_path / "main-worktree"
     if main_state == "remote-advanced":
         assert run_git(repo, "push", "origin", "approved:main").returncode == 0
@@ -60,7 +60,7 @@ def test_existing_release_promotes_without_refreshing_main(
         assert result["status"] == "ready"
         assert result["head"] == approved_head
         assert run_git(task, "rev-parse", "HEAD").stdout.strip() == approved_head
-        assert run_git(repo, "branch", "--show-current").stdout.strip() == "release/local"
+        assert run_git(repo, "branch", "--show-current").stdout.strip() == "integ"
         assert run_git(repo, "status", "--porcelain").stdout == ""
         if main_state == "missing":
             assert run_git(repo, "show-ref", "--verify", "refs/heads/main").returncode != 0
@@ -87,20 +87,20 @@ def test_promotion_repeats_interrupted_git_effects(
     assert run_git(repo, "worktree", "add", str(task), "approved").returncode == 0
     existing = effect.startswith("existing-")
     if existing:
-        assert run_git(repo, "branch", "release/local", "main").returncode == 0
+        assert run_git(repo, "branch", "integ", "main").returncode == 0
     if effect == "existing-missing-main":
         assert run_git(repo, "branch", "-D", "main").returncode == 0
     if effect == "new-main-advance":
         assert run_git(repo, "push", "origin", "approved:main").returncode == 0
     advance = ("update-ref", "-m", "ceratops: accepted fast-forward")
     commands = {
-        "existing-switch": ("switch", "release/local"),
-        "existing-advance": (*advance, "refs/heads/release/local", approved_head, main_head),
-        "existing-missing-main": (*advance, "refs/heads/release/local", approved_head, main_head),
+        "existing-switch": ("switch", "integ"),
+        "existing-advance": (*advance, "refs/heads/integ", approved_head, main_head),
+        "existing-missing-main": (*advance, "refs/heads/integ", approved_head, main_head),
         "new-fetch": ("fetch", "--prune", "origin"),
         "new-switch": ("switch", "main"),
         "new-main-advance": (*advance, "refs/heads/main", approved_head, main_head),
-        "new-release": ("switch", "-c", "release/local", "main"),
+        "new-release": ("switch", "-c", "integ", "main"),
     }
     loaded = runpy.run_path(str(PROMOTE_REPOSITORY))
     branches = loaded["git_branches"]
@@ -131,7 +131,7 @@ def test_promotion_repeats_interrupted_git_effects(
         assert run_git(repo, "show-ref", "--verify", "refs/heads/main").returncode != 0
     else:
         assert run_git(repo, "rev-parse", "main").stdout.strip() == main_head
-    release = run_git(repo, "rev-parse", "--verify", "refs/heads/release/local")
+    release = run_git(repo, "rev-parse", "--verify", "refs/heads/integ")
     if existing:
         expected = approved_head if after and effect != "existing-switch" else main_head
         assert release.stdout.strip() == expected
@@ -141,7 +141,7 @@ def test_promotion_repeats_interrupted_git_effects(
         result = loaded["promote"](args)
         assert result["status"] == "ready"
         assert result["head"] == approved_head
-        assert run_git(repo, "branch", "--show-current").stdout.strip() == "release/local"
+        assert run_git(repo, "branch", "--show-current").stdout.strip() == "integ"
         assert run_git(repo, "status", "--porcelain").stdout == ""
         assert run_git(task, "rev-parse", "HEAD").stdout.strip() == approved_head
 
@@ -265,7 +265,7 @@ def test_promote_repository_requires_an_explicit_deployment_choice(
         assert promoted.returncode == 0, promoted.stderr
         result = json.loads(promoted.stdout.splitlines()[-1])
     assert result["status"] == "ready"
-    assert result["release_branch"] == "release/local"
+    assert result["release_branch"] == "integ"
     assert result["merged_branches"] == ["approved"]
     assert result["head"] == approved_head
     assert result["release_start"] == release_start
@@ -291,7 +291,7 @@ def test_promote_repository_requires_an_explicit_deployment_choice(
         ]
     assert result.get("handoffs", []) == expected_handoffs
     assert not (repo / ".git/ceratops/repository-lifecycle/promotions").exists()
-    assert run_git(repo, "branch", "--show-current").stdout.strip() == "release/local"
+    assert run_git(repo, "branch", "--show-current").stdout.strip() == "integ"
     assert run_git(repo, "status", "--porcelain").stdout == ""
     if expects_base_revision is None:
         assert not log.exists()
@@ -338,7 +338,7 @@ def test_promote_and_deploy_does_not_inject_base_revision(
     retained_file.write_text("preserve me\n", encoding="utf-8", newline="\n")
 
     assert (
-        run_git(repo, "switch", "-c", "approved-second", "release/local").returncode
+        run_git(repo, "switch", "-c", "approved-second", "integ").returncode
         == 0
     )
     (repo / "README.md").write_text(
@@ -348,7 +348,7 @@ def test_promote_and_deploy_does_not_inject_base_revision(
     )
     assert run_git(repo, "add", "README.md").returncode == 0
     assert run_git(repo, "commit", "-m", "approved second change").returncode == 0
-    assert run_git(repo, "switch", "release/local").returncode == 0
+    assert run_git(repo, "switch", "integ").returncode == 0
     second_task = tmp_path / "second-task"
     assert run_git(repo, "worktree", "add", str(second_task), "approved-second").returncode == 0
     second = subprocess.run(
@@ -728,11 +728,11 @@ def test_promotion_passes_accepted_package_to_install(tmp_path, monkeypatch):
     contract_path.write_text(json.dumps(contract), encoding="utf-8")
     assert run_git(repo, "add", ".").returncode == 0
     assert run_git(repo, "commit", "-m", "package Install").returncode == 0
-    assert run_git(repo, "branch", "release/local").returncode == 0
+    assert run_git(repo, "branch", "integ").returncode == 0
     task = tmp_path / "task"
     assert run_git(repo, "worktree", "add", "-b", "approved", str(task)).returncode == 0
     command = [sys.executable, str(PROMOTE_REPOSITORY), "--repo-root", str(task), "--source-branch", "approved"]
-    before = run_git(repo, "rev-parse", "release/local").stdout.strip()
+    before = run_git(repo, "rev-parse", "integ").stdout.strip()
     destination = tmp_path / "installed package"
     check_parameters = ["--parameter", "source_profile=lint", "--parameter", "package_profile=installed contents"]
     build_parameters = ["--parameter", "build_profile=beta build", *check_parameters]
@@ -742,7 +742,7 @@ def test_promotion_passes_accepted_package_to_install(tmp_path, monkeypatch):
     decision = json.loads(review.stdout)
     assert decision["status"] == "version_decision_required"
     assert decision["version_decisions"][0]["current_version"] == "1.2.19"
-    assert run_git(repo, "rev-parse", "release/local").stdout.strip() == before
+    assert run_git(repo, "rev-parse", "integ").stdout.strip() == before
     assert not (task / ".build-count").exists()
     assert "next_command" in decision
     command.extend(["--version-choices", json.dumps({"deliverables.packages.claims": {"version": "1.2.19b1"}})])
@@ -753,12 +753,12 @@ def test_promotion_passes_accepted_package_to_install(tmp_path, monkeypatch):
     assert not (task / ".build-count").exists()
     (task / "src/claims.py").write_text("print('updated claims')\n", encoding="utf-8")
     assert run_git(task, "commit", "-am", "change the package source").returncode == 0
-    before_build = run_git(repo, "rev-parse", "release/local").stdout.strip()
+    before_build = run_git(repo, "rev-parse", "integ").stdout.strip()
     missing = subprocess.run([*command, "--no-run-operation", *check_parameters], capture_output=True, text=True, check=False)
     assert missing.returncode == 1, missing.stdout
     message = json.loads(missing.stderr)["message"]
     assert "deliverables.packages.claims.actions.build" in message and "missing build_profile" in message
-    assert run_git(repo, "rev-parse", "release/local").stdout.strip() == before_build
+    assert run_git(repo, "rev-parse", "integ").stdout.strip() == before_build
     assert not (task / ".build-count").exists()
     built = subprocess.run([*command, "--no-run-operation", *build_parameters], capture_output=True, text=True, check=False)
     assert built.returncode == 0, built.stderr
@@ -799,5 +799,5 @@ def test_promotion_passes_accepted_package_to_install(tmp_path, monkeypatch):
             module["promote"](args)
     assert error.value.payload["promotion"]["status"] == "ready"
     assert error.value.payload["phase"] == "deployment"
-    assert run_git(repo, "rev-parse", "release/local").stdout.strip() == error.value.payload["promotion"]["head"]
+    assert run_git(repo, "rev-parse", "integ").stdout.strip() == error.value.payload["promotion"]["head"]
     assert (destination / "effects").read_text() == "x"

@@ -302,7 +302,7 @@ class DependabotCoverageTests(unittest.TestCase):
         # uv job whose member lives beside it, and a second project it does not own.
         source = "github_contract_engine.collectors.repository"
         config_source = "github_contract_engine.collectors.local_repository"
-        entry = {**self.entry("uv", directory="/scripts"), "target-branch": "release/local"}
+        entry = {**self.entry("uv", directory="/scripts"), "target-branch": "integ"}
         config = json.dumps({"version": 2, "updates": [entry]})
         remote_settings: dict[str, Any] = {"data": {"repository": {"db1": {"text": config}}}}
         paths = ["scripts/pyproject.toml", "scripts/uv.lock", "mcp-servers/search/pyproject.toml",
@@ -349,7 +349,7 @@ class DependabotCoverageTests(unittest.TestCase):
             self.assertTrue(any("complete" in error for error in incomplete["policy_errors"]))
             api.reset_mock()
             ambiguous = collect_dependency_coverage(None, "main", repository="example/demo", issues=[issue],
-                configuration={"effective_settings": {"baseBranchPatterns": ["main", "release/local"]}},
+                configuration={"effective_settings": {"baseBranchPatterns": ["main", "integ"]}},
                 dependabot_files={".github/dependabot.yaml": config})
             self.assertTrue(ambiguous["read_errors"])
             self.assertEqual(ambiguous["uncovered_manifests"], [])
@@ -405,7 +405,7 @@ class DependabotCoverageTests(unittest.TestCase):
 
         module = "github_contract_engine.collectors.local_repository"
         declaration = {"extends": ["github>owner/policy"], "includePaths": ["scripts/**"]}
-        effective = {**declaration, "baseBranchPatterns": ["release/local"],
+        effective = {**declaration, "baseBranchPatterns": ["integ"],
                      "enabledManagers": ["npm"], "vulnerabilityAlerts": {"enabled": False},
                      "osvVulnerabilityAlerts": False, "dependencyDashboard": {"enabled": True}}
         events = [
@@ -437,7 +437,7 @@ class DependabotCoverageTests(unittest.TestCase):
             self.assertEqual(first, second)
             self.assertEqual(first["status"], "ok")
             self.assertEqual(first["declarations"]["renovate.json5"], declaration)
-            self.assertEqual(first["effective_settings"]["baseBranchPatterns"], ["release/local"])
+            self.assertEqual(first["effective_settings"]["baseBranchPatterns"], ["integ"])
             self.assertEqual(first["dependency_files"], ["scripts/package.json"])
             self.assertEqual(first["dependencies"][0]["depName"], "node")
             self.assertNotIn("not-returned", json.dumps(first))
@@ -584,7 +584,7 @@ class DependabotCoverageTests(unittest.TestCase):
         facts = self.coverage(files, [version_entry])
         self.assertEqual(len(facts["version_update_target_errors"]), 1)
         facts = self.coverage(files, [
-            {**version_entry, "target-branch": "release/local"}, security_entry,
+            {**version_entry, "target-branch": "integ"}, security_entry,
         ])
         self.assertEqual(facts["version_update_target_errors"], [])
         self.assertEqual(facts["missing_manifest_directories"], [])
@@ -618,14 +618,14 @@ class DependabotCoverageTests(unittest.TestCase):
         from types import SimpleNamespace
 
         module = "github_contract_engine.collectors.local_repository"
-        policy: dict[str, object] = {"requireConfig": "ignored", "baseBranchPatterns": ["release/local"]}
+        policy: dict[str, object] = {"requireConfig": "ignored", "baseBranchPatterns": ["integ"]}
         inherited = SimpleNamespace(ok=True, data={"content": base64.b64encode(json.dumps(policy).encode()).decode()})
         remote = {"f0": {"__typename": "Blob"}, "f13": {"__typename": "Blob", "text": '{"renovate":{"extends":["ignored"]}}'}}
         response = SimpleNamespace(ok=True, data={"data": {"repository": remote}})
         with patch(module + ".run_gh_api", return_value=inherited), patch(module + ".run_gh_graphql", return_value=response) as files, patch(module + ".subprocess.run") as local:
             first = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True)
             self.assertEqual(first["ignored_local_configs"], ["renovate.json", "package.json"])
-            self.assertEqual(first["effective_settings"], {"baseBranchPatterns": ["release/local"]})
+            self.assertEqual(first["effective_settings"], {"baseBranchPatterns": ["integ"]})
             self.assertEqual(first["status"], "ok")
             self.assertIn('object(expression: "HEAD:renovate.json") { __typename }', files.call_args.args[0])
             defaults: dict[str, dict[str, object]] = {
@@ -633,7 +633,7 @@ class DependabotCoverageTests(unittest.TestCase):
                 "new-opt-in": {"managerFilePatterns": []},
                 "disabled-default": {"enabled": False, "managerFilePatterns": ["project.disabled"]},
             }
-            remote["db0"] = {"text": "version: 2\nupdates:\n- {package-ecosystem: cargo, directory: /, target-branch: release/local, schedule: {interval: weekly}}\n- {package-ecosystem: npm, directory: /, open-pull-requests-limit: 0, schedule: {interval: weekly}}"}
+            remote["db0"] = {"text": "version: 2\nupdates:\n- {package-ecosystem: cargo, directory: /, target-branch: integ, schedule: {interval: weekly}}\n- {package-ecosystem: npm, directory: /, open-pull-requests-limit: 0, schedule: {interval: weekly}}"}
             settings: dict[str, str] = {}
             active = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True,
                                                  manager_defaults=defaults, dependabot_files=settings)

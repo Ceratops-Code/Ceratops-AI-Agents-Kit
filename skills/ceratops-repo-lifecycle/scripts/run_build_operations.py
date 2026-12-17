@@ -49,7 +49,7 @@ def build_operation_context(root: pathlib.Path, *, confirm_stopped=False, wait_s
     """
     root = root.resolve()
     # A task's branch is fixed for its lifetime. Primary checkout protection does
-    # not depend on its branch name: promotion can switch main to release/local.
+    # not depend on its branch name: promotion can switch main to integ.
     branch = subprocess.run(
         ["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=root,
         capture_output=True, text=True, check=False,
@@ -63,7 +63,7 @@ def build_operation_context(root: pathlib.Path, *, confirm_stopped=False, wait_s
             yield
             return
     with release_write_context(
-        root, required=branch.stdout.strip() == "release/local",
+        root, required=branch.stdout.strip() == "integ",
         operation="build", wait_seconds=wait_seconds, confirm_stopped=confirm_stopped,
     ):
         yield

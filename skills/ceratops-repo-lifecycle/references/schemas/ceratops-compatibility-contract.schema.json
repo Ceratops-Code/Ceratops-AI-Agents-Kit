@@ -235,7 +235,7 @@
           "pattern": "^/"
         },
         "target-branch": {
-          "const": "release/local"
+          "const": "integ"
         },
         "schedule": {
           "type": "object",
@@ -309,7 +309,7 @@
         "renovate_expected_settings": {
           "const": {
             "baseBranchPatterns": [
-              "release/local"
+              "integ"
             ],
             "vulnerabilityAlerts": {
               "enabled": false

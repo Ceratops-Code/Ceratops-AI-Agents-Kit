@@ -324,7 +324,7 @@ def _worktree_build_case(tmp_path, *, linked=False):
     return repository, options
 
 
-@pytest.mark.parametrize("checkout", ["primary", "release-local", "task-worktree"])
+@pytest.mark.parametrize("checkout", ["primary", "integ", "task-worktree"])
 @pytest.mark.parametrize("deletion", ["unstaged", "staged"])
 @pytest.mark.parametrize("schema_version", [4, 5])
 def test_worktree_build_commits_selected_source_and_finishes_once(tmp_path, capsys, checkout, deletion, schema_version):
@@ -339,8 +339,8 @@ def test_worktree_build_commits_selected_source_and_finishes_once(tmp_path, caps
         contract_path.write_text(json.dumps(contract))
         assert run_git(repository, "add", ".ceratops/sdlc/sdlc.yml").returncode == 0
         assert run_git(repository, "commit", "--only", "-m", "declared build version", "--", ".ceratops/sdlc/sdlc.yml").returncode == 0
-    if checkout == "release-local":
-        assert run_git(repository, "branch", "-m", "release/local").returncode == 0
+    if checkout == "integ":
+        assert run_git(repository, "branch", "-m", "integ").returncode == 0
     elif checkout == "task-worktree":
         source = repository
         repository = tmp_path / "task-worktree"
@@ -364,7 +364,7 @@ def test_worktree_build_commits_selected_source_and_finishes_once(tmp_path, caps
     (repository / "src/claims.py").unlink()
     if deletion == "staged":
         assert run_git(repository, "add", "src/claims.py").returncode == 0
-    if (checkout, deletion, schema_version) == ("release-local", "unstaged", 5):
+    if (checkout, deletion, schema_version) == ("integ", "unstaged", 5):
         contract_path = repository / runner.DEFAULT_CONTRACT
         contract = json.loads(contract_path.read_text())
         package = contract["deliverables"]["packages"]["claims"]
@@ -405,10 +405,10 @@ def test_worktree_build_commits_selected_source_and_finishes_once(tmp_path, caps
     assert scoped_root.name == checkout
     assert storage._artifact_store_path(repository, temporary=True) == scoped_root / "_in-test"
     accepted_root = (storage._artifact_store_path(repository) / "beta-stable"
-                     if checkout == "release-local" else scoped_root)
+                     if checkout == "integ" else scoped_root)
     assert all(pathlib.Path(path).is_relative_to(accepted_root) and pathlib.Path(path).is_file()
                for paths in result["artifacts"].values() for path in paths)
-    if checkout == "release-local":
+    if checkout == "integ":
         assert not (scoped_root / "members").exists()
     assert not list((scoped_root / "_in-test").rglob("build_request.json"))
     assert not list((scoped_root / "_in-test").rglob("*.whl"))
@@ -687,19 +687,19 @@ def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path,
             }
             contract_path.write_text(json.dumps(contract))
             assert run_git(repo, "commit", "-am", "Declare the installer destination").returncode == 0
-            assert run_git(repo, "branch", "release/local").returncode == 0
+            assert run_git(repo, "branch", "integ").returncode == 0
             (repo / "src/claims.py").write_text("print('updated')\n")
             assert run_git(repo, "commit", "-am", "Update a package on main").returncode == 0
             remote = tmp_path / "remote.git"
             assert run_git(repo, "init", "--bare", str(remote)).returncode == 0
             assert run_git(repo, "remote", "add", "origin", str(remote)).returncode == 0
-            assert run_git(repo, "push", "origin", "main", "release/local").returncode == 0
-            assert run_git(repo, "switch", "release/local").returncode == 0
+            assert run_git(repo, "push", "origin", "main", "integ").returncode == 0
+            assert run_git(repo, "switch", "integ").returncode == 0
             # Give release a change of its own, so this is a new shipment.
             (repo / "unrelated.txt").write_text("staged locally")
             assert run_git(repo, "commit", "-am", "Local release work").returncode == 0
             original = run_git(repo, "rev-parse", "HEAD").stdout.strip()
-            ship_args = ["--repo-root", str(repo), "--head-branch", "release/local",
+            ship_args = ["--repo-root", str(repo), "--head-branch", "integ",
                          "--deploy-operation", "deliverables.packages.claims.actions.install",
                          "--parameter", "destination=local path", "--parameter", "version=1.2.20b1"]
             task = tmp_path / "worktrees" / repo.name / "ship-release"
@@ -839,7 +839,7 @@ def test_worktree_build_repeats_commit_and_completion_handoffs(tmp_path, monkeyp
     if linked:
         options['version_source_commit'] = run_git(repository, 'rev-parse', 'HEAD').stdout.strip()
     if release:
-        assert run_git(repository, "branch", "-m", "release/local").returncode == 0
+        assert run_git(repository, "branch", "-m", "integ").returncode == 0
     flow = importlib.import_module("execute_worktree_build")
     if effect == 'pin-conflict':
         source = repository / 'runtime/pyproject.toml'
@@ -1791,8 +1791,8 @@ def test_grouped_completion_interruption(tmp_path, monkeypatch, effect):
         if effect == "promote-decision":
             from tests.repository_lifecycle.support import PROMOTE_REPOSITORY
 
-            assert run_git(repository, "branch", "release/local").returncode == 0
-            before = run_git(repository, "rev-parse", "release/local").stdout.strip()
+            assert run_git(repository, "branch", "integ").returncode == 0
+            before = run_git(repository, "rev-parse", "integ").stdout.strip()
             task = tmp_path / "task"
             assert run_git(repository, "worktree", "add", "-b", "feature", str(task)).returncode == 0
             (task / "src/claims.py").write_text("print('updated claims')\n")
@@ -1809,7 +1809,7 @@ def test_grouped_completion_interruption(tmp_path, monkeypatch, effect):
             assert question["operation"] == "deliverables.packages.desktop.actions.post-build-checks.check-groups.contents"
             assert question["decision_id"] and question["answer_schema"]["required"] == ["approve"]
             assert question["answer_schema"]["properties"]["approve"]["type"] == "boolean"
-            assert run_git(repository, "rev-parse", "release/local").stdout.strip() == before
+            assert run_git(repository, "rev-parse", "integ").stdout.strip() == before
             assert review_count.read_text() == claims_checks.read_text() == "x"
         elif effect == "downstream-check":
             failed = runner.execute_build(repository, **options, bundles=["suite"], version_choices=choices)
@@ -1840,7 +1840,7 @@ def test_grouped_completion_interruption(tmp_path, monkeypatch, effect):
             promoted = json.loads(resumed.stdout)
             assert promoted["status"] == "ready"
             assert promoted["accepted_commit"] != before
-            assert run_git(repository, "rev-parse", "release/local").stdout.strip() == promoted["accepted_commit"]
+            assert run_git(repository, "rev-parse", "integ").stdout.strip() == promoted["accepted_commit"]
             assert review_count.read_text() == "xx" and claims_checks.read_text() == "x"
         else:
             finished = runner.execute_build(repository, **options, bundles=["suite"], version_choices=choices)

@@ -70,7 +70,7 @@ Infer the source identity from stable repository evidence before asking.
   `ceratops-compatible` profile.
 - Use a linked task worktree by default. For an explicitly authorized direct
   edit, pass `--allow-primary-checkout`; the target must be the primary
-  checkout on `main` or `release/local`. The command never switches branches.
+  checkout on `main` or `integ`. The command never switches branches.
 - Do not add Ceratops naming, branding, icons, or Ceratops-only contracts to a
   compatible repository unless that repository independently requires them.
 - Do not create the requested new skill in this action; return to `create` after

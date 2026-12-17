@@ -89,7 +89,7 @@ class ArtifactVersionAllocation:
     def artifact_receipt(self, target: str) -> pathlib.Path:
         _require_transaction_target(self, target)
         if self.version_root == _artifact_store_path(self.repo_root, temporary=True) / self.release_bundle / self.version:
-            retained = (self.store / "beta-stable" if self.branch == "release/local"
+            retained = (self.store / "beta-stable" if self.branch == "integ"
                         else _artifact_store_path(self.repo_root, worktree=True))
             return retained / self.release_bundle / self.version / target / "artifact-receipt.json"
         return self.target_output(target) / "artifact-receipt.json"
@@ -150,7 +150,7 @@ def _artifact_store_path(
     """Locate shared storage or this checkout's own build directories.
 
     Linked worktrees use their Git registration name. The release checkout uses
-    release-local beside them. No process or usage record determines this path.
+    integ beside them. No process or usage record determines this path.
     """
     common = _git_common_path(repo_root)
     store = common / "ceratops" / "artifacts"
@@ -159,7 +159,7 @@ def _artifact_store_path(
     branch = _git_text(repo_root, ["symbolic-ref", "--quiet", "--short", "HEAD"], label="branch")
     registration = pathlib.Path(_git_text(
         repo_root, ["rev-parse", "--absolute-git-dir"], label="Git registration"))
-    name = "release-local" if branch == "release/local" else (
+    name = branch if branch == "integ" else (
         "primary" if registration == common else registration.name)
     _require_identifier(name, label="worktree directory", pattern=LOGICAL_ID_RE)
     directory = store / "worktrees" / name
@@ -693,7 +693,7 @@ def retain_completed_artifacts(
         worktree = own_directory
     scope = retain_artifact_versions.RetentionScope(store, unit, target, pool, worktree)
     if release_replacement is not None:
-        current = _git_text(repo_root, ["rev-parse", "refs/heads/release/local"], label="release branch")
+        current = _git_text(repo_root, ["rev-parse", "refs/heads/integ"], label="release branch")
         if current != release_replacement.build.final_commit:
             raise OperationError("Release does not select the retained replacement commit.")
     return retain_artifact_versions.retain_artifact_versions(

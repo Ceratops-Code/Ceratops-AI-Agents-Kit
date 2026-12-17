@@ -286,7 +286,7 @@ def integration_ref(ref: str, release_ref: str, remote_ref: str) -> bool:
     label = ref_label(ref)
     if ref.startswith("refs/remotes/"):
         label = label.partition("/")[2]
-    return label in {"main", "release/local", ref_label(release_ref), remote_ref.partition("/")[2]}
+    return label in {"main", "integ", ref_label(release_ref), remote_ref.partition("/")[2]}
 
 
 def row(

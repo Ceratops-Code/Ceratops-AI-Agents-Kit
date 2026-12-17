@@ -278,7 +278,7 @@ def _make_mcp_receipt_case(tmp_path, name):
     task.mkdir(parents=True)
     operation = f"deliverables.mcp-servers.{name}.actions.install"
     record = task / "promotion.json"
-    promotion = {"status": "ready", "head": commit, "release_branch": "release/local",
+    promotion = {"status": "ready", "head": commit, "release_branch": "integ",
                  "operations": {"status": "completed", "pending_operations": [],
                                 "completed_operations": [operation], "results": [{
                                     "operation": operation, "commit": commit,

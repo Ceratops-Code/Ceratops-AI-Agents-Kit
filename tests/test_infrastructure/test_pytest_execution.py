@@ -27,7 +27,7 @@ def test_runner_does_not_leak_promotion_context_into_pytest(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     value = json.dumps(
-        {"trigger": "promotion", "branch": "release/local", "commit": BASE}
+        {"trigger": "promotion", "branch": "integ", "commit": BASE}
     )
     monkeypatch.setenv("CERATOPS_SDLC_TEST_CONTEXT", value)
     environments = []

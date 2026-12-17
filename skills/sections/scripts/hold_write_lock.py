@@ -337,6 +337,7 @@ def release_lock_path(repo_root: pathlib.Path) -> pathlib.Path:
         common = pathlib.Path(result.stdout.strip()).resolve(strict=True)
     except OSError as exc:
         raise WriteLockError(f"Cannot locate the release lock: {exc}") from exc
+    # Keep one lock across branch renames, including processes using an older runtime.
     return common / "ceratops" / "locks" / "release-local"
 
 
@@ -344,7 +345,7 @@ def release_lock_path(repo_root: pathlib.Path) -> pathlib.Path:
 def hold_release_source(repo_root: pathlib.Path) -> Iterator[WriteLockContext | None]:
     """Protect an installer's mutable release source, never its task worktree.
 
-    The primary checkout may switch from main to release/local during promotion,
+    The primary checkout may switch from main to integ during promotion,
     so protect it too. Non-Git sources remain supported. Installers must finish
     their foreground commands before returning; an explicitly unknown stop keeps
     the unfinished flag. Nested callers share the acquiring thread's ownership.
@@ -384,7 +385,7 @@ def hold_release_source(repo_root: pathlib.Path) -> Iterator[WriteLockContext | 
             raise WriteLockError(f"Cannot inspect source branch: {exc}") from exc
         if branch.returncode:
             raise WriteLockError(f"Cannot inspect source branch: {branch.stderr.strip()}")
-        if branch.stdout.strip() != "release/local":
+        if branch.stdout.strip() != "integ":
             yield None
             return
     with hold_write_attempt(path, operation="installation source") as owned:

@@ -246,7 +246,7 @@ def prepare_divergent_promotion_repo(
         )
     source_head = run_git(source_worktree, "rev-parse", "HEAD").stdout.strip()
 
-    assert run_git(repo, "switch", "-c", "release/local", "main").returncode == 0
+    assert run_git(repo, "switch", "-c", "integ", "main").returncode == 0
     if conflict:
         (repo / "README.md").write_text(
             "base\nrelease\n",

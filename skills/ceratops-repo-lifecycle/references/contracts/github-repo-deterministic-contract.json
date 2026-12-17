@@ -156,7 +156,7 @@
       "requests": [
         {
           "method": "GET",
-          "endpoint": "/repos/${owner}/${repo}/branches/release%2Flocal",
+          "endpoint": "/repos/${owner}/${repo}/branches/integ",
           "applies_when": "repo.archived == false && repo.delete_branch_on_merge == true",
           "covers_checks": [
             "process.release_branch_retention"
@@ -164,7 +164,7 @@
         },
         {
           "method": "GET",
-          "endpoint": "/repos/${owner}/${repo}/rules/branches/release%2Flocal?per_page=100",
+          "endpoint": "/repos/${owner}/${repo}/rules/branches/integ?per_page=100",
           "applies_when": "repo.archived == false && repo.delete_branch_on_merge == true",
           "paginate": true,
           "covers_checks": [
@@ -1118,7 +1118,7 @@
           "^runtime/"
         ],
         "ignored_branch_names": [
-          "release/local"
+          "integ"
         ]
       }
     },

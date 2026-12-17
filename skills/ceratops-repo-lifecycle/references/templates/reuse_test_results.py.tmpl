@@ -387,7 +387,7 @@ def result_environment(
         context["qualificationLevel"] = level
     else:
         branch = _git(root, "branch", "--show-current").decode().strip()
-        context["qualificationLevel"] = "beta" if branch == "release/local" else "alpha"
+        context["qualificationLevel"] = "beta" if branch == "integ" else "alpha"
     return {RESULT_CONTEXT_ENV: _json(context).decode()}
 
 

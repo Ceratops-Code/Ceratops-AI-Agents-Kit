@@ -399,7 +399,7 @@ def test_admin_bypass_accepts_only_review_required_readiness(
         "mergeable": "MERGEABLE",
         "reviewDecision": "APPROVED",
         "statusCheckRollup": [],
-        "headRefName": "release/local",
+        "headRefName": "integ",
         "headRefOid": head,
         "baseRefName": "main",
         "autoMergeRequest": None,
@@ -650,7 +650,7 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
         monkeypatch.setattr(common, "run_gh_api", lookup)
         checkout = root / "selected-repository"
         checkout.mkdir()
-        assert run_git(checkout, "init", "-b", "release/local").returncode == 0
+        assert run_git(checkout, "init", "-b", "integ").returncode == 0
         assert run_git(checkout, "config", "user.name", "Test").returncode == 0
         assert run_git(checkout, "config", "user.email", "review@example.invalid").returncode == 0
         if custom:
@@ -675,12 +675,12 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
             "number": item["number"], "state": "OPEN", "author": item["user"], "title": "" if custom else "Update unrelated demo",
             "url": url, "baseRefName": base, "headRefOid": head, "baseRefOid": base_commit,
             "headRefName": "update/demo", "files": [{"path": "package.json"}], "isCrossRepository": False,
-        }), "") for base in ("main", "release/local") for item, url in zip(issues, urls, strict=True)])
+        }), "") for base in ("main", "integ") for item, url in zip(issues, urls, strict=True)])
         monkeypatch.setattr(evidence, "_pr_query", detailed)
         monkeypatch.setattr(evidence, "run_command", Mock(side_effect=AssertionError("unexpected GitHub read")))
         responses = []
         for (name, _), item in zip(targets, issues, strict=True):
-            responses.extend([Mock(ok=True, data={"ref": "refs/heads/release/local"}),
+            responses.extend([Mock(ok=True, data={"ref": "refs/heads/integ"}),
                               Mock(ok=True, data={"state": "open", "user": item["user"],
                                    "head": {"repo": {"full_name": name}, "sha": head},
                                    "base": {"repo": {"full_name": name}, "ref": "main"}}),
@@ -711,7 +711,7 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
             (["pr", "view", str(n)], name.lower()) for name, n in targets] * 2
         assert [entry.args for entry in lookup.call_args_list] == [("GET", f"repos/{name.lower()}/issues/{n}") for name, n in targets]
         assert [entry.args for entry in api.call_args_list if entry.args[0] == "PATCH"] == [
-            ("PATCH", f"repos/{name.lower()}/pulls/{n}", {"base": "release/local"}) for name, n in targets]
+            ("PATCH", f"repos/{name.lower()}/pulls/{n}", {"base": "integ"}) for name, n in targets]
         scoped = json.loads(snap_path.read_text())
         assert [alert["number"] for alert in scoped["open_dependabot_alerts"]] == [8]
         assert scoped["summary"]["open_dependabot_alerts"] == 1
@@ -1085,12 +1085,12 @@ def test_create_contract_keeps_release_branch_after_merges(
         if path == endpoint:
             return ApiResult(True, method, path, data=dict(settings), status=200)
         assert settings["delete_branch_on_merge"] and not archived
-        if path == endpoint + "/branches/release%2Flocal":
+        if path == endpoint + "/branches/integ":
             return ApiResult(
                 branch_status == 200, method, path,
-                data={"name": "release/local"}, status=branch_status,
+                data={"name": "integ"}, status=branch_status,
             )
-        assert path == endpoint + "/rules/branches/release%2Flocal?per_page=100"
+        assert path == endpoint + "/rules/branches/integ?per_page=100"
         assert paginate
         return ApiResult(rules_status == 200, method, path, data=rules, status=rules_status)
 

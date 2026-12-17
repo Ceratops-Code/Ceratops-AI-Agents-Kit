@@ -465,7 +465,7 @@ def test_installed_repo_lifecycle_helpers_use_regular_runtime(
         [str(interpreter), "-I", "-c",
          ("import pathlib,sys; sys.path.insert(0,sys.argv[1]); import store_artifacts,hold_write_lock,git_branch_operations; "
          "from github_pr_workflow.ship_repository import ShipOptions,ship_repository; "
-         "assert ShipOptions(repo_root=pathlib.Path(sys.argv[2]),head_branch='release/local').base_branch=='main'\n"
+         "assert ShipOptions(repo_root=pathlib.Path(sys.argv[2]),head_branch='integ').base_branch=='main'\n"
          "with hold_write_lock.hold_write_lock(hold_write_lock.release_lock_path(pathlib.Path(sys.argv[2]))) as lock:\n"
          " lock.complete(commands_stopped=True)\n"),
          str(skill / "scripts"), str(repo)],

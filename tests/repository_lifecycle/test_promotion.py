@@ -130,7 +130,7 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
             )
             assert rejected.returncode == 1, rejected.stdout
             assert expected_error in json.loads(rejected.stderr)["message"]
-            assert run_git(repo, "rev-parse", "release/local").stdout.strip() == baseline
+            assert run_git(repo, "rev-parse", "integ").stdout.strip() == baseline
         malformed_parameter = subprocess.run(
             [
                 sys.executable,
@@ -261,7 +261,7 @@ def test_promote_repository_routes_linked_repo_root_without_branch_drift(
     repo, _approved_head, _log, environment = prepare_repository_lifecycle_repo(
         tmp_path
     )
-    assert run_git(repo, "switch", "-c", "release/local", "main").returncode == 0
+    assert run_git(repo, "switch", "-c", "integ", "main").returncode == 0
     release_head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
     task_worktree = tmp_path / "task-worktree"
     assert (
@@ -305,7 +305,7 @@ def test_promote_repository_routes_linked_repo_root_without_branch_drift(
     )
     assert run_git(task_worktree, "rev-parse", "HEAD").stdout.strip() == task_head
     assert run_git(task_worktree, "status", "--porcelain").stdout == ""
-    assert run_git(repo, "branch", "--show-current").stdout.strip() == "release/local"
+    assert run_git(repo, "branch", "--show-current").stdout.strip() == "integ"
     assert run_git(repo, "rev-parse", "HEAD").stdout.strip() == task_head
     assert run_git(repo, "merge-base", "--is-ancestor", release_head, "HEAD").returncode == 0
 
@@ -376,7 +376,7 @@ def test_release_preparation_failure_restores_original_checkout_and_refs(
     original_clean = loaded["git_branches"]._clean
 
     def fail_after_preparation(repo_root: pathlib.Path, phase: str) -> None:
-        if phase == "after preparing release/local":
+        if phase == "after preparing integ":
             raise promotion_error("forced release preparation failure")
         original_clean(repo_root, phase)
 
@@ -402,7 +402,7 @@ def test_release_preparation_failure_restores_original_checkout_and_refs(
     assert run_git(task, "rev-parse", "HEAD").stdout.strip() == approved_head
     assert run_git(repo, "rev-parse", "main").stdout.strip() == original_main
     assert (
-        run_git(repo, "show-ref", "--verify", "refs/heads/release/local").returncode
+        run_git(repo, "show-ref", "--verify", "refs/heads/integ").returncode
         != 0
     )
     assert run_git(repo, "status", "--porcelain").stdout == ""
@@ -428,8 +428,8 @@ def test_unfinished_checks_leave_release_unchanged(tmp_path: pathlib.Path, statu
     else:
         with pytest.raises(loaded["PromotionError"], match="forced failure"):
             promote(args)
-    assert run_git(repo, "branch", "--show-current").stdout.strip() == "release/local"
-    assert run_git(repo, "rev-parse", "release/local").stdout.strip() == original_main
+    assert run_git(repo, "branch", "--show-current").stdout.strip() == "integ"
+    assert run_git(repo, "rev-parse", "integ").stdout.strip() == original_main
     assert run_git(task, "rev-parse", "HEAD").stdout.strip() == approved_head
     assert run_git(repo, "status", "--porcelain").stdout == ""
 
@@ -460,10 +460,10 @@ def test_promote_repository_prepare_only_mode_remains_unchanged(
 
     assert result == {
         "status": "prepared",
-        "release_branch": "release/local",
+        "release_branch": "integ",
         "head": main_head,
     }
-    assert run_git(repo, "branch", "--show-current").stdout.strip() == "release/local"
+    assert run_git(repo, "branch", "--show-current").stdout.strip() == "integ"
     assert run_git(repo, "status", "--porcelain").stdout == ""
     assert not log.exists()
     assert run_git(repo, "rev-parse", "main").stdout.strip() == main_head
@@ -494,25 +494,29 @@ def test_promote_repository_rejects_noncanonical_release_branch_before_mutation(
 
     assert result.returncode == 1
     assert json.loads(result.stderr)["message"] == (
-        "release_branch must be release/local."
+        "release_branch must be integ."
     )
     assert run_git(repo, "branch", "--show-current").stdout.strip() == "approved"
     assert run_git(repo, "branch", "--list", "release/task").stdout == ""
 
 
-def test_promote_repository_rejects_release_namespace_conflict_before_mutation(
+def test_promote_repository_leaves_unrelated_release_branch_untouched(
     tmp_path: pathlib.Path,
 ) -> None:
-    repo, approved_head, _, environment = prepare_repository_lifecycle_repo(tmp_path)
+    repo, _, _, environment = prepare_repository_lifecycle_repo(tmp_path)
     main_head = run_git(repo, "rev-parse", "main").stdout.strip()
     assert run_git(repo, "branch", "release", "main").returncode == 0
+
+    assert run_git(repo, "switch", "main").returncode == 0
+    task = tmp_path / "task"
+    assert run_git(repo, "worktree", "add", str(task), "approved").returncode == 0
 
     result = subprocess.run(
         [
             sys.executable,
             str(PROMOTE_REPOSITORY),
             "--repo-root",
-            str(repo),
+            str(task),
             "--source-branch",
             "approved",
             "--no-run-operation",
@@ -523,14 +527,10 @@ def test_promote_repository_rejects_release_namespace_conflict_before_mutation(
         env=environment,
     )
 
-    assert result.returncode == 1
-    assert json.loads(result.stderr)["message"] == (
-        "refs/heads/release blocks the required release/local branch namespace."
-    )
-    assert run_git(repo, "branch", "--show-current").stdout.strip() == "approved"
-    assert run_git(repo, "rev-parse", "HEAD").stdout.strip() == approved_head
+    assert result.returncode == 0, result.stderr
+    accepted = json.loads(result.stdout)["accepted_commit"]
+    assert run_git(repo, "rev-parse", "integ").stdout.strip() == accepted
     assert run_git(repo, "rev-parse", "release").stdout.strip() == main_head
-    assert run_git(repo, "branch", "--list", "release/local").stdout == ""
 
 
 def test_promote_preserves_structured_operation_failure_evidence(
@@ -663,7 +663,7 @@ def test_promotion_checks_corrected_task_and_blocks_later_changes(
     assert evidence["phase"] == "promotion_checks"
     assert evidence["commit"] == broken
     assert "pending_work_scope" not in evidence
-    assert run_git(repo, "rev-parse", "release/local").stdout.strip() == run_git(repo, "rev-parse", "main").stdout.strip()
+    assert run_git(repo, "rev-parse", "integ").stdout.strip() == run_git(repo, "rev-parse", "main").stdout.strip()
     assert not deployment_log.exists()
     (task / "quality.txt").write_text("good", encoding="utf-8")
     assert run_git(task, "add", "quality.txt").returncode == 0
@@ -839,7 +839,7 @@ def test_task_merge_preserves_main_merges_and_reports_conflicts(
         == 0
     )
     shared = run_git(repo, "rev-parse", "HEAD").stdout.strip()
-    destination = "main" if route == "local" else "refs/heads/release/local"
+    destination = "main" if route == "local" else "refs/heads/integ"
     assert run_git(repo, "push", "origin", "HEAD:" + destination).returncode == 0
     if route == "local":
         assert run_git(source, "rebase", "main").returncode == 0
@@ -847,7 +847,7 @@ def test_task_merge_preserves_main_merges_and_reports_conflicts(
     assert run_git(source, "add", ".").returncode == 0
     assert run_git(source, "commit", "-m", "second task commit").returncode == 0
     old_head = run_git(source, "rev-parse", "HEAD").stdout.strip()
-    assert run_git(repo, "switch", "release/local").returncode == 0
+    assert run_git(repo, "switch", "integ").returncode == 0
     if route != "local":
         from unittest.mock import Mock
         loaded = runpy.run_path(str(PROMOTE_REPOSITORY))
@@ -861,13 +861,13 @@ def test_task_merge_preserves_main_merges_and_reports_conflicts(
             with pytest.raises(loaded["PromotionError"]) as stopped:
                 loaded["promote"](args)
             assert stopped.value.payload["status"] == ("merge_conflict" if conflict else "release_authority_required")
-            assert run_git(repo, "rev-parse", "release/local").stdout.strip() == release
+            assert run_git(repo, "rev-parse", "integ").stdout.strip() == release
             assert run_git(source, "status", "--porcelain").stdout == ""
             handoff.assert_not_called()
         else:
             result = loaded["promote"](args)
             assert shared in result["incoming_release_commits"]
-            tip = run_git(repo, "rev-parse", "release/local").stdout.strip()
+            tip = run_git(repo, "rev-parse", "integ").stdout.strip()
             assert handoff.call_args.kwargs["target_commit"] == tip
             for parent in (old_head, shared, release):
                 assert run_git(repo, "merge-base", "--is-ancestor", parent, tip).returncode == 0
@@ -935,7 +935,7 @@ def test_checks_finish_before_release_moves(tmp_path, case, monkeypatch):
         assert run_git(repo, "add", ".").returncode == 0
         assert run_git(repo, "commit", "-m", "declare native product build").returncode == 0
         release_head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
-        assert run_git(task, "merge", "--no-edit", "release/local").returncode == 0
+        assert run_git(task, "merge", "--no-edit", "integ").returncode == 0
         if case == "product-change":
             (task / "product/value.txt").write_text("changed product")
         else:
@@ -952,7 +952,7 @@ def test_checks_finish_before_release_moves(tmp_path, case, monkeypatch):
         "    import tomllib\n"
         "    assert tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version']=='1.2.20b1'\n"
         "root=pathlib.Path(sys.argv[1]); p=pathlib.Path(sys.argv[3])\n"
-        "head=subprocess.check_output(['git','-C',str(root),'rev-parse','release/local'],text=True).strip()\n"
+        "head=subprocess.check_output(['git','-C',str(root),'rev-parse','integ'],text=True).strip()\n"
         "if sys.argv[5]=='outside-writer' and p.exists():\n"
         "    assert subprocess.check_output(['git','-C',str(root),'log','-1','--format=%s'],text=True).strip()=='external writer'\n"
         "else:\n"
@@ -1024,7 +1024,7 @@ def test_checks_finish_before_release_moves(tmp_path, case, monkeypatch):
                 module["promote"](args)
             assert ("contract" in str(error.value).lower() or "check" in str(error.value).lower()
                     or "yaml" in str(error.value).lower())
-            assert run_git(repo, "rev-parse", "release/local").stdout.strip() == release_head
+            assert run_git(repo, "rev-parse", "integ").stdout.strip() == release_head
         if case != "missing-result":
             assert not log.exists()
         return
@@ -1032,19 +1032,19 @@ def test_checks_finish_before_release_moves(tmp_path, case, monkeypatch):
         for _ in range(2):
             with pytest.raises(module["PromotionError"], match="build_dir"):
                 module["promote"](args)
-            assert run_git(repo, "rev-parse", "release/local").stdout.strip() == release_head
+            assert run_git(repo, "rev-parse", "integ").stdout.strip() == release_head
         assert not log.exists()
         return
     if fails:
         with pytest.raises(module["PromotionError"]):
             module["promote"](args)
-        assert run_git(repo, "rev-parse", "release/local").stdout.strip() == release_head
+        assert run_git(repo, "rev-parse", "integ").stdout.strip() == release_head
         assert log.read_text() == "x"
         return
 
     result = module["promote"](args)
     assert result["status"] == "ready", result
-    head = run_git(repo, "rev-parse", "release/local").stdout.strip()
+    head = run_git(repo, "rev-parse", "integ").stdout.strip()
     assert head == run_git(task, "rev-parse", "HEAD").stdout.strip()
     assert result["submitted_commits"] == {"approved": selected}
     assert result["tested_commit"] == result["accepted_commit"] == head
@@ -1067,7 +1067,7 @@ def test_checks_finish_before_release_moves(tmp_path, case, monkeypatch):
         assert run_git(task, "commit", "-m", "source unrelated to the named check").returncode == 0
         next_head = run_git(task, "rev-parse", "HEAD").stdout.strip()
         assert run_git(repo, "update-ref", "-m", "ceratops: accepted fast-forward",
-                       "refs/heads/release/local", next_head, head).returncode == 0
+                       "refs/heads/integ", next_head, head).returncode == 0
         assert not (repo / "extra.txt").exists()
         head = next_head
     again = module["promote"](args)

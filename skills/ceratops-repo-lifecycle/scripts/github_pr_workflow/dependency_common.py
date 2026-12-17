@@ -13,7 +13,7 @@ from typing import Any, cast
 
 from github_contract_engine.github_api import run_gh_api
 
-RELEASE_BRANCH = "release/local"
+RELEASE_BRANCH = "integ"
 PR_FIELDS = ",".join(
     [
         "author",

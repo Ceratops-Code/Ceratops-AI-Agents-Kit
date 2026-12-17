@@ -167,7 +167,7 @@ def test_auto_promotion_context_is_bound_before_collection(
     capsys: Any,
     condition: str,
 ) -> None:
-    context = {"trigger": "promotion", "branch": "release/local", "commit": BASE}
+    context = {"trigger": "promotion", "branch": "integ", "commit": BASE}
     if condition == "wrong-commit":
         context["commit"] = HEAD
     if condition == "wrong-branch":
@@ -187,7 +187,7 @@ def test_auto_promotion_context_is_bound_before_collection(
     def commands(command, cwd):
         calls.append(tuple(command))
         if command == ["git", "branch", "--show-current"]:
-            return subprocess.CompletedProcess(command, 0, "release/local\n", "")
+            return subprocess.CompletedProcess(command, 0, "integ\n", "")
         if "--collect-only" in command:
             return subprocess.CompletedProcess(
                 command, 0, "tests/fixture.py::test_value\n", ""
@@ -273,7 +273,7 @@ def test_sdlc_passes_requested_test_context_to_checks(
     }
     (repo / ".ceratops/sdlc/sdlc.yml").write_text(json.dumps(contract), encoding="utf-8")
     for command in (
-        ["git", "init", "-b", "release/local"],
+        ["git", "init", "-b", "integ"],
         ["git", "add", "."],
         [
             "git",
@@ -322,7 +322,7 @@ def test_sdlc_passes_requested_test_context_to_checks(
         return
     assert result.returncode == 0, result.stderr
     expected = (
-        {"trigger": "promotion", "branch": "release/local", "commit": commit}
+        {"trigger": "promotion", "branch": "integ", "commit": commit}
         if context == "promotion"
         else None
     )

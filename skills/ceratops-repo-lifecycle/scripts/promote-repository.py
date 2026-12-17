@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Merge and check submitted task commits before advancing release/local.
+"""Merge and check submitted task commits before advancing integ.
 
 Promotion keeps original commits, protects the automatic attempt with the release
 lock, and installs only after its guarded release update. A later installation or
@@ -50,7 +50,7 @@ from retain_check_results import canonical
 from sdlc_results import REPOSITORY_CHECK_SUMMARY_PATH, create_result_commit
 
 SCRIPT_ROOT = pathlib.Path(__file__).resolve().parent
-RELEASE_BRANCH = "release/local"
+RELEASE_BRANCH = "integ"
 DEFAULT_SDLC_CONTRACT = pathlib.Path(".ceratops/sdlc/sdlc.yml")
 
 
@@ -252,10 +252,6 @@ def promote(
                     f"Prepare-only requires branch {args.main_branch}, "
                     f"got {current_branch or 'detached HEAD'}."
                 )
-        if git_branches._ref_exists(repo_root, "refs/heads/release"):
-            raise PromotionError(
-                "refs/heads/release blocks the required release/local branch namespace."
-            )
         if not args.prepare_release_only and not standalone:
             checked_out = require_output(git_branches._git(
                 repo_root, "branch", "--show-current"), cwd=repo_root).strip()
@@ -671,7 +667,7 @@ def build_parser(*, publication_parser: argparse.ArgumentParser | None = None) -
     parser.add_argument(
         "--release-branch",
         default=RELEASE_BRANCH,
-        help="required local promotion branch: release/local",
+        help="required local promotion branch: integ",
     )
     parser.add_argument("--remote-name", default="origin")
     parser.add_argument("--confirm-previous-commands-stopped", action="store_true",

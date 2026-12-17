@@ -238,7 +238,7 @@ def plan_cleanup(
     shipped = _git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{shipped_ref}^{{commit}}", allowed=(0, 1))
     if not SHA.fullmatch(shipped):
         raise CleanupError("Published commit is unavailable after fetch. Retry cleanup against the current default branch.")
-    protected = {"main", "master", "release/local", *protected_branches}
+    protected = {"main", "master", "integ", *protected_branches}
     current = _git(repo, "branch", "--show-current")
     if current:
         protected.add(current)
@@ -492,7 +492,7 @@ def _finish_record(
     if item["branch"] in {
         "main",
         "master",
-        "release/local",
+        "integ",
         _git(repo, "branch", "--show-current"),
         *protected_branches,
     }:

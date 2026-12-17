@@ -369,10 +369,10 @@ def repo_git_state(repo: pathlib.Path, kind: str) -> dict[str, object]:
     if upstream_error and "no upstream configured" not in upstream_error.lower():
         errors.append(upstream_error)
 
-    _release_ref, release_error = run_git(root, "show-ref", "--verify", "--quiet", "refs/heads/release/local")
+    _release_ref, release_error = run_git(root, "show-ref", "--verify", "--quiet", "refs/heads/integ")
     release_commits: list[str] = []
     if release_error is None:
-        commits, error = run_git(root, "log", "--format=%H", "refs/heads/main..refs/heads/release/local")
+        commits, error = run_git(root, "log", "--format=%H", "refs/heads/main..refs/heads/integ")
         if error:
             errors.append(error)
         else:
@@ -385,8 +385,8 @@ def repo_git_state(repo: pathlib.Path, kind: str) -> dict[str, object]:
         "branch": branch,
         "head": head,
         "upstream": upstream,
-        "active_release_branch": bool(branch and branch.startswith("release/")),
-        "release_local_commits_outside_main": release_commits,
+        "active_release_branch": branch == "integ",
+        "integ_commits_outside_main": release_commits,
         "dirty": bool(status_lines),
         "changed_count": len(status_lines),
         "changed_paths": changed_paths[:20],
@@ -1001,7 +1001,7 @@ def build_review_clusters(snapshot: dict[str, Any]) -> dict[str, object]:
         "git": [entry for entry in snapshot["git"]["items"]
                 if not entry["is_git_repo"] or entry.get("dirty")
                 or entry.get("errors") or entry.get("active_release_branch")
-                or entry.get("release_local_commits_outside_main")],
+                or entry.get("integ_commits_outside_main")],
     }
 
 

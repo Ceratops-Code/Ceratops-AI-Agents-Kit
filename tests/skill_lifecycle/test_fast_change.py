@@ -356,7 +356,7 @@ def test_fast_change_rejects_complete_ineligible_or_dirty_scope_before_mutation(
 
     assert noncanonical.returncode == 2
     assert json.loads(noncanonical.stderr)["reason"] == (
-        "release_branch must be release/local"
+        "release_branch must be integ"
     )
     assert run_git(repo, "status", "--porcelain").stdout == ""
     assert not (repo.parent / "install.log").exists()

@@ -37,7 +37,7 @@ def _setup(
     tmp_path: pathlib.Path,
     *,
     contract: bool = True,
-    head_branch: str = "release/local",
+    head_branch: str = "integ",
 ) -> tuple[Any, ...]:
     """Use real SDLC execution and Git identity, simulating only GitHub and cleanup."""
 
@@ -191,14 +191,14 @@ def test_repository_ship_metadata_reaches_shared_pr_producer(
     repo, loaded, _, _, _, _ = _setup(tmp_path, contract=False)
     ship = load_pr_workflow_module(monkeypatch, "ship")
     args = loaded["build_parser"]().parse_args(
-        ["--repo-root", str(repo), "--head-branch", "release/local", *metadata]
+        ["--repo-root", str(repo), "--head-branch", "integ", *metadata]
     )
     events: list[str] = []
     monkeypatch.setattr(ship.wait_pr_checks, "resolve_repository_name", lambda *args: "example/repository")
     monkeypatch.setattr(ship, "_resolve_commit", lambda *args: "a" * 40)
-    args.prepared_remote_heads = {"main": "b" * 40, "release/local": None}
+    args.prepared_remote_heads = {"main": "b" * 40, "integ": None}
     monkeypatch.setattr(ship.git_branches, "_is_ancestor", lambda *args: False)
-    monkeypatch.setattr(ship, "require_output", lambda argv, **kwargs: "release/local" if "--show-current" in argv else "a"*40)
+    monkeypatch.setattr(ship, "require_output", lambda argv, **kwargs: "integ" if "--show-current" in argv else "a"*40)
     monkeypatch.setattr(
         ship,
         "_enforce_actions_availability",
@@ -212,7 +212,7 @@ def test_repository_ship_metadata_reaches_shared_pr_producer(
         assert events == ["availability"]
         assert arguments.title == args.title
         assert arguments.body == args.body
-        assert arguments.head_branch == "release/local"
+        assert arguments.head_branch == "integ"
         assert arguments.base_branch == "main"
         assert arguments.remote_name == "origin"
         events.append("producer")
@@ -224,22 +224,13 @@ def test_repository_ship_metadata_reaches_shared_pr_producer(
     assert events == ["availability", "producer"]
 
 
-def test_repository_ship_rejects_release_namespace_conflict(
-    tmp_path: pathlib.Path,
-) -> None:
-    _, loaded, args, log, state, _ = _setup(
-        tmp_path,
-        contract=False,
-        head_branch="release",
-    )
-    args.head_branch = "release/local"
-
-    with pytest.raises(
-        loaded["RepositoryShipError"],
-        match="refs/heads/release blocks the required release/local branch namespace",
-    ):
-        loaded["ship_repository"](args)
-    assert state["calls"] == 0 and not log.exists()
+def test_repository_ship_allows_unrelated_release_branch(tmp_path: pathlib.Path) -> None:
+    repo, loaded, args, _, state, _ = _setup(tmp_path, contract=False)
+    assert run_git(repo, "branch", "release").returncode == 0
+    tip = run_git(repo, "rev-parse", "integ").stdout.strip()
+    result = loaded["ship_repository"](args)
+    assert result["commit"] == tip and state["calls"] == 1
+    assert run_git(repo, "rev-parse", "release").stdout.strip() == tip
 
 
 def test_repository_ship_rejects_noncanonical_legacy_promotion_branch(
@@ -252,7 +243,7 @@ def test_repository_ship_rejects_noncanonical_legacy_promotion_branch(
 
     with pytest.raises(
         loaded["RepositoryShipError"],
-        match="Head branch must be release/local",
+        match="Head branch must be integ",
     ):
         loaded["ship_repository"](args)
 
@@ -432,7 +423,7 @@ def test_repository_ship_rejects_noncanonical_release_branch_before_remote_proce
     _, loaded, args, log, state, _ = _setup(tmp_path)
     args.head_branch = "release/task"
     with pytest.raises(
-        loaded["RepositoryShipError"], match="Head branch must be release/local"
+        loaded["RepositoryShipError"], match="Head branch must be integ"
     ):
         loaded["ship_repository"](args)
     assert state["calls"] == 0 and not log.exists()
@@ -475,7 +466,7 @@ def test_repository_ship_rejects_runtime_directory_caller(
     monkeypatch.setitem(ship_repository.__globals__, "run_command_for_json", unexpected_run)
     monkeypatch.chdir(caller)
     args = loaded["build_parser"]().parse_args(
-        ["--repo-root", str(repo), "--head-branch", "release/local"]
+        ["--repo-root", str(repo), "--head-branch", "integ"]
     )
     with pytest.raises(
         loaded["RepositoryShipError"], match="from the target repository directory"
@@ -506,7 +497,7 @@ def _publish_pr_setup(
     (repo / "removed.txt").write_text("old\n", encoding="utf-8")
     _commit(repo)
     assert run_git(repo, "remote", "add", "origin", str(remote)).returncode == 0
-    assert run_git(repo, "push", "origin", "main", "HEAD:refs/heads/release/local").returncode == 0
+    assert run_git(repo, "push", "origin", "main", "HEAD:refs/heads/integ").returncode == 0
     args = module.build_parser().parse_args(
         [
             "--repo-root",
@@ -514,7 +505,7 @@ def _publish_pr_setup(
             "--head-branch",
             "codex/publish",
             "--base-branch",
-            "release/local",
+            "integ",
             "--prepare",
             "--path",
             "code.txt",

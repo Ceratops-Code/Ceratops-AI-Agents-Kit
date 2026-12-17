@@ -13,7 +13,7 @@ jobs:
     name: validate-repository
     if: >-
       github.event_name == 'pull_request' && github.base_ref == 'main' &&
-      github.head_ref == 'release/local' && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'integ' && github.event.pull_request.head.repo.full_name == github.repository &&
       __PULL_REQUEST_AUTHOR_CONDITION__
     runs-on: __RUNNER__
     timeout-minutes: 90

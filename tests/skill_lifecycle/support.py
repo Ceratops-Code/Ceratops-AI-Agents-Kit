@@ -34,7 +34,7 @@ def prepare_fast_change_repo(tmp_path: pathlib.Path) -> pathlib.Path:
 
     repo = tmp_path / "skills-repo"
     repo.mkdir()
-    assert run_git(repo, "init", "-b", "release/local").returncode == 0
+    assert run_git(repo, "init", "-b", "integ").returncode == 0
     assert run_git(repo, "config", "user.email", "test@example.invalid").returncode == 0
     assert run_git(repo, "config", "user.name", "Test Agent").returncode == 0
     for skill_name in ("alpha-tool", "beta-tool"):
@@ -184,7 +184,7 @@ def fast_change_request(
     return {
         "version": 2,
         "repo_root": str(repo),
-        "release_branch": "release/local",
+        "release_branch": "integ",
         "edits": edits,
         "selected_skills": selected,
         "removed_skills": [],

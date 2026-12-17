@@ -659,7 +659,7 @@ def _interrupt_policy_write(path, content, *args, selected, after, original, **k
     return result
 
 
-@pytest.mark.parametrize("security_branch", [None, "release/local"])
+@pytest.mark.parametrize("security_branch", [None, "integ"])
 def test_compatibility_routes_existing_dependabot_version_updates(
     tmp_path: pathlib.Path, security_branch: str | None, monkeypatch, capsys,
 ) -> None:
@@ -710,15 +710,15 @@ def test_compatibility_routes_existing_dependabot_version_updates(
             assert isinstance(security_groups, dict)
             expected_security["groups"] = {**security_groups, "compatible-updates": {"update-types": ["minor", "patch"]}}
         assert updates[:3] == [
-            {**legacy_version, "target-branch": "release/local"},
-            {**custom_version, "target-branch": "release/local"},
+            {**legacy_version, "target-branch": "integ"},
+            {**custom_version, "target-branch": "integ"},
             expected_security,
         ]
         assert [item for item in updates if item["package-ecosystem"] == "uv"] == [updates[0]]
         actions = [item for item in updates if item["package-ecosystem"] == "github-actions"]
         assert len(actions) == (1 if security_branch else 2)
         assert actions[-1]["directory"] == "/"
-        assert actions[-1]["target-branch"] == "release/local"
+        assert actions[-1]["target-branch"] == "integ"
 
     # A policy-only refresh must also work for a native non-Python application,
     # without creating tooling projects, changing SDLC, or replacing its CI.
@@ -785,7 +785,7 @@ def test_compatibility_routes_existing_dependabot_version_updates(
         policies = yaml.safe_load((native / ".github/dependabot.yml").read_bytes())
         expected_jobs = {(name, f"/projects/{name}") for name in formats} | {("npm", "/"), ("github-actions", "/")}
         assert sorted((item["package-ecosystem"], item["directory"]) for item in policies["updates"]) == sorted(expected_jobs)
-        assert all(item["target-branch"] == "release/local" for item in policies["updates"])
+        assert all(item["target-branch"] == "integ" for item in policies["updates"])
         jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
         assert jobs["application"]["steps"] == [{"run": "echo native-check"}]
         assert list(jobs).count("dependency-configuration") == 1

@@ -137,7 +137,7 @@ def _no_op():
 @pytest.mark.parametrize("entry", ["callable", "cli", "promotion"])
 def test_release_builds_expand_all_kinds_and_pass_exact_outputs(tmp_path, monkeypatch, entry):
     references = _release_build_graph(tmp_path, monkeypatch)
-    assert run_git(tmp_path, "branch", "-m", "release/local").returncode == 0
+    assert run_git(tmp_path, "branch", "-m", "integ").returncode == 0
     name = references["desktop"] + ".actions.install"
     if entry == "cli":
         process = subprocess.run([sys.executable, str(ROOT / "skills/ceratops-repo-lifecycle/scripts/repository_operation.py"),

@@ -856,7 +856,7 @@ def test_tooling_plan_preserves_existing_project_bytes(
     updates = yaml.safe_load(generated[repo / ".github/dependabot.yml"])["updates"]
     cargo = next(item for item in updates if item["package-ecosystem"] == "cargo")
     assert cargo["directory"] == "/packages/app"
-    assert cargo["target-branch"] == "release/local"
+    assert cargo["target-branch"] == "integ"
     assert cargo["groups"] == contract["dependency_maintenance"]["compatible_update_groups"]
     assert json.loads(generated[repo / "renovate.json"])["extends"] == ["github>owner/renovate-config:org-inherited-config"]
     assert not (repo / "renovate.json").exists()

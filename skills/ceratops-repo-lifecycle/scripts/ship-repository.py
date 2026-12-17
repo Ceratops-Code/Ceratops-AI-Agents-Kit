@@ -21,9 +21,9 @@ from repository_operation import OperationError
 def build_parser() -> argparse.ArgumentParser:
     """Create the complete repository ship parser."""
 
-    defaults = ShipOptions(repo_root=pathlib.Path.cwd(), head_branch="release/local")
+    defaults = ShipOptions(repo_root=pathlib.Path.cwd(), head_branch="integ")
     parser = argparse.ArgumentParser(
-        description="Ship the current release/local commit through the GitHub PR."
+        description="Ship the current integ commit through the GitHub PR."
     )
     parser.add_argument("--repo-root", type=pathlib.Path, default=defaults.repo_root)
     parser.add_argument("--repo")
@@ -34,7 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--head-branch",
         required=True,
-        help="local branch to publish: release/local",
+        help="local branch to publish: integ",
     )
     parser.add_argument("--base-branch", default=defaults.base_branch)
     parser.add_argument("--remote-name", default=defaults.remote_name)

@@ -15,7 +15,7 @@ Project-specific rules for this skills repository.
 
 - [SKILLS-CHECKOUT-01] The primary skills repo checkout used to generate
   installed Ceratops skill copies must stay on local `main` tracking
-  `origin/main` or local `release/local` created from `main` for an active
+  `origin/main` or local `integ` created from `main` for an active
   unpublished batch.
 - [SKILLS-WORKTREE-01] Do not develop or patch Ceratops skill source directly
   in the skills repo checkout during create, update, audit, or repair work. For
@@ -26,17 +26,17 @@ Project-specific rules for this skills repository.
   - self: list-heavy
 - [SKILLS-FAST-01] Use `$ceratops-skill-lifecycle` action `fast-change`
   whenever its action contract and one-request orchestrator accept the complete
-  intended scope. The action may update the verified primary `release/local`
+  intended scope. The action may update the verified primary `integ`
   checkout and install its selected skills; otherwise use `update`.
   - overrides: SKILLS-WORKTREE-01, SKILLS-PROMOTE-01
 - [SKILLS-FAST-02] An accepted rules-only `fast-change` uses its action
   contract instead of the ordinary instruction-edit verification requirement.
   - overrides: SKILLS-VERIFY-01
-- [SKILLS-PROMOTE-01] Promote skill-source changes into `release/local`
+- [SKILLS-PROMOTE-01] Promote skill-source changes into `integ`
   only when the task explicitly requests promotion, shipping, or local preview
   sync.
   - self: gate
-- [SKILLS-SHIP-01] Skills-repo changes must ship from `release/local`, never
+- [SKILLS-SHIP-01] Skills-repo changes must ship from `integ`, never
   directly from task or feature branches.
 - [SKILLS-CREATE-01] New Ceratops skill creation is the only default-promotion
   exception: `$ceratops-skill-lifecycle` create must hand off to
@@ -44,7 +44,7 @@ Project-specific rules for this skills repository.
   deployment verification.
   - overrides: SKILLS-PROMOTE-01
 - [SKILLS-BATCH-01] Treat an explicit request to promote or ship
-  `release/local` as authorization for every commit currently on that
+  `integ` as authorization for every commit currently on that
   branch; do not request per-commit inclusion confirmation.
 - [SKILLS-SHIP-03] Treat GitHub replies, thread resolutions, and review
   submissions required by the active Ceratops workflow as pre-approved.

@@ -42,7 +42,7 @@ ROOT_FIELDS = REQUIRED_ROOT_FIELDS | {"install_root"}
 EDIT_FIELDS = {"path", "replacements"}
 REPLACEMENT_FIELDS = {"old", "new"}
 CLASSIFICATIONS = {"rules-only", "helper"}
-RELEASE_BRANCH = "release/local"
+RELEASE_BRANCH = "integ"
 PYTEST_NODE_RE = re.compile(r"^tests/[A-Za-z0-9_./-]+\.py::\S+$")
 SKILL_NAME_RE = re.compile(
     r"^(?![a-z0-9-]*--)[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
