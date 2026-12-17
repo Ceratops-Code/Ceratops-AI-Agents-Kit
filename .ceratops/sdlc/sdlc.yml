@@ -1,4 +1,4 @@
-version: 5
+version: 6
 kind: ceratops-sdlc
 
 repository:
@@ -67,17 +67,15 @@ repository:
               - npm
           validation-tools:
             - npm-markdown-lint
-          check-results:
-            result-owner: operation
-            product-inputs:
+          result-reusal:
+            tracked-files:
               - '**/*.md'
-            check-inputs:
-              - .ceratops/sdlc/sdlc.yml
-              - scripts/package.json
-              - scripts/.markdownlint.json
-            dependencies:
-              - scripts/package-lock.json
-            tools:
+            tracked-setup-files:
+              - ".ceratops/sdlc/sdlc.yml"
+              - "scripts/package.json"
+              - "scripts/.markdownlint.json"
+              - required: "scripts/package-lock.json"
+            tracked-tools:
               - node
               - npm
           steps:
@@ -89,28 +87,26 @@ repository:
               - python
           validation-tools:
             - actionlint
-          check-results:
-            result-owner: operation
-            product-inputs:
+          result-reusal:
+            tracked-files:
               - .github/workflows/*.yml
               - .github/workflows/*.yaml
               - .github/actions/**
-            check-inputs:
-              - .ceratops/sdlc/sdlc.yml
-              - scripts/pyproject.toml
-              - scripts/run-actionlint.py
-              - .github/actionlint.yaml
-              - .github/actionlint.yml
-            dependencies:
-              - scripts/uv.lock
-            environment:
+            tracked-setup-files:
+              - ".ceratops/sdlc/sdlc.yml"
+              - "scripts/pyproject.toml"
+              - "scripts/run-actionlint.py"
+              - ".github/actionlint.yaml"
+              - ".github/actionlint.yml"
+              - required: "scripts/uv.lock"
+            tracked-env-variables:
               - UV_OFFLINE
               - UV_PYTHON
               - UV_PYTHON_PREFERENCE
               - GITHUB_EVENT_NAME
               - GITHUB_EVENT_PATH
               - GITHUB_ACTIONS
-            tools:
+            tracked-tools:
               - uv
               - python
           steps:
@@ -122,23 +118,21 @@ repository:
               - python
           validation-tools:
             - yaml-lint
-          check-results:
-            result-owner: operation
-            product-inputs:
+          result-reusal:
+            tracked-files:
               - '**/*.yaml'
               - '**/*.yml'
               - skills/ceratops-repo-lifecycle/references/templates/sdlc.yml.tmpl
-            check-inputs:
-              - .ceratops/sdlc/sdlc.yml
-              - scripts/pyproject.toml
-              - scripts/.yamllint.yml
-            dependencies:
-              - scripts/uv.lock
-            environment:
+            tracked-setup-files:
+              - ".ceratops/sdlc/sdlc.yml"
+              - "scripts/pyproject.toml"
+              - "scripts/.yamllint.yml"
+              - required: "scripts/uv.lock"
+            tracked-env-variables:
               - UV_OFFLINE
               - UV_PYTHON
               - UV_PYTHON_PREFERENCE
-            tools:
+            tracked-tools:
               - uv
               - python
           steps:
@@ -162,24 +156,22 @@ repository:
               - python
           validation-tools:
             - ruff
-          check-results:
-            result-owner: operation
-            product-inputs:
+          result-reusal:
+            tracked-files:
               - scripts/**/*.py
               - mcp-servers/**/*.py
               - skills/ceratops-repo-lifecycle/references/templates/deploy-skills.py.tmpl
-            check-inputs:
-              - .ceratops/sdlc/sdlc.yml
-              - scripts/pyproject.toml
-              - .gitignore
-              - '**/.gitignore'
-            dependencies:
-              - scripts/uv.lock
-            environment:
+            tracked-setup-files:
+              - ".ceratops/sdlc/sdlc.yml"
+              - "scripts/pyproject.toml"
+              - ".gitignore"
+              - "**/.gitignore"
+              - required: "scripts/uv.lock"
+            tracked-env-variables:
               - UV_OFFLINE
               - UV_PYTHON
               - UV_PYTHON_PREFERENCE
-            tools:
+            tracked-tools:
               - uv
               - python
           steps:
@@ -205,27 +197,25 @@ repository:
               - python
           validation-tools:
             - mypy
-          check-results:
-            result-owner: operation
-            product-inputs:
+          result-reusal:
+            tracked-files:
               - skills/**/*.py
               - tests/**/*.py
               - mcp-servers/**/*.py
               - '**/*.pyi'
               - skills/ceratops-repo-lifecycle/references/templates/deploy-skills.py.tmpl
-            check-inputs:
-              - .ceratops/sdlc/sdlc.yml
-              - scripts/pyproject.toml
-              - .gitignore
-              - '**/.gitignore'
-            dependencies:
-              - scripts/uv.lock
-            environment:
+            tracked-setup-files:
+              - ".ceratops/sdlc/sdlc.yml"
+              - "scripts/pyproject.toml"
+              - ".gitignore"
+              - "**/.gitignore"
+              - required: "scripts/uv.lock"
+            tracked-env-variables:
               - UV_OFFLINE
               - UV_PYTHON
               - UV_PYTHON_PREFERENCE
               - MYPYPATH
-            tools:
+            tracked-tools:
               - uv
               - python
           steps:
@@ -249,27 +239,25 @@ repository:
               - python
           validation-tools:
             - mypy
-          check-results:
-            result-owner: operation
-            product-inputs:
+          result-reusal:
+            tracked-files:
               - skills/**/*.py
               - tests/**/*.py
               - mcp-servers/**/*.py
               - '**/*.pyi'
               - skills/ceratops-repo-lifecycle/references/templates/deploy-skills.py.tmpl
-            check-inputs:
-              - .ceratops/sdlc/sdlc.yml
-              - scripts/pyproject.toml
-              - .gitignore
-              - '**/.gitignore'
-            dependencies:
-              - scripts/uv.lock
-            environment:
+            tracked-setup-files:
+              - ".ceratops/sdlc/sdlc.yml"
+              - "scripts/pyproject.toml"
+              - ".gitignore"
+              - "**/.gitignore"
+              - required: "scripts/uv.lock"
+            tracked-env-variables:
               - UV_OFFLINE
               - UV_PYTHON
               - UV_PYTHON_PREFERENCE
               - MYPYPATH
-            tools:
+            tracked-tools:
               - uv
               - python
           steps:
@@ -287,8 +275,9 @@ repository:
                 - --platform
                 - win32
         tests:
-          check-results:
-            product-inputs:
+          result-reusal:
+            command-reports-results: true
+            tracked-files:
               - codex-pet/Trixie/pet.json
               - codex-pet/Trixie/*.png
               - codex-pet/Trixie/install.*
@@ -300,13 +289,12 @@ repository:
               - README.md
               - AGENTS.md
               - .github/**
-            check-inputs:
-              - scripts/**
-              - tests/**
-            dependencies:
-              - scripts/uv.lock
-              - scripts/package-lock.json
-            environment:
+            tracked-setup-files:
+              - "scripts/**"
+              - "tests/**"
+              - required: "scripts/uv.lock"
+              - required: "scripts/package-lock.json"
+            tracked-env-variables:
               - PATH
               - CI
               - PYTEST_ADDOPTS
@@ -315,7 +303,7 @@ repository:
               - GITHUB_EVENT_PATH
               - GITHUB_REF_NAME
               - UV_OFFLINE
-            tools:
+            tracked-tools:
               - uv
               - node
               - npm
@@ -346,10 +334,11 @@ deliverables:
               requires:
                 tools: []
               no-op: Repository tests cover managed launchers, selection changes, and version retirement.
-        install:
+        deploy:
           requires:
             tools:
               - uv
+          parameters: []
           steps:
             - run: [uv, run, --project, scripts, --locked, python, scripts/deploy-mcp-server-manager.py]
 
@@ -371,7 +360,7 @@ deliverables:
               requires:
                 tools: []
               no-op: Repository tests cover bounded source-search behavior and MCP packaging.
-        install:
+        deploy:
           requires:
             tools: []
           steps:
@@ -397,7 +386,7 @@ deliverables:
                     action: source-validate
                     inputs:
                       skill: ceratops-automation-run
-        install:
+        deploy:
           requires:
             tools: []
           steps:
@@ -421,7 +410,7 @@ deliverables:
                     action: source-validate
                     inputs:
                       skill: ceratops-code-consistency-audit
-        install:
+        deploy:
           requires:
             tools: []
           steps:
@@ -445,7 +434,7 @@ deliverables:
                     action: source-validate
                     inputs:
                       skill: ceratops-credit-savings-analysis
-        install:
+        deploy:
           requires:
             tools: []
           steps:
@@ -469,7 +458,7 @@ deliverables:
                     action: source-validate
                     inputs:
                       skill: ceratops-design-document-lifecycle
-        install:
+        deploy:
           requires:
             tools: []
           steps:
@@ -493,7 +482,7 @@ deliverables:
                     action: source-validate
                     inputs:
                       skill: ceratops-governance-lifecycle
-        install:
+        deploy:
           requires:
             tools: []
           steps:
@@ -517,7 +506,7 @@ deliverables:
                     action: source-validate
                     inputs:
                       skill: ceratops-misunderstanding-audit
-        install:
+        deploy:
           requires:
             tools: []
           steps:
@@ -541,7 +530,7 @@ deliverables:
                     action: source-validate
                     inputs:
                       skill: ceratops-repo-lifecycle
-        install:
+        deploy:
           requires:
             tools: []
           steps:
@@ -565,7 +554,7 @@ deliverables:
                     action: source-validate
                     inputs:
                       skill: ceratops-skill-lifecycle
-        install:
+        deploy:
           requires:
             tools: []
           steps:
@@ -589,7 +578,7 @@ deliverables:
                     action: source-validate
                     inputs:
                       skill: ceratops-task-lifecycle
-        install:
+        deploy:
           requires:
             tools: []
           steps:
@@ -613,7 +602,7 @@ deliverables:
                     action: source-validate
                     inputs:
                       skill: ceratops-mcp-server-lifecycle
-        install:
+        deploy:
           requires:
             tools: []
           steps:
@@ -637,7 +626,7 @@ deliverables:
                     action: source-validate
                     inputs:
                       skill: codex-desktop-upgrade
-        install:
+        deploy:
           requires:
             tools: []
           steps:
@@ -658,9 +647,10 @@ deliverables:
               requires:
                 tools: []
               no-op: Repository validation covers the hook sources.
-        install:
+        deploy:
           requires:
             tools:
               - uv
+          parameters: []
           steps:
             - run: [uv, run, --project, scripts, --locked, python, scripts/deploy-hooks.py]
