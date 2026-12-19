@@ -484,10 +484,14 @@ not stored. `sourceDefinition` names the SDLC file and deliverable at
 `preTestCommit`; filenames are expanded in memory from that Git tree.
 `artifactInputs` retains exact non-Git inputs, while `dependencies` records
 consumed artifacts with their original versions and acceptance identities.
-If a later commit fixes a test while the package is pending, its receipt keeps the
-original build commit and records the revision that passed as `testedCommit`.
-The receipts commit is a direct child of that tested revision. The package and
-its installer dependencies keep their original identities and exact bytes.
+When a pending package is accepted at a later revision, `preTestCommit` keeps
+the original build revision and `testedCommit` identifies the parent of the
+receipt commit. Each reused check keeps its original revision and result.
+Build requires the checks declared for that package. If a check uses an
+artifact, its pass must cover the selected files and their checksums. A package
+with only pre-build checks needs no additional check of its output. Build still
+compares the files on disk with the builder's recorded sizes and checksums.
+The package and its installer dependencies keep their original identities and bytes.
 Older accepted receipts keep their original file records and check identities.
 For a build using `--artifacts`, supplied dependency files stay beside their
 completed artifact receipt. Build reads that receipt before running commands and

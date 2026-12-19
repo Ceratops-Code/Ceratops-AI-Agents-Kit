@@ -230,6 +230,7 @@ def prepare_versioned_build_receipt(
     receipt: Mapping[str, Any] | None,
     *,
     prepared_operation=None, command_result=None, completed_results=(),
+    required_checks: Mapping[str, Any] | None = None,
     check_summaries: Sequence[Mapping[str, Any]] = (),
 ) -> PreparedBuildReceipt:
     """Save the exact files for the result commit in the checkout's shared pending-build entry."""
@@ -266,18 +267,26 @@ def prepare_versioned_build_receipt(
             "sdlcPath": (item.repo_root / (item.contract_path or ".ceratops/sdlc/sdlc.yml")
                          ).relative_to(item.repo_root).as_posix(),
         }
-        for result in completed_results:
-            operation = result.get("operation", "")
-            if result.get("status") == "no_op" or not (
-                operation.startswith(owner + ".actions.") or operation.startswith("repository.actions.")
-            ):
-                continue
-            if ".pre-build-checks." not in operation and ".post-build-checks." not in operation:
+        if required_checks is None:
+            raise OperationError("Receipt preparation requires the selected SDLC checks.")
+        outcomes = {result["operation"]: result for result in completed_results}
+        selected_checks = []
+        for operation, declaration in required_checks.items():
+            result = outcomes.get(operation)
+            if result is None or (result["status"] == "no_op" and not declaration.no_op_reason):
+                raise OperationError(f"Missing required check result: {operation}")
+            if result["status"] == "no_op":
                 continue
             check_id = "check-" + hashlib.sha256(operation.encode()).hexdigest()[:24]
-            observed: dict[str, Any] = next((check for check in result.get("check_summary", {}).get("checks", [])
-                             if check.get("kind") == "repository-check" and check["id"] == operation), {})
-            version = (observed.get("check_version") or result.get("check_result", {}).get("check_version")
+            # The runner can reuse an identical command under its original
+            # group name. Keep the exact selected outcome, including its ID.
+            original = result.get("check_result", {})
+            observed: dict[str, Any] = next((
+                check for check in result.get("check_summary", {}).get("checks", [])
+                if check.get("kind") == "repository-check" and
+                (not original or check.get("result_id") == original["result_id"])), {})
+            selected_checks.append((declaration, result, observed))
+            version = (observed.get("check_version") or original.get("check_version")
                        or result.get("commit") or transaction.pre_test_commit)
             common: dict[str, Any] = {"id": check_id, "version": version, "status": "passed"}
             if ".pre-build-checks." in operation:
@@ -287,9 +296,11 @@ def prepare_versioned_build_receipt(
                 artifact_tests.append({**common, "artifacts": [
                     {key: record[key] for key in ("root", "path", "sha256")} for record in records]})
                 required.append({"kind": "artifact-test", "id": check_id, "version": version})
-        for check in command_result.get("check_summary", {}).get("checks", []):
-            if check["id"] not in item.build_check_groups:
-                continue
+        builder_checks = {check["id"]: check for check in command_result.get("check_summary", {}).get("checks", [])}
+        for group_name in item.build_check_groups:
+            check = builder_checks.get(group_name)
+            if not check or check["status"] != "passed" or not check.get("result_id"):
+                raise OperationError(f"Missing passing builder check: {group_name}")
             common = {"id": check["id"], "version": check["check_version"],
                       "status": "passed"}
             artifact_tests.append({**common, "artifacts": [
@@ -363,8 +374,8 @@ def prepare_versioned_build_receipt(
         if tested != transaction.pre_test_commit:
             if not sdlc_results._is_git_commit(tested) or tested != prepared_operation.commit:
                 raise RecoveryRequired("Pending build lost the revision selected for its checks.")
-            # A descendant may qualify the original package only through a real
-            # passing check for that revision and the selected package bytes.
+            # Build inputs and files were selected independently of the checks.
+            # A supplier used by the builder need not also be tested by a check.
             reference = prepared_operation.operation.split(".actions.", 1)[0]
             if command_result.get("artifact_identity") != value["identity"]:
                 raise RecoveryRequired("The tested package belongs to a different build attempt.")
@@ -379,27 +390,31 @@ def prepare_versioned_build_receipt(
                 if not identity or identity != current:
                     raise RecoveryRequired(f"The tested build used a different dependency identity for {supplier}.")
                 expected[supplier] = {(record["path"], record["sha256"]) for record in files}
-            required_checks = set(prepared_operation.build_check_groups)
-            required_checks.update(row["operation"] for row in completed_results
-                                   if row.get("status") == "completed" and ".post-build-checks." in row.get("operation", ""))
-            covered: set[str] = set()
+            # Keep the check runner's original pass and revision. The selected
+            # pass must cover the files its own declaration actually consumes.
+            passes = {check["result_id"]: check for check in summary["checks"]
+                      if check.get("kind") == "repository-check" and check.get("result_id")}
             tested_paths: set[str] = set()
-            for check in summary["checks"]:
-                group = summary["inputGroups"].get(check.get("inputGroup"), {})
-                if (check["id"] not in required_checks or check["status"] != "passed"
-                        or not check.get("result_id") or group.get("workVersion") != tested):
-                    continue
-                selected = group.get("scope", {}).get("artifacts", {})
-                for supplier in expected.keys() & selected.keys():
-                    if {(f["path"], f["sha256"]) for f in selected[supplier]} != expected[supplier]:
-                        raise RecoveryRequired(f"Passing check names different package files for {supplier}.")
-                    covered.add(supplier)
-                if expected.keys() & selected.keys():
+            for declaration, result, observed in selected_checks:
+                operation = declaration.operation
+                selected = result.get("artifact_inputs", {})
+                if declaration.check_results is not None:
+                    check = passes.get(observed.get("result_id"))
+                    if not check or check != observed or check["status"] != "passed":
+                        raise RecoveryRequired(f"Missing passing result for {operation}.")
+                    group = summary["inputGroups"].get(check.get("inputGroup"), {})
+                    revision = group.get("workVersion")
+                    if (not sdlc_results._is_git_commit(revision)
+                            or revision != check.get("candidate_id", revision)
+                            or revision != result.get("check_result", {}).get("candidate_id", revision)
+                            or (result.get("check_decision") != "reused" and revision != result["commit"])):
+                        raise RecoveryRequired(f"Passing check has different execution evidence for {operation}.")
+                    selected = group.get("scope", {}).get("artifacts", {})
                     for field in ("productInputs", "checkInputs", "dependencies"):
                         tested_paths.update(group.get(field, {}))
-            if expected.keys() - covered:
-                raise RecoveryRequired("Passing checks do not identify the tested revision and packages: "
-                                       + ", ".join(sorted(expected.keys() - covered)))
+                for supplier in expected.keys() & set(declaration.artifact_references):
+                    if {(f["path"], f["sha256"]) for f in selected.get(supplier, [])} != expected[supplier]:
+                        raise RecoveryRequired(f"Passing check names different package files for {supplier}.")
             if not _inputs_match_commit(transaction.repo_root, tested, tuple(tested_paths)):
                 raise RecoveryRequired("Passing check inputs differ from their tested revision.")
             value["testedCommit"] = tested

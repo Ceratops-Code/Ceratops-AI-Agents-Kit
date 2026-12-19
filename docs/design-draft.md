@@ -1107,10 +1107,12 @@ a version, artifact receipt, tag or empty receipt-only commit.
    Targets share final receipt commit C, with separate artifact inventories,
    toolchain identities and test outcomes. If a pending package passes on a
    descendant of build commit B, its receipt keeps B and records the tested
-   parent of C in `testedCommit`. The original build inputs and supplier
-   identities must still match, and a passing check must identify that tested
-   revision and the exact packages. The branch can advance to C only from that
-   parent.
+   parent of C in `testedCommit`. Original build inputs, supplier identities
+   and output file checksums must still match. Each required check must pass
+   or have an applicable saved pass. Only checks that consume artifacts need
+   evidence for those files. Reused passes keep their actual execution revisions,
+   which can differ from both B and the parent of C. The branch can advance
+   to C only from that parent.
 5. Only the receipt and check summary may differ between the tested parent and
    C. Test code, check code, source, build configuration and locks are inputs.
    Account for changed inputs in the index and working folder, including new

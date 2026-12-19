@@ -673,7 +673,11 @@ def execute_prepared_operation(
                     missing.update(set(references) - set((prepared.build_check_artifacts or {}).get(group, {})))
                 if missing:
                     raise ValueError(f"Required artifacts are not ready for {prepared.operation}: " + ", ".join(sorted(missing)))
-                reuse_operation_checks.artifact_inputs(prepared.repo_root, dict(prepared.selected_artifacts or {}))
+                measured = reuse_operation_checks.artifact_inputs(prepared.repo_root, dict(prepared.selected_artifacts or {}))
+                if measured and prepared.check_group and prepared.check_results is None:
+                    # A plain check has no reusable input group. Keep the files
+                    # handed to this execution for the pending build receipt.
+                    base["artifact_inputs"] = measured
                 for files in (prepared.build_check_artifacts or {}).values():
                     reuse_operation_checks.artifact_inputs(prepared.repo_root, files)
             # Decide from current inputs and results only when this check is

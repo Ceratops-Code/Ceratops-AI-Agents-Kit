@@ -960,10 +960,10 @@ def execute_build(
                     item = build_context["prepared"].get(package_key)
                     if item is None or package_key in build_context["receipts"]:
                         continue
-                    required = [check.operation for check in prepared if check.check_phase and (
+                    required = {check.operation: check for check in prepared if check.check_phase and (
                         check.operation.startswith(package_reference + ".actions.") or
                         (check.operation.startswith("repository.") and
-                         (not check.artifact_references or package_reference in check.artifact_references)))]
+                         (not check.artifact_references or package_reference in check.artifact_references)))}
                     if any(outcomes.get(name, {}).get("status") not in {"completed", "no_op"}
                            for name in [item.operation, *required]):
                         continue
@@ -979,6 +979,7 @@ def execute_build(
                                     {**waiting, "completed_checks": checks})
                     receipt_inputs[package_key] = {
                         "prepared_operation": item, "command_result": produced,
+                        "required_checks": required,
                         "completed_results": [*checks, *suppliers, *supplied_results],
                         "check_summaries": _summaries({"results": [produced, *checks]}),
                     }
