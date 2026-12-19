@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import pathlib
 import runpy
 import subprocess
 import sys
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -74,6 +76,8 @@ def test_existing_release_promotes_without_refreshing_main(
 @pytest.mark.parametrize("effect", [
     "existing-switch", "existing-advance", "existing-missing-main",
     "new-fetch", "new-switch", "new-main-advance", "new-release",
+    "participant-task", "participant-worktree", "participant-branch",
+    "participant-later-release", "participant-ship", "participant-deploy",
 ])
 @pytest.mark.parametrize("after", [False, True])
 def test_promotion_repeats_interrupted_git_effects(
@@ -84,7 +88,8 @@ def test_promotion_repeats_interrupted_git_effects(
     assert run_git(repo, "switch", "-c", "parked", "main").returncode == 0
     task = tmp_path / "task"
     assert run_git(repo, "worktree", "add", str(task), "approved").returncode == 0
-    existing = effect.startswith("existing-")
+    participant = effect.startswith("participant-")
+    existing = participant or effect.startswith("existing-")
     if existing:
         assert run_git(repo, "branch", "integ", "main").returncode == 0
     if effect == "existing-missing-main":
@@ -103,12 +108,36 @@ def test_promotion_repeats_interrupted_git_effects(
     }
     loaded = runpy.run_path(str(PROMOTE_REPOSITORY))
     branches = loaded["git_branches"]
+    if participant:
+        peer = tmp_path / "peer"
+        assert run_git(repo, "worktree", "add", "-b", "peer", str(peer), "main").returncode == 0
+        assert run_git(repo, "branch", "branch-only", "main").returncode == 0
+        monkeypatch.setenv("DEPLOY_TEST_LOG", str(_log))
+        inputs = hashlib.sha256(b"{}").hexdigest()
+        operation = "repository.actions.pre-build-checks.check-groups.source"
+        summary = {
+            "schema": "ceratops-check-summary.v1", "inputGroups": {inputs: {}}, "checkGroups": {},
+            "checks": [{"id": operation, "kind": "repository-check", "status": "passed",
+                        "result_id": "one-pass", "check_version": "v1", "completed_ns": 1,
+                        "inputGroup": inputs, "inputs_digest": inputs}],
+        }
+        check = Mock(return_value={
+            "status": "completed", "accepted_commit": approved_head,
+            "checks": [{"operation": operation}], "results": [
+                {"operation": operation, "status": "completed", "check_summary": summary}],
+        })
+        ship = Mock(return_value={"status": "shipped"})
+        monkeypatch.setitem(loaded["promote"].__globals__, "execute_build", check)
+        monkeypatch.setitem(loaded["promote"].__globals__, "_ship_after_promotion", ship)
+        target = {"participant-task": "approved", "participant-branch": "branch-only"}.get(effect, "peer")
+        commands[effect] = (("update-ref", "refs/heads/branch-only") if target == "branch-only"
+                            else (*advance, "refs/heads/" + target))
     armed = True
     original_run = branches.require_success
 
     def interrupt(command: list[str], **kwargs: Any) -> Any:
         nonlocal armed
-        if armed and tuple(command[3:]) == commands[effect]:
+        if armed and tuple(command[3:3 + len(commands[effect])]) == commands[effect]:
             armed = False
             if after:
                 original_run(command, **kwargs)
@@ -117,6 +146,48 @@ def test_promotion_repeats_interrupted_git_effects(
 
     monkeypatch.setattr(branches, "require_success", interrupt)
     monkeypatch.setitem(loaded["promote"].__globals__, "require_success", interrupt)
+    if participant:
+        choice = ["--no-run-operation"]
+        if effect == "participant-ship":
+            choice = ["--ship-after-promotion"]
+        elif effect == "participant-deploy":
+            choice = ["--run-operation", "deliverables.apps.sample.actions.deploy"]
+        invocation = ["--repo-root", str(task), "--source-branch", "approved", "--source-branch",
+                      "peer", "--source-branch", "branch-only", *choice]
+        with pytest.raises(loaded["PromotionError"], match="interrupted Git effect") as stopped:
+            loaded["promote"](loaded["build_parser"]().parse_args(invocation))
+        assert not armed and not _log.exists() and not ship.called
+        accepted = run_git(repo, "rev-parse", "integ").stdout.strip()
+        assert stopped.value.payload["accepted_commit"] == accepted != approved_head
+        assert stopped.value.payload["branch"] == target
+        assert (run_git(repo, "rev-parse", target).stdout.strip() == accepted) == after
+        if effect == "participant-later-release":
+            assert run_git(repo, "commit", "--allow-empty", "-m", "later acceptance").returncode == 0
+        latest = run_git(repo, "rev-parse", "integ").stdout.strip()
+        # A new Python invocation has only the branch selection and Git.
+        retry = runpy.run_path(str(PROMOTE_REPOSITORY))
+        monkeypatch.setitem(retry["promote"].__globals__, "execute_build", check)
+        monkeypatch.setitem(retry["promote"].__globals__, "_ship_after_promotion", ship)
+        check.side_effect = AssertionError("repeated an accepted check")
+        done = retry["promote"](retry["build_parser"]().parse_args(invocation))
+        assert check.call_count == 1
+        assert run_git(repo, "rev-parse", "integ").stdout.strip() == latest
+        assert [item["branch"] for item in done["branch_updates"]] == ["approved", "peer", "branch-only"]
+        for item in done["branch_updates"]:
+            assert item["after"] == accepted == run_git(repo, "rev-parse", item["branch"]).stdout.strip()
+            assert item["status"] == ("already_current" if item["before"] == accepted else "updated")
+        for checkout in (task, peer):
+            assert run_git(checkout, "status", "--porcelain").stdout == ""
+            assert (checkout / ".ceratops/check_summary.json").read_bytes() == (repo / ".ceratops/check_summary.json").read_bytes()
+        if effect == "participant-ship":
+            assert done["status"] == "shipped" and ship.call_count == 1
+            assert ship.call_args.kwargs["target_commit"] == accepted
+        else:
+            assert done["resumed"] and done["accepted_commit"] == accepted
+            assert done["check_totals"] == {"passed": 1, "reused": 1}
+            if effect == "participant-deploy":
+                assert _log.read_text() == "no-base\n"
+        return
     args = loaded["build_parser"]().parse_args([
         "--repo-root", str(task), "--source-branch", "approved", "--no-run-operation",
     ])
@@ -779,6 +850,17 @@ def test_promotion_passes_accepted_package_to_deploy(tmp_path, monkeypatch):
         artifacts={"deliverables.packages.unrelated": ["other.exe"]})
     assert prepared_app.selected_artifacts == {"deliverables.packages.claims": [expected["artifact_path"]]}
     assert expected["version"] == "1.2.19b1"
+    assert (task / ".build-count").read_text() == "x"
+    assert (destination / "effects").read_text() == "x"
+    # Recover a deployment from an accepted promotion without an in-memory
+    # version selection. Plain standalone Deploy still needs an explicit version.
+    assert run_git(repo, "branch", "additional", before_build).returncode == 0
+    resumed = subprocess.run([*command, "--source-branch", "additional", *both_installs, *parameters],
+                             capture_output=True, text=True, check=False)
+    assert resumed.returncode == 0, resumed.stderr
+    assert json.loads(resumed.stdout)["resumed"]
+    assert run_git(repo, "rev-parse", "additional").stdout == run_git(repo, "rev-parse", "integ").stdout
+    assert json.loads((destination / "inputs.json").read_text()) == expected
     assert (task / ".build-count").read_text() == "x"
     assert (destination / "effects").read_text() == "x"
     standalone = run_operation_cli(repo, operation, parameters=(

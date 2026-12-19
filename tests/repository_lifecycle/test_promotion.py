@@ -334,6 +334,25 @@ def test_promote_repository_routes_linked_repo_root_without_branch_drift(
     saved = run_git(repo, "show", f'{accepted["accepted_commit"]}:{accepted["check_summary_path"]}')
     assert {check["id"] for check in json.loads(saved.stdout)["checks"]} == {row["id"] for row in rows}
 
+    # A later merge can make two different results children of the same
+    # tested tree reachable. Neither the newest child nor integ is a safe guess.
+    other = run_git(repo, "commit-tree", "integ^{tree}", "-p", task_head,
+                    "-m", "Record promotion check results", "-m", "independent result")
+    assert other.returncode == 0
+    assert run_git(repo, "merge", "--no-edit", other.stdout.strip()).returncode == 0
+    later = run_git(repo, "rev-parse", "integ").stdout.strip()
+    original = tmp_path / "original"
+    assert run_git(repo, "worktree", "add", "-b", "original", str(original), task_head).returncode == 0
+    loaded["promote"].__globals__["execute_build"] = Mock(side_effect=AssertionError("ambiguous work was rechecked"))
+    with pytest.raises(loaded["PromotionError"]) as ambiguous:
+        loaded["promote"](loaded["build_parser"]().parse_args([
+            "--repo-root", str(original), "--source-branch", "original", "--no-run-operation",
+        ]))
+    assert ambiguous.value.payload["status"] == "ambiguous_acceptance"
+    assert set(ambiguous.value.payload["candidates"]) == {other.stdout.strip(), accepted["accepted_commit"]}
+    assert run_git(repo, "rev-parse", "integ").stdout.strip() == later
+    assert run_git(original, "rev-parse", "HEAD").stdout.strip() == task_head
+
 
 def test_release_preparation_failure_restores_original_checkout_and_refs(
     tmp_path: pathlib.Path,
@@ -493,16 +512,25 @@ def test_promote_repository_rejects_noncanonical_release_branch_before_mutation(
     assert run_git(repo, "branch", "--list", "release/task").stdout == ""
 
 
+@pytest.mark.parametrize("participant", ["checked-out", "branch-only", "separate-task"])
 def test_promote_repository_leaves_unrelated_release_branch_untouched(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, participant: str,
 ) -> None:
     repo, _, _, environment = prepare_repository_lifecycle_repo(tmp_path)
     main_head = run_git(repo, "rev-parse", "main").stdout.strip()
     assert run_git(repo, "branch", "release", "main").returncode == 0
 
+    assert run_git(repo, "switch", "-c", "contributor", "main").returncode == 0
+    (repo / "search.txt").write_text("search")
+    assert run_git(repo, "add", "search.txt").returncode == 0
+    assert run_git(repo, "commit", "-m", "add search").returncode == 0
+    contributor = run_git(repo, "rev-parse", "HEAD").stdout.strip()
     assert run_git(repo, "switch", "main").returncode == 0
     task = tmp_path / "task"
     assert run_git(repo, "worktree", "add", str(task), "approved").returncode == 0
+    other = tmp_path / "contributor worktree"
+    if participant != "branch-only":
+        assert run_git(repo, "worktree", "add", str(other), "contributor").returncode == 0
 
     result = subprocess.run(
         [
@@ -510,8 +538,8 @@ def test_promote_repository_leaves_unrelated_release_branch_untouched(
             str(PROMOTE_REPOSITORY),
             "--repo-root",
             str(task),
-            "--source-branch",
-            "approved",
+            *([] if participant == "separate-task" else ["--source-branch", "approved"]),
+            "--source-branch", "contributor",
             "--no-run-operation",
         ],
         capture_output=True,
@@ -522,8 +550,41 @@ def test_promote_repository_leaves_unrelated_release_branch_untouched(
 
     assert result.returncode == 0, result.stderr
     accepted = json.loads(result.stdout)["accepted_commit"]
+    updates = json.loads(result.stdout)["branch_updates"]
+    assert [item["branch"] for item in updates] == ["approved", "contributor"]
+    assert updates[1] == {
+        "branch": "contributor", "worktree": None if participant == "branch-only" else str(other.resolve()),
+        "before": contributor, "after": accepted, "status": "updated",
+    }
+    assert run_git(repo, "rev-parse", "contributor").stdout.strip() == accepted
+    assert run_git(task, "rev-parse", "HEAD").stdout.strip() == accepted
+    assert (task / "search.txt").read_text() == "search"
+    if participant != "branch-only":
+        assert (other / "README.md").read_text() == (task / "README.md").read_text()
+        assert run_git(other, "status", "--porcelain").stdout == ""
     assert run_git(repo, "rev-parse", "integ").stdout.strip() == accepted
     assert run_git(repo, "rev-parse", "release").stdout.strip() == main_head
+    if participant == "checked-out":
+        # The same branch names can be a new submission. A new commit based
+        # on the synchronized result must enter the ordinary checks again.
+        (other / "search.txt").write_text("new submission")
+        assert run_git(other, "commit", "-am", "improve search").returncode == 0
+        fresh = subprocess.run(result.args, capture_output=True, text=True, env=environment, check=False)
+        assert fresh.returncode == 0, fresh.stderr
+        assert not json.loads(fresh.stdout).get("resumed")
+        assert run_git(repo, "show", "integ:search.txt").stdout == "new submission"
+
+        # With no results commit a later release hides the original acceptance
+        # boundary. A retry must not bring unrelated changes into either branch.
+        previous = json.loads(fresh.stdout)["accepted_commit"]
+        assert run_git(repo, "commit", "--allow-empty", "-m", "later release").returncode == 0
+        later = run_git(repo, "rev-parse", "integ").stdout.strip()
+        retry = subprocess.run(result.args, capture_output=True, text=True, env=environment, check=False)
+        assert retry.returncode == 1
+        assert json.loads(retry.stderr)["status"] == "ambiguous_acceptance"
+        assert run_git(repo, "rev-parse", "integ").stdout.strip() == later
+        for branch in ("approved", "contributor"):
+            assert run_git(repo, "rev-parse", branch).stdout.strip() == previous
 
 
 def test_promote_preserves_structured_operation_failure_evidence(
@@ -587,12 +648,16 @@ def test_promote_preserves_structured_operation_failure_evidence(
     }
 
 
-@pytest.mark.parametrize("gate", ["validate", "tests"])
-@pytest.mark.parametrize("mutation", ["none", "dirty", "head"])
+@pytest.mark.parametrize(("gate", "mutation"), [
+    *((gate, effect) for gate in ("validate", "tests") for effect in ("none", "dirty", "head")),
+    ("tests", "peer-dirty"), ("tests", "peer-conflict"), ("tests", "peer-advance"),
+    ("tests", "peer-bare-advance"), ("tests", "peer-bare-conflict"), ("tests", "peer-moved"),
+])
 def test_promotion_checks_corrected_task_and_blocks_later_changes(
     tmp_path: pathlib.Path,
     mutation: str,
     gate: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo, _, deployment_log, environment = prepare_repository_lifecycle_repo(tmp_path)
     checks = tmp_path / "checks.txt"
@@ -665,9 +730,36 @@ def test_promotion_checks_corrected_task_and_blocks_later_changes(
     if mutation != "none":
         promotion = runpy.run_path(str(PROMOTE_REPOSITORY))
         original_execute_build = promotion["execute_build"]
+        peer = tmp_path / "peer"
+        peer_case = mutation.startswith("peer-")
+        bare = mutation.startswith("peer-bare-")
+        conflict = mutation.endswith("conflict")
+        if peer_case:
+            monkeypatch.setenv("DEPLOY_TEST_LOG", str(deployment_log))
+            command.extend(["--source-branch", "peer"])
+            assert run_git(repo, "worktree", "add", "-b", "peer", str(peer), "main").returncode == 0
+            (peer / "peer.txt").write_text("included")
+            assert run_git(peer, "add", ".").returncode == 0
+            assert run_git(peer, "commit", "-m", "submitted work").returncode == 0
+            if bare:
+                assert run_git(repo, "worktree", "remove", str(peer)).returncode == 0
 
         def change_after_checks(*args, **kwargs):
             result = original_execute_build(*args, **kwargs)
+            if peer_case:
+                assert result["status"] == "completed"
+                if mutation == "peer-moved":
+                    assert run_git(repo, "worktree", "move", str(peer), str(tmp_path / "moved")).returncode == 0
+                    return result
+                if bare:
+                    assert run_git(repo, "worktree", "add", str(peer), "peer").returncode == 0
+                (peer / ("quality.txt" if conflict else "later.txt")).write_text("later")
+                if mutation != "peer-dirty":
+                    assert run_git(peer, "add", ".").returncode == 0
+                    assert run_git(peer, "commit", "-m", "later local work").returncode == 0
+                if bare:
+                    assert run_git(repo, "worktree", "remove", str(peer)).returncode == 0
+                return result
             if result["status"] == "completed":
                 (task / "quality.txt").write_text("changed", encoding="utf-8")
                 if mutation == "head":
@@ -677,6 +769,50 @@ def test_promotion_checks_corrected_task_and_blocks_later_changes(
 
         promotion["promote"].__globals__["execute_build"] = change_after_checks
         args = promotion["build_parser"]().parse_args(command[2:])
+        if peer_case:
+            args.command_arguments = command[2:]
+            if mutation.endswith("advance"):
+                complete = promotion["promote"](args)
+                assert complete["branch_updates"][1]["status"] == "updated"
+            else:
+                with pytest.raises(promotion["PromotionError"]) as interrupted:
+                    promotion["promote"](args)
+                failure = interrupted.value.payload
+                assert failure["status"] == "branch_sync_incomplete"
+                assert failure["remaining_branches"] == ["peer"]
+                assert failure["branch_updates"][0]["status"] == "already_current"
+                assert failure["next_command"] == command
+                assert not deployment_log.exists()
+                accepted = failure["accepted_commit"]
+                assert run_git(repo, "rev-parse", "integ").stdout.strip() == accepted
+                if conflict:
+                    assert failure["conflict_paths"] == ["quality.txt"]
+                    if bare:
+                        assert run_git(repo, "worktree", "add", str(peer), "peer").returncode == 0
+                    assert run_git(peer, "status", "--porcelain").stdout == ""
+                    assert (peer / "quality.txt").read_text() == "later"
+                    assert run_git(peer, "merge", "--no-edit", accepted).returncode == 1
+                    (peer / "quality.txt").write_text("local resolution")
+                    assert run_git(peer, "commit", "-am", "resolve in peer").returncode == 0
+                elif mutation == "peer-dirty":
+                    assert (peer / "later.txt").read_text() == "later"
+                    (peer / "later.txt").unlink()
+                else:
+                    assert run_git(repo, "worktree", "move", str(tmp_path / "moved"), str(peer)).returncode == 0
+                promotion["promote"].__globals__["execute_build"] = Mock(side_effect=AssertionError("repeated checks"))
+                complete = promotion["promote"](args)
+                assert complete["resumed"] and complete["accepted_commit"] == accepted
+                assert run_git(repo, "rev-parse", "integ").stdout.strip() == accepted
+            assert complete["status"] == "ready" and deployment_log.read_text() == "no-base\n"
+            assert run_git(repo, "merge-base", "--is-ancestor", "integ", "peer").returncode == 0
+            assert run_git(repo, "show", "integ:peer.txt").stdout == "included"
+            assert run_git(repo, "show", "integ:quality.txt").stdout == "good"
+            if conflict:
+                assert run_git(repo, "show", "peer:quality.txt").stdout == "local resolution"
+            if mutation.endswith("advance"):
+                assert run_git(repo, "show", "peer:later.txt").stdout == "later"
+                assert run_git(repo, "show", "integ:later.txt").returncode != 0
+            return
         with pytest.raises(promotion["PromotionError"]) as caught:
             promotion["promote"](args)
         assert caught.value.payload["phase"] == "promotion_checks"

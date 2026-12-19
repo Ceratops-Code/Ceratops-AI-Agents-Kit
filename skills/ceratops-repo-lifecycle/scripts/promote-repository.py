@@ -47,7 +47,13 @@ from repository_operation import (
     require_clean_commit,
 )
 from retain_check_results import canonical
-from sdlc_results import REPOSITORY_CHECK_SUMMARY_PATH, create_result_commit
+from sdlc_results import (
+    CHECK_SUMMARY_BYTES,
+    REPOSITORY_CHECK_SUMMARY_PATH,
+    _build_blob,
+    create_result_commit,
+    parse_check_summary,
+)
 
 SCRIPT_ROOT = pathlib.Path(__file__).resolve().parent
 RELEASE_BRANCH = "integ"
@@ -267,16 +273,22 @@ def promote(
             args.main_branch,
             args.release_branch,
         )
-        source_states: dict[str, SourceState] = {}
+        participants: dict[str, SourceState] = {}
+        resume_target = None
         task_branch = ""
         if not args.prepare_release_only and not standalone:
-            source_states = git_branches._preflight_sources(repo_root, branches)
             if requested_root == repo_root:
                 raise PromotionError("Promotion requires the promoting chat's task-worktree path.")
             task_branch = require_output(
                 git_branches._git(requested_root, "branch", "--show-current"), cwd=requested_root).strip()
             if not task_branch or task_branch in {args.main_branch, args.release_branch}:
                 raise PromotionError("Promotion requires a checked-out task branch.")
+            participants, resume_target = git_branches._preflight_sources(
+                repo_root, branches, task_branch=task_branch, release_head=checkout_state.release_head,
+            )
+            if participants[task_branch].worktree != requested_root:
+                raise PromotionError("The promoting worktree changed before integration.")
+        source_states = {name: participants[name] for name in branches}
         remote_main = f"refs/remotes/{args.remote_name}/{args.main_branch}"
         if checkout_state.release_head is None and not ship_after_promotion:
             # An offline local preview needs a fetched baseline only for its first batch.
@@ -321,6 +333,7 @@ def promote(
         retry_heads: dict[str, str | None] | None = None
         retry_reason: dict[str, object] | None = None
         previous_acceptance: str | None = None
+        branch_updates: list[dict[str, Any]] = []
         while True:
             if ship_after_promotion:
                 require_success(git_branches._git(repo_root, "fetch", "--atomic", "--prune", args.remote_name,
@@ -376,6 +389,8 @@ def promote(
                         if shipped.get("status") != "release_preparation_required":
                             if incoming:
                                 shipped["incoming_release_commits"] = list(dict.fromkeys(incoming))
+                            if branch_updates:
+                                shipped["branch_updates"] = branch_updates
                             return shipped
                         retry_heads, retry_reason = args.prepared_remote_heads, shipped
                         continue
@@ -394,103 +409,125 @@ def promote(
                         if worktree is None:
                             raise PromotionError("Ship could not obtain its integration worktree.")
                         task_root = worktree
+                        participants[task_branch] = SourceState(git_branches._branch_head(task_root, "HEAD"), task_root)
                         contract = _remap_repo_owned_path(args.sdlc_contract, requested_root=repo_root, effective_root=task_root)
                     accepted = None
-            git_branches.merge_release_into_task(task_root, observed_release)
-            if ship_after_promotion:
-                if staging:
-                    git_branches.merge_release_into_task(task_root, staging)
-                git_branches.merge_release_into_task(task_root, base)
-            for state in source_states.values():
-                git_branches.merge_release_into_task(task_root, state.head)
-            with _timed_phase(timings, "checks-and-builds", report_directory=getattr(args, "report_directory", None)):
-                validation = execute_build(
-                    task_root, install_requests, contract, qualification_level="beta",
-                    test_context={"trigger": "promotion", "branch": task_branch,
-                                  "commit": git_branches._branch_head(task_root, task_branch)},
-                    validation_operations=args.validation_operation, run_delivery=False,
-                    successful_results=previous_results,
-                    bundles=getattr(args, "bundle", ()) or (),
-                    version_choices=getattr(args, "version_choices", None),
-                    version_source_commit=getattr(args, "version_source_commit", None),
-                    check_answers=getattr(args, "check_answers", None),
-                    compare_builds_from=observed_release if not install_requests else None,
-                    promotion_parameters=parameters, prepare_environment=ship_after_promotion,
-                    deferred_installs=args.deploy_operation or (),
-                    report_directory=getattr(args, "report_directory", None),
-                    diagnostic_owner=(task_root, "promote"),
-                )
-            if validation["status"] in {"version_decision_required", "decision_required"}:
-                command_arguments = getattr(args, "command_arguments", None)
-                if command_arguments is not None:
-                    owner = "ship-repository.py" if standalone else "promote-repository.py"
-                    command = [sys.executable, str(SCRIPT_ROOT / owner), *command_arguments]
-                    if validation["status"] == "version_decision_required":
-                        command.extend(["--version-source-commit", validation["source_commit"], "--version-choices",
-                                        json.dumps(validation["answer_schema"]["version_choices"])])
-                    else:
-                        command.extend(["--check-answers", json.dumps({validation["decision_id"]: "<answer matching answer_schema>"})])
-                    validation["next_command"] = command
-                return {**validation, "release_branch": args.release_branch,
-                        "head": observed_release, "task_worktree": str(task_root),
-                        "remote_mutation": False}
-            if validation["status"] != "completed" or validation.get("deferred_handoffs"):
-                failed_commit = git_branches._branch_head(task_root, task_branch)
-                matching_sources = [name for name, state in source_states.items() if state.head == failed_commit]
-                raise PromotionError(validation.get("message", "Required checks or builds did not finish."), {
-                    **validation, "phase": "promotion_checks", "release_branch": args.release_branch,
-                    "head": observed_release, "remote_mutation": False,
-                    "task_worktree": str(task_root),
-                    "submitted_commits": {name: state.head for name, state in source_states.items()},
-                    "correction_owner": "source_branch" if len(matching_sources) == 1 else "promoting_chat",
-                    "correction_branch": matching_sources[0] if len(matching_sources) == 1 else None,
-                })
-            tested_commit = validation["accepted_commit"]
-            try:
-                require_clean_commit(task_root, tested_commit)
-            except OperationError as exc:
-                raise PromotionError(str(exc), {
-                    "status": "state_changed", "phase": "promotion_checks",
-                    "tested_commit": tested_commit, "head": observed_release,
-                    "task_worktree": str(task_root), "remote_mutation": False,
-                }) from exc
-            summary = compose_check_summary(None, [
-                result["check_summary"] for result in validation.get("results", ())
-                if result.get("check_summary")
-            ])
-            target_commit = tested_commit
-            if summary["checks"]:
-                target_commit = create_result_commit(
-                    task_root, tested_commit, {REPOSITORY_CHECK_SUMMARY_PATH: canonical(summary)},
-                    message="Record promotion check results",
-                )
-            if ship_after_promotion:
-                checkout_state = git_branches._preflight_release_checkout(repo_root, args.main_branch, args.release_branch)
-                if checkout_state.release_head is None and not new_release:
-                    raise PromotionError("The local release branch was removed during candidate checks.")
-                if checkout_state.release_head is not None and checkout_state.release_head != observed_release:
-                    observed_release = checkout_state.release_head
+            if resume_target is not None:
+                # Acceptance is durable in Git even when no result made it back
+                # to the caller. Recreate only what the remaining actions need.
+                target_commit, tested_commit = resume_target
+                resume_target = None
+                summary: dict[str, Any] = {"checks": []}
+                if target_commit != tested_commit:
+                    summary = parse_check_summary(_build_blob(
+                        repo_root, target_commit, REPOSITORY_CHECK_SUMMARY_PATH, CHECK_SUMMARY_BYTES,
+                    ))
+                    if not summary["checks"] or any(
+                        row.get("required", True) and row["status"] != "passed" for row in summary["checks"]
+                    ):
+                        raise PromotionError("The accepted results do not establish a completed promotion.")
+                validation: dict[str, Any] = {
+                    "status": "completed", "accepted_commit": tested_commit, "results": [],
+                    "checks": [], "builds": [], "resumed": True,
+                }
+            else:
+                git_branches.merge_release_into_task(task_root, observed_release)
+                if ship_after_promotion:
+                    if staging:
+                        git_branches.merge_release_into_task(task_root, staging)
+                    git_branches.merge_release_into_task(task_root, base)
+                for state in source_states.values():
+                    git_branches.merge_release_into_task(task_root, state.head)
+                with _timed_phase(timings, "checks-and-builds", report_directory=getattr(args, "report_directory", None)):
+                    validation = execute_build(
+                        task_root, install_requests, contract, qualification_level="beta",
+                        test_context={"trigger": "promotion", "branch": task_branch,
+                                      "commit": git_branches._branch_head(task_root, task_branch)},
+                        validation_operations=args.validation_operation, run_delivery=False,
+                        successful_results=previous_results,
+                        bundles=getattr(args, "bundle", ()) or (),
+                        version_choices=getattr(args, "version_choices", None),
+                        version_source_commit=getattr(args, "version_source_commit", None),
+                        check_answers=getattr(args, "check_answers", None),
+                        compare_builds_from=observed_release if not install_requests else None,
+                        promotion_parameters=parameters, prepare_environment=ship_after_promotion,
+                        deferred_installs=args.deploy_operation or (),
+                        report_directory=getattr(args, "report_directory", None),
+                        diagnostic_owner=(task_root, "promote"),
+                    )
+                if validation["status"] in {"version_decision_required", "decision_required"}:
+                    command_arguments = getattr(args, "command_arguments", None)
+                    if command_arguments is not None:
+                        owner = "ship-repository.py" if standalone else "promote-repository.py"
+                        command = [sys.executable, str(SCRIPT_ROOT / owner), *command_arguments]
+                        if validation["status"] == "version_decision_required":
+                            command.extend(["--version-source-commit", validation["source_commit"], "--version-choices",
+                                            json.dumps(validation["answer_schema"]["version_choices"])])
+                        else:
+                            command.extend(["--check-answers", json.dumps({validation["decision_id"]: "<answer matching answer_schema>"})])
+                        validation["next_command"] = command
+                    return {**validation, "release_branch": args.release_branch,
+                            "head": observed_release, "task_worktree": str(task_root),
+                            "remote_mutation": False}
+                if validation["status"] != "completed" or validation.get("deferred_handoffs"):
+                    failed_commit = git_branches._branch_head(task_root, task_branch)
+                    matching_sources = [name for name, state in source_states.items() if state.head == failed_commit]
+                    raise PromotionError(validation.get("message", "Required checks or builds did not finish."), {
+                        **validation, "phase": "promotion_checks", "release_branch": args.release_branch,
+                        "head": observed_release, "remote_mutation": False,
+                        "task_worktree": str(task_root),
+                        "submitted_commits": {name: state.head for name, state in source_states.items()},
+                        "correction_owner": "source_branch" if len(matching_sources) == 1 else "promoting_chat",
+                        "correction_branch": matching_sources[0] if len(matching_sources) == 1 else None,
+                    })
+                tested_commit = validation["accepted_commit"]
+                try:
+                    require_clean_commit(task_root, tested_commit)
+                except OperationError as exc:
+                    raise PromotionError(str(exc), {
+                        "status": "state_changed", "phase": "promotion_checks",
+                        "tested_commit": tested_commit, "head": observed_release,
+                        "task_worktree": str(task_root), "remote_mutation": False,
+                    }) from exc
+                summary = compose_check_summary(None, [
+                    result["check_summary"] for result in validation.get("results", ())
+                    if result.get("check_summary")
+                ])
+                target_commit = tested_commit
+                if summary["checks"]:
+                    target_commit = create_result_commit(
+                        task_root, tested_commit, {REPOSITORY_CHECK_SUMMARY_PATH: canonical(summary)},
+                        message="Record promotion check results",
+                    )
+                if ship_after_promotion:
+                    checkout_state = git_branches._preflight_release_checkout(repo_root, args.main_branch, args.release_branch)
+                    if checkout_state.release_head is None and not new_release:
+                        raise PromotionError("The local release branch was removed during candidate checks.")
+                    if checkout_state.release_head is not None and checkout_state.release_head != observed_release:
+                        observed_release = checkout_state.release_head
+                        new_release = False
+                        previous_results = validation.get("results", ())
+                        continue
+                    git_branches._prepare_release_checkout(repo_root, args.main_branch, args.release_branch, base, checkout_state)
                     new_release = False
+                try:
+                    git_branches.fast_forward_branch(repo_root, target_commit, expected_old_commit=observed_release)
+                except (PromotionError, CommandError):
+                    current = git_branches._branch_head(repo_root, args.release_branch)
+                    # Retry only an observed outside ref change. A completed update
+                    # followed by checkout failure retains that effect and its cause.
+                    if current in {observed_release, target_commit}:
+                        raise
+                    observed_release = current
                     previous_results = validation.get("results", ())
                     continue
-                git_branches._prepare_release_checkout(repo_root, args.main_branch, args.release_branch, base, checkout_state)
-                new_release = False
-            try:
-                git_branches.fast_forward_branch(repo_root, target_commit, expected_old_commit=observed_release)
-            except (PromotionError, CommandError):
-                current = git_branches._branch_head(repo_root, args.release_branch)
-                # Retry only an observed outside ref change. A completed update
-                # followed by checkout failure retains that effect and its cause.
-                if current in {observed_release, target_commit}:
-                    raise
-                observed_release = current
-                previous_results = validation.get("results", ())
-                continue
-            # Advance the task to generated results only once the release owns
-            # them. An interrupted Ship can then reuse its task without treating
-            # an orphan result commit as unauthorized incoming work.
-            if target_commit != tested_commit:
-                git_branches.fast_forward_branch(task_root, target_commit, expected_old_commit=tested_commit)
+            # Release acceptance and branch synchronization have different
+            # failure boundaries. Keep the accepted tree even if B cannot move.
+            branch_updates = [
+                {"branch": name, "worktree": str(state.worktree) if state.worktree else None,
+                 "before": state.head, "after": state.head, "status": "pending"}
+                for name, state in participants.items()
+            ]
             result: dict[str, object] = {
                 "status": "ready",
                 "release_branch": args.release_branch,
@@ -499,10 +536,53 @@ def promote(
                 "tested_commit": tested_commit, "accepted_commit": target_commit,
                 "release_start": release_start,
                 "merged_branches": branches,
+                "branch_updates": branch_updates,
                 "incoming_release_commits": list(dict.fromkeys(incoming)),
                 "operations": None,
                 "checks": validation.get("checks", []),
             }
+            for index, update in enumerate(branch_updates):
+                name = update["branch"]
+                worktree_path = participants[name].worktree
+                try:
+                    current = git_branches._branch_head(repo_root, f"refs/heads/{name}")
+                    update.update(before=current, after=current)
+                    if not git_branches._is_ancestor(repo_root, participants[name].head, current):
+                        raise PromotionError(f"Branch history changed during promotion: {name}")
+                    after = git_branches.merge_release_into_task(
+                        repo_root, target_commit, expected_branch=name,
+                        participant=SourceState(current, worktree_path),
+                    )
+                    if (git_branches._local_branch_head(repo_root, name) != after
+                            or git_branches._selected_worktree(repo_root, name) != worktree_path
+                            or not git_branches._is_ancestor(repo_root, target_commit, after)):
+                        raise PromotionError(f"Branch or checkout changed while updating {name}.")
+                    update.update(after=after, status="updated" if current != after else "already_current")
+                except (PromotionError, CommandError, OSError, git_branches.SyncError, git_branches.ShipError) as exc:
+                    cause = describe_command_failure(exc)
+                    message = f"Promotion succeeded. Could not finish updating {name}: {exc}"
+                    update.update(after=git_branches._local_branch_head(repo_root, name),
+                                  status="needs_attention", message=str(exc))
+                    failure = {
+                        **cause, "status": "branch_sync_incomplete", "phase": "branch_sync",
+                        "message": message, "accepted_commit": target_commit, "tested_commit": tested_commit,
+                        "release_branch": args.release_branch, "branch": name, "branch_updates": branch_updates,
+                        "remaining_branches": [row["branch"] for row in branch_updates[index:]],
+                        "remote_mutation": False, "deployment_started": False, "shipping_started": False,
+                        "cause": cause,
+                    }
+                    if getattr(args, "command_arguments", None) is not None:
+                        failure["next_command"] = [sys.executable, str(SCRIPT_ROOT / "promote-repository.py"),
+                                                   *args.command_arguments]
+                    raise PromotionError(message, failure) from exc
+            if validation.get("resumed"):
+                result["resumed"] = True
+            if (ship_after_promotion or args.run_operation) and git_branches._branch_head(
+                    repo_root, args.release_branch) != target_commit:
+                raise PromotionError("The accepted branches are synchronized, but integ has since moved.", {
+                    **result, "status": "state_changed", "phase": "branch_sync", "remote_mutation": False,
+                    "message": "Select the current release explicitly before deploying or shipping.",
+                })
             remove_resolved_failures(result, report_directory=getattr(args, "report_directory", None),
                                      repo_root=task_root, action="promote", action_finished=True)
             if ship_after_promotion:
@@ -516,6 +596,7 @@ def promote(
                     _remap_repo_owned_path(contract, requested_root=task_root, effective_root=repo_root),
                     context="skill", artifacts=validation.get("artifacts", {}),
                     accepted_builds=validation.get("accepted_builds", ()),
+                    accepted_revision=target_commit if validation.get("resumed") else None,
                 ) if args.run_operation else []
             except (OperationError, OSError, ValueError) as exc:
                 raise PromotionError(str(exc), {
@@ -534,7 +615,8 @@ def promote(
 
             # Only this attempt knows which passes were reused. A suite with
             # children is a container, and a no-op has no passing result.
-            passed = reused = 0
+            passed = reused = sum(1 for row in summary["checks"]
+                                  if row["status"] == "passed" and not row.get("children")) if validation.get("resumed") else 0
             builds = []
             for batch in validation.get("target_results", [validation]):
                 checked_operations = {group["operation"] for group in batch.get("checks", ())}

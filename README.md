@@ -341,6 +341,19 @@ required checks and affected builds there before advancing `integ`.
 The final update requires release to still name the commit seen at the start.
 A failed check or pending decision leaves release unchanged. Checks reuse
 applicable passing results; accepted packages keep their original acceptance.
+
+After `integ` advances, Promote updates the submitted branches and the task
+branch before Deploy or Ship. For example, if A and B are combined in A,
+both receive the accepted changes. C stays untouched. The `branch_updates`
+result lists the checkout, previous and resulting commits and outcome for
+each participating branch.
+
+If Promote reports `branch_sync_incomplete`, the release is already accepted.
+For a conflict on B, merge the returned `accepted_commit` into B, resolve
+and commit there, then repeat the original Promote command. The retry finishes
+missing updates without repeating accepted checks. B's resolution stays local
+to B. Ambiguous acceptance stops the operation before it changes a branch.
+
 Promotion selects affected builds by comparing the candidate with the current
 release. The comparison includes each builder's declared inputs, settings,
 tools, and consumed packages. Before skipping a previously built package,
@@ -1739,8 +1752,8 @@ results survive for the next attempt.
 Promotion merges submitted commits and current release in the task worktree,
 then runs required checks/builds there. Only success permits the expected-old-ref
 update of `integ`. Another writer's newer release is incorporated before
-another attempt. Installation receives the accepted files afterward and cannot
-undo promotion. Original task commits remain intact.
+another attempt. Participating branches receive the accepted commit before
+installation. An installation failure preserves completed promotion.
 
 Repository scripts own their output paths and Git ignore rules. Saved results
 are local working data and do not authorize deployment. Deployment retains its

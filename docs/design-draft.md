@@ -1632,8 +1632,23 @@ then fast-forward to the exact accepted commit with an expected-old guard and
 update the owning release checkout/index. A manual release move that bypasses
 the helper returns to merge-back and affected-work selection rather than
 overwriting newer work. These loops remain steps 9/22, not a 3A Git-policy change.
-Normal retries reuse applicable accepted results. Never rebase or discard
-newer work.
+Before acceptance, retries reuse applicable passing results. After acceptance,
+Promote updates each submitted branch and the task branch once under the
+release lock. The target is the accepted commit including any check summary.
+Git ancestry determines which branches already contain it. A clean checkout
+can fast-forward or merge while keeping later local commits. For a branch
+without a checkout, Git constructs any required merge in the object store
+and updates the ref only if its observed head still matches.
+
+If an update stops, `branch_updates` records the completed changes and
+identifies the blocked and pending branches. Deployment and Ship wait.
+A conflict on B leaves the release intact. The caller merges the accepted
+revision into B, resolves and commits there, then repeats the same command.
+Under the lock, Promote reads the task history and reachable results-only
+commits before assembling a candidate. For the same accepted work it finishes
+only missing updates. No checkpoint or progress report controls the retry.
+Multiple matching results stop the operation. A later release cannot replace
+the original target for synchronization or delivery.
 
 Promotion qualifies actual beta artifacts through the shared Build operation.
 After merge-back, run affected qualification and assign a subsequent beta version
@@ -1648,8 +1663,8 @@ active operations/rollback.
 Promote merges the task changes with the local release in a task worktree.
 After the required source checks and builds pass, it records reusable repository
 checks and tests in the tracked file .ceratops/check_summary.json. That results
-commit enters integ with its tested source. The normal retry uses the
-existing per-worktree results file in the Git common directory.
+commit enters `integ` with its tested source. Participating branches receive
+that revision before deployment or shipping can remove their worktrees.
 
 Ship takes the current `integ` commit through the GitHub PR gates.
 Ordinary GitHub CI checks repository health and PR ancestry. If main has
@@ -2091,11 +2106,10 @@ release batches require no remote fetch; initial release setup still refreshes
 main. Setup repair changes only refs still equal to what that setup wrote.
 
 Deployment completion must be verifiable against the selected commit,
-installed skills, destination, outcome, and cleanup debt. Promotion finalization
-removes only its owned temporary record after validating completion. It
-preserves failed, incomplete, mismatched, or changed records. Cleanup must
-never rerun deployment. A bare `OK` detached from the recorded operation does
-not prove that an arbitrary saved record is eligible for removal.
+installed skills, destination, outcome, and cleanup debt. An unfinished branch
+update leaves acceptance intact. Once synchronization finishes, a fresh
+Promote can use the accepted checkout's tagged build receipts for deployment.
+Cleanup must never rerun deployment.
 
 The skill-lifecycle managed installer owns source-based deployment as one
 callable operation; its CLI only supplies inputs and presents the result.

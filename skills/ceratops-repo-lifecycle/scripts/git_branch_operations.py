@@ -317,12 +317,16 @@ def _prepare_release_checkout(
 
 
 def _preflight_sources(
-    repo_root: pathlib.Path, branches: list[str]
-) -> dict[str, SourceState]:
-    """Validate and snapshot selected branches before release preparation."""
+    repo_root: pathlib.Path, branches: list[str], *, task_branch: str, release_head: str | None,
+) -> tuple[dict[str, SourceState], tuple[str, str] | None]:
+    """Snapshot participants and recognize an already accepted integration.
+
+    The task points either at the tested tree or at its results-only child.
+    An unrelated later release must not become the target of a repair.
+    """
 
     states: dict[str, SourceState] = {}
-    for branch in branches:
+    for branch in dict.fromkeys([task_branch, *branches]):
         require_success(
             ["git", "check-ref-format", "--branch", branch],
             cwd=repo_root,
@@ -330,19 +334,83 @@ def _preflight_sources(
         if not _ref_exists(repo_root, f"refs/heads/{branch}"):
             raise PromotionError(f"Source branch does not exist: {branch}")
         worktree = _selected_worktree(repo_root, branch)
-        if worktree is None:
-            states[branch] = SourceState(
-                head=_branch_head(repo_root, branch),
-                worktree=None,
-            )
-            continue
-        if _worktree_status(worktree, repo_root):
-            raise PromotionError(f"Source worktree is dirty: {branch}")
-        states[branch] = SourceState(
-            head=_branch_head(repo_root, branch),
-            worktree=worktree,
-        )
-    return states
+        states[branch] = SourceState(_branch_head(repo_root, f"refs/heads/{branch}"), worktree)
+
+    task = states[task_branch].head
+    accepted = None
+    tested = task
+    if release_head and _is_ancestor(repo_root, task, release_head):
+        from complete_artifact_builds import _git_diff_paths
+        from sdlc_results import REPOSITORY_CHECK_SUMMARY_PATH
+
+        # Only a direct results-only child can bridge an interruption between
+        # updating integ and updating the integration worktree. Never choose the
+        # newest results commit just because it is reachable from integ.
+        results = []
+        if task != release_head:
+            children = require_output(_git(
+                repo_root, "log", "--ancestry-path", "--format=%H %P", "--no-merges",
+                "--grep=^Record promotion check results$", f"{task}..{release_head}",
+            ), cwd=repo_root)
+            results = [commit for commit, parent in (row.split() for row in children.splitlines())
+                       if parent == task and _git_diff_paths(repo_root, task, commit) == {REPOSITORY_CHECK_SUMMARY_PATH}]
+        if len(results) > 1:
+            raise PromotionError("More than one accepted result matches the task. Cannot choose a revision safely.", {
+                "status": "ambiguous_acceptance", "phase": "branch_sync", "task_branch": task_branch,
+                "message": "Multiple accepted result commits have the same tested parent.",
+                "candidates": results, "release_head": release_head,
+            })
+        if results:
+            accepted = results[0]
+        else:
+            subject, _, parent_line = require_output(
+                _git(repo_root, "show", "-s", "--format=%s%n%P", task), cwd=repo_root,
+            ).partition("\n")
+            parents = parent_line.split()
+            if (subject == "Record promotion check results" and len(parents) == 1
+                    and _git_diff_paths(repo_root, parents[0], task) == {REPOSITORY_CHECK_SUMMARY_PATH}):
+                accepted, tested = task, parents[0]
+            elif len(states) > 1:
+                # Without portable rows the tested commit is the only possible
+                # retry target. First distinguish a genuinely new submission.
+                accepted = task
+        if accepted:
+            # A new source requires a normal promotion. A contributor may have
+            # continued from the exact side parent we already integrated, or
+            # resolved the interrupted merge by committing it on their branch.
+            for name, state in states.items():
+                if name == task_branch or _is_ancestor(repo_root, state.head, accepted):
+                    continue
+                parents = require_output(_git(repo_root, "show", "-s", "--format=%P", state.head), cwd=repo_root).split()
+                if len(parents) == 2 and parents[1] == accepted:
+                    continue
+                if _is_ancestor(repo_root, accepted, state.head):
+                    accepted = None
+                    break
+                bases = run_command(_git(repo_root, "merge-base", "--all", accepted, state.head), cwd=repo_root)
+                if bases.returncode not in {0, 1}:
+                    raise PromotionError(f"Could not identify prior work from {name}.")
+                shared = bases.stdout.split()
+                if len(shared) != 1:
+                    raise PromotionError(f"Cannot identify a unique common commit for {name}.")
+                merges = require_output(_git(repo_root, "log", "--first-parent", "--merges", "--format=%P",
+                                              f"{shared[0]}..{accepted}"), cwd=repo_root)
+                if not any(shared[0] in line.split()[1:] for line in merges.splitlines()):
+                    accepted = None
+                    break
+            if accepted == tested and accepted != release_head:
+                # An older ancestor, even a merge, does not prove where
+                # promotion finished. Never substitute a later release.
+                message = "The release advanced and no recorded check results identify the original accepted revision."
+                raise PromotionError(message, {
+                    "status": "ambiguous_acceptance", "phase": "branch_sync", "task_branch": task_branch,
+                    "message": message, "task_head": task, "release_head": release_head,
+                })
+    if accepted is None:
+        for name, state in states.items():
+            if state.worktree and _worktree_status(state.worktree, repo_root):
+                raise PromotionError(f"Source worktree is dirty: {name}")
+    return states, (accepted, tested) if accepted else None
 
 
 def _worktree_status(worktree: pathlib.Path, repo_root: pathlib.Path) -> str:
@@ -466,7 +534,9 @@ def _local_branch_head(repo_root: pathlib.Path, branch: str) -> str | None:
     return lines[0]
 
 
-def fast_forward_branch(worktree: pathlib.Path, revision: str, *, expected_old_commit: str) -> None:
+def fast_forward_branch(
+    worktree: pathlib.Path, revision: str, *, expected_old_commit: str, expected_branch: str | None = None,
+) -> None:
     """Advance exactly the observed branch, then bring its clean files along.
 
     Git's compare-and-swap prevents an external writer from being overwritten.
@@ -474,6 +544,8 @@ def fast_forward_branch(worktree: pathlib.Path, revision: str, *, expected_old_c
     reset the branch or discard the other writer's changes.
     """
     branch = require_output(_git(worktree, "symbolic-ref", "--quiet", "HEAD"), cwd=worktree).strip()
+    if expected_branch is not None and branch != f"refs/heads/{expected_branch}":
+        raise PromotionError(f"Checkout changed before updating {expected_branch}: {worktree}")
     head = _branch_head(worktree, branch)
     target = _branch_head(worktree, revision)
     if head == target:
@@ -503,6 +575,8 @@ def fast_forward_branch(worktree: pathlib.Path, revision: str, *, expected_old_c
         raise PromotionError("Fast-forward requires the current branch to be an ancestor.")
     _clean(worktree, "before fast-forward")
     require_success(_git(worktree, "update-ref", "-m", "ceratops: accepted fast-forward", branch, target, expected_old_commit), cwd=worktree)
+    if require_output(_git(worktree, "symbolic-ref", "--quiet", "HEAD"), cwd=worktree).strip() != branch:
+        raise PromotionError(f"Checkout changed after advancing {branch}: {worktree}")
     copied = run_command(_git(worktree, "read-tree", "-u", "-m", head, target), cwd=worktree)
     current = _branch_head(worktree, branch)
     if copied.returncode or current != target:
@@ -593,25 +667,77 @@ def require_authorized_release_history(
                              "release_tip": tip, "unapproved_commits": unapproved})
 
 
-def merge_release_into_task(worktree: pathlib.Path, release_commit: str) -> str:
-    """Merge one exact commit into the task, preserving both histories."""
+def merge_release_into_task(
+    worktree: pathlib.Path, release_commit: str, *, expected_branch: str | None = None,
+    participant: SourceState | None = None,
+) -> str:
+    """Merge an exact commit, including into a participant without a checkout.
+
+    For a participant the caller supplies the primary checkout and the state
+    just observed. Never switch that checkout to perform a branch-only merge.
+    """
+    if participant is not None:
+        if not expected_branch:
+            raise PromotionError("A participating branch must be named.")
+        owners = _branch_worktrees(worktree, require_available=expected_branch)
+        if _required_worktree(owners, expected_branch) != participant.worktree:
+            raise PromotionError(f"Worktree changed for {expected_branch}.")
+        head = participant.head
+        if participant.worktree is None:
+            if _is_ancestor(worktree, release_commit, head):
+                return head
+            target = release_commit
+            if not _is_ancestor(worktree, head, release_commit):
+                # Git computes the merge without writing an index or touching
+                # local files. A conflicting tree must never become a commit.
+                merge = run_command(_git(worktree, "merge-tree", "--write-tree", "--name-only",
+                                         "--no-messages", "-z", head, release_commit), cwd=worktree)
+                tree, *paths = merge.stdout.rstrip("\0").split("\0")
+                if merge.returncode:
+                    raise PromotionError(f"Cannot merge into {expected_branch}.", {
+                        "status": "merge_conflict" if merge.returncode == 1 else "operation_failed",
+                        "conflict_paths": paths, "message": _command_detail(merge),
+                    })
+                target = require_output(_git(worktree, "commit-tree", "--no-gpg-sign", tree,
+                                             "-p", head, "-p", release_commit,
+                                             "-m", f"Merge accepted changes into {expected_branch}"), cwd=worktree).strip()
+            if _selected_worktree(worktree, expected_branch) is not None:
+                raise PromotionError(f"Branch was checked out during promotion: {expected_branch}")
+            require_success(_git(worktree, "update-ref", f"refs/heads/{expected_branch}", target, head), cwd=worktree)
+            return target
+        primary = worktree
+        worktree = participant.worktree
+        if (_primary_checkout(worktree) != primary
+                or require_output(_git(worktree, "branch", "--show-current"), cwd=worktree).strip() != expected_branch):
+            raise PromotionError(f"Branch changed in {worktree}.")
+        if head == release_commit and _worktree_status(worktree, primary):
+            # An interruption may have moved the ref without its checkout.
+            # Only the known original index and files qualify for repair.
+            fast_forward_branch(worktree, head, expected_old_commit=head, expected_branch=expected_branch)
     _clean(worktree, "before merging required history")
     head = _branch_head(worktree, "HEAD")
+    if participant is not None and participant.head != head:
+        raise PromotionError(f"Branch changed before merging into {worktree}.")
     if _is_ancestor(worktree, release_commit, head):
         return head
     if _is_ancestor(worktree, head, release_commit):
-        fast_forward_branch(worktree, release_commit, expected_old_commit=head)
+        fast_forward_branch(worktree, release_commit, expected_old_commit=head, expected_branch=expected_branch)
         return release_commit
     if run_command(_git(worktree, "rev-parse", "--verify", "MERGE_HEAD"), cwd=worktree).returncode == 0:
         raise PromotionError("An existing merge must be completed before promotion.")
-    merged = run_command(_git(worktree, "merge", "--no-edit", "--no-gpg-sign", release_commit), cwd=worktree)
+    if expected_branch and require_output(_git(worktree, "branch", "--show-current"), cwd=worktree).strip() != expected_branch:
+        raise PromotionError(f"Checkout changed before merging into {expected_branch}: {worktree}")
+    merged = run_command(_git(worktree, "merge", "--no-edit", "--no-gpg-sign", "--no-overwrite-ignore",
+                              release_commit), cwd=worktree)
     if merged.returncode:
         conflicts = _conflicting_paths(worktree, worktree)
         active = run_command(_git(worktree, "rev-parse", "--verify", "MERGE_HEAD"), cwd=worktree)
-        if active.returncode == 0 and active.stdout.strip() == release_commit:
+        if (active.returncode == 0 and active.stdout.strip() == release_commit
+                and _branch_head(worktree, "HEAD") == head
+                and (not expected_branch or _selected_worktree(worktree, expected_branch) == worktree)):
             require_success(_git(worktree, "merge", "--abort"), cwd=worktree)
         shared = run_command(_git(worktree, "merge-base", head, release_commit), cwd=worktree)
-        raise PromotionError("Task merge did not finish; release is unchanged.", {
+        raise PromotionError(f"Could not merge the requested commit into {worktree}.", {
             "task_worktree": str(worktree), "task_head": head, "incoming_commit": release_commit,
             "common_ancestor": shared.stdout.strip() if shared.returncode == 0 else None,
             "status": "merge_conflict" if conflicts else "operation_failed",

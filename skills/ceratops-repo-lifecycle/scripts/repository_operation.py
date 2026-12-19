@@ -356,6 +356,7 @@ def prepare_operations(
     context: str = "skill",
     artifacts: Mapping[str, list[str]] | None = None,
     accepted_builds: Sequence[Mapping[str, Any]] = (),
+    accepted_revision: str | None = None,
     defer_deploy_inputs: bool = False,
     defer_build_parameters: bool = False,
 ) -> list[PreparedOperation]:
@@ -373,6 +374,8 @@ def prepare_operations(
     contract = read_repository_contract(root, contract_path)
     entries = operation_entries(contract)
     commit = repository_commit(root)
+    if accepted_revision is not None and commit != accepted_revision:
+        raise OperationError("The deployment checkout no longer contains the accepted promotion at HEAD.")
     prepared: list[PreparedOperation] = []
     included: dict[str, OperationRequest] = {}
     temporary_root: pathlib.Path | None = None
@@ -413,6 +416,16 @@ def prepare_operations(
                 records = [record for record in accepted_builds
                            if record["operation"] == reference + ".actions.build"
                            and (target is None or record["identity"]["target"] == target)]
+                if accepted_revision is not None and not records and not parameters.keys() & {"version", "tag"}:
+                    # A fresh Promote has no in-memory build selection. Use
+                    # the same committed beta receipts as Build, restricted
+                    # to this accepted checkout and this command's producer.
+                    for saved in sdlc_results.select_build_check_summaries(
+                        root, unit=key, target=target, qualification_level="beta", require_package_level=True,
+                    ):
+                        receipt = saved["receipt"]
+                        if receipt["commandsAndSettings"]["operation"] == reference + ".actions.build":
+                            records.append({"tag": saved["tag"], "identity": receipt["identity"]})
                 if len(records) > 1:
                     raise OperationError(f"More than one accepted build supplied for {reference} on {target}.")
                 record = records[0] if records else None
