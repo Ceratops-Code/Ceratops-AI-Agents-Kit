@@ -42,22 +42,15 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
         newline="\n",
     )
 
-    def operation(name: str, parameter: str | None = None) -> dict[str, Any]:
+    def operation(name: str, parameter: str | None = None, *, deploy: bool = False) -> dict[str, Any]:
+        arguments = [sys.executable, "ordered-operation.py", name, str(log)]
+        if parameter:
+            arguments.append("{{parameters." + parameter + "}}" if deploy else "{" + parameter + "}")
         selected: dict[str, Any] = {
             "requires": {"tools": []},
-            "steps": [
-                {
-                    "run": [
-                        sys.executable,
-                        "ordered-operation.py",
-                        name,
-                        str(log),
-                        *(["{{parameters." + parameter + "}}"] if parameter else []),
-                    ]
-                }
-            ],
+            "steps": [{"run": arguments}],
+            "parameters": [parameter] if parameter else [],
         }
-        selected["parameters"] = [parameter] if parameter else []
         return selected
 
     no_op = {
@@ -78,6 +71,7 @@ def test_promote_repository_runs_explicit_operation_ids_in_order(
                         name,
                         ("generation_id" if name == "promotion-check" else "destination_id")
                         if validation_mode == "parameter" else None,
+                        deploy=True,
                     )},
             }
             for name in ("promotion-check", "custom-deploy")
