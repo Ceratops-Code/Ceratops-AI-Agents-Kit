@@ -892,9 +892,10 @@ def run_recorded_check(
                 completed["children"] = []
                 completed["childInputs"] = {}
                 completed["childChecks"] = {}
-                existing = {item.get("result_id"): item for item in current.records("pytest")}
                 pytest_target = {"platform": platform.system(), "architecture": platform.machine()}
                 latest_by_check = {item["nodeid"]: item for item in current.records("pytest", target=pytest_target)}
+                suite_target = {**pytest_target, "parent": args.check_id}
+                unused = {item["nodeid"] for item in current.records("pytest", target=suite_target)}
                 pending_children: list[tuple[str, str, dict[str, Any], Mapping[str, Any]]] = []
                 for outcome in report["checks"]:
                     if outcome.get("kind") == "repository-check" and outcome["id"] == args.check_id:
@@ -925,16 +926,26 @@ def run_recorded_check(
                         child["result_id"] = identity
                     if child.get("kind") == "pytest" and child_inputs is not None:
                         reference.update(storeKind="pytest", result_id=identity)
-                        if identity not in existing:
+                        latest = latest_by_check.get(child["id"], {})
+                        if identity != latest.get("result_id"):
+                            observation_target = pytest_target
+                            if latest.get("completed_ns", 0) > child.get("completed_ns", 0):
+                                # A matching committed pass can predate a filtered local
+                                # pass. Keep the suite's evidence separate in this case.
+                                # A concurrent replacement still invalidates the report.
+                                if (not reference["reused"] or child["status"] != "passed"
+                                        or latest.get("outcome") != "passed"
+                                        or latest.get("inputs_digest") == child.get("inputs_digest")
+                                        or latest["completed_ns"] >= int(started.timestamp() * 1_000_000_000)):
+                                    raise ValueError("A newer child outcome replaced the result reported by this command.")
+                                observation_target = suite_target
+                                unused.discard(child["id"])
                             observed = {"nodeid": child["id"], "outcome": child["status"],
                                         "inputs": child_inputs,
                                         **{key: child[key] for key in (
                                             "result_id", "completed_ns", "inputs_digest", "phases", "qualificationLevel"
                                         ) if key in child}}
-                            latest = latest_by_check.get(child["id"], {})
-                            if latest.get("completed_ns", 0) > child.get("completed_ns", 0):
-                                raise ValueError("A newer child outcome replaced the result reported by this command.")
-                            pending_children.append(("pytest", child["id"], pytest_target, observed))
+                            pending_children.append(("pytest", child["id"], observation_target, observed))
                     else:
                         reference.update(storeKind="reported-check", result_id=identity)
                         child_target = {**target, "parent": args.check_id}
@@ -943,6 +954,8 @@ def run_recorded_check(
                     completed["children"].append(reference)
                 current.put_many(pending_children)
                 current.put("repository-check", args.check_id, target, completed)
+                if unused:
+                    current.remove_deleted("pytest", unused, suite_target)
             else:
                 if "check_summary" in completed:
                     completed.pop("checks", None)

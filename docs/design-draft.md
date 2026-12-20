@@ -813,6 +813,11 @@ their complete canonical contents. `docs/result_records.py.tmpl` owns repository
 check exports and its generated consumers; the reader rejects a summary that
 contradicts its executed parent. Skips retain a reason and never become passes.
 The envelope contains the facts needed for reuse without following old reports.
+If a filtered run has a newer local pass for different inputs, the full suite
+can still cite the matching committed pass. The writer keeps that original
+result under the suite's target in the same worktree file and removes it when
+the suite stops referencing it. The filtered result stays current for its own
+inputs. A newer failure or a result replaced during the run blocks the write.
 The reporting helper's source version is preserved in that original record,
 not compared as an input of every test. Explicit file ownership takes precedence
 over a full-suite trigger when computing dependencies. Comparing a prior result
