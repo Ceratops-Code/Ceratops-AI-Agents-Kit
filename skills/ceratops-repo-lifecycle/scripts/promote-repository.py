@@ -441,7 +441,7 @@ def promote(
                         version_choices=getattr(args, "version_choices", None),
                         version_source_commit=getattr(args, "version_source_commit", None),
                         check_answers=getattr(args, "check_answers", None),
-                        compare_builds_from=observed_release if not install_requests else None,
+                        compare_builds_from=observed_release,
                         promotion_parameters=parameters, prepare_environment=ship_after_promotion,
                         deferred_installs=args.deploy_operation or (),
                         report_directory=getattr(args, "report_directory", None),

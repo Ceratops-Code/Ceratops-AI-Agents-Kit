@@ -745,7 +745,8 @@ def test_standalone_success_cannot_clear_a_later_install_failure(tmp_path, monke
     assert unrelated.read_bytes() == retained
 
 
-def test_promotion_passes_accepted_package_to_deploy(tmp_path, monkeypatch):
+@pytest.mark.parametrize("deployment", ["package", "mcp"])
+def test_promotion_passes_accepted_package_to_deploy(tmp_path, monkeypatch, deployment):
     """Plain Promote builds; deployment and standalone Deploy use that receipt."""
     from unittest.mock import Mock
 
@@ -797,6 +798,23 @@ def test_promotion_passes_accepted_package_to_deploy(tmp_path, monkeypatch):
             },
         },
     }
+    server = "deliverables.mcp-servers.claims-server"
+    supplier = "deliverables.packages.claims"
+    if deployment == "mcp":
+        (repo / "server").mkdir()
+        (repo / "server/mcp-server.json").write_text('{"schema":2,"module":"claims_server"}')
+        (repo / "server/pyproject.toml").write_text(
+            '[project]\nname="claims-server"\nversion="0.1.56"\ndependencies=["claims==1.2.19"]\n')
+        contract["deliverables"]["mcp-servers"] = {"claims-server": {
+            "root-dir": "server", "manifest": "server/mcp-server.json", "build-after": [supplier],
+            "actions": {"pre-build-checks": {"check-groups": {"source": {"requires": {"tools": []},
+                "steps": [{"run": [sys.executable, "-c",
+                    "import pathlib,tomllib\n"
+                    "p=tomllib.loads(pathlib.Path('server/pyproject.toml').read_text())['project']\n"
+                    "assert p['version'] in ('0.1.57','0.2.0') and p['dependencies']==['claims==1.2.20']"]}]}}},
+                "deploy": {"requires": {"tools": []}, "parameters": [],
+                           "steps": [{"run": [sys.executable, "-c", "print('OK')"]}]}},
+        }}
     contract_path.write_text(json.dumps(contract), encoding="utf-8")
     assert run_git(repo, "add", ".").returncode == 0
     assert run_git(repo, "commit", "-m", "package Install").returncode == 0
@@ -809,6 +827,50 @@ def test_promotion_passes_accepted_package_to_deploy(tmp_path, monkeypatch):
     check_parameters = ["--parameter", "source_profile=lint", "--parameter", "package_profile=installed contents"]
     build_parameters = ["--parameter", "build_profile=beta build", *check_parameters]
     parameters = [*build_parameters, "--parameter", "target=native", "--parameter", "destination=" + str(destination)]
+    if deployment == "mcp":
+        import tomllib
+
+        command.extend(["--run-operation", server + ".actions.deploy", *build_parameters])
+        (task / "src/claims.py").write_text("print('corrected claim totals')\n")
+        assert run_git(task, "commit", "-am", "change only the wheel").returncode == 0
+        for edit, bump, expected_server in (("wheel", "patch", "0.1.57"), ("server", "minor", "0.2.0")):
+            if edit == "server":
+                (task / "server/api.py").write_text("NEW_OPTION = True\n")
+                assert run_git(task, "add", "server/api.py").returncode == 0
+                assert run_git(task, "commit", "-m", "add an optional argument").returncode == 0
+            before = run_git(repo, "rev-parse", "integ").stdout.strip()
+            review = subprocess.run(command, capture_output=True, text=True, check=False)
+            assert review.returncode == 2, review.stderr or review.stdout
+            decision = json.loads(review.stdout)
+            assert decision["status"] == "version_decision_required"
+            questions = {row["reference"]: row for row in decision["version_decisions"]}
+            answers = decision["answer_schema"]["version_choices"]
+            assert questions[server]["choices"] == ["patch", "minor", "major"]
+            assert set(answers[server]) == {"bump", "reason"}
+            assert run_git(repo, "rev-parse", "integ").stdout.strip() == before
+            if edit == "wheel":
+                assert questions[server]["current_version"] == "0.1.56"
+                assert questions[server]["wheel_changes"][supplier]["requirement"] == "claims==1.2.19"
+                assert "corrected claim totals" in questions[server]["diff"]
+                assert questions[supplier]["current_version"] == "1.2.19"
+                assert not (task / ".build-count").exists()
+                answers[supplier] = {"version": "1.2.20"}
+            else:
+                assert set(questions) == {server}
+                assert questions[server]["current_version"] == "0.1.57"
+                assert "NEW_OPTION" in questions[server]["diff"]
+            answers[server] = {"bump": bump, "reason": "Existing clients keep the same arguments."}
+            promoted = subprocess.run([*command, "--version-source-commit", decision["source_commit"],
+                "--version-choices", json.dumps(answers)], capture_output=True, text=True, check=False)
+            assert promoted.returncode == 0, promoted.stderr or promoted.stdout
+            assert json.loads(promoted.stdout)["status"] == "ready"
+            project = tomllib.loads((task / "server/pyproject.toml").read_text())["project"]
+            assert (project["version"], project["dependencies"]) == (expected_server, ["claims==1.2.20"])
+            assert (task / ".build-count").read_text() == "x"
+        repeated = subprocess.run(command, capture_output=True, text=True, check=False)
+        assert repeated.returncode == 0, (repeated.stdout, repeated.stderr)
+        assert (task / ".build-count").read_text() == "x"
+        return
     review = subprocess.run([*command, "--run-operation", operation, *parameters], capture_output=True, text=True, check=False)
     assert review.returncode == 2, (review.stdout, review.stderr)
     decision = json.loads(review.stdout)

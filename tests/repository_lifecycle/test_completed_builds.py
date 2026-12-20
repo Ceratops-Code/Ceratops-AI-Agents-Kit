@@ -836,12 +836,35 @@ def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path,
 
 
 @pytest.mark.parametrize("effect", ["source-stage", "source-commit", "git-failure", "receipt", "completion", "temporary-cleanup",
-                                  "version-write", "pin-write", "lock-write", "lock-failure", "pin-conflict"])
+                                  "version-write", "pin-write", "lock-write", "lock-failure", "pin-conflict",
+                                  "server-version", "server-pin", "server-commit"])
 @pytest.mark.parametrize("timing", ["before", "after"])
 @pytest.mark.parametrize("release", [False, True])
 def test_worktree_build_repeats_commit_and_completion_handoffs(tmp_path, monkeypatch, effect, timing, release):
-    linked = effect in {'source-commit', 'version-write', 'pin-write', 'lock-write', 'lock-failure', 'pin-conflict'}
+    selected_server = effect.startswith('server-')
+    linked = selected_server or effect in {'source-commit', 'version-write', 'pin-write', 'lock-write', 'lock-failure', 'pin-conflict'}
     repository, options = _worktree_build_case(tmp_path, linked=linked)
+    if selected_server:
+        server = 'deliverables.mcp-servers.mcp'
+        contract_file = repository / runner.DEFAULT_CONTRACT
+        contract = json.loads(contract_file.read_bytes())
+        contract['deliverables']['mcp-servers'] = {'mcp': {
+            'root-dir': 'mcp', 'manifest': 'mcp/mcp-server.json', 'build-after': ['deliverables.packages.claims'],
+            'actions': {'pre-build-checks': {'check-groups': {'source': {
+                'requires': {'tools': []}, 'no-op': 'Covered by repository checks.'}}},
+                'deploy': {'requires': {'tools': []}, 'steps': [{'handoff': {
+                    'lifecycle': 'ceratops-mcp-server-lifecycle', 'action': 'install', 'inputs': {'mcp-server': 'mcp'}}}]}}}}
+        contract_file.write_text(json.dumps(contract))
+        (repository / 'mcp/mcp-server.json').write_text('{"schema":2,"module":"mcp"}')
+        assert run_git(repository, 'add', 'mcp', str(runner.DEFAULT_CONTRACT)).returncode == 0
+        assert run_git(repository, 'commit', '--only', '-m', 'declare server', '--', 'mcp', str(runner.DEFAULT_CONTRACT)).returncode == 0
+        options.update(requests=[runner.OperationRequest('deliverables.packages.claims.actions.build', {'version': '1.2.20b1'})],
+                       compare_builds_from=run_git(repository, 'rev-parse', 'HEAD').stdout.strip(),
+                       run_delivery=False, version_choices={server: {'bump': 'major', 'reason': 'The client API changes.'}})
+        if release:
+            options['deferred_installs'] = [server + '.actions.deploy']
+        else:
+            options['requests'].append(runner.OperationRequest(server + '.actions.deploy'))
     if linked:
         options['version_source_commit'] = run_git(repository, 'rev-parse', 'HEAD').stdout.strip()
     if release:
@@ -861,15 +884,15 @@ def test_worktree_build_repeats_commit_and_completion_handoffs(tmp_path, monkeyp
         result = runner.execute_build(repository, **options)
         assert result['status'] == 'completed', result
         return
-    source_effect = effect in {"source-stage", "source-commit", "git-failure"}
+    source_effect = effect in {"source-stage", "source-commit", "server-commit", "git-failure"}
     owner = flow if source_effect else storage if effect == "temporary-cleanup" else completion
     name = ("_git" if source_effect else "_remove_versioned_tree"
             if effect == "temporary-cleanup" else "complete_versioned_artifacts")
-    if effect == 'version-write':
+    if effect in {'version-write', 'server-version'}:
         owner, name = flow, 'write_declared_version'
     elif effect == 'receipt':
         owner, name = completion, 'prepare_versioned_build_receipt'
-    elif effect == 'pin-write':
+    elif effect in {'pin-write', 'server-pin'}:
         owner, name = flow.os, 'replace'
     elif effect in {'lock-write', 'lock-failure'}:
         owner, name = flow.release_lock_module(), 'run_protected_command'
@@ -883,8 +906,12 @@ def test_worktree_build_repeats_commit_and_completion_handoffs(tmp_path, monkeyp
     def interrupted(*args, **kwargs):
         nonlocal fired
         match = not fired and (not source_effect or ("add" if effect == "source-stage" else "commit") in args[1:])
-        if effect == 'pin-write':
+        if effect == 'server-version':
+            match = not fired and kwargs.get('reference') == 'deliverables.mcp-servers.mcp'
+        elif effect in {'pin-write', 'server-pin'}:
             match = not fired and pathlib.Path(args[1]) == repository / 'mcp/pyproject.toml'
+            if match and selected_server:
+                match = '==1.2.20b1' in pathlib.Path(args[0]).read_text()
         elif effect in {'lock-write', 'lock-failure'}:
             match = not fired and args[0][:2] == ['uv', 'lock'] and '--check' not in args[0]
         if match:
@@ -930,7 +957,7 @@ def test_worktree_build_repeats_commit_and_completion_handoffs(tmp_path, monkeyp
         import tomllib
         for name in ('runtime', 'mcp'):
             manifest = tomllib.loads((repository / name / 'pyproject.toml').read_text())
-            assert manifest['project']['version'] == '9.0.0'
+            assert manifest['project']['version'] == ('10.0.0' if selected_server and name == 'mcp' else '9.0.0')
             assert '==1.2.20b1' in manifest['project']['dependencies'][0]
             assert manifest['project']['optional-dependencies']['range'] == ['claims>=1.2,<2']
         assert '[reports]' in (repository / 'mcp/pyproject.toml').read_text()
