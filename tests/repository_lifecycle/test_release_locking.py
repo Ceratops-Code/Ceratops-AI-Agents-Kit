@@ -1006,7 +1006,10 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
         staging_head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
         assert run_git(repo, "push", "origin", "HEAD:refs/heads/integ").returncode == 0
         assert run_git(repo, "switch", "main").returncode == 0
-        dependency_args = ["--reviewed-pr-commit", approved_head, "--include-unpublished-release", staging_head]
+        (task / "prepared.txt").write_text("local package preparation")
+        assert run_git(task, "add", "prepared.txt").returncode == 0
+        assert run_git(task, "commit", "-m", "Prepare package for this release").returncode == 0
+        dependency_args = ["--include-unpublished-release", staging_head]
     late_commit = None
     if remote_change:
         assert run_git(repo, "switch", "-c", "other-release").returncode == 0
@@ -1048,7 +1051,6 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
         "--ship-after-promotion",
         *metadata,
         *dependency_args,
-        *(["--reviewed-pr-commit", run_git(task, "rev-parse", "HEAD").stdout.strip()] if remote_change == "integ" else []),
         *(["--include-unpublished-release", late_commit] if remote_change == "integ" else []),
     ]
     parsed = parser.parse_args(arguments)
@@ -1100,6 +1102,7 @@ def test_promote_repository_ship_after_promotion_composes_terminal_workflow(
         if dependency_input:
             assert run_git(repo, "merge-base", "--is-ancestor", staging_head, request.commit).returncode == 0
             assert run_git(repo, "merge-base", "--is-ancestor", approved_head, request.commit).returncode == 0
+            assert run_git(repo, "show", f"{request.commit}:prepared.txt").stdout == "local package preparation"
             return {**shipped, "commit": request.commit}
         if remote_change:
             assert late_commit is not None

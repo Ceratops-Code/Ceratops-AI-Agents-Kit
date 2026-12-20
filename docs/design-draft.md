@@ -147,8 +147,12 @@ review and promotion through `integ`; they do not grant merge approval.
 Routine Dependabot PRs target `integ`. Authorized dependency preflight
 moves same-repository bot PRs from the default branch when the published
 release branch exists, and reads the new PR target before collecting checks.
-Finalization binds approval to the reviewed head and release target. It reads
-the repository's default branch separately for shipping, and reports a
+Finalization binds each PR to its reviewed head and release target. It checks
+local and remote `integ` for unrelated work before publication. Under the
+release lock it checks that the local release still matches that selection,
+then calls Promote on the whole task branch. Promote reads the current tip
+from Git, including local conflict resolutions and package preparation.
+Finalization reads the default branch separately for shipping and reports a
 published dependency only after that branch contains the approved commit.
 
 Android application-plugin updates resolve their exact release coordinates in

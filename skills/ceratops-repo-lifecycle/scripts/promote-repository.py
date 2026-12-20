@@ -169,7 +169,7 @@ def _promotion_inputs(args: argparse.Namespace) -> tuple[pathlib.Path, list[str]
         raise PromotionError(f"release_branch must be {RELEASE_BRANCH}.")
     branches = list(dict.fromkeys(args.source_branch or []))
     ship_after_promotion = bool(getattr(args, "ship_after_promotion", False))
-    if not ship_after_promotion and (getattr(args, "reviewed_pr_commit", None) or getattr(args, "include_unpublished_release", None)):
+    if not ship_after_promotion and getattr(args, "include_unpublished_release", None):
         raise PromotionError("Publication inputs require --ship-after-promotion.")
     if not ship_after_promotion and any(
         getattr(args, field, None) is not None for field in ("title", "body")
@@ -324,15 +324,12 @@ def promote(
         release_start: str | None = None
         install_requests = [OperationRequest(name, parameters_if_declared=parameters) for name in (args.run_operation or [])]
         authorities = list(getattr(args, "include_unpublished_release", ()) or ())
-        reviewed = list(getattr(args, "reviewed_pr_commit", ()) or ())
-        if any(len(commit) != 40 or any(c not in "0123456789abcdefABCDEF" for c in commit) for commit in [*authorities, *reviewed]):
+        if any(len(commit) != 40 or any(c not in "0123456789abcdefABCDEF" for c in commit) for commit in authorities):
             raise PromotionError("Release authority requires the full commit of the incoming work.")
-        reviewed_inputs = sorted({commit.lower() for commit in [*reviewed, *authorities]}) if reviewed else []
         incoming: list[str] = []
         accepted = ship_request.commit if ship_request is not None else None
         retry_heads: dict[str, str | None] | None = None
         retry_reason: dict[str, object] | None = None
-        previous_acceptance: str | None = None
         branch_updates: list[dict[str, Any]] = []
         while True:
             if ship_after_promotion:
@@ -342,7 +339,9 @@ def promote(
             if release_start is None:
                 # A new release starts at the main commit fetched for this candidate.
                 # Subsequent attempts retain the head observed by the attempted update.
-                observed_release = accepted or (base if new_release else git_branches._branch_head(repo_root, args.release_branch))
+                observed_release = accepted or (base if new_release else (
+                    checkout_state.release_head or git_branches._branch_head(repo_root, args.release_branch)
+                ))
                 release_start = observed_release
             if ship_after_promotion:
                 remote_release = f"refs/remotes/{args.remote_name}/{args.release_branch}"
@@ -353,21 +352,14 @@ def promote(
                     return retry_reason
                 retry_reason = None
                 shipped_already = accepted is not None and git_branches._is_ancestor(repo_root, accepted, base)
-                if reviewed_inputs and observed_release != previous_acceptance:
-                    # Bind a reviewed subset under the release lock, including
-                    # any local ref that moved since the report or last attempt.
-                    permitted = [base, *reviewed_inputs, *([previous_acceptance] if previous_acceptance else [])]
-                    git_branches.require_authorized_release_history(
-                        task_root, observed_release, permitted,
-                    )
-                    for state in source_states.values():
-                        git_branches.require_authorized_release_history(task_root, state.head, [*permitted, observed_release])
+                # The selected branches contribute their entire current history.
+                # An outside writer moving either staging ref grants no authority.
+                allowed = [observed_release, base, *(state.head for state in source_states.values()), *authorities]
                 # An explicit staging selection may be newer than a fully shipped
                 # local branch. A cleanup retry must never adopt that other work.
                 if shipped_already and staging and authorities and not git_branches._is_ancestor(repo_root, staging, base):
                     shipped_already = False
                 if staging and not shipped_already:
-                    allowed = [observed_release, base, *(state.head for state in source_states.values()), *authorities, *reviewed]
                     git_branches.require_authorized_release_history(task_root, staging, allowed)
                     incoming.extend(require_output(git_branches._git(task_root, "rev-list", staging, "--not",
                                            observed_release, base), cwd=task_root).splitlines())
@@ -504,6 +496,7 @@ def promote(
                     if checkout_state.release_head is None and not new_release:
                         raise PromotionError("The local release branch was removed during candidate checks.")
                     if checkout_state.release_head is not None and checkout_state.release_head != observed_release:
+                        git_branches.require_authorized_release_history(task_root, checkout_state.release_head, allowed)
                         observed_release = checkout_state.release_head
                         new_release = False
                         previous_results = validation.get("results", ())
@@ -518,6 +511,8 @@ def promote(
                     # followed by checkout failure retains that effect and its cause.
                     if current in {observed_release, target_commit}:
                         raise
+                    if ship_after_promotion:
+                        git_branches.require_authorized_release_history(task_root, current, allowed)
                     observed_release = current
                     previous_results = validation.get("results", ())
                     continue
@@ -587,7 +582,7 @@ def promote(
                                      repo_root=task_root, action="promote", action_finished=True)
             if ship_after_promotion:
                 # Fetch again even when the checks did not create a result commit.
-                accepted = previous_acceptance = observed_release = target_commit
+                accepted = observed_release = target_commit
                 previous_results = validation.get("results", ())
                 continue
             try:
@@ -740,8 +735,6 @@ def build_parser(*, publication_parser: argparse.ArgumentParser | None = None) -
         return parser
     parser.add_argument("--repo-root", type=pathlib.Path, default=pathlib.Path.cwd())
     parser.add_argument("--source-branch", action="append")
-    parser.add_argument("--reviewed-pr-commit", action="append", default=[], metavar="COMMIT",
-                        help="Exact source commit selected in a dependency PR review.")
     parser.add_argument("--bundle", action="append")
     parser.add_argument("--report-directory", type=pathlib.Path,
                         help="Task temporary directory; the writer chooses files under _operation-reports/<operation>/.")

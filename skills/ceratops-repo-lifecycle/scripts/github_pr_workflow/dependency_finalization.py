@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import pathlib
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -319,18 +321,19 @@ def dependency_ancestor(root: pathlib.Path, commit: str, target: str) -> bool:
 def publish_dependency_batch(
     repo: str, items: list[dict[str, Any]], checkout: pathlib.Path, args: argparse.Namespace,
 ) -> tuple[dict[str, Any], str | None]:
-    """Stage approved heads in one thread worktree and delegate publication.
+    """Stage approved heads and publish the complete prepared task branch.
 
-    Promotion/Ship owns release locks, SDLC checks, reviews, remote merge and
-    cleanup. Current Git/GitHub state supports fresh calls after completed
-    effects. An unresolved Git operation blocks without discarding work.
+    The final comparison with the authorized local release and Promote/Ship
+    share one lock. Promote/Ship owns SDLC checks, reviews, remote merge and
+    cleanup. Fresh calls inspect Git and GitHub for completed effects.
+    An unresolved Git operation blocks without discarding work.
     Unrelated unpublished content needs exact caller-authorized release ancestry.
 
     Promote and Ship own their failure reports under the canonical task temp
     directory and remove resolved diagnostics on success. Snapshot/final/sync
     outputs retain their existing adapter owners and bounded retention.
     """
-    from .command import run_command_for_json
+    from .command import describe_command_failure, release_write_context, run_command_for_json
 
     result: dict[str, Any] = {"repo": repo, "status": "blocked", "pull_requests": []}
     try:
@@ -395,7 +398,6 @@ def publish_dependency_batch(
         reviewed_heads = {item["approved_head"] for item in items}
         already_published = published_heads == reviewed_heads and all(dependency_ancestor(primary, commit, base) for commit in authorities)
         report_directory = primary.parent / "tmp" / primary.name / task
-        invocation = []
         if already_published:
             result["publication"] = {"status": "already_published"}
             # A retry can finish a merged release locally. Never send a newer,
@@ -407,10 +409,40 @@ def publish_dependency_batch(
                     "--base-branch", base_ref, "--commit", release, "--reusable-head",
                     "--report-directory", str(report_directory),
                 ]
+                code, publication = run_command_for_json(invocation, cwd=primary)
+                result.update(publication=publication, invocation=invocation)
+                if code or publication.get("status") not in {"shipped", "already_shipped"}:
+                    raise WorkflowError(f"release publication incomplete; see result (exit {code})")
         else:
-            git_branches.require_authorized_release_history(primary, release, allowed)
             branch = f"codex/{task}"
-            git_branches._selected_worktree(primary, branch, task_start=release, authorized=tuple(allowed))
+            # After a completed promotion, the accepted results can already be
+            # on integ. Only the same task's exact acceptance can explain them.
+            if (git_branches._selected_worktree(primary, branch) == worktree
+                    and all(dependency_ancestor(primary, head, release) for head in reviewed_heads)):
+                participants, accepted = git_branches._preflight_sources(
+                    primary, [branch], task_branch=branch, release_head=release,
+                )
+                if accepted and accepted[0] == release:
+                    allowed.append(release)
+                elif participants[branch].head == release:
+                    # Machine-specific checks stay in the task's result store.
+                    # Match this exact task and release, then let Promote's normal
+                    # runner decide which results are reusable. Never admit an
+                    # earlier or later staging tip merely because checks passed.
+                    from retain_check_results import CurrentCheckResults
+
+                    outcomes = [
+                        row["status"] for row in CurrentCheckResults(worktree).records("repository-check")
+                        if row["candidate_id"] == release and row["inputs"]["qualificationLevel"] == "beta"
+                    ]
+                    if outcomes and set(outcomes) == {"passed"}:
+                        allowed.append(release)
+            git_branches.require_authorized_release_history(primary, release, allowed)
+            if staging and not dependency_ancestor(primary, staging, base):
+                git_branches.require_authorized_release_history(primary, staging, allowed)
+                if not dependency_ancestor(primary, staging, release):
+                    authorities.append(staging)
+            git_branches._selected_worktree(primary, branch, task_start=release)
             result["source_branch"] = branch
             for head in remaining_open:
                 git_branches.merge_release_into_task(worktree, head)
@@ -426,21 +458,27 @@ def publish_dependency_batch(
             body = "Publish approved dependency updates through integ.\n\n" + "\n".join(
                 f"- https://github.com/{repo}/pull/{item['pr']} at {item['approved_head']}" for item in items
             )
-            invocation = [
-                sys.executable, str(merge_helper_directory() / "promote-repository.py"),
+            arguments = [
                 "--repo-root", str(worktree), "--source-branch", branch,
                 "--main-branch", base_ref, "--release-branch", "integ",
                 "--remote-name", "origin", "--ship-after-promotion",
                 "--title", "Update approved dependencies", "--body", body,
                 "--report-directory", str(report_directory),
-                *(arg for commit in sorted(reviewed_heads) for arg in ("--reviewed-pr-commit", commit)),
                 *(arg for commit in dict.fromkeys(authorities) for arg in ("--include-unpublished-release", commit)),
             ]
-        if invocation:
-            code, publication = run_command_for_json(invocation, cwd=primary)
-            result.update(publication=publication, invocation=invocation)
-            if code or publication.get("status") not in {"shipped", "already_shipped"}:
-                raise WorkflowError(f"release publication incomplete; see result (exit {code})")
+            # Enter Promote in-process, just like standalone Ship. A second
+            # process could not share the lock protecting the release selection.
+            promotion = importlib.import_module("promote-repository")
+            request = promotion.build_parser().parse_args(arguments)
+            request.command_arguments = arguments
+            result["invocation"] = [sys.executable, str(merge_helper_directory() / "promote-repository.py"), *arguments]
+            with release_write_context(primary, operation="dependency publication", wait_seconds=60):
+                if (git_branches._local_branch_head(primary, RELEASE_BRANCH) or base) != release:
+                    raise WorkflowError("Local integ changed during dependency preparation. Repeat finalization.")
+                publication = promotion.promote(request)
+            result["publication"] = publication
+            if publication.get("status") not in {"shipped", "already_shipped"}:
+                raise WorkflowError(f"release publication incomplete: {publication.get('status')}")
         dependency_command(primary, "git", "fetch", "origin")
         for item in items:
             number, head = item["pr"], item["approved_head"]
@@ -465,10 +503,11 @@ def publish_dependency_batch(
             })
         result["status"] = "published"
         return result, None
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         result["message"] = str(exc)
-        failure = getattr(exc, "payload", None)
-        if isinstance(failure, dict):
+        if "invocation" in result and "publication" not in result:
+            result["publication"] = describe_command_failure(exc)
+        elif isinstance(failure := getattr(exc, "payload", None), dict):
             result["failure"] = failure
         return result, str(exc)
 

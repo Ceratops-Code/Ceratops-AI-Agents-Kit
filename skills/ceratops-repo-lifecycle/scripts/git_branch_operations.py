@@ -83,7 +83,7 @@ def _selected_worktree(
     repo_root: pathlib.Path, branch: str, *, task_start: str | None = None,
     authorized: tuple[str, ...] = (),
 ) -> pathlib.Path | None:
-    """Find the branch owner, optionally preparing a clean, authorized integration task.
+    """Find the branch owner, optionally preparing a clean integration task.
 
     Creation is limited to the named task location. Never repurpose an unrelated
     branch, a locked checkout, or a directory left by a different repository.
@@ -114,7 +114,10 @@ def _selected_worktree(
             from retain_check_results import CurrentCheckResults
 
             pending = CurrentCheckResults(task).records("pending-build")
-        require_authorized_release_history(task, "HEAD", [task_start, *authorized], pending_builds=pending)
+        # Standalone Ship owns a generated merge workspace. A caller-selected
+        # source branch can also contain its own committed preparation work.
+        if branch == SHIP_TASK_BRANCH or authorized:
+            require_authorized_release_history(task, "HEAD", [task_start, *authorized], pending_builds=pending)
     return task
 
 
@@ -602,8 +605,8 @@ def require_authorized_release_history(
 ) -> None:
     """Check each extra commit independently, including parents of generated work.
 
-    Only the local Ship task can supply build evidence. Never widen the remote
-    or selected-PR ancestry on the strength of a commit message.
+    Only the local Ship task can supply build evidence. A commit message alone
+    cannot authorize additional staging history.
     """
     extra = require_output(_git(root, "rev-list", "--topo-order", tip, "--not", *allowed), cwd=root).splitlines()
     prepared_sources = {record["source_commit"] for record in pending_builds or () if "source_commit" in record}

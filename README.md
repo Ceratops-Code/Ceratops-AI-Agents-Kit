@@ -52,9 +52,10 @@ block cleanup. Both operations support fresh calls after an
 interruption and preserve unrelated output. The two skills exchange repository
 results through the model; their scripts remain inside their own skill.
 
-Dependency queue finalization stages approved PR heads together in a thread
-worktree and publishes through `integ` using the existing promotion
-and shipping workflow. Preflight keeps package/version identification from PR
+Dependency queue finalization stages approved PR heads in a thread worktree.
+Promote takes that complete branch, including local fixes needed to prepare
+the updates. Finalization checks local and remote `integ` separately for
+unrelated unpublished work. Preflight reads package names and versions from PR
 titles and reads dependency files from each exact PR commit, including when
 local unpublished work moved or deleted them. A missing commit is fetched
 without changing the checkout; read failures block review and retain their

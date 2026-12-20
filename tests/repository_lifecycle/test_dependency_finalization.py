@@ -15,6 +15,8 @@ from functools import partial
 from typing import Any
 from unittest import mock
 
+from tests.support.repositories import write_sdlc_contract
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 GH_SCRIPTS = ROOT / "skills" / "ceratops-repo-lifecycle" / "scripts"
 sys.path.insert(0, str(GH_SCRIPTS))
@@ -372,7 +374,7 @@ class DependencyPublicationTests(unittest.TestCase):
         return done.stdout.strip()
 
     @contextlib.contextmanager
-    def repository(self, *, unpublished=False):
+    def repository(self, *, unpublished=False, portable=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
             remote = root / "remote.git"
@@ -384,6 +386,20 @@ class DependencyPublicationTests(unittest.TestCase):
             self.git(primary, "config", "user.name", "Dependency Test")
             self.git(primary, "config", "user.email", "dependency@example.invalid")
             self.git(primary, "config", "core.autocrlf", "false")
+            check = {
+                "requires": {"tools": []},
+                "result-reusal": {
+                    "tracked-files": ["*.txt"],
+                    "tracked-setup-files": [".ceratops/sdlc/sdlc.yml"],
+                },
+                "steps": [{"run": ["git", "config", "--local", "--add", "test.executions", "checked"] if portable else [
+                    sys.executable, "-c", "import sys; open(sys.argv[1], 'a').write('checked\\n')",
+                    str(root / "checks"),
+                ]}],
+            }
+            write_sdlc_contract(primary, repository={
+                "tools": {}, "actions": {"pre-build-checks": {"check-groups": {"source": check}}},
+            })
             (primary / "base.txt").write_text("base\n", encoding="utf-8")
             self.git(primary, "add", ".")
             self.git(primary, "commit", "-m", "base")
@@ -409,12 +425,30 @@ class DependencyPublicationTests(unittest.TestCase):
                 self.git(primary, "checkout", "main")
             yield primary, heads, release_authority
 
-    def exercise(self, *, fault_index=None, after=False, unpublished=False, authorize=False, staged_pr=False, interrupted_cleanup=False, revised_before_fetch=False):
+    def exercise(self, *, fault_index=None, after=False, unpublished=False, authorize=False, staged_pr=False,
+                 interrupted_cleanup=False, revised_before_fetch=False, prepared=False, remote_only=False,
+                 portable=False, late_release=False, same_unapproved_tip=False):
         from github_pr_workflow import command as command_module
         from github_pr_workflow import ship_repository
 
-        with self.repository(unpublished=unpublished) as (primary, heads, authority):
+        promotion = importlib.import_module("promote-repository")
+        with self.repository(unpublished=unpublished, portable=portable) as (primary, heads, authority):
             states = {1: "OPEN", 2: "OPEN"}
+            task = primary.parent / "worktrees" / primary.name / "review"
+            if remote_only:
+                self.git(primary, "push", "origin", "integ")
+            if remote_only or late_release:
+                self.git(primary, "branch", "-D", "integ")
+            if prepared:
+                self.git(primary, "worktree", "add", "-b", "codex/review", str(task), heads[2])
+                (task / "package.txt").write_text("local version and resolution\n", encoding="utf-8")
+                self.git(task, "add", "package.txt")
+                self.git(task, "commit", "-m", "Prepare dependency package")
+                prepared_tip = self.git(task, "rev-parse", "HEAD")
+                if same_unapproved_tip:
+                    self.git(task, "merge", "--no-edit", heads[1])
+                    self.git(task, "merge", "--no-edit", "integ")
+                    self.git(task, "branch", "-f", "integ", "HEAD")
             if revised_before_fetch:
                 newer = self.git(primary, "commit-tree", f"{heads[2]}^{{tree}}", "-p", heads[1], "-m", "Revise dependency PR")
                 self.git(primary, "push", "origin", f"{newer}:refs/pull/1/head")
@@ -471,55 +505,55 @@ class DependencyPublicationTests(unittest.TestCase):
                 operation = partial(original, arguments, cwd=cwd, **kwargs)
                 return effect(" ".join(arguments[:3]), operation) if mutation else operation()
 
-            def publish(arguments, cwd):
+            def publish(request, cwd, *, target_commit=None, timings=None):
                 def ship():
-                    if pathlib.Path(arguments[1]) == GH_SCRIPTS / "ship-repository.py":
-                        self.assertEqual(cwd, primary)
-                        self.assertEqual(arguments[arguments.index("--commit") + 1], publications[0])
-                        cli = runpy.run_path(arguments[1])
-                        with (
-                            mock.patch.object(ship_repository.github_ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"),
-                            mock.patch.object(ship_repository.github_ship, "_find_merged_pull_request", return_value=None),
-                        ):
-                            return cli["main"](arguments[2:]), {"status": "already_shipped"}
-                    self.assertEqual(pathlib.Path(arguments[1]), GH_SCRIPTS / "promote-repository.py")
                     self.assertEqual(cwd, primary)
-                    task = primary.parent / "worktrees" / primary.name / "review"
-                    self.assertEqual(pathlib.Path(arguments[arguments.index("--repo-root") + 1]), task)
-                    self.assertIn("--ship-after-promotion", arguments)
-                    self.assertEqual(arguments[arguments.index("--release-branch") + 1], "integ")
-                    self.assertEqual(arguments[arguments.index("--main-branch") + 1], "main")
-                    source = arguments[arguments.index("--source-branch") + 1]
-                    self.assertEqual({arguments[i + 1] for i, value in enumerate(arguments) if value == "--reviewed-pr-commit"}, set(heads.values()))
-                    if staged_pr:
-                        # Only #2 was staged in the dependency worktree. The release
-                        # preparer receives authority for #1 through remote staging.
-                        self.assertFalse(flow.dependency_ancestor(task, heads[1], "HEAD"))
-                        self.assertNotIn("--include-unpublished-release", arguments)
-                        self.git(task, "merge", "--no-edit", "origin/integ")
-                    self.git(cwd, "push", "--atomic", "origin", f"{source}:main", f"{source}:integ")
-                    tip = self.git(cwd, "rev-parse", source)
-                    self.git(primary, "update-ref", "refs/heads/integ", tip)
-                    publications.append(tip)
+                    if target_commit is None:
+                        self.assertEqual(pathlib.Path(request[1]), GH_SCRIPTS / "ship-repository.py")
+                        self.assertEqual(request[request.index("--commit") + 1], publications[0])
+                        cli = runpy.run_path(request[1])
+                        return cli["main"](request[2:]), {"status": "already_shipped"}
+                    self.assertEqual(request.repo_root, task)
+                    self.assertEqual(request.source_branch, ["codex/review"])
+                    self.assertEqual(request.release_branch, "integ")
+                    self.assertEqual(request.main_branch, "main")
+                    self.assertEqual(self.git(primary, "rev-parse", "integ"), target_commit)
+                    self.assertEqual(self.git(task, "rev-parse", "HEAD"), target_commit)
+                    self.assertTrue(all(flow.dependency_ancestor(task, head, target_commit) for head in heads.values()))
+                    if prepared:
+                        self.assertTrue(flow.dependency_ancestor(task, prepared_tip, target_commit))
+                        self.assertEqual(self.git(task, "show", f"{target_commit}:package.txt"), "local version and resolution")
+                    self.git(cwd, "push", "--atomic", "origin",
+                             f"{target_commit}:refs/heads/main", f"{target_commit}:refs/heads/integ")
+                    publications.append(target_commit)
                     if interrupted_cleanup:
                         for n in heads:
                             self.git(primary, "push", "origin", f":refs/pull/{n}/head")
                         raise SimulatedInterruption("after remote merge, before local cleanup")
-                    return 0, {"status": "shipped"}
+                    return {"status": "shipped", "commit": target_commit}
                 return effect("publish-release", ship)
 
             def live(_repo, number):
+                if late_release and number == 1:
+                    self.git(primary, "branch", "integ", authority)
                 return {**DependencyFinalizationTests.live(heads[number]), "state": states[number]}, None
 
             with (
                 mock.patch.object(flow, "run_command", side_effect=run),
                 mock.patch.object(flow.git_branches, "require_success", side_effect=run),
                 mock.patch.object(flow, "fresh_live", side_effect=live),
+                mock.patch.object(promotion, "_ship_after_promotion", side_effect=publish),
+                mock.patch.object(ship_repository.github_ship.wait_pr_checks, "resolve_repository_name", return_value="owner/repo"),
+                mock.patch.object(ship_repository.github_ship, "_find_merged_pull_request", return_value=None),
                 mock.patch.object(command_module, "run_command_for_json", side_effect=publish),
             ):
                 if fault_index is not None or interrupted_cleanup:
                     with self.assertRaises(SimulatedInterruption):
                         flow.publish_dependency_batch("owner/repo", items, primary, options)
+                    if prepared and not interrupted_cleanup:
+                        self.assertEqual(effects[-1], "publish-release")
+                        self.assertEqual(self.git(primary, "rev-parse", "integ"), self.git(task, "rev-parse", "HEAD"))
+                        self.assertEqual((task / ".ceratops/check_summary.json").is_file(), portable)
                 result, error = flow.publish_dependency_batch("owner/repo", items, primary, options)
                 if revised_before_fetch:
                     self.assertIn("PR #1 changed from approved head", error or "")
@@ -527,8 +561,13 @@ class DependencyPublicationTests(unittest.TestCase):
                     self.assertEqual(states, {1: "OPEN", 2: "OPEN"})
                     return effects
                 if unpublished and not authorize:
-                    self.assertIn("unapproved unpublished commit", (error or "").lower())
+                    if late_release:
+                        self.assertIn("Local integ changed", error or "")
+                        self.assertEqual(self.git(primary, "rev-parse", "integ"), authority)
+                    else:
+                        self.assertIn("unapproved unpublished commit", (error or "").lower())
                     self.assertEqual(publications, [])
+                    self.assertFalse((primary.parent / "checks").exists())
                     self.assertEqual(states, {1: "OPEN", 2: "OPEN"})
                     return effects
                 self.assertIsNone(error, result)
@@ -549,16 +588,24 @@ class DependencyPublicationTests(unittest.TestCase):
                 self.assertEqual(len(publications), 1)
                 self.assertEqual(self.git(primary, "rev-parse", "origin/main"), remote_tip)
                 self.assertEqual(sorted(closures), [2] if staged_pr else [1, 2])
+                executions = (self.git(primary, "config", "--get-all", "test.executions") if portable
+                              else (primary.parent / "checks").read_text())
+                self.assertEqual(executions.splitlines(), ["checked"])
             return effects
 
     def test_two_updates_publish_once_through_integ_and_repeat_without_effects(self):
-        self.exercise()
-        self.exercise(staged_pr=True)
-        self.exercise(interrupted_cleanup=True)
+        effects = self.exercise(prepared=True)
+        self.exercise(prepared=True, fault_index=effects.index("publish-release"))
+        self.exercise(prepared=True, portable=True, fault_index=effects.index("publish-release"))
+        self.exercise(staged_pr=True, prepared=True)
+        self.exercise(interrupted_cleanup=True, prepared=True)
 
     def test_unrelated_release_work_requires_exact_explicit_authority(self):
-        self.exercise(unpublished=True)
-        self.exercise(unpublished=True, authorize=True)
+        self.exercise(unpublished=True, prepared=True, same_unapproved_tip=True)
+        self.exercise(unpublished=True, prepared=True, late_release=True)
+        for remote_only in (False, True):
+            for authorized in (False, True):
+                self.exercise(unpublished=True, authorize=authorized, remote_only=remote_only, prepared=True)
 
     def test_fresh_calls_converge_before_and_after_every_observed_effect(self):
         self.exercise(revised_before_fetch=True)

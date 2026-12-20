@@ -147,10 +147,14 @@ first.
 - Publish dependency updates through `integ` in every repository.
   Preserve the source PR readiness and Codex review gates, then use the
   repository shipping workflow for the assembled release.
-- The task worktree receives the exact reviewed heads of selected open PRs.
-  A PR already merged into GitHub's `integ` arrives with the staging
-  history during shared release preparation. Publication completes when the
-  approved changes reach the default branch and Ship finishes local cleanup.
+- Finalization checks each selected open PR against its reviewed GitHub head
+  and merges that commit into the task worktree. Promote takes the whole
+  prepared branch, including local commits needed to resolve conflicts,
+  set versions, or prepare packages. Finalization checks unpublished work
+  on both local and remote `integ` separately. A PR already merged into
+  GitHub's `integ` arrives with the staging history. Publication completes
+  when the approved changes reach the default branch and Ship finishes
+  local cleanup.
   Repeating finalization after the merge uses the recorded acceptance to finish
   that cleanup from the primary checkout, even when GitHub has removed the PR ref.
 - Pass every model-approved PR to queue finalization. Process all eligible

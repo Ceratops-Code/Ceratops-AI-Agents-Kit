@@ -225,9 +225,11 @@ When the task and local release still match the accepted commit and it contains
 both remote tips, Ship publishes it from the primary checkout under the same
 lock without repeating checks. A changed remote tip returns to the same loop.
 The push remains conditional on the observed staging tip.
-Dependency finalization supplies each selected GitHub head as
-`--reviewed-pr-commit COMMIT`. Promote checks the selection under the release
-lock. Unpublished release commits outside the selection require explicit authority.
+Dependency finalization checks the selected PRs against GitHub and checks
+unpublished work on local and remote `integ` separately. Under the release
+lock, Promote reads the selected task branch's current tip from Git and takes
+the whole branch, including committed conflict resolutions, version changes,
+and package preparation. Unrelated staging work requires explicit authority.
 The same release checks apply to selected security updates. Dependency review
 reports GitHub's alert status for the published default branch.
 
