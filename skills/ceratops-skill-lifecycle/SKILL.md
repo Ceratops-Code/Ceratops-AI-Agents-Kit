@@ -62,13 +62,9 @@ surface for standards refresh, repository consistency, creation, and mutation.
   `scripts/deploy-skills.py` for explicitly requested independent
   installation or updates; it overlays selected files without content validation
   or retirement and never dispatches to lifecycle runtime code.
-- Use `fast-change` directly on verified primary `integ` whenever
-  its action contract and one-request orchestrator accept the complete intended
-  scope. The orchestrator owns exact-replacement validation, diff generation,
-  repository-declared Markdown lint, exact helper tests, targeted installation,
-  commit, and compensation. Use a task worktree for `update` and for `create`
-  outside this repo; new Ceratops skills continue through repository lifecycle
-  `promote-and-deploy`.
+- Use `fast-change` for one exact skill-local request accepted by its
+  classifier; otherwise use `update`. Follow the selected action's checkout and
+  repository handoff rules.
 
 ### Boundaries
 
