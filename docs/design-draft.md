@@ -620,8 +620,9 @@ Completing a build never clears it. Normal calls touch only their worktree;
 dedicated worktree retirement removes it in step 20C. Old-file conversion is an
 explicit `run-tests.py --consolidate-results` call, not startup discovery.
 
-Build reuse reads a committed receipt and its `check_summary.json` at an
-eligible completed-build tag reachable from the checkout's HEAD.
+Build reuse reads the receipt at an eligible build tag reachable from HEAD.
+It reads only the sibling named in `checkSummary.path` at that same tag.
+Previously accepted packages retain their original file names and results.
 Promote records portable repository check and test passes in the one tracked
 `.ceratops/check_summary.json` before advancing `integ`. Ship merges
 the branch tip, which can also include direct commits. Release updates the same
@@ -832,9 +833,9 @@ Tests of the changed helper retain their ordinary product/check dependencies.
 reused outcome. Build completion checks those bytes and the original check
 inputs; the original input table, result ID and check version remain unchanged.
 Existing aggregate records own their bounded copy. The completed build owns
-its tracked `check_summary.json` beside `build_receipt.json`; tests alone do not
-create build versions. The receipt's `tag` and `checkSummary` path/size/SHA-256
-bind the summary to the intended `<unit>/<version>` tag. Receipt and summary enter
+its tracked `build_check_summary.json` beside `build_receipt.json`. Tests alone
+do not create build versions. The receipt records the tag, summary path, size
+and SHA-256 for that `<unit>/<version>`. Receipt and summary enter
 the same result-only commit; artifact binding follows, and tag creation is last.
 
 `sdlc_results.select_build_check_summaries()` reads only completed-build tags

@@ -420,7 +420,7 @@ def prepare_versioned_build_receipt(
             value["testedCommit"] = tested
     summary_raw = (json.dumps(summary, sort_keys=True, separators=(",", ":"),
                               ensure_ascii=True, allow_nan=False) + "\n").encode()
-    summary_path = str(pathlib.PurePosixPath(transaction.receipt_path(target)).with_name("check_summary.json"))
+    summary_path = str(pathlib.PurePosixPath(transaction.receipt_path(target)).with_name("build_check_summary.json"))
     value["tag"] = f"{transaction.release_bundle}/{transaction.version}"
     value["checkSummary"] = {
         "root": "git", "path": summary_path, "size": len(summary_raw),

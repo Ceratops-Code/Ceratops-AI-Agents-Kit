@@ -27,17 +27,7 @@ surface for standards refresh, repository consistency, creation, and mutation.
 
 ### Inputs To Capture
 
-- Target skill, installed runtime manifest, repo, branch, and action intent.
-- Which repo-owned surfaces are in scope: source skill folders,
-  `agents/openai.yaml`, `skills/sections/`, `skills/skill-sections.json`,
-  reusable templates, runtime payload declarations, validators, contracts,
-  helper scripts, docs, or runtime generation.
-- Whether `skills/skill-sections.json` declares a stable
-  `runtime_source_id` and either the `ceratops` or `ceratops-compatible`
-  validation profile.
-- Whether the complete intended scope qualifies for `fast-change`.
-- Whether the task should stop at committed task-worktree changes or hand off
-  to `$ceratops-repo-lifecycle`.
+- Identify the requested action and its target.
 
 ## Constraints
 

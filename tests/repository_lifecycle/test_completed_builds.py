@@ -212,7 +212,7 @@ from tests.repository_lifecycle.test_sdlc_handoffs import (
 
 
 def _tag_summary(repository, version, summary, *, target="python-3.14-windows", tagged=True,
-                 key="claims", receipt_root=".ceratops/build"):
+                 key="claims", receipt_root=".ceratops/build", summary_name="build_check_summary.json"):
     """Create committed receipt bytes without packages, receipts in a store or logs."""
     fixture = repository / ".git/receipt-fixture"
     fixture.mkdir(parents=True, exist_ok=True)
@@ -246,7 +246,7 @@ def _tag_summary(repository, version, summary, *, target="python-3.14-windows", 
     path.parent.mkdir(parents=True, exist_ok=True)
     if summary is not None:
         raw = json.dumps(summary, sort_keys=True, separators=(",", ":")).encode() + b"\n"
-        sibling = path.with_name("check_summary.json")
+        sibling = path.with_name(summary_name)
         sibling.write_bytes(raw)
         receipt.update(tag=tag, checkSummary={"root": "git", "path": sibling.relative_to(repository).as_posix(),
                                              "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()})
@@ -1005,11 +1005,12 @@ def test_build_selection_uses_tags_in_current_history(tmp_path, build_reader, ke
 
 
 @pytest.mark.parametrize("moved", [False, True])
-def test_git_summary_survives_missing_logs_and_ignores_checkout_summary_edits(tmp_path, build_reader, moved):
+@pytest.mark.parametrize("summary_name", ["check_summary.json", "build_check_summary.json", "checks.json"])
+def test_git_summary_survives_missing_logs_and_ignores_checkout_summary_edits(tmp_path, build_reader, moved, summary_name):
     repository, _ = _versioned_repository(tmp_path)
     summary = _empty_summary()
     summary["checks"] = [{"kind": "source-check", "id": "original", "status": "passed", "result_id": "stable-original"}]
-    tag, path = _tag_summary(repository, "1.2.9b1", summary,
+    tag, path = _tag_summary(repository, "1.2.9b1", summary, summary_name=summary_name,
                              receipt_root="prior-build-records" if moved else ".ceratops/build")
     if moved:
         assert build_reader["select_build_check_summaries"](repository) == []
@@ -1021,7 +1022,7 @@ def test_git_summary_survives_missing_logs_and_ignores_checkout_summary_edits(tm
         assert path.read_bytes() == original
         assert run_git(repository, "add", "-A", "--", "prior-build-records", ".ceratops/build").returncode == 0
         assert run_git(repository, "commit", "-m", "Move unchanged build records").returncode == 0
-    path.with_name("check_summary.json").write_text("broken local bytes")
+    path.with_name(summary_name).write_text("broken local bytes")
     selected = build_reader["select_build_check_summaries"](repository)[0]
     assert selected["summary"] == summary and selected["tag"] == tag
     assert selected["receiptPath"].startswith("prior-build-records/" if moved else ".ceratops/build/")
@@ -1031,14 +1032,32 @@ def test_git_summary_survives_missing_logs_and_ignores_checkout_summary_edits(tm
     assert selected["tag"] == "claims/1.2.9b2" and selected["summary"]["checks"] == []
 
 
-def test_tagged_summary_hash_mismatch_blocks_reuse(tmp_path, build_reader):
+@pytest.mark.parametrize("change", ["hash", "size", "outside", "unlisted"])
+def test_invalid_tagged_summary_link_blocks_reuse(tmp_path, build_reader, change):
     repository, _ = _versioned_repository(tmp_path)
     tag, path = _tag_summary(repository, "1.2.9b1", _empty_summary(), tagged=False)
-    path.with_name("check_summary.json").write_text(json.dumps({**_empty_summary(), "checks": []}) + "\n\n")
+    receipt = json.loads(path.read_bytes())
+    link = receipt["checkSummary"]
+    expected = "differs from its receipt"
+    if change == "hash":
+        link["sha256"] = "0" * 64
+    elif change == "size":
+        link["size"] += 1
+    elif change == "outside":
+        sibling = repository / link["path"]
+        outside = sibling.parent.parent / sibling.name
+        sibling.rename(outside)
+        link["path"] = outside.relative_to(repository).as_posix()
+        receipt["committedResultPaths"] = sorted([receipt["receiptPath"], link["path"]])
+        expected = "check-summary"
+    else:
+        receipt["committedResultPaths"] = [receipt["receiptPath"]]
+        expected = "Committed result paths|check-summary"
+    path.write_bytes(results._canonical_new_receipt_bytes(receipt))
     assert run_git(repository, "add", ".ceratops/build").returncode == 0
     assert run_git(repository, "commit", "-m", "broken summary link").returncode == 0
     assert run_git(repository, "tag", tag).returncode == 0
-    with pytest.raises(ValueError, match="differs from its receipt"):
+    with pytest.raises(ValueError, match=expected):
         build_reader["select_build_check_summaries"](repository)
 
 
@@ -1173,7 +1192,8 @@ def test_versioned_receipts_persist_exact_multi_target_direct_state(tmp_path) ->
         }
         assert saved["tag"] == "claims/1.2.3b1"
         summary = repository / saved["checkSummary"]["path"]
-        assert summary.name == "check_summary.json" and not summary.exists()
+        assert summary == (repository / saved["receiptPath"]).with_name("build_check_summary.json")
+        assert saved["checkSummary"]["path"] in saved["committedResultPaths"] and not summary.exists()
         assert result.sha256 == hashlib.sha256(result.raw).hexdigest()
         assert not result.worktree_path.exists()
         assert completion.load_prepared_versioned_receipts(transaction, target=target) == (result,)
@@ -1913,6 +1933,9 @@ def test_grouped_completion_interruption(tmp_path, monkeypatch, effect):
         receipt = accepted.build_receipt.value
         summary = results.read_build_check_summary(repository, receipt["tag"], receipt["receiptPath"])["summary"]
         assert check_id in {row.get("result_id") for row in summary["checks"]}
+        assert all(not row["id"].startswith("deliverables.packages.desktop.") for row in summary["checks"])
+        assert all(not row["operation"].startswith("deliverables.packages.desktop.")
+                   for row in original["completed_checks"])
         assert not package.exists()
         if effect == "zero-post-checks":
             assert receipt["preTestCommit"] == original["source_commit"] != receipt["testedCommit"]

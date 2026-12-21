@@ -332,9 +332,10 @@ def _validate_committed_build_receipt(value: Mapping[str, Any]) -> None:
         raise StepResultError("Committed build receipt path does not match its identity.")
     summary = value.get("checkSummary")
     if summary is not None:
-        expected = str(pathlib.PurePosixPath(receipt_path).with_name("check_summary.json"))
+        summary_path = _bundle_relative_path(summary["path"], label="build check summary")
         if (value["tag"] != f'{receipt_storage_key(identity)}/{identity["version"]}'
-                or summary["root"] != "git" or summary["path"] != expected):
+                or summary["root"] != "git" or summary["path"] == receipt_path
+                or summary_path.parent != pathlib.PurePosixPath(receipt_path).parent):
             raise StepResultError("Build tag or check-summary path does not match its identity.")
 
     inputs = list(value["artifactInputs"]) + list(value["checkInputs"])
@@ -1124,7 +1125,7 @@ def create_result_commit(
     tree = source_commit
     for path, raw in sorted(files.items()):
         parts = _bundle_relative_path(path, label="Git result").as_posix().encode().split(b"/")
-        if parts[-1] == b"check_summary.json" and len(raw) > CHECK_SUMMARY_BYTES:
+        if parts[-1] in {b"check_summary.json", b"build_check_summary.json"} and len(raw) > CHECK_SUMMARY_BYTES:
             raise ValueError("Check summary exceeds the size limit.")
         blob = _result_git(root, "hash-object", "-w", "--stdin", stdin=raw).strip()
         entry = b"100644 blob " + blob
@@ -1200,12 +1201,8 @@ def read_build_check_summary(root: pathlib.Path, tag: str, receipt_path: str,
     summary = {"schema": "ceratops-check-summary.v1", "inputGroups": {}, "checkGroups": {}, "checks": []}
     reference = receipt.get("checkSummary")
     if reference is not None:
-        expected = str(pathlib.PurePosixPath(recorded_path).with_name("check_summary.json"))
-        if (receipt.get("tag") != tag or reference.get("root") != "git"
-                or reference.get("path") != expected
-                or expected not in receipt["committedResultPaths"]):
-            raise ValueError("Build receipt has an invalid check-summary link.")
-        content = _build_blob(root, commit, expected, 16 * 1024 * 1024)
+        # The receipt parser binds this sibling to the tag and committed result list.
+        content = _build_blob(root, commit, reference["path"], CHECK_SUMMARY_BYTES)
         if len(content) != reference["size"] or hashlib.sha256(content).hexdigest() != reference["sha256"]:
             raise ValueError("Committed check summary differs from its receipt.")
         summary = parse_check_summary(content, requested_check=requested_check)

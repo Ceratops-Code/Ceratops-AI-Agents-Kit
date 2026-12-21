@@ -1022,7 +1022,7 @@ policy. These are the runtime paths used by the foundation and update workflow:
 | --- | --- | --- |
 | `<automation-dir>/dependabot-repository-{preflight,finalize}.json` and the selected output's `.<name>.failed.tmp` | One current report per phase and its temporary failure write; the lifecycle skill's dependency queue entrypoint | `--automation-dir` reads the caller-owned repository scopes and binds the independent snapshot/sync adapters. Preflight retires the preceding final report; each phase retires its selected report and partial before execution. Missing results or operational failures produce dated unavailable-state reports. Atomic failure writing and the next ordinary call remove only that report's partial. Explicit output overrides retain unrelated reports. |
 | `<shared-git-directory>/ceratops/artifacts/worktrees/<checkout>/_in-test/<unit>/<version>/` | Temporary build/test output; `store_artifacts.py` and build completion | One build runs per worktree. Allocation removes unfinished output only for that checkout/item. Passing receipts or saved check outcomes preserve checked files until completion; success removes the temporary copy. |
-| `.ceratops/build/<unit>/<version>/build_receipt.json` and its sibling `check_summary.json`, with an optional `<target>/` | Committed Build results | After the whole Build succeeds, Git commits all selected packages' receipts and summaries together from the shared pending-build entries. The receipt identifies the summary by its hash. Check reuse reads the tagged summary. Install uses the tagged receipt and retained package. Earlier versions keep their original paths and tags. |
+| `.ceratops/build/<unit>/<version>[/<target>]/build_receipt.json` and its sibling `build_check_summary.json` | Committed Build results | After the whole Build succeeds, Git commits the selected packages’ receipts and summaries together. Each receipt names its own summary at the build tag and records the size and SHA-256. Deployment uses the tagged receipt and retained package. Earlier versions keep their original paths and tags. |
 | `artifacts/<unit>/<version>/.diagnostics/<target>.json` | One bounded current failure report per version/target; `complete_artifact_builds.py` | Direct writes replace older or interrupted diagnostics. Receipt/tag completion removes resolved reports. No temporary copy or cross-version write lock. |
 | `artifacts/<unit>/<version>/` with optional `<target>/` | Final output; allocator, builder and completion owner | Exclusive directory creation selects the version before source version preparation and B. Existing tags stay occupied after byte pruning. Untagged directories and outstanding requests stay out of retention. Scoped originals keep the named worktree's latest approved build. |
 | `artifacts/beta-stable/<unit>/<version>/<target>/` and `<destination>/deployed/<unit>/<existing-generation>/<target>/` | Complete retained copies; `retain_artifact_versions.py`, called by the store or installer owner | At scoped retention calls, keep the finite slots above within the requested group; no file-use information is required. Copy first, record the complete choice, then remove obsolete owned copies. No scan of unrelated groups and no deletion of historical Git acceptance. |
@@ -1633,9 +1633,11 @@ Repository checks and skill-update checks use this same file. Skill-update reque
 reports remain request diagnostics; closing a request keeps its saved check
 outcomes. References to current results name the original entry ID and hash,
 so another check can update the file without changing that entry's identity.
-Completed build receipts reference `.ceratops/build/<unit>/<version>[/<target>]/check_summary.json`
-by Git path and hash in the tagged commit. Failed/test-only calls create no
-completed build receipt or tag. Deleting local results does not change a tag.
+Each new build writes `.ceratops/build/<unit>/<version>[/<target>]/build_check_summary.json`.
+Readers follow `checkSummary.path` in the tagged receipt, so an older package
+keeps its original results without moving or renaming files. Failed builds and
+test-only runs create no completed build receipt or tag. Deleting local results
+does not change a tag.
 
 Run `uv run --project scripts --locked python scripts/testing/run-tests.py
 --consolidate-results [WORKTREE]`
@@ -2284,7 +2286,7 @@ Local `--auto` and promotion checks read the current worktree's
 `.ceratops/build/<unit>/<version>/build_receipt.json` records, with `<target>/`
 below the
 version where required. For each unit/target they choose the newest completed
-eligible version, then read that version's receipt and `check_summary.json`
+eligible version, then read that version's receipt and the summary it names
 directly from its `<unit>/<version>` Git tag. They do not walk commit ancestry,
 search another worktree or select by deployment. Local alpha and beta checks can
 reuse passes at any of the four levels. RC requires an RC or final pass, and final
