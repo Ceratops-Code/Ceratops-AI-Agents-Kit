@@ -636,7 +636,7 @@ def require_authorized_release_history(
             unapproved.append(commit)
             continue
         from complete_artifact_builds import _git_diff_paths
-        from sdlc_results import _build_blob, read_build_check_summary
+        from sdlc_results import _build_blob, parse_committed_build_receipt, read_build_check_summary
 
         paths = _git_diff_paths(root, parents[0], commit)
         recorded: set[str] = set()
@@ -647,8 +647,11 @@ def require_authorized_release_history(
             files = item.get("commit_files")
             if not files or files["path"] not in paths:
                 continue
-            summary = str(pathlib.PurePosixPath(files["path"]).with_name("check_summary.json"))
-            pair = {files["path"]: files["receipt"].encode(), summary: files["summary"].encode()}
+            pending = parse_committed_build_receipt(files["receipt"].encode())
+            summary = pending.value.get("checkSummary")
+            if pending.value["receiptPath"] != files["path"] or not summary or summary["path"] not in paths:
+                continue
+            pair = {files["path"]: pending.raw, summary["path"]: files["summary"].encode()}
             if all(_build_blob(root, commit, path, len(raw)) == raw for path, raw in pair.items()):
                 attempts.add(files["attempt"])
                 recorded.update(pair)
