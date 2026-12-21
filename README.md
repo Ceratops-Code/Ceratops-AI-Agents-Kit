@@ -1302,7 +1302,16 @@ Each repository owns one lifecycle contract:
 - `skills/ceratops-repo-lifecycle/references/contracts/artifact-deterministic-contract.json`
   defines external artifact checks for PyPI, npm, DockerHub or OCI registries,
   GitHub Container Registry, GitHub releases, docs sites, and other package
-  registries. npm runtime requirements use the declarations preceding each
+  registries. Standalone and batch health audits read GitHub's default-branch
+  workflow files and resolve reusable calls. The publishing job identifies the
+  destination. For example, a PyPI publish action can name its project with
+  `environment.url: https://pypi.org/p/pdf-form-tools`. GitHub Releases use the
+  full repository name. Registry results include the published version and
+  distribution files. Unresolved destinations name the workflow and job, and
+  service failures stay distinct from missing packages. The audit does not run
+  workflow code or publish anything. A release stays with the repository's
+  workflow, optionally invoked through its SDLC publish action.
+  npm runtime requirements use the declarations preceding each
   publishing command in its own job; unrelated jobs and later setup steps do
   not supply version evidence. Unresolved versions remain blocking findings.
 - `skills/ceratops-skill-lifecycle/references/contracts/skill-contract-source-docs.json`

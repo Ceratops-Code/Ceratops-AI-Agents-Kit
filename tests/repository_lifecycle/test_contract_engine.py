@@ -29,7 +29,6 @@ from github_contract_engine.collect_observed_states import (
     _artifact_categories,
     _artifact_state,
     _fetch_all,
-    _registry_confirmed_artifact_types,
     state_producer,
 )
 from github_contract_engine.collectors import registries
@@ -585,20 +584,18 @@ class GHContractStateEngineTests(unittest.TestCase):
             )
 
             parameters = repository_validator._parameters(args, self.contracts)
-            evidence_parameters = collect_non_deterministic_evidence._repo_parameters(
-                args, self.contracts
-            )
-
-            self.assertEqual(parameters["artifact_contracts"], [])
-            self.assertEqual(evidence_parameters["artifact_contracts"], [])
+            self.assertNotIn("artifact_contracts", parameters)
             args.param = ["artifact_contracts=" + json.dumps([record])]
+            with self.assertRaisesRegex(ValueError, "publication plan"):
+                repository_validator._parameters(args, self.contracts)
+            args.param.append("audit_only=false")
             parameters = repository_validator._parameters(args, self.contracts)
-            evidence_parameters = collect_non_deterministic_evidence._repo_parameters(
-                args, self.contracts
-            )
             self.assertEqual(parameters["artifact_contracts"], [record])
-            self.assertEqual(evidence_parameters["artifact_contracts"], [record])
-            args.param = [
+            args.subset = "health"
+            with self.assertRaisesRegex(ValueError, "read-only"):
+                repository_validator._parameters(args, self.contracts)
+            args.subset = "artifact"
+            args.param = ["audit_only=false",
                 "artifact_contracts="
                 + json.dumps([{**record, "artifact_id": "bootstrap-installer"}])
             ]
@@ -1331,7 +1328,7 @@ class GHContractStateEngineTests(unittest.TestCase):
         workflow_assertion = next(
             assertion
             for assertion in rule["assertions"]
-            if assertion["path"] == "/local/workflows/text"
+            if assertion["path"] == "/artifact/workflows/text"
         )
         condition = workflow_assertion["when"]
 
@@ -1744,22 +1741,6 @@ class GHContractStateEngineTests(unittest.TestCase):
                 self.assertEqual(weak["artifact_candidates"], [weak_case["candidate"]])
                 self.assertEqual(weak["artifact_surface"], ["no_artifact"])
 
-        registry_confirmed = _registry_confirmed_artifact_types(
-            ["npm_package"],
-            {
-                "npm": {
-                    "packages": {
-                        "demo": {
-                            "ok": True,
-                            "artifact_types": ["npm_package"],
-                        }
-                    },
-                    "all_resolved": True,
-                }
-            },
-        )
-        self.assertEqual(registry_confirmed, ["npm_package"])
-
         def fake_maven(name: str) -> dict[str, Any]:
             return {"ok": True, "coordinate": name}
 
@@ -1788,12 +1769,6 @@ class GHContractStateEngineTests(unittest.TestCase):
                 typed_registry["maven"]["packages"]["example:demo"]["artifact_types"],
                 ["maven_package"],
             )
-            self.assertEqual(
-                _registry_confirmed_artifact_types(
-                    ["maven_package", "gradle_maven_package"], typed_registry
-                ),
-                ["maven_package"],
-            )
 
         candidate_only_artifact = _artifact_state(
             {},
@@ -1808,27 +1783,6 @@ class GHContractStateEngineTests(unittest.TestCase):
         self.assertEqual(candidate_only_artifact["external_count"], 0)
         self.assertEqual(candidate_only_artifact["contracts"], [])
         self.assertEqual(candidate_only_artifact["contract_count"], 0)
-
-    def test_aggregate_live_metadata_activates_registry_collectors(self):
-        rules = [{"assertions": [{"path": "/artifact/live_metadata/all_resolved"}]}]
-        local = {
-            "manifests": {"pypi": {"name_present": True}},
-            "texts": {"pyproject.toml": '[project]\nname = "demo"\n'},
-        }
-
-        def fake_pypi(name: str) -> dict[str, object]:
-            return {"ok": True, "name": name}
-
-        with mock.patch.dict(
-            registries.FETCHERS,
-            {"pypi_python_package": ("pypi", fake_pypi)},
-            clear=True,
-        ):
-            state = registries.collect_registries(
-                {}, local, ["pypi_python_package"], rules
-            )
-        self.assertTrue(state["pypi"]["all_resolved"])
-        self.assertEqual(state["pypi"]["packages"]["demo"]["name"], "demo")
 
     def test_powershell_gallery_resolution_requires_matching_entry(self):
         parameters = {
@@ -1888,8 +1842,8 @@ class GHContractStateEngineTests(unittest.TestCase):
         response = ApiResult(
             True,
             "GET",
-            "/orgs/owner/packages?package_type=container",
-            data=[{"name": "image"}],
+            "/orgs/owner/packages/container/image/versions?per_page=100",
+            data=[{"name": "sha256:1234"}],
         )
         with mock.patch.object(registries, "run_gh_api", return_value=response):
             state = registries.collect_registries(
@@ -1901,7 +1855,7 @@ class GHContractStateEngineTests(unittest.TestCase):
             )
         self.assertEqual(state["dockerhub"]["packages"], {})
         self.assertTrue(state["github_packages"]["all_resolved"])
-        self.assertTrue(state["github_packages"]["packages"]["container"]["ok"])
+        self.assertTrue(state["github_packages"]["packages"]["container/image"]["ok"])
 
     def test_paginated_object_responses_merge_item_arrays(self):
         process = mock.Mock(

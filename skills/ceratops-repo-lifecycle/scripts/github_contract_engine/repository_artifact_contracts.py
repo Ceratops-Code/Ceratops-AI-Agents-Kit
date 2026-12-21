@@ -1,6 +1,7 @@
 """Resolve repository-owned artifact identities for contract checks.
 
-Publication identity is supplied explicitly to the artifact contract. SDLC declarations describe build outputs, not external registry or release identity.
+Explicit records belong to publication planning. Health derives external
+destinations from the default branch without inspecting a local build layout.
 """
 
 from __future__ import annotations
@@ -81,7 +82,7 @@ def resolve_repository_artifact_contracts(
     """Validate explicit publication identity and any present SDLC contract."""
 
     explicit = _validated_explicit_records(explicit_contracts)
-    if not isinstance(local_repo_path, str) or not local_repo_path.strip():
+    if not explicit or not isinstance(local_repo_path, str) or not local_repo_path.strip():
         return explicit
     repo_root = pathlib.Path(local_repo_path).expanduser().resolve()
     if not repo_root.is_dir():

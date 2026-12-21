@@ -225,7 +225,7 @@ def test_npm_runtime_contract_uses_each_publishing_environment(
             assert any(item.get("reason") for item in local["workflows"]["npm_publishing"]["environments"])
         outcomes.append([
             comparison.OPERATORS[item["operator"]](
-                comparison.pointer_get({"local": local}, item["path"]),
+                comparison.pointer_get({"artifact": {"workflows": local["workflows"]}}, item["path"]),
                 comparison.pointer_get(rule, item["desired_path"]),
             ) for item in rule["assertions"] if item["operator"] == "all_versions_gte"
         ])

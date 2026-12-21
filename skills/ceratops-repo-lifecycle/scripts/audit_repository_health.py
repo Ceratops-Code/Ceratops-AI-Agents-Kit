@@ -7,9 +7,8 @@ config exclusions are removed before work is queued.
 Portable checkout overrides may use the $CODEX_HOME or $CODEX_PROJECTS_ROOT
 prefix; missing local checkouts are reported as per-repo blockers so live health
 checks can still run while code consistency is blocked for that repo. Batch mode
-passes configured artifact identity contracts to and executes only the
-deterministic health contract; semantic classification and consistency audits
-remain model-owned. This helper owns only its current evidence and capture files
+runs the same workflow-based publication audit as a single-repository request.
+Semantic classification and consistency audits remain model-owned. This helper owns only its current evidence and capture files
 under ``<projects-root>/tmp/Ceratops-AI-Agents-Kit/<task-id>``. Batch startup
 replaces that task's evidence atomically; after every consumer finishes, the
 cleanup entrypoint removes only declared helper artifacts and the empty root.
@@ -54,16 +53,6 @@ HEALTH_TIMEOUT_SECONDS = 900
 HEALTH_CLEANUP_SECONDS = 10
 MAX_WORKERS_LIMIT = 8
 COMPACT_FINDING_LIMIT = 8
-REQUIRED_ARTIFACT_CONTRACT_FIELDS = {
-    "artifact_type",
-    "registry",
-    "package_or_image_name",
-    "version_source",
-    "release_policy",
-    "tag_style",
-    "changelog_source",
-    "post_publish_consumer_check",
-}
 
 
 def parse_args() -> argparse.Namespace:
@@ -84,7 +73,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--config",
-        help="Caller-owned target JSON with exclusions, checkout overrides, and artifacts.",
+        help="Caller-owned target JSON with repository exclusions and checkout overrides.",
     )
     parser.add_argument("--scope-config", help="Caller-owned shared GitHub scope JSON.")
     selection = parser.add_mutually_exclusive_group()
@@ -219,9 +208,9 @@ def load_config(path: Path, scope_path: Path) -> dict[str, Any]:
     local_paths = data.get("local_paths", {})
     if not isinstance(local_paths, dict):
         raise SystemExit("config local_paths must be an object")
-    artifact_contracts = data.get("artifact_contracts", {})
-    if not isinstance(artifact_contracts, dict):
-        raise SystemExit("config artifact_contracts must be an object")
+    unexpected = data.keys() - {"excluded_repositories", "local_paths", "_scope_config"}
+    if unexpected:
+        raise SystemExit(f"unexpected repository target fields: {sorted(unexpected)}")
     return data
 
 
@@ -287,49 +276,6 @@ def configured_local_paths(
     return paths
 
 
-def configured_artifact_contracts(
-    config: dict[str, Any],
-) -> dict[str, list[dict[str, str]]]:
-    """Validate per-repository artifact facts for deterministic health checks."""
-
-    scope_config = config["_scope_config"]
-    if not isinstance(scope_config, RepositoryScopeConfig):
-        raise SystemExit("repository scope config was not loaded")
-    configured: dict[str, list[dict[str, str]]] = {}
-    for key, value in config.get("artifact_contracts", {}).items():
-        if not isinstance(key, str) or not isinstance(value, list) or not value:
-            raise SystemExit(
-                "artifact_contracts entries must map repository names to non-empty lists"
-            )
-        repo = normalize_repo(key, scope_config.default_owner)
-        repo_key = repo.lower()
-        if repo_key in configured:
-            raise SystemExit(f"duplicate artifact_contracts repository: {repo}")
-        contracts: list[dict[str, str]] = []
-        for index, item in enumerate(value):
-            if not isinstance(item, dict):
-                raise SystemExit(
-                    f"artifact_contracts {repo}[{index}] must be an object"
-                )
-            missing = sorted(REQUIRED_ARTIFACT_CONTRACT_FIELDS - item.keys())
-            if missing:
-                raise SystemExit(
-                    f"artifact_contracts {repo}[{index}] missing fields: {missing}"
-                )
-            if any(
-                not isinstance(item[field], str) or not item[field].strip()
-                for field in REQUIRED_ARTIFACT_CONTRACT_FIELDS
-            ):
-                raise SystemExit(
-                    f"artifact_contracts {repo}[{index}] fields must be non-empty strings"
-                )
-            contracts.append(
-                {field: item[field] for field in sorted(REQUIRED_ARTIFACT_CONTRACT_FIELDS)}
-            )
-        configured[repo_key] = contracts
-    return configured
-
-
 def git_origin(path: Path) -> str | None:
     if not (path / ".git").exists():
         return None
@@ -365,7 +311,6 @@ def build_queue(config: dict[str, Any], projects_root: Path) -> dict[str, Any]:
         raise SystemExit("repository scope config was not loaded")
     exclusions = configured_exclusions(config)
     local_paths = configured_local_paths(config, projects_root)
-    artifact_contracts = configured_artifact_contracts(config)
     seen: set[str] = set()
     repos: list[dict[str, Any]] = []
     blockers: list[dict[str, str]] = []
@@ -430,7 +375,6 @@ def build_queue(config: dict[str, Any], projects_root: Path) -> dict[str, Any]:
                 "local_path_exists": local_exists,
                 "git_origin": origin,
                 "git_origin_matches_repo": origin_matches,
-                "artifact_contracts": artifact_contracts.get(repo_key, []),
                 "is_fork": bool(entry.get("fork")),
                 "is_private": bool(entry.get("private")),
             }
@@ -507,14 +451,6 @@ def health_command(
             raise RuntimeError("local health checks require validator evidence")
         command.extend(
             ("--evidence-file", str(repository_validation_evidence_file))
-        )
-    if repo.get("artifact_contracts"):
-        command.extend(
-            (
-                "--param",
-                "artifact_contracts="
-                + json.dumps(repo["artifact_contracts"], separators=(",", ":")),
-            )
         )
     return command
 
@@ -907,6 +843,7 @@ def compact_contract_result(
         "contract_exit_code": evidence["exit_code"],
         "contract_failure": evidence["failure"],
         "community_profile": community_profile,
+        **({"publication": summary["publication"]} if isinstance(summary, dict) and summary.get("publication") else {}),
         "result_counts": result_counts,
         "finding_count": len(findings),
         "findings": displayed,

@@ -34,9 +34,13 @@ from .local_repository import (
     _dependabot_project_links,
     _workspace_member,
     _workspace_patterns,
+    _workflow_files,
+    _workflow_publishers,
     classify_repository,
     read_renovate_configuration,
 )
+
+from .registries import _publication_identities
 
 COLLECTION_KEYS = {
     "report_open_prs_older_than_days",
@@ -413,6 +417,7 @@ def collect_dependency_coverage(
 
 def collect_release_assets(
     releases: list[Any], *, workflows: dict[str, str] | None = None,
+    publication: dict[str, Any] | None = None, repository: str = "",
 ) -> dict[str, Any]:
     """Count shipped products and check how current GitHub workflows attach the summary."""
     published = [item for item in releases if isinstance(item, dict) and not item.get("draft")]
@@ -454,11 +459,38 @@ def collect_release_assets(
             location = f"{path}: {name}"
             job_uploads: set[str] = set()
             reusable = str(job.get("uses") or "")
-            if canonical and reusable and reusable.removeprefix("./") not in (workflows or {}):
+            if canonical and reusable and publication is None and reusable.removeprefix("./") not in (workflows or {}):
                 facts["unknown_summary_policy"].append(f"{location}: release workflow calls {reusable}")
             for step in job.get("steps") or []:
                 if not isinstance(step, dict) or str(step.get("if", "")).lower().strip(" $}{") == "false":
                     continue
+                if publication is not None:
+                    for kind, operation, arguments in _workflow_publishers(step):
+                        variables = {key: value for scope in (workflow, job, step) if isinstance(scope.get("env"), dict)
+                                     for key, value in scope["env"].items()}
+                        environment = job.get("environment")
+                        url = environment.get("url") if isinstance(environment, dict) else ""
+                        options = step.get("with")
+                        identities = _publication_identities(
+                            kind, arguments, str(url or ""), options if isinstance(options, dict) else {}, variables, repository,
+                        )
+                        origin = f"{location}: {operation}"
+                        publication["publishers"].append(origin)
+                        permissions = job.get("permissions", workflow.get("permissions"))
+                        if kind in publication["missing_tokens"] and not (
+                            isinstance(permissions, dict) and permissions.get("id-token") == "write"
+                        ):
+                            publication["missing_tokens"][kind].append(origin)
+                        if not identities:
+                            publication["unresolved"].append(
+                                f"{origin}: declare the registry and package in the publishing job's environment.url "
+                                "or make its publication target explicit"
+                            )
+                        for artifact_type, host, identifier in identities:
+                            publication["destinations"].append({
+                                "workflow": path, "job": str(name), "publisher": operation,
+                                "artifact_type": artifact_type, "registry": host, "package_or_image_name": identifier,
+                            })
                 action = str(step.get("uses", "")).partition("@")[0].lower()
                 if action in {"softprops/action-gh-release", "ncipollo/release-action", "actions/create-release"}:
                     options = step.get("with") or {}
@@ -1450,7 +1482,13 @@ def collect_repository(
             )
             if not feature_unavailable:
                 workflow_policy["unknown"] = [f"GitHub-managed CodeQL default setup: {message or 'unknown API state'}"]
-    if not repo.get("archived") and (check_prs or check_summaries):
+    discover = parameters.get("audit_only", True) and any(
+        rule.get("surface") == "artifact" and any(
+            str(a.get("path", "")).startswith(("/artifact/", "/repository/publication/", "/registries/"))
+            for a in rule.get("assertions", [])
+        ) for rule in rules
+    )
+    if (not repo.get("archived") and (check_prs or check_summaries)) or discover:
         blob_cache: dict[str, str] = {}
         for branch in dict.fromkeys((default_branch, "integ") if check_prs else (default_branch,)):
             if not branch:
@@ -1516,23 +1554,38 @@ def collect_repository(
     local_for_types = {**local, "files": paths}
     release_response = _result(fetched, "/repos/${owner}/${repo}/releases?per_page=100", parameters)
     releases = _items(release_response.data)
-    release_assets = collect_release_assets(releases, workflows=default_workflows if check_summaries else None)
+    publication: dict[str, Any] = {}
+    release_workflows = default_workflows if check_summaries else None
+    if discover:
+        publication = {"destinations": [], "publishers": [], "unresolved": [], "errors": list(release_read_errors),
+                       "missing_tokens": {kind: [] for kind in ("pypi_python_package", "npm_package", "nuget_package", "rubygems_package")}}
+        release_workflows, publication["workflows"] = _workflow_files(
+            {"texts": default_workflows or {}}, repository=slug, errors=publication["errors"],
+        )
+        if not release_response.ok and release_response.message != "response was not collected":
+            publication["errors"].append(f"{slug}: GitHub Releases: {release_response.message or release_response.status}")
+    release_assets = collect_release_assets(
+        releases, workflows=release_workflows, publication=publication or None, repository=slug,
+    )
     if check_summaries:
         release_assets["unknown_summary_policy"].extend(release_read_errors)
     declared_artifact_types = [
         str(contract["artifact_type"])
-        for contract in parameters.get("artifact_contracts", [])
+        for contract in publication.get("destinations", parameters.get("artifact_contracts", []))
         if isinstance(contract, dict)
         and contract.get("artifact_type")
         and contract.get("artifact_type") != "no_artifact"
     ]
+    if publication:
+        declared_artifact_types.extend(kind for kind, gaps in publication["missing_tokens"].items() if gaps)
+        # Only the GitHub jobs and release inventory establish publication.
+        # Local manifests are candidate build inputs, never registry coordinates.
+        artifact_type_system = {**(artifact_type_system or {}), "external_publish_detectors": [
+            d for d in (artifact_type_system or {}).get("external_publish_detectors", [])
+            if "when_release_assets_count_gt" in d or d.get("when") == "repo.has_pages == true"
+        ]}
     types = classify_repository(
-        repo,
-        local_for_types,
-        topics,
-        artifact_type_system,
-        release_assets["latest_product_count"],
-        declared_artifact_types,
+        repo, local_for_types, topics, artifact_type_system, release_assets["latest_product_count"], declared_artifact_types,
     )
 
     protection = _result(
@@ -1632,9 +1685,6 @@ def collect_repository(
     tags = _items(
         _result(fetched, "/repos/${owner}/${repo}/tags?per_page=100", parameters).data
     )
-    confirmed_artifacts = set(types.get("artifact_surface", [])) - {"no_artifact"}
-    confirmed_artifacts.update(declared_artifact_types)
-    types["artifact_surface"] = sorted(confirmed_artifacts or {"no_artifact"})
     checks = {rule["id"]: rule for rule in rules}
     stale_expected = {
         key: checks.get(key, {}).get("collection", {})
@@ -1913,6 +1963,7 @@ def collect_repository(
             "workflow_text": workflow_text,
         },
         "release_assets": release_assets,
+        "publication": publication,
         "stale": {
             "pull_requests": {
                 "inventory": pulls,

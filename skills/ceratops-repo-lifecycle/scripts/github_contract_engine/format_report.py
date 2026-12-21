@@ -372,6 +372,33 @@ def build_summary_report(
             for key in ("available", "root", "errors")
         },
     }
+    state = report["observed_states"]
+    repository = state.get("repository", {})
+    publication = repository.get("publication")
+    if publication:
+        # Carry observed names and versions into the same summary stored by the
+        # batch caller. Keep package payloads and full inventories out of chat.
+        summary["publication"] = {
+            "destinations": publication["destinations"],
+            "unresolved": publication["unresolved"],
+            "errors": publication["errors"],
+            "packages": [
+                {
+                    "registry": registry, "name": name,
+                    **{key: item[key] for key in ("ok", "version", "status", "problem", "error", "url") if key in item},
+                    "file_count": len(item.get("files") or []),
+                    "files": (item.get("files") or [])[:sample_limit],
+                }
+                for registry, group in state.get("registries", {}).items()
+                for name, item in group.get("packages", {}).items()
+            ],
+            "github_releases": [
+                {"tag": release.get("tag_name"),
+                 "files": [asset.get("name") for asset in release.get("assets", []) if isinstance(asset, dict)][:sample_limit]}
+                for release in repository.get("stale", {}).get("releases", {}).get("inventory", [])[:sample_limit]
+                if isinstance(release, dict) and not release.get("draft")
+            ],
+        }
     if "community_profile" in report:
         summary["community_profile"] = report["community_profile"]
     return summary

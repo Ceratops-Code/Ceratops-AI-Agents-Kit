@@ -16,6 +16,7 @@ import tomllib
 import xml.etree.ElementTree as ET
 from contextlib import ExitStack
 from typing import Any
+from urllib.parse import quote
 
 import yaml
 from ceratops_repo_compatibility_engine.compatibility_contract import (
@@ -33,23 +34,36 @@ from github_contract_engine.github_api import run_gh_api, run_gh_graphql
 
 USES_RE = re.compile(r"^\s*uses:\s*([^@\s]+)@([^\s#]+)", re.MULTILINE)
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-PUBLISH_RE = re.compile(
-    r"(gh\s+release\s+(?:create|upload)|softprops/action-gh-release|"
-    r"actions/upload-release-asset|npm\s+(?:stage\s+)?publish|twine upload|"
-    r"pypa/gh-action-pypi-publish|uv publish|hatch publish|poetry publish|"
-    r"docker push|podman push|oras push|cargo publish|gem push|nuget push|"
-    r"mvn(?:w)?\s+deploy|gradle(?:w)?\s+publish|Publish-Module|helm push|"
-    r"goreleaser release|wingetcreate submit)",
-    re.IGNORECASE,
-)
-DOCKER_BUILD_PUSH_ACTION_RE = re.compile(r"docker/build-push-action@", re.IGNORECASE)
-DOCKER_PUSH_ENABLED_RE = re.compile(r"(?im)^\s*push\s*:\s*['\"]?true['\"]?\s*(?:#.*)?$")
-SITE_PUBLISH_RE = re.compile(
-    r"(actions/deploy-pages@|peaceiris/actions-gh-pages@|"
-    r"github-pages-deploy-action@|mkdocs\s+gh-deploy\b|"
-    r"\bgh-pages\s+(?:-d|--dist)\b)",
-    re.IGNORECASE,
-)
+PUBLISH_ACTIONS = {
+    "pypa/gh-action-pypi-publish": "pypi_python_package",
+    "softprops/action-gh-release": "github_release_binary",
+    "ncipollo/release-action": "github_release_binary",
+    "actions/create-release": "github_release_binary",
+    "actions/upload-release-asset": "github_release_binary",
+    "googleapis/release-please-action": "github_release_binary",
+    "docker/build-push-action": "docker_oci_image",
+    "rubygems/release-gem": "rubygems_package",
+    "actions/deploy-pages": "github_pages_site",
+    "peaceiris/actions-gh-pages": "github_pages_site",
+    "jamesives/github-pages-deploy-action": "github_pages_site",
+    "js-devtools/npm-publish": "npm_package",
+    "svenstaro/upload-release-action": "github_release_binary",
+}
+PUBLISH_COMMANDS = {
+    "pypi_python_package": r"(?:python[\d.]*\s+-m\s+)?(?:twine\s+upload|(?:uv|hatch|poetry|pdm|flit)\s+publish)",
+    "npm_package": r"(?:npm\s+(?:stage\s+)?|pnpm\s+|yarn\s+(?:npm\s+)?)publish",
+    "docker_oci_image": r"(?:docker|podman|oras)\s+push",
+    "crates_package": r"cargo\s+publish",
+    "rubygems_package": r"gem\s+push",
+    "nuget_package": r"(?:dotnet\s+)?nuget\s+push",
+    "maven_package": r"(?:\./)?mvnw?(?:\s+-\S+)*\s+deploy",
+    "gradle_maven_package": r"(?:\./)?gradlew?\s+publish",
+    "powershell_gallery_module": r"Publish-(?:PSResource|Module)",
+    "github_pages_site": r"mkdocs\s+gh-deploy|gh-pages\s+(?:-d|--dist)",
+    "github_release_binary": r"gh\s+release\s+(?:create|upload|edit)",
+    "helm_chart": r"helm\s+push",
+    "unknown": r"goreleaser\s+release|wingetcreate\s+submit",
+}
 SECRET_NAME_RE = re.compile(
     r"\b(?:ARG|ENV)\s+[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|KEY)[A-Za-z0-9_]*\b",
     re.IGNORECASE,
@@ -582,26 +596,195 @@ def _has_ignored_windows_prefix(
     return False
 
 
-def _workflow_files(local: dict[str, Any]) -> dict[str, str]:
-    return {
-        path: text
-        for path, text in local["texts"].items()
-        if path.startswith(".github/workflows/")
-        and path.lower().endswith((".yml", ".yaml"))
+def _workflow_files(
+    local: dict[str, Any], *, repository: str = "", errors: list[str] | None = None,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """Select workflow YAML. For GitHub evidence follow calls at their declared refs.
+
+    A workflow with only workflow_call is not an entry point. Resolve literal
+    caller inputs per invocation. Never evaluate expressions or run workflow code.
+    """
+    sources = {
+        path: text for path, text in local["texts"].items()
+        if re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", path, re.I)
+    }
+    documents: dict[str, dict[Any, Any]] = {}
+    pending: list[tuple[str, str, dict[str, Any], tuple[str, ...]]] = [
+        (path, path, {}, ()) for path in sources
+    ] if repository else []
+    if errors is None:
+        errors = []
+    active: dict[str, str] = {} if repository else sources
+    while pending:
+        identity, location, inputs, parents = pending.pop()
+        if identity in parents or len(parents) >= 10 or len(active) >= 256:
+            errors.append(f"{location}: reusable workflow cycle or traversal limit")
+            continue
+        if identity not in documents:
+            if identity not in sources:
+                remote = re.fullmatch(r"([\w.-]+/[\w.-]+)/(\.github/workflows/[\w.-]+\.ya?ml)@([-\w./]+)", identity)
+                if not remote or any(part in {".", ".."} for part in identity.split("/")):
+                    errors.append(f"{location}: unavailable or unsupported reusable workflow reference")
+                    continue
+                response = run_gh_api("GET", f"/repos/{remote[1]}/contents/{remote[2]}?ref={quote(remote[3], safe='')}")
+                try:
+                    if not response.ok or not isinstance(response.data, dict) or response.data.get("encoding") != "base64":
+                        raise ValueError(response.message or "workflow contents unavailable")
+                    sources[identity] = base64.b64decode(
+                        "".join(response.data["content"].split()), validate=True
+                    ).decode("utf-8-sig")
+                except (KeyError, ValueError, AttributeError) as exc:
+                    errors.append(f"{location}: {exc}")
+                    continue
+            try:
+                doc = yaml.safe_load(sources[identity])
+                if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), dict):
+                    raise ValueError("expected workflow jobs")
+            except (ValueError, yaml.YAMLError, RecursionError) as exc:
+                errors.append(f"{location}: {exc}")
+                continue
+            documents[identity] = doc
+        doc = documents[identity]
+        events = doc.get("on", doc.get(True))
+        event_names = set(events) if isinstance(events, (dict, list)) and all(
+            isinstance(key, str) for key in events
+        ) else {str(events)}
+        if not parents and event_names == {"workflow_call"}:
+            continue
+        if parents and "workflow_call" not in event_names:
+            errors.append(f"{location}: called workflow lacks workflow_call")
+            continue
+        call = events.get("workflow_call") if isinstance(events, dict) else None
+        declarations = call.get("inputs") if isinstance(call, dict) else None
+        defaults = {
+            name: spec["default"] for name, spec in (declarations.items() if isinstance(declarations, dict) else ())
+            if isinstance(spec, dict) and "default" in spec
+        }
+        values = {**defaults, **inputs}
+        # Substitute only simple scalar literals safe in YAML and command text.
+        # An unresolved value must never turn into an inferred package name.
+        source = re.sub(r"\$\{\{\s*github\.repository\s*\}\}", repository, sources[identity])
+        source = re.sub(r"\$\{\{\s*github\.repository_owner\s*\}\}", repository.partition("/")[0], source)
+        for name, value in values.items():
+            if isinstance(value, (bool, str, int)) and re.fullmatch(r"[\w@./:+-]+", str(value)):
+                source = re.sub(r"\$\{\{\s*inputs\." + re.escape(str(name)) + r"\s*\}\}", str(value), source)
+        if source != sources[identity]:
+            try:
+                doc = yaml.safe_load(source)
+            except yaml.YAMLError as exc:
+                errors.append(f"{location}: {exc}")
+                continue
+        active[location] = source
+        for job_id, job in doc["jobs"].items():
+            if not isinstance(job, dict):
+                errors.append(f"{location}: {job_id}: expected a workflow job")
+                continue
+            if not job.get("uses") or str(job.get("if", "")).lower().strip(" $}{") == "false":
+                continue
+            target = str(job["uses"])
+            if target.startswith("./"):
+                target = target[2:]
+                if "@" in identity:
+                    owner, ref = identity.split("/.github/", 1)[0], identity.rsplit("@", 1)[1]
+                    target = f"{owner}/{target}@{ref}"
+            arguments = job.get("with")
+            pending.append((target, f"{location}: {job_id} -> {target}",
+                            arguments if isinstance(arguments, dict) else {}, (*parents, identity)))
+    workflows = active
+    workflow_text = "\n".join(workflows.values())
+    permission_names = ("id-token", "attestations", "artifact-metadata", "packages")
+    return workflows, {
+        "files": sorted(workflows),
+        "text": workflow_text,
+        "unpinned_external_refs": workflows_with_unpinned_refs(workflows),
+        "permissions_write_all": [
+            path
+            for path, text in workflows.items()
+            if re.search(r"(?im)^\s*permissions\s*:\s*write-all\s*$", text)
+        ],
+        "top_level_write": {
+            name: _permission_matches(workflows, name, top_level=True)
+            for name in permission_names
+        },
+        "any_write": {
+            name: _permission_matches(workflows, name, top_level=False)
+            + _permission_matches(workflows, name, top_level=True)
+            for name in permission_names
+        },
+        "attestation_detected": bool(
+            re.search(
+                r"(?i)(actions/attest|attestations:\s*write|--provenance\b|sbom|cosign)",
+                workflow_text,
+            )
+        ),
+        "github_artifact_attestation_detected": any(
+            _workflow_uses_github_artifact_attestation(text)
+            for text in workflows.values()
+        ),
+        "verification_command_detected": bool(
+            re.search(
+                r"(?i)(gh attestation verify|gh release verify(?:-asset)?|cosign verify|cosign verify-attestation)",
+                workflow_text if repository else "\n".join(local["texts"].values()),
+            )
+        ),
+        "contents_read_present": "contents: read" in workflow_text,
+        "npm_publishing": _npm_publishing_runtimes(workflows),
     }
 
 
-def _workflow_has_publish_evidence(text: str) -> bool:
-    """Return whether one workflow contains an actual publication operation."""
+def _workflow_publishers(step: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """Identify publishing operations in an enabled step, excluding simulations.
 
-    return bool(
-        PUBLISH_RE.search(text)
-        or SITE_PUBLISH_RE.search(text)
-        or (
-            DOCKER_BUILD_PUSH_ACTION_RE.search(text)
-            and DOCKER_PUSH_ENABLED_RE.search(text)
-        )
-    )
+    The last value is the command argument text for resolving literal targets.
+    Workflow names, comments, setup actions and intermediate CI uploads are inert.
+    """
+    action = str(step.get("uses") or "").partition("@")[0].lower()
+    options = step.get("with")
+    if not isinstance(options, dict):
+        options = {}
+    if action in PUBLISH_ACTIONS:
+        if action == "docker/build-push-action":
+            push = str(options.get("push", False)).lower()
+            if push == "false":
+                return []
+            if push != "true":
+                return [("unknown", action, "")]
+        if str(options.get("skip-github-release", False)).lower() == "true":
+            return []
+        return [(PUBLISH_ACTIONS[action], action, "")]
+    if action == "goreleaser/goreleaser-action" and "release" in str(options.get("args", "")).split():
+        return [("unknown", action, "")]
+    script = step.get("run")
+    if not isinstance(script, str):
+        return []
+    results = []
+    for line in re.sub(r"[\\\x60]\r?\n", " ", script).splitlines():
+        # Only inspect commands at a shell boundary. Never run a shell or use
+        # credentials, executable code, or files from the target repository.
+        if line.lstrip().startswith("#"):
+            continue
+        for command in re.split(r"\s*(?:&&|\|\||;)\s*", line.strip()):
+            command = re.sub(r"^(?:(?:then|do|exec|&)\s+|[A-Za-z_]\w*=\S+\s+)*", "", command)
+            if re.search(r"(?:^|\s)(?:--dry-run|--build-only|--skip-publish|--no-publish|--whatif)(?:\s|$)", command, re.I):
+                continue
+            for kind, pattern in PUBLISH_COMMANDS.items():
+                match = re.match(rf"(?:{pattern})(?=\s|$)", command, re.I)
+                if match:
+                    if match[0].lower() != "gh release edit" or "--draft=false" in command:
+                        results.append((kind, match[0], command[match.end():].strip()))
+                    break
+            else:
+                # A delegated publisher can hide the destination. A script's
+                # filename alone cannot establish a registry or GitHub release.
+                delegated = re.match(
+                    r"""(?ix)^(?:(?:uv\s+run(?:\s+--locked)?|python[\d.]*|bash|sh|node|pwsh(?:\s+-File)?)\s+|-File\s+)?"""
+                    r"""["']?((?:[\w./\\-]*[/\\])?(?:publish[\w.-]*|release[\w.-]*)\.(?:py|ps1|sh|[cm]?js))\b""",
+                    command,
+                )
+                if delegated:
+                    release = "--github-actions-release" in command
+                    results.append(("github_release_binary" if release else "unknown", delegated[1], ""))
+    return results
 
 
 def workflows_with_unpinned_refs(workflows: dict[str, str]) -> list[dict[str, str]]:
@@ -1637,8 +1820,7 @@ def collect_local_repository(
     """Collect local paths, text-derived facts, configured scans, and git state."""
 
     local = scan_local(path)
-    workflows = _workflow_files(local)
-    workflow_text = "\n".join(workflows.values())
+    _, workflow_facts = _workflow_files(local)
     scans: dict[str, Any] = {}
     for rule in rules:
         collection = rule.get("collection", {})
@@ -1680,49 +1862,9 @@ def collect_local_repository(
         and "org-inherited-config.json" in local["files"]
         and not path_matches(local["files"], [".ceratops/**", "skills/**"])
     )
-    permission_names = ("id-token", "attestations", "artifact-metadata", "packages")
     return {
         **local,
-        "workflows": {
-            "files": sorted(workflows),
-            "text": workflow_text,
-            "unpinned_external_refs": workflows_with_unpinned_refs(workflows),
-            "permissions_write_all": [
-                path
-                for path, text in workflows.items()
-                if re.search(r"(?im)^\s*permissions\s*:\s*write-all\s*$", text)
-            ],
-            "top_level_write": {
-                name: _permission_matches(workflows, name, top_level=True)
-                for name in permission_names
-            },
-            "any_write": {
-                name: _permission_matches(workflows, name, top_level=False)
-                + _permission_matches(workflows, name, top_level=True)
-                for name in permission_names
-            },
-            "publish_detected": any(
-                _workflow_has_publish_evidence(text) for text in workflows.values()
-            ),
-            "attestation_detected": bool(
-                re.search(
-                    r"(?i)(actions/attest|attestations:\s*write|--provenance\b|sbom|cosign)",
-                    workflow_text,
-                )
-            ),
-            "github_artifact_attestation_detected": any(
-                _workflow_uses_github_artifact_attestation(text)
-                for text in workflows.values()
-            ),
-            "verification_command_detected": bool(
-                re.search(
-                    r"(?i)(gh attestation verify|gh release verify(?:-asset)?|cosign verify|cosign verify-attestation)",
-                    "\n".join(local["texts"].values()),
-                )
-            ),
-            "contents_read_present": "contents: read" in workflow_text,
-            "npm_publishing": _npm_publishing_runtimes(workflows),
-        },
+        "workflows": workflow_facts,
         "renovate": renovate,
         "dependabot": {
             "config_path": next(

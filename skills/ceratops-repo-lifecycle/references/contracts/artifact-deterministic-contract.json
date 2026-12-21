@@ -30,7 +30,7 @@
     "artifact_contracts": {
       "type": "array",
       "required": false,
-      "description": "Annotation-only external-artifact identity records supplied explicitly; SDLC build-artifact declarations do not define publication identity. Every non-no_artifact record declares publication intent even when no workflow is present; it is not evidence of a completed publication."
+      "description": "Publication planning input for non-audit operations. Health discovers actual destinations in default-branch workflows and reads published metadata."
     },
     "publish_requested": {
       "type": "boolean",
@@ -672,11 +672,11 @@
       },
       {
         "id": "candidate_evidence_is_not_publication",
-        "rule": "Manifest and build metadata populate artifact_candidates only; artifact_surface requires an actual publish or push workflow, a release asset, matching registry evidence, or an explicit artifact contract."
+        "rule": "Manifest and build metadata populate artifact_candidates only. Health identifies external publications from publishing jobs, GitHub release assets or an enabled Pages site."
       },
       {
         "id": "explicit_contract_confirms_manual_publication",
-        "rule": "A non-no_artifact explicit contract enters artifact_surface without requiring a workflow, so manual publication remains representable."
+        "rule": "An explicit publication plan can declare an external artifact independently of a workflow. Health audits do not accept these declarations."
       },
       {
         "id": "github_packages_is_registry_not_artifact_shape",
@@ -717,7 +717,44 @@
           "endpoint": "/repos/${owner}/${repo}/git/trees/${default_branch}?recursive=1"
         }
       ],
-      "feeds_checks": ["github_release_assets.check_summaries"]
+      "feeds_checks": [
+        "common.artifact_scope_trigger",
+        "common.real_deliverable_classification",
+        "common.identity_contract",
+        "common.audit_only_no_publish",
+        "common.local_build_package_consume",
+        "common.publish_guard",
+        "common.version_source",
+        "common.live_registry_verification",
+        "common.short_lived_identity_policy",
+        "common.attestation_permissions",
+        "common.linked_artifact_metadata",
+        "common.no_artifact_consistency",
+        "pypi.metadata_and_build",
+        "pypi.trusted_publishing_and_attestations",
+        "pypi.live_version_install_smoke",
+        "npm.metadata_and_package_contents",
+        "npm.trusted_publishing_and_provenance",
+        "npm.live_package_version_smoke",
+        "docker_oci.dockerfile_and_context",
+        "docker_oci.build_publish_and_pull",
+        "docker_oci.provenance_and_sbom",
+        "maven.metadata_publish_and_verify",
+        "gradle.metadata_publish_and_verify",
+        "nuget.metadata_pack_publish_and_verify",
+        "nuget.trusted_publishing",
+        "crates.metadata_package_publish_and_verify",
+        "rubygems.metadata_build_publish_and_verify",
+        "rubygems.trusted_publishing",
+        "powershell_gallery.metadata_publish_and_verify",
+        "github_packages.live_package_metadata",
+        "github_packages.publish_guard",
+        "github_release_assets.assets_and_tags",
+        "github_release_assets.check_summaries",
+        "github_release_assets.attestation_verification",
+        "docs_site.publish_and_live_check",
+        "iac_modules.publish_and_verify"
+      ]
     },
     "github_pages_bundle": {
       "description": "GitHub Pages publishing-source metadata, collected only when the repository has Pages enabled.",
@@ -762,7 +799,7 @@
       "id": "common.identity_contract",
       "category": "common",
       "kind": "contract_and_metadata",
-      "applies_when": "detected_external_artifact_count > 0",
+      "applies_when": "always",
       "desired": {
         "required_per_artifact_fields": [
           "artifact_type",
@@ -779,11 +816,24 @@
         {
           "path": "/artifact/contracts",
           "operator": "all_objects_have",
-          "desired_path": "/desired/required_per_artifact_fields"
+          "desired_path": "/desired/required_per_artifact_fields",
+          "when": "audit_only == false && detected_external_artifact_count > 0"
         },
         {
           "path": "/artifact/identity/missing_types",
-          "operator": "empty"
+          "operator": "empty",
+          "when": "audit_only == false && detected_external_artifact_count > 0"
+        },
+        {
+          "path": "/repository/publication/errors",
+          "operator": "empty",
+          "when": "audit_only == true"
+        },
+        {
+          "path": "/repository/publication/unresolved",
+          "operator": "empty",
+          "when": "audit_only == true",
+          "level": "NEEDS_AI_AGENT_REVIEW"
         }
       ]
     },
@@ -835,7 +885,7 @@
       "id": "common.version_source",
       "category": "common",
       "kind": "metadata_and_tag_scan",
-      "applies_when": "detected_external_artifact_count > 0",
+      "applies_when": "detected_external_artifact_count > 0 && audit_only == false",
       "assertions": [
         {
           "path": "/artifact/contracts",
@@ -866,12 +916,12 @@
       "applies_when": "detected_external_artifact_count > 0 && publish_workflow_detected == true",
       "assertions": [
         {
-          "path": "/local/workflows/top_level_write/id-token",
+          "path": "/artifact/workflows/top_level_write/id-token",
           "operator": "empty",
           "level": "WARN"
         },
         {
-          "path": "/local/workflows/any_write/id-token",
+          "path": "/artifact/workflows/any_write/id-token",
           "operator": "not_empty",
           "level": "NEEDS_AI_AGENT_REVIEW"
         }
@@ -884,28 +934,28 @@
       "applies_when": "workflow_emits_github_artifact_attestation == true",
       "assertions": [
         {
-          "path": "/local/workflows/top_level_write/attestations",
+          "path": "/artifact/workflows/top_level_write/attestations",
           "operator": "empty"
         },
         {
-          "path": "/local/workflows/top_level_write/id-token",
+          "path": "/artifact/workflows/top_level_write/id-token",
           "operator": "empty",
           "level": "WARN"
         },
         {
-          "path": "/local/workflows/top_level_write/artifact-metadata",
+          "path": "/artifact/workflows/top_level_write/artifact-metadata",
           "operator": "empty"
         },
         {
-          "path": "/local/workflows/any_write/id-token",
+          "path": "/artifact/workflows/any_write/id-token",
           "operator": "not_empty"
         },
         {
-          "path": "/local/workflows/any_write/attestations",
+          "path": "/artifact/workflows/any_write/attestations",
           "operator": "not_empty"
         },
         {
-          "path": "/local/workflows/contents_read_present",
+          "path": "/artifact/workflows/contents_read_present",
           "operator": "equal",
           "expected": true,
           "level": "WARN"
@@ -919,11 +969,11 @@
       "applies_when": "workflow_contains_artifact_metadata_write || linked_artifacts_claimed == true",
       "assertions": [
         {
-          "path": "/local/workflows/top_level_write/artifact-metadata",
+          "path": "/artifact/workflows/top_level_write/artifact-metadata",
           "operator": "empty"
         },
         {
-          "path": "/local/workflows/any_write/artifact-metadata",
+          "path": "/artifact/workflows/any_write/artifact-metadata",
           "operator": "not_empty"
         }
       ]
@@ -944,7 +994,7 @@
       "id": "pypi.metadata_and_build",
       "category": "pypi_python_package",
       "kind": "manifest_and_build_scan",
-      "applies_when": "artifact_type has pypi_python_package",
+      "applies_when": "artifact_type has pypi_python_package && audit_only == false",
       "assertions": [
         {
           "path": "/local/manifests/pypi/pyproject_present",
@@ -1018,16 +1068,22 @@
       "applies_when": "artifact_type has pypi_python_package && publish_workflow_detected == true",
       "assertions": [
         {
-          "path": "/local/workflows/any_write/id-token",
-          "operator": "not_empty"
+          "path": "/repository/publication/missing_tokens/pypi_python_package",
+          "operator": "empty",
+          "when": "audit_only == true"
         },
         {
-          "path": "/local/workflows/text",
+          "path": "/artifact/workflows/any_write/id-token",
+          "operator": "not_empty",
+          "when": "audit_only == false"
+        },
+        {
+          "path": "/artifact/workflows/text",
           "operator": "matches",
           "expected": "pypa/gh-action-pypi-publish|twine upload|uv publish"
         },
         {
-          "path": "/local/workflows/text",
+          "path": "/artifact/workflows/text",
           "operator": "contains",
           "expected": "python -m build",
           "level": "WARN"
@@ -1056,7 +1112,7 @@
       "id": "npm.metadata_and_package_contents",
       "category": "npm_package",
       "kind": "manifest_and_pack_scan",
-      "applies_when": "artifact_type has npm_package",
+      "applies_when": "artifact_type has npm_package && audit_only == false",
       "assertions": [
         {
           "path": "/local/manifests/npm/valid_json",
@@ -1109,27 +1165,33 @@
       },
       "assertions": [
         {
-          "path": "/local/workflows/any_write/id-token",
-          "operator": "not_empty"
+          "path": "/repository/publication/missing_tokens/npm_package",
+          "operator": "empty",
+          "when": "audit_only == true"
         },
         {
-          "path": "/local/workflows/text",
+          "path": "/artifact/workflows/any_write/id-token",
+          "operator": "not_empty",
+          "when": "audit_only == false"
+        },
+        {
+          "path": "/artifact/workflows/text",
           "operator": "matches",
           "expected": "npm\\s+(?:stage\\s+)?publish"
         },
         {
-          "path": "/local/workflows/text",
+          "path": "/artifact/workflows/text",
           "operator": "matches",
           "expected": "npm ci|pnpm install|yarn install",
           "level": "WARN"
         },
         {
-          "path": "/local/workflows/npm_publishing/node_versions",
+          "path": "/artifact/workflows/npm_publishing/node_versions",
           "operator": "all_versions_gte",
           "desired_path": "/desired/node_version_minimum"
         },
         {
-          "path": "/local/workflows/npm_publishing/npm_versions",
+          "path": "/artifact/workflows/npm_publishing/npm_versions",
           "operator": "all_versions_gte",
           "desired_path": "/desired/npm_cli_version_minimum"
         }
@@ -1157,7 +1219,7 @@
       "id": "docker_oci.dockerfile_and_context",
       "category": "docker_oci_image",
       "kind": "tree_scan",
-      "applies_when": "artifact_type intersects docker_oci_image,github_container_registry_image,generic_oci_registry_image",
+      "applies_when": "artifact_type intersects docker_oci_image,github_container_registry_image,generic_oci_registry_image && audit_only == false",
       "assertions": [
         {
           "path": "/local/manifests/docker/dockerfiles",
@@ -1198,12 +1260,14 @@
         {
           "path": "/registries/dockerhub/all_resolved",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "artifact_type has docker_oci_image"
         },
         {
           "path": "/artifact/recorded_checks/consumer_smoke",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         }
       ]
     },
@@ -1214,14 +1278,15 @@
       "applies_when": "artifact_type intersects docker_oci_image,github_container_registry_image,generic_oci_registry_image && (workflow_emits_attestation_or_provenance == true || docker_build_push_action_default_provenance_applies == true)",
       "assertions": [
         {
-          "path": "/local/workflows/verification_command_detected",
+          "path": "/artifact/workflows/verification_command_detected",
           "operator": "equal",
           "expected": true,
           "level": "WARN"
         },
         {
           "path": "/local/manifests/docker/secret_like_arguments",
-          "operator": "empty"
+          "operator": "empty",
+          "when": "audit_only == false"
         }
       ]
     },
@@ -1234,34 +1299,40 @@
         {
           "path": "/local/manifests/maven/pom_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/maven/group_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/maven/artifact_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/maven/version_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/maven/license_present",
           "operator": "equal",
           "expected": true,
-          "level": "WARN"
+          "level": "WARN",
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/maven/url_present",
           "operator": "equal",
           "expected": true,
-          "level": "WARN"
+          "level": "WARN",
+          "when": "audit_only == false"
         },
         {
           "path": "/registries/maven/all_resolved",
@@ -1279,23 +1350,27 @@
         {
           "path": "/local/manifests/gradle/build_file_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/gradle/maven_publish_plugin_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/gradle/publication_identity_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/gradle/pom_metadata_present",
           "operator": "equal",
           "expected": true,
-          "level": "WARN"
+          "level": "WARN",
+          "when": "audit_only == false"
         },
         {
           "path": "/registries/maven/all_resolved",
@@ -1312,7 +1387,8 @@
       "assertions": [
         {
           "path": "/local/manifests/nuget/project_files",
-          "operator": "not_empty"
+          "operator": "not_empty",
+          "when": "audit_only == false"
         },
         {
           "path": "/registries/nuget/all_resolved",
@@ -1328,11 +1404,17 @@
       "applies_when": "artifact_type has nuget_package && publish_workflow_detected == true",
       "assertions": [
         {
-          "path": "/local/workflows/any_write/id-token",
-          "operator": "not_empty"
+          "path": "/repository/publication/missing_tokens/nuget_package",
+          "operator": "empty",
+          "when": "audit_only == true"
         },
         {
-          "path": "/local/workflows/text",
+          "path": "/artifact/workflows/any_write/id-token",
+          "operator": "not_empty",
+          "when": "audit_only == false"
+        },
+        {
+          "path": "/artifact/workflows/text",
           "operator": "matches",
           "expected": "(?i)nuget/login@"
         }
@@ -1347,38 +1429,45 @@
         {
           "path": "/local/manifests/crates/cargo_toml_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/crates/name_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/crates/version_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/crates/license_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/crates/description_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/crates/readme_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/crates/source_link_present",
           "operator": "equal",
           "expected": true,
-          "level": "WARN"
+          "level": "WARN",
+          "when": "audit_only == false"
         },
         {
           "path": "/registries/crates/all_resolved",
@@ -1395,33 +1484,39 @@
       "assertions": [
         {
           "path": "/local/manifests/rubygems/gemspec_files",
-          "operator": "not_empty"
+          "operator": "not_empty",
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/rubygems/name_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/rubygems/version_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/rubygems/description_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/rubygems/license_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/rubygems/source_link_present",
           "operator": "equal",
           "expected": true,
-          "level": "WARN"
+          "level": "WARN",
+          "when": "audit_only == false"
         },
         {
           "path": "/registries/rubygems/all_resolved",
@@ -1437,11 +1532,17 @@
       "applies_when": "artifact_type has rubygems_package && publish_workflow_detected == true",
       "assertions": [
         {
-          "path": "/local/workflows/any_write/id-token",
-          "operator": "not_empty"
+          "path": "/repository/publication/missing_tokens/rubygems_package",
+          "operator": "empty",
+          "when": "audit_only == true"
         },
         {
-          "path": "/local/workflows/text",
+          "path": "/artifact/workflows/any_write/id-token",
+          "operator": "not_empty",
+          "when": "audit_only == false"
+        },
+        {
+          "path": "/artifact/workflows/text",
           "operator": "matches",
           "expected": "(?i)rubygems/(?:release-gem|configure-rubygems-credentials)@"
         }
@@ -1455,39 +1556,46 @@
       "assertions": [
         {
           "path": "/local/manifests/powershell_gallery/manifest_files",
-          "operator": "not_empty"
+          "operator": "not_empty",
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/powershell_gallery/version_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/powershell_gallery/module_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/powershell_gallery/description_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/powershell_gallery/license_present",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/powershell_gallery/project_uri_present",
           "operator": "equal",
           "expected": true,
-          "level": "WARN"
+          "level": "WARN",
+          "when": "audit_only == false"
         },
         {
           "path": "/local/manifests/powershell_gallery/tags_present",
           "operator": "equal",
           "expected": true,
-          "level": "WARN"
+          "level": "WARN",
+          "when": "audit_only == false"
         },
         {
           "path": "/registries/powershell_gallery/all_resolved",
@@ -1500,7 +1608,7 @@
       "id": "github_packages.live_package_metadata",
       "category": "github_packages",
       "kind": "github_api",
-      "applies_when": "artifact_category contains github_packages || registry_hosts contains github.com || registry_hosts contains ghcr.io",
+      "applies_when": "artifact_category contains github_packages || registry_hosts contains ghcr.io",
       "assertions": [
         {
           "path": "/artifact/contracts",
@@ -1520,7 +1628,7 @@
       "applies_when": "artifact_category contains github_packages && publish_workflow_detected == true",
       "assertions": [
         {
-          "path": "/local/workflows/top_level_write/packages",
+          "path": "/artifact/workflows/top_level_write/packages",
           "operator": "empty"
         },
         {
@@ -1567,7 +1675,7 @@
       "applies_when": "artifact_type intersects github_release_binary,generic_binary_archive,installer_or_cli_binary && (workflow_emits_attestation_or_provenance == true || immutable_release_detected == true)",
       "assertions": [
         {
-          "path": "/local/workflows/verification_command_detected",
+          "path": "/artifact/workflows/verification_command_detected",
           "operator": "equal",
           "expected": true,
           "level": "WARN"
@@ -1590,7 +1698,7 @@
           "when": "artifact_type contains github_pages_site"
         },
         {
-          "path": "/local/workflows/text",
+          "path": "/artifact/workflows/text",
           "operator": "matches",
           "expected": "deploy-pages|upload-pages-artifact|gh-pages",
           "when": "artifact_type contains github_pages_site && repository.pages.build_type == workflow"
@@ -1598,7 +1706,8 @@
         {
           "path": "/artifact/recorded_checks/consumer_smoke",
           "operator": "equal",
-          "expected": true
+          "expected": true,
+          "when": "audit_only == false"
         }
       ]
     },
@@ -1606,7 +1715,7 @@
       "id": "iac_modules.publish_and_verify",
       "category": "iac_and_modules",
       "kind": "manifest_build_registry",
-      "applies_when": "artifact_type intersects terraform_module,helm_chart",
+      "applies_when": "artifact_type intersects terraform_module,helm_chart && audit_only == false",
       "assertions": [
         {
           "path": "/local/manifests/iac/chart_present",

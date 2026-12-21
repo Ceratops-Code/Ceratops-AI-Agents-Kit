@@ -11,7 +11,6 @@ from .collectors import (
     collect_registries,
     collect_repository,
 )
-from .collectors.registries import FETCHERS
 from .compare_states import condition_matches
 from .github_api import ApiResult, run_gh_api, substitute
 
@@ -36,6 +35,7 @@ PRODUCER_REGISTRY = {
         "/repository/protection_facts/*",
         "/repository/release_branch/*",
         "/repository/release_assets/*",
+        "/repository/publication/*",
         "/repository/rulesets/*",
         "/repository/security/*",
         "/repository/stale/*",
@@ -62,6 +62,7 @@ PRODUCER_REGISTRY = {
     "registries": ("/registries/*/all_resolved",),
     "artifact_state": (
         "/artifact/contracts",
+        "/artifact/workflows/*",
         "/artifact/live_metadata/all_resolved",
         "/artifact/publish_requested",
         "/artifact/identity/missing_types",
@@ -308,9 +309,10 @@ def _artifact_state(
     types = repository.get("types", {})
     artifact_types = list(types.get("artifact_surface", ["no_artifact"]))
     external = [item for item in artifact_types if item != "no_artifact"]
+    publication = repository.get("publication", {})
+    workflows = publication.get("workflows", local.get("workflows", {}))
     contracts = [
-        item
-        for item in parameters.get("artifact_contracts", [])
+        item for item in publication.get("destinations", parameters.get("artifact_contracts", []))
         if isinstance(item, dict)
     ]
     declared_types = {
@@ -340,19 +342,14 @@ def _artifact_state(
         "types": artifact_types,
         "external_count": len(external),
         "contracts": contracts,
+        "workflows": workflows,
         "contract_count": len(contracts),
         "identity": {"missing_types": sorted(set(external) - declared_types)},
         "audit_only": bool(parameters.get("audit_only", True)),
         "publish_requested": bool(parameters.get("publish_requested", False)),
-        "publish_workflow_detected": bool(
-            local.get("workflows", {}).get("publish_detected")
-        ),
-        "attestation_detected": bool(
-            local.get("workflows", {}).get("attestation_detected")
-        ),
-        "github_artifact_attestation_detected": bool(
-            local.get("workflows", {}).get("github_artifact_attestation_detected")
-        ),
+        "publish_workflow_detected": bool(publication.get("publishers") or workflows.get("publish_detected")),
+        "attestation_detected": bool(workflows.get("attestation_detected")),
+        "github_artifact_attestation_detected": bool(workflows.get("github_artifact_attestation_detected")),
         "immutable_release_detected": immutable_release_detected,
         "release_assets": release_assets,
         "live_metadata": {
@@ -367,32 +364,6 @@ def _artifact_state(
             "publish_authorized": bool(parameters.get("publish_authorized")),
         },
     }
-
-
-def _registry_confirmed_artifact_types(
-    candidate_types: list[str], registries: dict[str, Any]
-) -> list[str]:
-    """Return candidate types whose own tagged registry identities all resolved."""
-
-    confirmed: set[str] = set()
-    for artifact_type in candidate_types:
-        fetcher = FETCHERS.get(artifact_type)
-        if fetcher is None:
-            continue
-        registry = registries.get(fetcher[0], {})
-        packages = registry.get("packages", {})
-        owned: list[dict[str, Any]] = []
-        if isinstance(packages, dict):
-            owned = [
-                metadata
-                for metadata in packages.values()
-                if isinstance(metadata, dict)
-                and isinstance(metadata.get("artifact_types"), list)
-                and artifact_type in metadata["artifact_types"]
-            ]
-        if owned and all(metadata.get("ok") for metadata in owned):
-            confirmed.add(artifact_type)
-    return sorted(confirmed)
 
 
 def _artifact_categories(
@@ -453,10 +424,9 @@ def collect_observed_states(desired_state: dict[str, Any]) -> dict[str, Any]:
         else {}
     )
     repository_types = repository.get("types", {})
-    initially_confirmed = set(repository_types.get("artifact_surface", [])) - {
+    published_types = set(repository_types.get("artifact_surface", [])) - {
         "no_artifact"
     }
-    artifact_candidates = list(repository_types.get("artifact_candidates", []))
     registry_types = {
         artifact_type
         for category in artifact_type_system.get("categories", [])
@@ -466,7 +436,7 @@ def collect_observed_states(desired_state: dict[str, Any]) -> dict[str, Any]:
         for artifact_type in category["artifact_types"]
     }
     registry_lookup_types = sorted(
-        registry_types.intersection(initially_confirmed | set(artifact_candidates))
+        registry_types.intersection(published_types)
     )
     registries = (
         collect_registries(
@@ -475,10 +445,7 @@ def collect_observed_states(desired_state: dict[str, Any]) -> dict[str, Any]:
         if registry_lookup_types
         else {}
     )
-    confirmed_artifacts = initially_confirmed | set(
-        _registry_confirmed_artifact_types(artifact_candidates, registries)
-    )
-    artifact_types = sorted(confirmed_artifacts or {"no_artifact"})
+    artifact_types = sorted(published_types or {"no_artifact"})
     repository_types["artifact_surface"] = artifact_types
     artifact = _artifact_state(parameters, repository, local, registries)
     api = _api_state(desired_state, fetched)
@@ -509,7 +476,7 @@ def collect_observed_states(desired_state: dict[str, Any]) -> dict[str, Any]:
         "immutable_release_detected": artifact["immutable_release_detected"],
         "published_release_present": repository.get("release_assets", {}).get("published", False),
         "workflow_contains_artifact_metadata_write": bool(
-            local.get("workflows", {}).get("any_write", {}).get("artifact-metadata")
+            artifact["workflows"].get("any_write", {}).get("artifact-metadata")
         ),
         "linked_artifacts_claimed": bool(parameters.get("linked_artifacts_claimed")),
         "artifact_was_published": bool(parameters.get("artifact_was_published")),

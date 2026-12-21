@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import shlex
+import xml.etree.ElementTree as ET
 import urllib.parse
 import urllib.error
 import urllib.request
@@ -23,15 +25,27 @@ def _record(
         return {"ok": False, "url": url, "error": str(exc)}
 
 
-def _pypi(name: str) -> dict[str, Any]:
-    url = f"https://pypi.org/pypi/{urllib.parse.quote(name)}/json"
+def _pypi(name: str, *, host: str = "pypi.org") -> dict[str, Any]:
+    if host not in {"pypi.org", "test.pypi.org"}:
+        raise ValueError("Unsupported PyPI registry")
+    url = f"https://{host}/pypi/{urllib.parse.quote(name, safe='')}/json"
     return _record(
         lambda: http_json(url),
         url,
         lambda data: {
             "name": data.get("info", {}).get("name"),
             "version": data.get("info", {}).get("version"),
-            "files": data.get("urls", []),
+            "metadata": {
+                key: data["info"].get(key)
+                for key in ("summary", "requires_python", "license_expression", "project_urls")
+            },
+            "files": [
+                {"filename": item["filename"], "url": item["url"],
+                 "sha256": item.get("digests", {}).get("sha256")}
+                for item in data.get("urls", [])
+                if item.get("filename") and str(item.get("url", "")).startswith("https://")
+                and not item.get("yanked")
+            ],
         },
     )
 
@@ -43,8 +57,13 @@ def _npm(name: str) -> dict[str, Any]:
         url,
         lambda data: {
             "name": data.get("name"),
-            "latest": data.get("dist-tags", {}).get("latest"),
-            "dist_tags": data.get("dist-tags", {}),
+            "version": data["dist-tags"]["latest"],
+            "metadata": {"description": data.get("description"), "license": data.get("license")},
+            "files": [
+                {"url": dist["tarball"], "integrity": dist.get("integrity")}
+                for dist in [data["versions"][data["dist-tags"]["latest"]].get("dist", {})]
+                if str(dist.get("tarball", "")).startswith("https://")
+            ],
         },
     )
 
@@ -65,7 +84,8 @@ def _dockerhub(name: str) -> dict[str, Any]:
             "name": clean,
             "description": values[0].get("description"),
             "last_updated": values[0].get("last_updated"),
-            "latest_tag": (values[1].get("results") or [None])[0],
+            "version": (values[1].get("results") or [{}])[0].get("name"),
+            "files": (values[1].get("results") or [{}])[0].get("images", []),
         },
     )
 
@@ -79,7 +99,10 @@ def _maven(name: str) -> dict[str, Any]:
         url,
         lambda data: {
             "coordinate": name,
-            "results": data.get("response", {}).get("docs", []),
+            "version": (data["response"]["docs"] or [{}])[0].get("latestVersion"),
+            "files": (data["response"]["docs"] or [{}])[0].get("ec", []),
+            "status": 200 if data["response"]["docs"] else 404,
+            "ok": bool(data["response"]["docs"]),
         },
     )
 
@@ -89,7 +112,13 @@ def _nuget(name: str) -> dict[str, Any]:
     return _record(
         lambda: http_json(url),
         url,
-        lambda data: {"name": name, "versions": data.get("versions", [])},
+        lambda data: {
+            "name": name, "version": data["versions"][-1],
+            "files": [
+                {"url": f"{url.removesuffix('index.json')}{version}/{urllib.parse.quote(name.lower())}.{version}.nupkg"}
+                for version in [data["versions"][-1]]
+            ],
+        },
     )
 
 
@@ -101,6 +130,12 @@ def _crates(name: str) -> dict[str, Any]:
         lambda data: {
             "name": name,
             "version": data.get("crate", {}).get("newest_version"),
+            "files": [
+                {"url": "https://crates.io" + item["dl_path"], "sha256": item.get("checksum")}
+                for item in data.get("versions", [])
+                if item.get("num") == data["crate"]["newest_version"] and item.get("dl_path")
+                and not item.get("yanked")
+            ],
         },
     )
 
@@ -110,7 +145,10 @@ def _rubygems(name: str) -> dict[str, Any]:
     return _record(
         lambda: http_json(url),
         url,
-        lambda data: {"name": data.get("name"), "version": data.get("version")},
+        lambda data: {
+            "name": data.get("name"), "version": data.get("version"),
+            "files": [{"url": data["gem_uri"], "sha256": data.get("sha")}] if data.get("gem_uri") else [],
+        },
     )
 
 
@@ -125,9 +163,15 @@ def _powershell(name: str) -> dict[str, Any]:
             body = response.read().decode("utf-8")
         # OData returns HTTP 200 for an empty feed; resolution requires the
         # requested package entry, not only a successful registry query.
-        entry_present = "<entry" in body
+        entry = ET.fromstring(body).find("{*}entry")
+        entry_present = entry is not None
+        content = entry.find("{*}content") if entry is not None else None
+        version = entry.findtext(".//{*}Version") if entry is not None else None
         return {
             "ok": entry_present,
+            "status": 200 if entry_present else 404,
+            "version": version,
+            "files": [{"url": content.get("src")}] if content is not None and content.get("src") else [],
             "query_succeeded": True,
             "url": url,
             "name": name,
@@ -137,6 +181,7 @@ def _powershell(name: str) -> dict[str, Any]:
         return {
             "ok": False,
             "query_succeeded": False,
+            "status": getattr(exc, "code", None),
             "url": url,
             "name": name,
             "error": str(exc),
@@ -156,21 +201,111 @@ FETCHERS: dict[str, tuple[str, Callable[[str], dict[str, Any]]]] = {
 }
 
 
-def _manifest_identities(local: dict[str, Any]) -> dict[str, list[str]]:
-    result: dict[str, list[str]] = {}
-    pypi = local.get("manifests", {}).get("pypi", {})
-    pyproject = local.get("texts", {}).get("pyproject.toml", "")
-    match = (
-        re.search(r'(?m)^\s*name\s*=\s*["\']([^"\']+)', pyproject)
-        if pypi.get("name_present")
-        else None
-    )
-    if match:
-        result["pypi_python_package"] = [match.group(1)]
-    npm = local.get("manifests", {}).get("npm", {})
-    if npm.get("name"):
-        result["npm_package"] = [str(npm["name"])]
-    return result
+# Match package pages for the publisher in this job only. The URL supplies an
+# identity, never a network endpoint. Registry clients own the allowed hosts.
+PACKAGE_PAGES = {
+    "pypi_python_package": ("pypi.org", r"(?:p|project|pypi)/([\w.-]+)(?:/[^/?#]+)?"),
+    "npm_package": ("npmjs.com", r"package/((?:@[\w.-]+/)?[\w.-]+)"),
+    "crates_package": ("crates.io", r"crates/([\w-]+)"),
+    "rubygems_package": ("rubygems.org", r"gems/([\w.-]+)"),
+    "nuget_package": ("nuget.org", r"packages/([\w.-]+)(?:/[^/?#]+)?"),
+    "powershell_gallery_module": ("powershellgallery.com", r"packages/([\w.-]+)(?:/[^/?#]+)?"),
+    "maven_package": ("central.sonatype.org", r"artifact/([\w.-]+/[\w.-]+)"),
+    "gradle_maven_package": ("central.sonatype.org", r"artifact/([\w.-]+/[\w.-]+)"),
+}
+
+
+def _publication_identities(
+    kind: str, arguments: str, environment: str, options: dict[str, Any],
+    variables: dict[str, Any], repository: str,
+) -> list[tuple[str, str, str]]:
+    """Resolve publication coordinates from this operation, never a local manifest."""
+    try:
+        args = shlex.split(arguments, comments=True)
+    except ValueError:
+        return []
+    flags = {}
+    for index, arg in enumerate(args):
+        if arg.startswith("-"):
+            key, separator, value = arg.partition("=")
+            flags[key] = value if separator else next(iter(args[index + 1:index + 2]), "")
+    if kind in {"github_release_binary", "github_pages_site"}:
+        target = options.get("repository") or flags.get("--repo") or flags.get("-R") or variables.get("GH_REPO") or repository
+        if str(target).casefold() != repository.casefold():
+            return []
+        return [(kind, "github.com", repository)]
+    if kind == "docker_oci_image":
+        tags = str(options.get("tags") or next((arg for arg in args if not arg.startswith("-")), ""))
+        images: set[tuple[str, str, str]] = set()
+        for tag in re.split(r"[,\s]+", tags.strip()):
+            image = tag.partition("@")[0].partition(":")[0]
+            if not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+", image):
+                return []
+            first, _, name = image.partition("/")
+            if first == "ghcr.io":
+                if not name.casefold().startswith(repository.partition("/")[0].casefold() + "/"):
+                    return []
+                images.add(("github_container_registry_image", first, name))
+            elif first in {"docker.io", "registry-1.docker.io"}:
+                images.add((kind, "docker.io", name))
+            elif "." not in first:
+                images.add((kind, "docker.io", image))
+            else:
+                return []
+        return sorted(images)
+    if kind not in PACKAGE_PAGES:
+        return []
+    host, pattern = PACKAGE_PAGES[kind]
+    try:
+        page = urllib.parse.urlsplit(environment)
+        page_host = (page.hostname or "").lower().removeprefix("www.")
+    except ValueError:
+        return []
+    if page_host == "test.pypi.org" and kind == "pypi_python_package":
+        host = page_host
+    if environment and (page.scheme != "https" or page_host != host):
+        return []
+    match = re.fullmatch(pattern, urllib.parse.unquote(page.path).strip("/"), re.I)
+    name = match[1] if match else ""
+    if kind in {"maven_package", "gradle_maven_package"}:
+        name = name.replace("/", ":")
+    explicit = str(options.get("package-name") or "")
+    if kind == "crates_package":
+        explicit = flags.get("--package") or flags.get("-p") or explicit
+    if kind == "powershell_gallery_module":
+        explicit = flags.get("-Name") or explicit
+    if explicit:
+        if name and name.casefold() != explicit.casefold():
+            return []
+        name = explicit
+    if not name or not re.fullmatch(r"(?:@[\w.-]+/)?[\w.-]+(?::[\w.-]+)?", name):
+        return []
+    if kind in {"maven_package", "gradle_maven_package"} and ":" not in name:
+        return []
+    # A package page cannot override an explicit upload endpoint. An unknown
+    # registry must not cause a query to a similarly named public package.
+    override = str(
+        options.get("repository-url") or options.get("repository_url") or options.get("registry")
+        or flags.get("--repository-url") or flags.get("--publish-url") or flags.get("--registry")
+        or flags.get("--source") or flags.get("-Repository") or flags.get("--repository")
+        or variables.get("TWINE_REPOSITORY_URL") or variables.get("UV_PUBLISH_URL")
+        or variables.get("NPM_CONFIG_REGISTRY") or variables.get("npm_config_registry")
+        or variables.get("TWINE_REPOSITORY") or ""
+    ).lower().rstrip("/")
+    if override:
+        allowed = {
+            "pypi.org": {"https://upload.pypi.org/legacy", "pypi"},
+            "test.pypi.org": {"https://test.pypi.org/legacy", "testpypi"},
+            "npmjs.com": {"https://registry.npmjs.org"},
+            "nuget.org": {"https://api.nuget.org/v3/index.json"},
+            "crates.io": {"crates-io"},
+            "powershellgallery.com": {"psgallery"},
+        }
+        if override not in allowed.get(host, set()):
+            return []
+    elif host == "test.pypi.org":
+        return []
+    return [(kind, host, name)]
 
 
 def collect_registries(
@@ -182,71 +317,21 @@ def collect_registries(
 ) -> dict[str, Any]:
     """Fetch selected identities once and retain each artifact type that owns them."""
 
-    identities: dict[str, list[str]] = {}
-    explicit_registries: dict[tuple[str, str], str] = {}
-    for item in parameters.get("artifact_contracts", []):
-        if not isinstance(item, dict):
-            continue
-        artifact_type = str(item.get("artifact_type") or "")
-        name = item.get("package_or_image_name") or item.get("name")
-        if artifact_type and name:
-            identity = str(name)
-            identities.setdefault(artifact_type, []).append(identity)
-            explicit_registries[(artifact_type, identity)] = str(
-                item.get("registry") or ""
-            ).lower()
-    # A checkout may contain tools with a different package name. Use a
-    # manifest to discover an identity only when the repository hasn't named one.
-    for artifact_type, names in _manifest_identities(local).items():
-        identities.setdefault(artifact_type, names)
-    types = (repository or {}).get("types", {})
-    candidates_only = set(types.get("artifact_candidates", [])) - set(
-        types.get("artifact_surface", [])
-    )
+    publication = (repository or {}).get("publication", {})
+    # A single package may be published to both PyPI and TestPyPI.
+    identities = {
+        (str(item["artifact_type"]), str(item.get("registry") or "").lower(),
+         str(item.get("package_or_image_name") or item.get("name")))
+        for item in publication.get("destinations", parameters.get("artifact_contracts", []))
+        if isinstance(item, dict) and item.get("artifact_type") in artifact_types
+        and (item.get("package_or_image_name") or item.get("name"))
+    }
     needed_paths = {
         str(assertion.get("path", ""))
         for rule in rules
         for assertion in rule.get("assertions", [])
     }
     live_metadata_needed = "/artifact/live_metadata/all_resolved" in needed_paths
-    unread_identities = {
-        key for key in explicit_registries if live_metadata_needed and key[0] in artifact_types
-    }
-    state: dict[str, Any] = {name: {} for name, _fetcher in FETCHERS.values()}
-    for artifact_type in artifact_types:
-        if artifact_type not in FETCHERS:
-            continue
-        registry, fetcher = FETCHERS[artifact_type]
-        if not live_metadata_needed and not any(
-            path.startswith(f"/registries/{registry}") for path in needed_paths
-        ):
-            continue
-        for name in sorted(set(identities.get(artifact_type, []))):
-            if artifact_type == "docker_oci_image":
-                registry_host = explicit_registries.get((artifact_type, name), "")
-                if registry_host not in {
-                    "docker.io",
-                    "hub.docker.com",
-                    "registry-1.docker.io",
-                    "dockerhub",
-                }:
-                    continue
-            unread_identities.discard((artifact_type, name))
-            metadata = state[registry].get(name)
-            if metadata is None:
-                metadata = {**fetcher(name), "artifact_types": []}
-                # A registry hit can establish that a manifest-only candidate
-                # is published. A failed probe leaves publication unconfirmed.
-                if (
-                    not metadata.get("ok")
-                    and artifact_type in candidates_only
-                    and (artifact_type, name) not in explicit_registries
-                ):
-                    continue
-                state[registry][name] = metadata
-            owners = metadata["artifact_types"]
-            if artifact_type not in owners:
-                owners.append(artifact_type)
     github_types = {
         "github_container_registry_image": "container",
         "github_packages_container": "container",
@@ -256,104 +341,74 @@ def collect_registries(
         "github_packages_nuget": "nuget",
         "github_packages_rubygems": "rubygems",
     }
-    package_types = {
-        github_types[item] for item in artifact_types
-        if item in github_types and item not in candidates_only
-    }
-    github_identities: dict[str, set[str]] = {}
-    for (artifact_type, name), registry_host in explicit_registries.items():
-        if artifact_type not in artifact_types:
-            continue
-        if registry_host == "ghcr.io":
-            package_type = "container"
-        elif artifact_type in github_types and (
-            registry_host in {"github", "github_packages"}
-            or registry_host.endswith(".pkg.github.com")
+    github_results: list[dict[str, Any]] = []
+    state: dict[str, Any] = {name: {} for name, _fetcher in FETCHERS.values()}
+    state["github_packages"] = {}
+    for artifact_type, host, name in sorted(identities):
+        package_type = "container" if host == "ghcr.io" else github_types.get(artifact_type)
+        registry, fetcher = FETCHERS.get(artifact_type, (artifact_type, None))
+        key = f"{host}/{name}" if host == "test.pypi.org" else name
+        if package_type:
+            registry = "github_packages"
+            owner = str(parameters["owner"])
+            package = re.sub(
+                rf"^(?:ghcr\.io/)?(?:{re.escape(owner)}/)?", "", name, flags=re.IGNORECASE,
+            ).split(":", 1)[0].split("@sha256", 1)[0]
+            key = f"{package_type}/{package}"
+        elif artifact_type == "docker_oci_image" and host not in {
+            "docker.io", "hub.docker.com", "registry-1.docker.io", "dockerhub",
+        }:
+            fetcher = None
+        if not live_metadata_needed and not any(
+            path.startswith(f"/registries/{registry}") for path in needed_paths
         ):
-            package_type = github_types[artifact_type]
-        else:
             continue
-        package_types.add(package_type)
-        github_identities.setdefault(package_type, set()).add(name)
-        unread_identities.discard((artifact_type, name))
-
-    # Every declared registry identity must contribute its own outcome even
-    # when no collector supports its registry.
-    for artifact_type, name in sorted(unread_identities):
-        host = explicit_registries[(artifact_type, name)]
-        state.setdefault(artifact_type, {})[name] = {
-            "ok": False,
-            "artifact_types": [artifact_type],
-            "error": f"No metadata reader for {artifact_type} at {host or 'unspecified registry'}.",
-        }
+        packages = state.setdefault(registry, {})
+        if key in packages:
+            packages[key]["artifact_types"].append(artifact_type)
+            continue
+        result: dict[str, Any]
+        if package_type:
+            # Query this package's versions. A sibling package in the same
+            # organization is not evidence that this image can be pulled.
+            owner_info = (repository or {}).get("repo", {}).get("owner") or {}
+            route = "orgs" if str(owner_info.get("type")).lower() == "organization" else "users"
+            endpoint = f"/{route}/{owner}/packages/{package_type}/{urllib.parse.quote(package, safe='')}/versions?per_page=100"
+            response = run_gh_api("GET", endpoint, paginate=True)
+            github_results.append(response.state())
+            versions = [item for item in response.data if isinstance(item, dict) and item.get("name")] if (
+                response.ok and isinstance(response.data, list)
+            ) else []
+            _, version = max(
+                ((str(item.get("created_at") or ""), str(item["name"])) for item in versions),
+                default=("", ""),
+            )
+            result = {
+                "ok": bool(version), "url": endpoint, "status": response.status,
+                "message": response.message, "name": name, "version": version,
+                "files": [{"image": f"ghcr.io/{owner}/{package}@{version}"}]
+                if package_type == "container" and version else [],
+            }
+        elif fetcher:
+            result = _pypi(name, host=host) if host == "test.pypi.org" else fetcher(name)
+        else:
+            result = {"ok": False, "error": f"No metadata reader for {artifact_type} at {host or 'unspecified registry'}."}
+        # Inspect published distribution links without downloading or executing packages.
+        if publication and result.get("ok"):
+            actual = str(result.get("name") or result.get("coordinate") or "")
+            if registry == "pypi":
+                matches = re.sub(r"[-_.]+", "-", actual.casefold()) == re.sub(r"[-_.]+", "-", name.casefold())
+            else:
+                matches = actual.casefold() == name.casefold()
+            if not matches or not result.get("version") or not result.get("files"):
+                result.update(ok=False, problem="Published name, version or downloadable files missing or mismatched")
+        packages[key] = {**result, "artifact_types": [artifact_type]}
     for registry, values in state.items():
-        for metadata in values.values():
-            metadata["artifact_types"].sort()
         state[registry] = {
             "packages": values,
             "identity_count": len(values),
-            "failed": [
-                name for name, metadata in values.items() if not metadata.get("ok")
-            ],
-            "all_resolved": bool(values)
-            and all(metadata.get("ok") for metadata in values.values()),
+            "failed": [name for name, metadata in values.items() if not metadata.get("ok")],
+            "all_resolved": bool(values) and all(metadata.get("ok") for metadata in values.values()),
         }
-    github_results: list[dict[str, Any]] = []
-    github_packages: dict[str, dict[str, Any]] = {}
-    queried_package_types = (
-        sorted(package_types)
-        if package_types
-        and (
-            live_metadata_needed
-            or any(
-                path.startswith("/registries/github_packages") for path in needed_paths
-            )
-        )
-        else []
-    )
-    if queried_package_types:
-        owner_kind = str(
-            ((repository or {}).get("repo", {}).get("owner") or {}).get("type") or ""
-        ).lower()
-        owner_route = "orgs" if owner_kind == "organization" else "users"
-        for package_type in queried_package_types:
-            response = run_gh_api(
-                "GET",
-                f"/{owner_route}/{parameters['owner']}/packages?package_type={package_type}",
-            )
-            state_result = response.state()
-            github_results.append(state_result)
-            available = {
-                str(item.get("name"))
-                for item in response.data or []
-                if isinstance(item, dict) and item.get("name")
-            }
-            expected = {
-                re.sub(
-                    rf"^(?:ghcr\.io/)?(?:{re.escape(str(parameters['owner']))}/)?",
-                    "",
-                    name,
-                    flags=re.IGNORECASE,
-                )
-                .split("@", 1)[0]
-                .split(":", 1)[0]
-                for name in github_identities.get(package_type, set())
-            }
-            github_packages[package_type] = {
-                "ok": response.ok and bool(expected) and expected.issubset(available),
-                "endpoint": response.endpoint,
-                "status": response.status,
-                "message": response.message,
-                "expected_names": sorted(expected),
-                "available_names": sorted(available),
-            }
-    state["github_packages"] = {
-        "packages": github_packages,
-        "responses": github_results,
-        "identity_count": sum(
-            len(item.get("expected_names", [])) for item in github_packages.values()
-        ),
-        "all_resolved": bool(github_packages)
-        and all(item.get("ok") for item in github_packages.values()),
-    }
+    state["github_packages"]["responses"] = github_results
     return state
