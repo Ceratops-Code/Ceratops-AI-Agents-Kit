@@ -230,7 +230,7 @@ class DependencyFinalizationTests(unittest.TestCase):
             [("owner/one", 1), ("owner/one", 2), ("owner/two", 3)],
             review_blockers=[{
                 "scope": "pull_request", "repo": "owner/one", "pr": 1,
-                "check": "dependency_tree", "message": "unavailable",
+                "check": "pr_diff", "message": "Git read failed",
             }],
         )
         self.assertEqual(calls, [("owner/one", [2]), ("owner/two", [3])])
@@ -242,7 +242,7 @@ class DependencyFinalizationTests(unittest.TestCase):
         subset, calls = self.finalize_case(
             [(repo, 60), (repo, 61)], selected_urls=[*selected, other], finalize_urls=selected,
             review_blockers=[{"repo": repo, "pr": 60, "check": "registry_review", "message": "upstream unavailable"},
-                             {"repo": repo, "pr": 61, "check": "dependency_tree", "message": "lockfile missing"}],
+                             {"repo": repo, "pr": 61, "check": "pr_diff", "message": "Git read failed"}],
         )
         self.assertEqual(calls, [(repo, [60])])
         self.assertEqual(subset["selected_prs"], selected)

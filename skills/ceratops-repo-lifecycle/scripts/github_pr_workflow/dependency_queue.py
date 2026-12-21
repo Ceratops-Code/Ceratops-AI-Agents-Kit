@@ -20,7 +20,6 @@ from github_contract_engine.collectors.local_repository import (
 )
 from github_contract_engine.collectors.repository import collect_dependency_coverage
 from github_contract_engine.github_api import http_json, run_gh_api, run_gh_graphql
-from packaging.utils import canonicalize_name
 
 from .dependency_common import (
     RELEASE_BRANCH,
@@ -39,7 +38,6 @@ from .dependency_common import (
     write_json,
 )
 from .dependency_evidence import (
-    NPM_LOCKFILES,
     alert_registry_evidence,
     branch_freshness,
     dependency_resolution_evidence,
@@ -49,7 +47,7 @@ from .dependency_evidence import (
     fetch_pr_batch,
     minimum_patched_version,
     queued_repositories,
-    read_pr_dependency_changes,
+    read_pr_diff,
 )
 from .dependency_finalization import finalize
 
@@ -63,56 +61,6 @@ query($owner: String!, $repo: String!, $number: Int!) {
   }
 }
 """
-
-UPDATE_RISK_ORDER = {
-    "same_or_nonsemantic": 0,
-    "patch": 1,
-    "minor": 2,
-    "major": 3,
-    "unknown": 4,
-}
-
-
-def aggregate_update_type(updates: list[dict[str, Any]]) -> str:
-    """Return the most conservative update type in a grouped PR."""
-
-    return max(
-        (str(update.get("update_type") or "unknown") for update in updates),
-        key=lambda value: UPDATE_RISK_ORDER.get(value, UPDATE_RISK_ORDER["unknown"]),
-        default="unknown",
-    )
-
-
-def aggregate_package_evidence(
-    items: list[dict[str, Any]], field: str
-) -> dict[str, Any]:
-    """Keep grouped package evidence compact without masking member failures."""
-
-    projected = [
-        {
-            "package": item["update"].get("package"),
-            "declarations": [{"file": src["file"], "declaration": src["declaration"]} for src in item["update"].get("sources", [])],
-            **item[field],
-        }
-        for item in items
-    ]
-    statuses = {str(item.get("status") or "unavailable") for item in projected}
-    if statuses == {"ok"}:
-        status = "ok"
-    elif "blocked" in statuses:
-        status = "blocked"
-    else:
-        status = "unavailable"
-    return {"status": status, "items": projected}
-
-
-def package_failure_message(update: dict[str, Any], evidence: dict[str, Any]) -> str:
-    """Return one bounded package-qualified review failure."""
-
-    package = str(update["package"])
-    reason = evidence.get("error") or evidence.get("errors") or evidence.get("reason")
-    return f"{package}: {reason or 'evidence unavailable'}"[:360]
-
 
 def wait_for_dependency_rebases(
     details: dict[tuple[str, int], dict[str, Any]],
@@ -616,10 +564,6 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 }
             )
         enriched_prs = []
-        workspace_alerts = tuple((str(alert["manifest_path"]), str(alert["package"])) for alert in repo_alerts
-                                 if alert.get("package") and str(alert.get("ecosystem")).lower() in {"npm", "npm_and_yarn"}
-                                 and str(alert.get("manifest_path")).endswith("/package.json"))
-        prs_by_declaration: dict[tuple[str, str, str], set[int]] = defaultdict(set)
         for pr in repo_prs:
             number = pr.get("number")
             live = live_details.get((key, int(number))) if isinstance(number, int) else None
@@ -642,73 +586,23 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                     "message": ci_annotations.get("error") or "CI annotations unavailable",
                 })
             comparison: dict[str, Any] = (
-                read_pr_dependency_changes(pathlib.Path(str(checkout["path"])), base, head, workspace_alerts=workspace_alerts)
+                read_pr_diff(pathlib.Path(str(checkout["path"])), base, head)
                 if checkout.get("status") == "found" and live else
-                {"base": base, "head": head, "files": [], "updates": [], "errors": [{"error": "PR commits or checkout unavailable"}]}
+                {"base": base, "head": head, "files": [], "diff": {}, "errors": [{"error": "PR commits or checkout unavailable"}]}
             )
             if comparison.get("merge_base"):
                 comparison["github_diff_url"] = f"https://github.com/{full_name}/compare/{comparison['merge_base']}...{head}.diff"
-            updates: list[dict[str, Any]] = comparison.pop("updates")
-            lockfile_manifests = comparison.pop("lockfile_manifests", {})
             for read_error in comparison["errors"]:
                 repo_blockers.append({
-                    "repo": full_name, "pr": number, "check": "pr_dependency_changes",
+                    "repo": full_name, "pr": number, "check": "pr_diff",
                     "message": f"{read_error.get('file', 'PR commits')}: {read_error['error']}", "evidence": read_error,
                 })
 
-            update_evidence = []
-            for update in updates:
-                # A grouped PR can change different packages in different manifests.
-                if update["dependency_kind"] != "runtime":
-                    package = update["package"]
-                    if update["ecosystem"] in {"npm", "github-actions"}:
-                        package = package.lower()
-                    for source in update["sources"]:
-                        source_path = source["file"]
-                        for manifest_path in (source_path, *lockfile_manifests.get(source_path, ())):
-                            prs_by_declaration[(manifest_path, update["ecosystem"], package)].add(pr["number"])
-                dependency_tree_item = update.pop("dependency_tree")
-                if dependency_tree_item.get("status") != "ok":
-                    repo_blockers.append(
-                        {
-                            "repo": full_name,
-                            "pr": number,
-                            "check": "dependency_tree_review",
-                            "message": package_failure_message(
-                                update, dependency_tree_item
-                            ),
-                        }
-                    )
-                update_evidence.append(
-                    {
-                        "update": update,
-                        "dependency_tree": dependency_tree_item,
-                    }
-                )
-
-            if len(update_evidence) == 1:
-                update_summary = update_evidence[0]["update"]
-                dependency_tree = update_evidence[0]["dependency_tree"]
-            else:
-                update_summary = {
-                    "grouped": bool(updates),
-                    "package_count": len(updates),
-                    "updates": updates,
-                    "update_type": aggregate_update_type(updates),
-                }
-                dependency_tree = aggregate_package_evidence(
-                    update_evidence, "dependency_tree"
-                )
-            update_types = {
-                str(update.get("update_type") or "unknown") for update in updates
-            }
             enriched_prs.append(
                 {
                     **pr,
                     "live": live,
                     "dependency_comparison": comparison,
-                    "update": update_summary,
-                    "dependency_tree": dependency_tree,
                     "ci_annotations": ci_annotations,
                     "decision_gates": {
                         "ci_warning_review_required": bool(
@@ -717,37 +611,17 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                         "rebase_repair_required": (
                             as_object(live.get("rebase_wait")).get("status") == "timed_out"
                         ),
-                        "compatibility_review_required": bool(
-                            not updates or update_types & {"major", "unknown"}
-                        ),
-                        "api_review_required": "major" in update_types,
                         "exact_ci_available": ci.get("status") == "ok",
                         "archived_report_only": archived,
                     },
                 }
             )
-        candidates_by_alert: dict[int, list[int]] = {}
         repo_pr_numbers = {pr["number"] for pr in repo_prs if isinstance(pr.get("number"), int)}
         owner, _, slug = full_name.partition("/")
-        aliases = {"npm_and_yarn": "npm", "pypi": "pip", "pipenv": "pip", "python": "pip",
-                   "actions": "github-actions", "github_actions": "github-actions"}
-        for alert in repo_alerts:
-            ecosystem = str(alert.get("ecosystem") or "").lower()
-            ecosystem = aliases.get(ecosystem, ecosystem)
-            name = str(alert.get("package") or "")
-            if ecosystem == "pip":
-                name = canonicalize_name(name)
-            elif ecosystem in {"npm", "github-actions"}:
-                name = name.lower()
-            manifest = pathlib.PurePosixPath(str(alert.get("manifest_path") or ""))
-            paths = {str(manifest)}
-            if ecosystem == "npm" and manifest.name == "package.json":
-                paths.update(str(manifest.parent / lock) for lock in NPM_LOCKFILES)
-            elif ecosystem == "pip" and manifest.name == "pyproject.toml":
-                paths.update(str(manifest.parent / lock) for lock in ("uv.lock", "poetry.lock"))
-            matches = {number for path in paths for number in prs_by_declaration.get((path, ecosystem, name), ())}
-            if repo_pr_numbers:
-                # GitHub's link also identifies PRs that replace a dependency or change a different manifest.
+        # Only GitHub establishes a link. A shared file or package name does
+        # not establish that a PR fixes a particular advisory.
+        if repo_pr_numbers:
+            for alert in repo_alerts:
                 try:
                     response = run_gh_graphql(ALERT_UPDATE_QUERY, {"owner": owner, "repo": slug, "number": alert["number"]},
                                               f"{full_name} Dependabot alert #{alert['number']}")
@@ -760,14 +634,10 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                     if (record.get("state") == "OPEN" and isinstance(number, int)
                             and str(as_object(linked.get("baseRepository")).get("nameWithOwner")).casefold() == key):
                         alert["linked_pull_request"] = number
-                        if number in repo_pr_numbers:
-                            matches.add(number)
                 except (OSError, ValueError, subprocess.SubprocessError, WorkflowError) as exc:
                     alert["link_lookup_error"] = str(exc)
-            if matches:
-                candidates_by_alert[alert["number"]] = sorted(matches)
         if selection:
-            repo_alerts = [alert for alert in repo_alerts if alert["number"] in candidates_by_alert]
+            repo_alerts = [alert for alert in repo_alerts if alert.get("linked_pull_request") in repo_pr_numbers]
             alerts_by_repo[key] = repo_alerts
         enriched_alerts = []
         configuration = dependency_configurations.get(key, {"status": "not_configured"})
@@ -781,7 +651,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
         default_source = (
             fetch_default_branch_head(full_name, repo.get("default_branch"))
             if scope_known and checkout.get("status") == "found" and any(
-                alert.get("manifest_path") in coverage["owned_files"] and alert["number"] not in candidates_by_alert
+                alert.get("manifest_path") in coverage["owned_files"] and alert.get("linked_pull_request") not in repo_pr_numbers
                 for alert in repo_alerts
             ) else None
         )
@@ -790,7 +660,8 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
         alert_trees: dict[tuple[str, str, str], dict[str, Any]] = {}
         for alert in repo_alerts:
             alert_number = alert.get("number")
-            candidates = candidates_by_alert.get(alert_number, []) if isinstance(alert_number, int) else []
+            linked_number = alert.get("linked_pull_request")
+            candidates = [linked_number] if linked_number in repo_pr_numbers else []
             owned = str(alert.get("manifest_path") or "") in coverage["owned_files"]
             if not scope_known or not owned:
                 disposition = "ownership_unknown" if not scope_known else "upstream_maintenance"

@@ -240,17 +240,14 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
 
     monkeypatch.setattr(queue, "fetch_ci_annotations", messages)
 
-    def comparison(checkout: pathlib.Path, base: str, head: str, **alert_context: Any):
+    def comparison(checkout: pathlib.Path, base: str, head: str):
         assert base == new["base_oid"] and head == new["head_oid"]
-        assert order in (["wait", "ci"], ["wait", "ci", "tree"])
-        order.append("tree")
-        return {"base": base, "head": head, "errors": [], "files": ["package.json"], "updates": [{
-            "package": "demo", "ecosystem": "npm", "dependency_kind": "package", "change": "updated",
-            "current_version": "1.0.0", "target_version": "1.0.1", "update_type": "patch", "sources": [],
-            "dependency_tree": {"status": "ok", "commit": head, "sources": []},
-        }]}
+        assert order in (["wait", "ci"], ["wait", "ci", "diff"])
+        order.append("diff")
+        return {"base": base, "head": head, "errors": [], "files": ["package.json"],
+                "diff": {"encoding": "utf-8", "content": "committed patch"}}
 
-    monkeypatch.setattr(queue, "read_pr_dependency_changes", comparison)
+    monkeypatch.setattr(queue, "read_pr_diff", comparison)
     monkeypatch.setattr(queue, "emit_result", lambda *_: None)
     monkeypatch.setattr(queue, "apply_dependency_pr_policy", lambda *_, **__: pytest.fail(
         "Standalone review must not retarget without explicit authorization.",
@@ -299,7 +296,7 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
     assert payload["outcome"]["queue_present"] == has_prs
     assert payload["outcome"]["attention_required"] == (has_prs or payload["outcome"]["blocked"])
     assert payload["outcome"]["routine"] == (not has_prs and not payload["outcome"]["blocked"])
-    assert order == ["wait"] + (["ci"] if has_prs else []) + ["tree"] * count
+    assert order == ["wait"] + (["ci"] if has_prs else []) + ["diff"] * count
     assert payload["summary"]["open_dependency_prs"] == count
     assert payload["summary"]["open_renovate_prs"] == int(has_prs and bot_state in {"renovate", "renovate_clean"})
     if bot_state not in {"absent", "unavailable"}:
@@ -447,8 +444,8 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
 
 
 @pytest.mark.parametrize("case", ["runtime", "npm", "lock_only", "action", "gradle", "check_summary",
-                                  "malformed_summary", "unsupported", "malformed"])
-def test_dependency_changes_follow_pr_commits(tmp_path, monkeypatch, case):
+                                  "malformed_summary", "unsupported", "malformed", "android_library", "org_json"])
+def test_dependency_review_preserves_exact_pr_diff(tmp_path, monkeypatch, case):
     evidence = load_pr_workflow_module(monkeypatch, "dependency_evidence")
     checkout = tmp_path / "checkout"
     old: dict[str, str] = {}
@@ -484,6 +481,12 @@ def test_dependency_changes_follow_pr_commits(tmp_path, monkeypatch, case):
                 f"distributionUrl=https\\://services.gradle.org/distributions/gradle-{version}-bin.zip\n"
                 + "distributionSha256Sum=" + "a" * 64 + "\n")
             files["gradle/wrapper/gradle-wrapper.jar"] = "fixture" + version
+        elif case == "android_library":
+            version = "9.1.1" if after else "9.1.0"
+            files["build.gradle.kts"] = f'plugins {{ id("com.android.library") version "{version}" apply false }}\n'
+        elif case == "org_json":
+            version = "20250517" if after else "20250107"
+            files["app/build.gradle.kts"] = f'dependencies {{ implementation("org.json:json:{version}") }}\n'
         else:
             files["package.json"] = '{"devDependencies":{"demo":"1.0.' + ("1" if after else "0") + '"}}'
             if case == "unsupported":
@@ -509,103 +512,85 @@ def test_dependency_changes_follow_pr_commits(tmp_path, monkeypatch, case):
     tip = _git_output(checkout, "rev-parse", "HEAD")
     (checkout / next(iter(old))).write_text("unrelated local edits")
     for _ in range(2):
-        result = evidence.read_pr_dependency_changes(checkout, tip, head)
+        result = evidence.read_pr_diff(checkout, tip, head)
         assert (result["base"], result["merge_base"], result["head"]) == (tip, base, head)
         assert "base-only.lock" not in result["files"]
         assert result["diff"]["encoding"] == "utf-8"
         patch = result["diff"]["content"]
         assert all(f"b/{path}" in patch for path in result["files"])
         assert "base-only.lock" not in patch and "unrelated local edits" not in patch
-        updates = result["updates"]
-        if case in {"malformed", "malformed_summary", "unsupported"}:
-            assert len(result["errors"]) == 1
-            assert result["errors"][0]["file"] == (
-                "future.lock" if case == "unsupported" else ".ceratops/check_summary.json"
-                if case == "malformed_summary" else "package.json")
-            assert [row["package"] for row in updates] == ([] if case == "malformed" else ["demo"])
-            continue
         assert result["errors"] == []
-        if case == "runtime":
-            assert len(updates) == 2
-            assert {(row["package"], row["dependency_kind"], row["update_type"], row["current_version"],
-                     row["target_version"]) for row in updates} == {("python", "runtime", "minor", "3.14", "3.15")}
-            assert {(source["file"], source["declaration"], source["before"], source["after"])
-                    for row in updates for source in row["sources"]} == {
-                ("scripts/pyproject.toml", "project.requires-python", ">=3.14,<3.15", ">=3.15,<3.16"),
-                (".github/workflows/release.yml", "jobs.build.steps[actions/setup-python#1].with.python-version", "3.14", "3.15")}
-        elif case in {"npm", "lock_only"}:
-            assert {row["package"]: row["update_type"] for row in updates} == {
-                "@types/node": "patch", "@types/react": "patch", "vite": "minor", "vitest": "patch"}
-            assert len(updates) == 4
-            for update in updates:
-                assert update["dependency_kind"] == "package"
-                assert {source["file"] for source in update["sources"]} == set(result["files"])
-                if case == "lock_only" and update["package"] == "vite":
-                    pnpm = next(row for row in update["dependency_tree"]["sources"] if row["file"].endswith("pnpm-lock.yaml"))
-                    assert {item["version"] for item in pnpm["matches"]} == {"7.0.0", "8.4.0"}
-        elif case == "check_summary":
-            assert [(row["package"], row["update_type"]) for row in updates] == [("demo", "patch")]
-        else:
-            assert [(row["package"], row["update_type"]) for row in updates] == (
-                [("actions/checkout", "major")] if case == "action" else [("gradle-wrapper", "patch")])
-    if case not in {"malformed", "malformed_summary", "unsupported"}:
-        # These are real changes in Git. Only the GitHub PR, CI and queue
-        # transport are fixtures. Any extra release lookup fails the review.
-        queue = load_pr_workflow_module(monkeypatch, "dependency_queue")
-        pr = {"repo": "owner/repo", "number": 1}
-        live = {("owner/repo", 1): {"head_oid": head, "base_oid": tip, "base_ref": "integ", "state": "OPEN",
-                                    "author": "renovate[bot]" if case == "runtime" else "dependabot[bot]"}}
-        snapshot: dict[str, Any] = {"outcome": {"blocked": False}, "open_dependabot_prs": [pr]}
-        if case == "lock_only":
-            snapshot["open_dependabot_alerts"] = [{"repo": "owner/repo", "number": 11, "package": "vite", "ecosystem": "npm",
-                "manifest_path": root + "pnpm-lock.yaml", "patched_versions": None, "vulnerable_version_range": "<9.0.0"}]
-        graphql = Mock(return_value=SimpleNamespace(ok=False, data=None, message="alert link unavailable"))
-        monkeypatch.setattr(queue, "run_gh_graphql", graphql)
-        monkeypatch.setattr(queue, "refresh_snapshot", Mock(return_value=(snapshot, subprocess.CompletedProcess([], 0))))
-        monkeypatch.setattr(queue, "fetch_pr_batch", Mock(return_value=(live, [])))
-        monkeypatch.setattr(queue, "wait_for_dependency_rebases", Mock(return_value=(live, [])))
-        monkeypatch.setattr(queue, "queued_repositories", Mock(return_value=[{"repo": "owner/repo"}]))
-        monkeypatch.setattr(queue, "resolve_checkout", Mock(return_value={"status": "found", "path": str(checkout)}))
-        ci = Mock(return_value={"status": "ok"})
-        monkeypatch.setattr(queue, "exact_ci_evidence", ci)
-        monkeypatch.setattr(queue, "fetch_ci_annotations", Mock(return_value={"status": "ok", "counts": {"warning": 0, "failure": 0}}))
-        monkeypatch.setattr(queue, "alert_registry_evidence", Mock(side_effect=AssertionError("PR requested alert metadata")))
-        monkeypatch.setattr(evidence, "fetch_url_json", Mock(side_effect=AssertionError("PR contacted a registry")))
-        report = tmp_path / "review.json"
-        argv = ["review", "--org", "owner", "--snapshot-helper", str(tmp_path / "snapshot.py"),
-                "--snapshot", str(tmp_path / "snapshot.json"), "--output", str(report)]
-        assert queue.main(argv) == 0
-        reviewed = json.loads(report.read_text())
-        ci.assert_called_once_with(checkout)
-        assert reviewed["blockers"] == []
-        item = reviewed["repositories"][0]["pull_requests"][0]
-        assert item["live"]["head_oid"] == head and item["decision_gates"]["exact_ci_available"]
-        assert item["dependency_tree"]["status"] == "ok" and "registry" not in item
-        assert item["dependency_comparison"]["diff"] == result["diff"]
-        assert item["dependency_comparison"]["github_diff_url"].endswith(f"/compare/{base}...{head}.diff")
-        if case == "lock_only":
-            observed = reviewed["repositories"][0]["alerts"][0]
-            assert observed["link_lookup_error"] == "alert link unavailable"
+        assert set(result["files"]) == {path for path in new if new[path] != old[path]}
+        if case in {"android_library", "org_json"}:
+            name = "com.android.library" if case == "android_library" else "org.json:json"
+            assert name in patch
+            assert any(line.startswith("+") and name in line for line in patch.splitlines())
+            assert any(line.startswith("-") and name in line for line in patch.splitlines())
+
+    # These are real changes in Git. Only the GitHub PR, CI and queue
+    # transport are fixtures. Any extra release lookup fails the review.
+    queue = load_pr_workflow_module(monkeypatch, "dependency_queue")
+    pr = {"repo": "owner/repo", "number": 1}
+    live = {("owner/repo", 1): {"head_oid": head, "base_oid": tip, "base_ref": "integ", "state": "OPEN",
+                                "author": "renovate[bot]" if case == "runtime" else "dependabot[bot]"}}
+    snapshot: dict[str, Any] = {"outcome": {"blocked": False}, "open_dependabot_prs": [pr]}
+    if case == "lock_only":
+        snapshot["open_dependabot_alerts"] = [{"repo": "owner/repo", "number": 11, "package": "vite", "ecosystem": "npm",
+            "manifest_path": root + "pnpm-lock.yaml", "patched_versions": None, "vulnerable_version_range": "<9.0.0"}]
+    linked = {"number": 1, "baseRepository": {"nameWithOwner": "owner/repo"}}
+    graphql = Mock(return_value=SimpleNamespace(ok=True, data={"data": {"repository": {"vulnerabilityAlert": {
+        "state": "OPEN", "dependabotUpdate": {"pullRequest": linked},
+    }}}}))
+    monkeypatch.setattr(queue, "dependency_resolution_evidence", Mock(side_effect=AssertionError("PR requested an alert tree")))
+    monkeypatch.setattr(queue, "run_gh_graphql", graphql)
+    monkeypatch.setattr(queue, "refresh_snapshot", Mock(return_value=(snapshot, subprocess.CompletedProcess([], 0))))
+    monkeypatch.setattr(queue, "fetch_pr_batch", Mock(return_value=(live, [])))
+    monkeypatch.setattr(queue, "wait_for_dependency_rebases", Mock(return_value=(live, [])))
+    monkeypatch.setattr(queue, "queued_repositories", Mock(return_value=[{"repo": "owner/repo"}]))
+    monkeypatch.setattr(queue, "resolve_checkout", Mock(return_value={"status": "found", "path": str(checkout)}))
+    ci = Mock(return_value={"status": "ok"})
+    monkeypatch.setattr(queue, "exact_ci_evidence", ci)
+    monkeypatch.setattr(queue, "fetch_ci_annotations", Mock(return_value={"status": "ok", "counts": {"warning": 0, "failure": 0}}))
+    monkeypatch.setattr(queue, "alert_registry_evidence", Mock(side_effect=AssertionError("PR requested alert metadata")))
+    monkeypatch.setattr(evidence, "fetch_url_json", Mock(side_effect=AssertionError("PR contacted a registry")))
+    report = tmp_path / "review.json"
+    argv = ["review", "--org", "owner", "--snapshot-helper", str(tmp_path / "snapshot.py"),
+            "--snapshot", str(tmp_path / "snapshot.json"), "--output", str(report)]
+    assert queue.main(argv) == 0
+    reviewed = json.loads(report.read_text())
+    ci.assert_called_once_with(checkout)
+    assert reviewed["blockers"] == []
+    item = reviewed["repositories"][0]["pull_requests"][0]
+    assert item["live"]["head_oid"] == head and item["decision_gates"]["exact_ci_available"]
+    assert "update" not in item and "dependency_tree" not in item and "registry" not in item
+    assert set(item["decision_gates"]) == {
+        "ci_warning_review_required", "rebase_repair_required", "exact_ci_available", "archived_report_only",
+    }
+    assert item["dependency_comparison"]["diff"] == result["diff"]
+    assert item["dependency_comparison"]["github_diff_url"].endswith(f"/compare/{base}...{head}.diff")
+    if case == "lock_only":
+        observed = reviewed["repositories"][0]["alerts"][0]
+        assert observed["linked_pull_request"] == 1
+        assert observed["review"]["candidate_pull_requests"] == [1]
+        assert observed["review"]["disposition"] == "fix_pr_review"
+        # The replacement appears only in GitHub's alert-to-PR link. Its package is absent from the PR.
+        snapshot["open_dependabot_alerts"][0].update(package="retired-library", manifest_path="previous/future.lock")
+        monkeypatch.setattr(queue, "run_gh_api", Mock(side_effect=AssertionError("unexpected GitHub activity request")))
+        for _ in range(2):
+            assert queue.main(argv) == 0
+            response = json.loads(report.read_text())
+            assert not response["blockers"]
+            observed = response["repositories"][0]["alerts"][0]
+            assert observed["linked_pull_request"] == 1
             assert observed["review"]["candidate_pull_requests"] == [1]
             assert observed["review"]["disposition"] == "fix_pr_review"
-            # The replacement appears only in GitHub's alert-to-PR link. Its package is absent from the PR.
-            snapshot["open_dependabot_alerts"][0].update(package="retired-library", manifest_path="previous/future.lock")
-            linked = {"number": 1, "baseRepository": {"nameWithOwner": "owner/repo"}}
-            graphql.return_value = SimpleNamespace(ok=True, data={"data": {"repository": {"vulnerabilityAlert": {
-                "state": "OPEN", "dependabotUpdate": {"pullRequest": linked},
-            }}}})
-            monkeypatch.setattr(queue, "run_gh_api", Mock(side_effect=AssertionError("unexpected GitHub activity request")))
-            for _ in range(2):
-                assert queue.main(argv) == 0
-                response = json.loads(report.read_text())
-                assert not response["blockers"]
-                observed = response["repositories"][0]["alerts"][0]
-                assert observed["linked_pull_request"] == 1
-                assert observed["review"]["candidate_pull_requests"] == [1]
-                assert observed["review"]["disposition"] == "fix_pr_review"
-                assert response["repositories"][0]["pull_requests"][0]["live"]["head_oid"] == head
-    missing = evidence.read_pr_dependency_changes(checkout, "", head)
-    assert missing["errors"] and missing["updates"] == []
+            assert response["repositories"][0]["pull_requests"][0]["live"]["head_oid"] == head
+    missing = evidence.read_pr_diff(checkout, "", head)
+    assert missing["errors"] and not missing["diff"]
+    live[("owner/repo", 1)]["base_oid"] = ""
+    assert queue.main(argv) == 0
+    blocked = json.loads(report.read_text())
+    assert [(reason["pr"], reason["check"]) for reason in blocked["blockers"]] == [(1, "pr_diff")]
 
 
 @pytest.mark.parametrize(
@@ -819,9 +804,7 @@ def test_gradle_registry_checks_exact_release_and_repeats_after_interruption(
         return Response(attempts)
 
     monkeypatch.setattr(evidence.urllib.request, "urlopen", open_metadata)
-    update = {"package": "gradle-wrapper", "ecosystem": "gradle", "target_version": "9.8.1",
-              "update_type": evidence.update_type("9.8.0", "9.8.1")}
-    assert update["ecosystem"] == "gradle" and update["update_type"] == "patch"
+    update = {"package": "gradle-wrapper", "ecosystem": "gradle", "target_version": "9.8.1"}
     interruptions = {"before_response", "during_read", "after_read"}
     for attempt in range(2):
         result = evidence.alert_registry_evidence(update)

@@ -116,15 +116,14 @@ first.
   update PRs.
 - Treat Dependabot or Renovate PRs as first-class queue items even when no
   security alert is open.
-- The review compares the PR's changed files at its common ancestor with the base
-  branch and at its exact head. Each update names its file, declaration, old and
-  new values, and whether it changes a runtime, package, action or tool. The
-  version change (major, minor or patch) is reported separately. Read failures
-  and unsupported files appear as blockers for that PR. Give the model the exact
-  PR diff for its scope, test and readiness review. Report the PR GitHub links
-  to an alert and any candidate PRs that change the affected dependency. Apply
-  the usual release checks to selected PRs. Report the alert's status from
-  GitHub after the change reaches the default branch.
+- Read the Git diff from the common ancestor of the PR and its base to the
+  reviewed head. Use the diff, GitHub alerts and check results to assess what
+  changed, compatibility risks and the tests needed. The helper reports the
+  exact patch and any Git read failure. A readable patch can be reviewed in
+  any file format.
+- Report GitHub's alert links separately from any fixes you infer from the
+  diff. Apply the usual release checks to selected PRs and report the alert's
+  status from GitHub after publication.
 - For each queued PR or alert, capture whether it is security-linked or routine,
   severity, affected package or action, ecosystem, path, patched or target
   versions, update size, exploitability, reachability when relevant, branch
