@@ -759,7 +759,9 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
     final = root / "dependabot-repository-finalize.json"
     options = ["--output", str(selected)] if custom else []
     if phase == "finalize":
-        options += ["--approved-pr", "https://github.com/scope-owner/repo/pull/1", "--admin", "--wait-seconds", "7"]
+        options += ["--approved-pr", "https://github.com/scope-owner/repo/pull/1", "--wait-seconds", "7"]
+        assert call(phase, *options, "--admin") == 2
+        assert json.loads(selected.read_text())["failure"]["exit_code"] == 2
     elif custom:
         options.append("--retarget-dependency-prs")
     def handler(args: argparse.Namespace) -> int:
@@ -768,7 +770,7 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
         assert args.snapshot == root / "dependabot-repository-queue-snapshot.json"
         assert not selected.exists() and not queue.failure_partial_path(selected).exists()
         if phase == "finalize":
-            assert args.admin and args.wait_seconds == 7 and len(args.approved_pr) == 1
+            assert not hasattr(args, "admin") and args.wait_seconds == 7 and len(args.approved_pr) == 1
             assert args.sync_helper == root / "sync-local-repo-checkouts.py"
         else:
             assert not final.exists()

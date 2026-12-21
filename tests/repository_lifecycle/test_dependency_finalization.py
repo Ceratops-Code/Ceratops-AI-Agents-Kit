@@ -103,7 +103,7 @@ class DependencyFinalizationTests(unittest.TestCase):
             args = argparse.Namespace(
                 pr=finalize_urls or [],
                 approved_pr=finalize_urls or [f"https://github.com/{repo}/pull/{number}" for repo, number in approved],
-                org=None, admin=False, merge_method="auto", wait_seconds=0, interval_seconds=1,
+                org=None, merge_method="auto", wait_seconds=0, interval_seconds=1,
                 task_name="review", include_unpublished_release=[], workspace_root=root,
                 snapshot_helper=root / "snapshot.py", sync_helper=root / "sync.py",
                 review=review_path, snapshot=snapshot, sync_output=root / "sync.json", output=output,
@@ -281,14 +281,14 @@ class DependencyFinalizationTests(unittest.TestCase):
             {"repo": "owner/repo", "pr": n, "checkout": str(ROOT), "approved_head": str(n) * 40}
             for n in (1, 2)
         ]
-        options = argparse.Namespace(admin=False, wait_seconds=600, interval_seconds=15)
+        options = argparse.Namespace(wait_seconds=600, interval_seconds=15)
         for _ in range(2):
             entered = threading.Barrier(2, timeout=5)
 
             def review(repo, number, checkout, expected_head, *, barrier=entered, **kwargs):
                 self.assertEqual((repo, checkout, expected_head),
                                  ("owner/repo", ROOT, str(number) * 40))
-                self.assertEqual(kwargs, {"admin": False, "wait_seconds": 600, "interval_seconds": 15})
+                self.assertEqual(kwargs, {"wait_seconds": 600, "interval_seconds": 15})
                 # A serial caller cannot reach the second source before timeout.
                 barrier.wait()
                 return {"head_oid": expected_head}
@@ -298,19 +298,29 @@ class DependencyFinalizationTests(unittest.TestCase):
             self.assertEqual(reviewed, {"owner/repo": items})
             self.assertEqual(blockers, [])
 
-    def test_source_review_delegates_admin_policy_without_merging(self):
+    def test_source_review_requires_ordinary_readiness_without_merging(self):
         head = "a" * 40
         url = "https://github.com/owner/repo/pull/1"
-        for admin in (False, True):
-            with (
-                self.subTest(admin=admin),
-                mock.patch.object(merge, "_validate_readiness", return_value={"head_oid": head, "base": "integ"}) as gate,
-                mock.patch.object(codex_review, "wait_for_codex_threads", return_value={"head_oid": head}),
-                mock.patch.object(flow, "run_command") as command,
-            ):
-                flow.review_dependency_source("owner/repo", 1, ROOT, head, admin=admin, wait_seconds=0, interval_seconds=1)
-                self.assertEqual(gate.call_args_list, [mock.call(url, ROOT, allow_admin_review_bypass=admin)] * 2)
-                command.assert_not_called()
+        with (
+            mock.patch.object(merge, "_validate_readiness", return_value={"head_oid": head, "base": "integ"}) as gate,
+            mock.patch.object(codex_review, "wait_for_codex_threads", return_value={"head_oid": head}),
+            mock.patch.object(flow, "run_command") as command,
+        ):
+            flow.review_dependency_source("owner/repo", 1, ROOT, head, wait_seconds=0, interval_seconds=1)
+            self.assertEqual(gate.call_args_list, [mock.call(url, ROOT, allow_admin_review_bypass=False)] * 2)
+            command.assert_not_called()
+
+        live = {"state": "OPEN", "mergeable": "MERGEABLE", "merge_state": "BLOCKED"}
+        policy = {"viewerPermission": "ADMIN"}
+        for review, reason in (("REVIEW_REQUIRED", "review_required"), ("CHANGES_REQUESTED", "changes_requested")):
+            self.assertEqual(
+                flow.readiness_reasons({**live, "review_decision": review}, policy),
+                sorted(["merge_state:blocked", reason]),
+            )
+        self.assertEqual(
+            flow.readiness_reasons({**live, "checks": [{"name": "CI", "classification": "failed"}]}, policy),
+            ["checks_failed", "merge_state:blocked"],
+        )
 
     def test_source_review_checks_the_exact_head_before_and_after_wait(self):
         head = "a" * 40
@@ -321,7 +331,7 @@ class DependencyFinalizationTests(unittest.TestCase):
             mock.patch.object(codex_review, "wait_for_codex_threads", return_value={"head_oid": head}),
             self.assertRaisesRegex(flow.WorkflowError, "changed during"),
         ):
-            flow.review_dependency_source("owner/repo", 1, ROOT, head, admin=False, wait_seconds=0, interval_seconds=1)
+            flow.review_dependency_source("owner/repo", 1, ROOT, head, wait_seconds=0, interval_seconds=1)
 
     def test_source_review_does_not_accept_active_codex_threads(self):
         head = "a" * 40
@@ -332,7 +342,7 @@ class DependencyFinalizationTests(unittest.TestCase):
             }),
             self.assertRaisesRegex(flow.WorkflowError, "active Codex"),
         ):
-            flow.review_dependency_source("owner/repo", 1, ROOT, head, admin=False, wait_seconds=0, interval_seconds=1)
+            flow.review_dependency_source("owner/repo", 1, ROOT, head, wait_seconds=0, interval_seconds=1)
 
     def test_source_review_preserves_required_conversation_resolution(self):
         head = "a" * 40
@@ -344,7 +354,7 @@ class DependencyFinalizationTests(unittest.TestCase):
             mock.patch.object(readiness, "review_thread_resolution_required", return_value=True),
             self.assertRaisesRegex(flow.WorkflowError, "unresolved required"),
         ):
-            flow.review_dependency_source("owner/repo", 1, ROOT, head, admin=False, wait_seconds=0, interval_seconds=1)
+            flow.review_dependency_source("owner/repo", 1, ROOT, head, wait_seconds=0, interval_seconds=1)
 
     def test_child_failure_retains_invocation_exit_and_both_streams(self):
         with (

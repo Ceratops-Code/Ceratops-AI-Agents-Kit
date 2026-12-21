@@ -104,7 +104,7 @@ def check_summary(live: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def readiness_reasons(live: dict[str, Any], policy: dict[str, Any], admin: bool) -> list[str]:
+def readiness_reasons(live: dict[str, Any], policy: dict[str, Any]) -> list[str]:
     reasons: list[str] = []
     if str(live.get("state") or "").upper() in {"MERGED", "CLOSED"}:
         # Publication requires Git ancestry for a terminal PR. Only an open
@@ -124,12 +124,10 @@ def readiness_reasons(live: dict[str, Any], policy: dict[str, Any], admin: bool)
     review = str(live.get("review_decision") or "").upper()
     if review == "CHANGES_REQUESTED":
         reasons.append("changes_requested")
-    elif review == "REVIEW_REQUIRED" and not admin:
+    elif review == "REVIEW_REQUIRED":
         reasons.append("review_required")
     merge_state = str(live.get("merge_state") or "").upper()
-    if merge_state in TERMINAL_MERGE_STATES and not (
-        merge_state == "BLOCKED" and admin and not checks["failed"] and not checks["pending"]
-    ):
+    if merge_state in TERMINAL_MERGE_STATES:
         reasons.append(f"merge_state:{merge_state.lower()}")
     if policy.get("isArchived"):
         reasons.append("repository_archived")
@@ -143,7 +141,6 @@ def fingerprint(
     number: int,
     live: dict[str, Any],
     policy: dict[str, Any],
-    admin: bool,
     reasons: list[str],
 ) -> str:
     state = {
@@ -166,7 +163,6 @@ def fingerprint(
                 "viewerPermission",
             )
         },
-        "admin": admin,
         "reasons": reasons,
     }
     canonical = json.dumps(state, separators=(",", ":"), sort_keys=True)
@@ -230,20 +226,20 @@ def merge_helper_directory() -> pathlib.Path:
 
 def review_dependency_source(
     repo: str, number: int, checkout: pathlib.Path, expected_head: str,
-    *, admin: bool, wait_seconds: int, interval_seconds: int,
+    *, wait_seconds: int, interval_seconds: int,
 ) -> dict[str, Any]:
     """Apply the merge action's read-only gates without merging the bot branch."""
     from . import codex_review, merge, readiness
 
     url = f"https://github.com/{repo}/pull/{number}"
-    first = merge._validate_readiness(url, checkout, allow_admin_review_bypass=admin)
+    first = merge._validate_readiness(url, checkout, allow_admin_review_bypass=False)
     if first.get("head_oid") != expected_head or first.get("base") != RELEASE_BRANCH:
         raise WorkflowError("dependency PR head or release target changed before its review gate")
     review = codex_review.wait_for_codex_threads(
         url, repo, wait_seconds=wait_seconds, interval_seconds=interval_seconds,
         authors=codex_review.DEFAULT_CODEX_AUTHORS, cwd=checkout,
     )
-    final = merge._validate_readiness(url, checkout, allow_admin_review_bypass=admin)
+    final = merge._validate_readiness(url, checkout, allow_admin_review_bypass=False)
     if final.get("base") != RELEASE_BRANCH or any(
         item.get("head_oid") != expected_head for item in (review, final)
     ):
@@ -281,7 +277,7 @@ def review_dependency_batches(
         pending = [executor.submit(
             review_dependency_source, item["repo"], item["pr"],
             pathlib.Path(item["checkout"]), item["approved_head"],
-            admin=args.admin, wait_seconds=args.wait_seconds,
+            wait_seconds=args.wait_seconds,
             interval_seconds=args.interval_seconds,
         ) for item in candidates]
         # Keep output ordering stable while the independent reads run together.
@@ -749,8 +745,8 @@ def finalize(args: argparse.Namespace) -> int:
             blockers.append(head_blocker)
             results.append({**head_blocker, "status": "blocked"})
             continue
-        reasons = readiness_reasons(live, policy, args.admin)
-        current_fingerprint = fingerprint(repo, number, live, policy, args.admin, reasons)
+        reasons = readiness_reasons(live, policy)
+        current_fingerprint = fingerprint(repo, number, live, policy, reasons)
         if reasons and previous.get(key) == current_fingerprint:
             item = {
                 "repo": repo,
@@ -794,8 +790,8 @@ def finalize(args: argparse.Namespace) -> int:
                 results.append({**head_blocker, "status": "blocked"})
                 live = None
                 break
-            reasons = readiness_reasons(live, policy, args.admin)
-            current_fingerprint = fingerprint(repo, number, live, policy, args.admin, reasons)
+            reasons = readiness_reasons(live, policy)
+            current_fingerprint = fingerprint(repo, number, live, policy, reasons)
         if live is None:
             continue
         if reasons:

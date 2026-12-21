@@ -26,13 +26,13 @@ first.
 - (D) Dependency-queue finalization: `python -m github_pr_workflow
   dependency-finalize --snapshot-helper PATH --sync-helper PATH
   --review PATH --snapshot PATH --sync-output PATH --output PATH
-  [--pr PR_URL] [--approved-pr PR] [--admin]`
+  [--pr PR_URL] [--approved-pr PR]`
 - (D) Automation review, from this skill's root:
   `python scripts/github_pr_workflow/__main__.py dependency-review
   --automation-dir PATH [--pr PR_URL]`.
 - (D) Automation finalization, from this skill's root:
   `python scripts/github_pr_workflow/__main__.py dependency-finalize
-  --automation-dir PATH [--pr PR_URL] [--approved-pr PR] [--admin]`.
+  --automation-dir PATH [--pr PR_URL] [--approved-pr PR]`.
 - `PATH` is the caller's installed automation directory. The entrypoint
   reads its repository-scope configuration and binds its independent adapters;
   explicit options override defaults. It owns current-report retirement and
