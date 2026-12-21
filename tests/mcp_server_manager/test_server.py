@@ -303,12 +303,15 @@ def test_installed_codex_refresh_without_desktop_patch(gateway_client, refresh_e
         pending = client.send("mcpServer/tool/call", {"threadId": thread_id, "server": "fixture",
                               "tool": "hold", "arguments": {"started": str(started), "release": str(release)}})
         fixture.wait_path(started)
+        # Wait for receipt of the MCP method. The next model request below
+        # proves whether Codex refreshed its catalog.
+        notification = "notifications/tools/list_changed"
         for target in ("2.0.0", "1.0.0", "2.0.0"):
             previous = listed_count(fixture, target)
-            notices = "".join(client.errors).count("ToolListChangedNotification")
+            notices = "".join(client.errors).count(notification)
             fixture.select(target)
             deadline = time.monotonic() + 15
-            while "".join(client.errors).count("ToolListChangedNotification") == notices:
+            while "".join(client.errors).count(notification) == notices:
                 assert time.monotonic() < deadline, "".join(client.errors)[-12000:]
                 time.sleep(.05)
             # Codex marks the catalog dirty on notification and relists on its
