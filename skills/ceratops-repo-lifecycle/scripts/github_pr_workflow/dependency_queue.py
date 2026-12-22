@@ -407,6 +407,8 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 configuration["dependabot_config_errors"] = coverage["config_errors"]
             for message in [*coverage["read_errors"], *coverage["config_errors"]]:
                 dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage", "message": message})
+            for message in coverage["schedule_errors"]:
+                dependency_findings.append({"repo": full_name, "kind": "dependency_schedule", "message": message})
             if coverage["ownership_known"] and not coverage["config_errors"]:
                 for ecosystem, manifest in coverage["uncovered_manifests"]:
                     dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",
@@ -534,6 +536,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             prs_by_repo[str(pr.get("repo") or "").lower()].append(pr)
 
     repositories: list[dict[str, Any]] = []
+    missing_file_alerts = 0
     for repo in queued_repositories(snapshot):
         full_name = str(repo.get("repo") or repo.get("full_name") or "")
         key = full_name.lower()
@@ -658,6 +661,7 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
         # Multiple advisories often name the same package and manifest. Their
         # immutable default-commit tree is read once per fresh review call.
         alert_trees: dict[tuple[str, str, str], dict[str, Any]] = {}
+        missing_manifests: dict[str, dict[str, Any]] = {}
         for alert in repo_alerts:
             alert_number = alert.get("number")
             linked_number = alert.get("linked_pull_request")
@@ -689,22 +693,15 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                     "update": alert_update, "exact_ci_available": ci.get("status") == "ok",
                 }})
                 continue
-            # An advisory with no published fix has parsed successfully. Keep
-            # its remediation blocker distinct from malformed update metadata.
-            alert_registry: dict[str, Any]
-            if alert_update.get("package") and not alert.get("patched_versions"):
-                alert_registry = {"status": "unavailable", "reason": "no_patched_version_listed"}
-            elif alert_update.get("package") and not alert_update.get("target_version"):
-                alert_registry = {"status": "unavailable", "reason": "unparsed_patched_version_range"}
-            else:
-                alert_registry = alert_registry_evidence(alert_update)
+            manifest = str(alert.get("manifest_path") or "")
             tree_key = (
                 str(alert_update.get("ecosystem")).lower(),
                 str(alert_update.get("package")).lower().replace("_", "-"),
-                str(alert.get("manifest_path") or ""),
+                manifest,
             )
-            if tree_key not in alert_trees:
-                alert_trees[tree_key] = (
+            dependency_tree = missing_manifests.get(manifest) or alert_trees.get(tree_key)
+            if dependency_tree is None:
+                dependency_tree = (
                     dependency_resolution_evidence(
                         pathlib.Path(str(checkout["path"])), alert_update, [], [alert],
                         str(default_source["commit"]),
@@ -714,7 +711,30 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                           "reason": "local_checkout_not_found" if default_source is None
                           else "default_branch_commit_unavailable", "source": default_source}
                 )
-            dependency_tree = alert_trees[tree_key]
+                alert_trees[tree_key] = dependency_tree
+            if dependency_tree["status"] == "file_missing":
+                # The same path may be named by many packages and advisories.
+                # Keep every alert visible without scheduling a package repair.
+                if manifest not in missing_manifests:
+                    missing_manifests[manifest] = dependency_tree
+                    dependency_findings.append({
+                        "repo": full_name, "kind": "information",
+                        "message": f"{manifest}: file missing on the default branch. Dependabot alerts for this file may be stale.",
+                    })
+                missing_file_alerts += 1
+                enriched_alerts.append({**alert, "review": {
+                    "disposition": "file_missing", "owned": True, "candidate_pull_requests": [],
+                    "dependency_tree": dependency_tree,
+                }})
+                continue
+            # A missing patch is a remediation blocker only for an active file.
+            alert_registry: dict[str, Any]
+            if alert_update.get("package") and not alert.get("patched_versions"):
+                alert_registry = {"status": "unavailable", "reason": "no_patched_version_listed"}
+            elif alert_update.get("package") and not alert_update.get("target_version"):
+                alert_registry = {"status": "unavailable", "reason": "unparsed_patched_version_range"}
+            else:
+                alert_registry = alert_registry_evidence(alert_update)
             if alert_registry.get("status") != "ok":
                 repo_blockers.append(
                     {
@@ -823,9 +843,10 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
         summary["open_dependabot_prs"] = sum(item.get("provider") == "dependabot" for item in dependency_prs)
         summary["repositories_with_work"] = len({str(record["repo"]).casefold()
             for record in [*dependency_prs, *snapshot.get("open_dependabot_alerts", [])] if record.get("repo")})
-    # Observing a healthy dashboard/configuration does not create dependency work.
-    queue_present = bool(dependency_prs or snapshot.get("open_dependabot_alerts"))
-    if not closed:
+    # GitHub's open count includes informational alerts. Only outstanding
+    # work should send the caller into remediation or PR processing.
+    queue_present = bool(dependency_prs or len(snapshot.get("open_dependabot_alerts", [])) > missing_file_alerts)
+    if not closed and not missing_file_alerts:
         queue_present = queue_present or bool(snapshot.get("outcome", {}).get("queue_present"))
     blocked = snapshot_blocked or bool(blockers)
     finding_needs_action = any(item["kind"] != "information" for item in dependency_findings)
@@ -838,7 +859,10 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
             "attention_required": queue_present or blocked or finding_needs_action,
             "blocked": blocked,
             "queue_present": queue_present,
-            "initial_attention_required": bool(snapshot.get("outcome", {}).get("initial_attention_required")) or blocked,
+            "initial_attention_required": blocked or (
+                bool(snapshot.get("outcome", {}).get("initial_attention_required"))
+                and (not missing_file_alerts or queue_present)
+            ),
         },
         "summary": summary,
         "snapshot": {"path": str(args.snapshot), "summary": snapshot.get("summary"), "outcome": snapshot.get("outcome")},

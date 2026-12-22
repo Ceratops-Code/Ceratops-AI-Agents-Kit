@@ -1473,10 +1473,25 @@ def read_renovate_configuration(
     owner, _, name = (repository or "").partition("/")
     inherited = {}
     mode = "required"
-    if name and owner.casefold() in {item.casefold() for item in policy["renovate_inherited_owners"]}:
+    preset = policy["renovate_preset_repository"]
+    preset_path = "org-inherited-config.json"
+    if root is not None and name.casefold() == preset.casefold() and (root / preset_path).is_file():
+        # The preset checkout is the source being edited. Its published copy may be older.
+        paths.insert(0, preset_path)
+        try:
+            if (root / preset_path).is_symlink():
+                raise ValueError("The shared Renovate preset must be a regular file")
+            inherited = json.loads((root / paths[0]).read_bytes())
+            if not isinstance(inherited, dict):
+                raise ValueError("The shared Renovate preset must contain a JSON object")
+        except (OSError, ValueError) as error:
+            result.update(status="blocked", errors=[str(error)])
+            return result
+        mode = "ignored"
+        result.update(require_config=mode, central_only=False)
+    elif name and owner.casefold() in {item.casefold() for item in policy["renovate_inherited_owners"]}:
         # The same owner policy feeds setup and bot coverage. The preset repository
         # itself still owns its configuration and its CI checks.
-        preset = policy["renovate_preset_repository"]
         response = run_gh_api("GET", f"/repos/{owner}/{preset}/contents/org-inherited-config.json", cwd=root)
         try:
             if not response.ok:
@@ -1540,7 +1555,11 @@ def read_renovate_configuration(
                 if path != "package.json" and mode == "ignored":
                     continue
                 try:
-                    document = json.loads(blob.get("text") or "")
+                    if path.endswith((".json5", ".jsonc")):
+                        import json5
+                        document = json5.loads(blob.get("text") or "", parse_json5_identifiers=str)
+                    else:
+                        document = json.loads(blob.get("text") or "")
                 except ValueError:
                     document = None
                 if isinstance(document, dict) and path == "package.json":
@@ -1561,8 +1580,19 @@ def read_renovate_configuration(
             if isinstance(package_config, dict):
                 settings["package.json"] = package_config
         result["mode"] = "hosted"
+        active = dict(inherited)
+        if mode != "ignored" and paths:
+            active.update(settings.get(paths[0]) or {})
+        # Keep rule positions for diagnostics without exposing any registry
+        # or credential settings from the hosted policy.
+        rules = active.get("packageRules")
+        if isinstance(rules, list) and any(isinstance(rule, dict) and "schedule" in rule for rule in rules):
+            result["package_rule_schedules"] = [
+                {"schedule": rule["schedule"]} if isinstance(rule, dict) and "schedule" in rule else {}
+                for rule in rules
+            ]
         if mode == "ignored":
-            result["ignored_local_configs"] = list(paths)
+            result["ignored_local_configs"] = [path for path in paths if path != preset_path]
             # Only expose settings the contract consumes, never arbitrary
             # registry credentials or package-rule content in a queue report.
             facts = {*policy["renovate_expected_settings"], "includePaths", "forkProcessing"}
@@ -1570,6 +1600,8 @@ def read_renovate_configuration(
             result["status"] = "ok"
         elif paths:
             declared = settings.get(paths[0])
+            if isinstance(declared, dict):
+                result["effective_settings"] = {key: active[key] for key in policy["renovate_expected_settings"] if key in active}
             if isinstance(declared, dict) and not declared.get("extends"):
                 result["declarations"]["renovate.json"] = {key: declared[key] for key in ("includePaths", "forkProcessing") if key in declared}
             else:
@@ -1581,9 +1613,6 @@ def read_renovate_configuration(
             if result.get("unresolved_repository_scope"):
                 result["manager_coverage_error"] = "The repository's Renovate preset could not be resolved from its published settings."
             else:
-                active = dict(inherited)
-                if mode != "ignored" and paths:
-                    active.update(settings.get(paths[0]) or {})
                 allowlist = active.get("enabledManagers", [])
                 if not isinstance(allowlist, list) or any(
                     not isinstance(active.get(manager, {}), dict) for manager in manager_defaults
@@ -1599,6 +1628,14 @@ def read_renovate_configuration(
                             missing.append(manager)
                     result["inactive_managers"] = sorted(missing)
         return result
+    package_path = root / "package.json"
+    if not paths and package_path.is_file() and not package_path.is_symlink():
+        try:
+            manifest = json.loads(package_path.read_bytes())
+        except (OSError, ValueError):
+            manifest = None
+        if isinstance(manifest, dict) and isinstance(manifest.get("renovate"), dict):
+            paths.append("package.json")
     if not paths and mode == "required":
         return result
     from hold_write_lock import command_failure_details
@@ -1678,8 +1715,8 @@ def read_renovate_configuration(
     })
     fields = {
         "extends", "enabled", "enabledManagers", "includePaths", "ignorePaths", "packageRules",
-        "automerge", "customManagers", "baseBranchPatterns", "baseBranches", "forkProcessing",
-        "vulnerabilityAlerts", "osvVulnerabilityAlerts", "dependencyDashboard",
+        "automerge", "customManagers", "baseBranches", "forkProcessing",
+        *policy["renovate_expected_settings"],
     }
     if inherited:
         # Reuse the bytes GitHub returned for this request. Only dependency

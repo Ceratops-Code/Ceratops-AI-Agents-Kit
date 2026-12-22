@@ -11,9 +11,9 @@ Install the first manager using the same engine as its CLI and MCP interfaces.
    `uv run --project scripts --locked python scripts/deploy-mcp-server-manager.py`.
    This command loads the manager implementation and its supporting modules
    from that checkout, without falling back to installed copies.
-   This validates existing global CPython 3.14 and uv 0.12.10 or newer 0.12.x,
-   provisions locked libraries in disposable storage, packages the first release
-   using the manager's own code, and validates its isolated installation inside
+   Here uv 0.12.10 or newer 0.12.x selects an installed Windows x64 CPython
+   for the manager's own project. The command prepares locked libraries in
+   temporary storage, packages the manager and checks its installation inside
    `%USERPROFILE%\.codex\mcp\ceratops_mcp_server_manager`. It installs no
    Python or uv copy and changes no global Python libraries.
 2. Inspect the manager with its CLI:

@@ -220,7 +220,10 @@ def prepare_build_operations(root, requests, contract_path=None, *, context="ski
                     continue
                 checks = operations.prepare_operations(root, check_requests, contract_path, context=context, artifacts=artifacts)
                 checked.update(item.operation for item in checks)
-                prepared.setdefault(name, []).extend(replace(item, qualification_level=qualification_level, automatic_check=True) for item in checks)
+                prepared.setdefault(name, []).extend(
+                    replace(item, qualification_level=qualification_level, automatic_check=not explicit)
+                    for item in checks
+                )
                 for item in checks:
                     for reference in item.artifact_references:
                         location = reference + ".actions.build"
@@ -1003,9 +1006,11 @@ def execute_sdlc_operations(
         producer = by_reference.get(owner)
         previous = prepare_build_or_reuse(producer)["result"] if producer is not None else None
         pending = previous is not None and previous.get("pending_acceptance")
+        # The accepted build covers its own files and the direct dependencies
+        # matched by recorded_build. A check-only dependency still needs the runner.
         if (item.automatic_check and producer is not None and previous is not None and not pending
-                and not (set(item.artifact_references) - {owner})
-                and not (set(producer.artifact_references) - available.keys())):
+                and set(item.artifact_references) <= {owner, *producer.artifact_references}
+                and set(producer.artifact_references) <= available.keys()):
             # The original artifact acceptance remains attached to its original
             # check versions. This records a skipped automatic gate, not a new pass.
             automatic_result: dict[str, Any] = {"operation": item.operation, "status": "no_op",

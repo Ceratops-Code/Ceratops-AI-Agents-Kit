@@ -151,7 +151,9 @@ class DependabotCoverageTests(unittest.TestCase):
 
     @staticmethod
     def entry(ecosystem, **locations):
-        return {"package-ecosystem": ecosystem, "schedule": {"interval": "weekly"}, **locations}
+        return {"package-ecosystem": ecosystem, "schedule": {
+            "interval": "cron", "cronjob": "0 6 * * *", "timezone": "Asia/Jerusalem",
+        }, **locations}
 
     def coverage(self, files, updates):
         return collect_dependency_coverage(self.facts(files, updates), "main")
@@ -219,12 +221,22 @@ class DependabotCoverageTests(unittest.TestCase):
                 self.assertEqual(facts["missing_manifest_directories"], ["pip: /"])
 
     def test_every_update_requires_its_own_schedule(self):
-        second = self.entry("npm", directory="/")
-        second.pop("schedule")
-        facts = self.coverage({"requirements.txt": "x", "package.json": "{}"}, [
-            self.entry("pip", directory="/"), second,
-        ])
-        self.assertFalse(facts["schedule_present"])
+        files = {"requirements.txt": "x", "package.json": "{}"}
+        first = self.entry("pip", directory="/")
+        second = self.entry("npm", directory="/", **{"open-pull-requests-limit": 0})
+        self.assertEqual(self.coverage(files, [first, second])["schedule_errors"], [])
+        expected = second.pop("schedule")
+        for schedule in (None, {"interval": "weekly"}, {**expected, "cronjob": "0 6 * * 1-5"},
+                         {**expected, "timezone": "UTC"}, {**expected, "day": "monday"}):
+            with self.subTest(schedule=schedule):
+                job = {**second, "schedule": schedule} if schedule else second
+                errors = self.coverage(files, [first, job])["schedule_errors"]
+                self.assertEqual(len(errors), 1)
+                self.assertIn("updates[2]", errors[0])
+                self.assertIn("Asia/Jerusalem", errors[0])
+        grouped = json.dumps({"version": 2, "updates": [first],
+                              "multi-ecosystem-groups": {"infra": {"schedule": {"interval": "daily"}}}})
+        self.assertIn("multi-ecosystem-groups.infra", self.coverage(files, grouped)["schedule_errors"][0])
 
     def test_github_actions_root_covers_workflow_directory(self):
         facts = self.coverage({".github/workflows/ci.yml": "name: CI"}, [
@@ -405,7 +417,7 @@ class DependabotCoverageTests(unittest.TestCase):
 
         module = "github_contract_engine.collectors.local_repository"
         declaration = {"extends": ["github>owner/policy"], "includePaths": ["scripts/**"]}
-        effective = {**declaration, "baseBranchPatterns": ["integ"],
+        effective = {**declaration, "baseBranchPatterns": ["integ"], "schedule": ["at any time"],
                      "enabledManagers": ["npm"], "vulnerabilityAlerts": {"enabled": False},
                      "osvVulnerabilityAlerts": False, "dependencyDashboard": {"enabled": True}}
         events = [
@@ -543,6 +555,13 @@ class DependabotCoverageTests(unittest.TestCase):
         self.assertTrue(scoped["ownership_known"])
         self.assertEqual(scoped["uncovered_dependency_sources"], [])
         self.assertEqual(scoped["policy_errors"], [])
+        self.assertEqual(scoped["schedule_errors"], [])
+        limited = {**owned, "effective_settings": {**effective, "schedule": ["on monday"]}}
+        drift = collect_dependency_coverage({**local_scope, "renovate": limited}, is_fork=True)
+        self.assertIn("at any time", drift["schedule_errors"][0])
+        limited = {**owned, "effective_settings": {**effective, "packageRules": [{"enabled": True}, {"schedule": ["on friday"]}]}}
+        drift = collect_dependency_coverage({**local_scope, "renovate": limited}, is_fork=True)
+        self.assertEqual(drift["schedule_errors"], ["renovate.json: packageRules[2] restricts the Renovate schedule"])
         for scope in [[], "scripts/**", ["!upstream/**"], ["../outside"]]:
             broken = {**owned, "declarations": {"renovate.json": {"forkProcessing": "enabled", "includePaths": scope}}}
             scoped = collect_dependency_coverage({**local_scope, "renovate": broken}, is_fork=True)
@@ -595,7 +614,7 @@ class DependabotCoverageTests(unittest.TestCase):
             native = pathlib.Path(temporary)
             subprocess.run(["git", "init", "--quiet", str(native)], check=True)
             config = native / "renovate.json5"
-            config.write_text('{extends: ["config:recommended"], enabledManagers: ["npm", "rust-toolchain", "cargo", "conan"],}', encoding="utf-8")
+            config.write_text('{extends: ["config:recommended"], schedule: ["at any time"], enabledManagers: ["npm", "rust-toolchain", "cargo", "conan"],}', encoding="utf-8")
             (native / "package.json").write_text(json.dumps({"name": "native-reader-test", "private": True, "engines": {"node": ">=24 <25"}, "dependencies": {"is-number": "7.0.0"}}), encoding="utf-8")
             (native / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.87.0"\n', encoding="utf-8")
             (native / "Cargo.toml").write_text('[package]\nname="demo"\nversion="0.1.0"\n[dependencies]\nserde="1.0.0"\n', encoding="utf-8")
@@ -604,6 +623,7 @@ class DependabotCoverageTests(unittest.TestCase):
             for _ in range(2):
                 actual = read_renovate_configuration(native)
                 self.assertEqual(actual["status"], "ok", actual["errors"])
+                self.assertEqual(actual["effective_settings"]["schedule"], ["at any time"])
                 discovered = {(dep["manager"], dep.get("depName")) for dep in actual["dependencies"]}
                 self.assertTrue({("npm", "node"), ("npm", "is-number"), ("rust-toolchain", "rust"),
                                  ("cargo", "serde"), ("conan", "ffmpeg"), ("conan", "zlib")} <= discovered, discovered)
@@ -618,14 +638,14 @@ class DependabotCoverageTests(unittest.TestCase):
         from types import SimpleNamespace
 
         module = "github_contract_engine.collectors.local_repository"
-        policy: dict[str, object] = {"requireConfig": "ignored", "baseBranchPatterns": ["integ"]}
+        policy: dict[str, object] = {"requireConfig": "ignored", "baseBranchPatterns": ["integ"], "schedule": ["at any time"]}
         inherited = SimpleNamespace(ok=True, data={"content": base64.b64encode(json.dumps(policy).encode()).decode()})
         remote = {"f0": {"__typename": "Blob"}, "f13": {"__typename": "Blob", "text": '{"renovate":{"extends":["ignored"]}}'}}
         response = SimpleNamespace(ok=True, data={"data": {"repository": remote}})
         with patch(module + ".run_gh_api", return_value=inherited), patch(module + ".run_gh_graphql", return_value=response) as files, patch(module + ".subprocess.run") as local:
             first = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True)
             self.assertEqual(first["ignored_local_configs"], ["renovate.json", "package.json"])
-            self.assertEqual(first["effective_settings"], {"baseBranchPatterns": ["integ"]})
+            self.assertEqual(first["effective_settings"], {"baseBranchPatterns": ["integ"], "schedule": ["at any time"]})
             self.assertEqual(first["status"], "ok")
             self.assertIn('object(expression: "HEAD:renovate.json") { __typename }', files.call_args.args[0])
             defaults: dict[str, dict[str, object]] = {
@@ -640,10 +660,13 @@ class DependabotCoverageTests(unittest.TestCase):
             self.assertEqual(active["inactive_managers"], ["disabled-default", "new-opt-in"])
             self.assertEqual(settings, {".github/dependabot.yml": remote["db0"]["text"]})
             self.assertNotIn("updates:", json.dumps(active))
-            policy.update({"disabled-default": {"enabled": True}, "new-opt-in": {"managerFilePatterns": ["*.new"]}})
+            policy.update({"disabled-default": {"enabled": True}, "new-opt-in": {"managerFilePatterns": ["*.new"]},
+                           "packageRules": [{"matchManagers": ["cargo"], "schedule": ["on monday"]}]})
             inherited.data["content"] = base64.b64encode(json.dumps(policy).encode()).decode()
             active = read_renovate_configuration(None, repository="Ceratops-Code/AuTopsy", is_fork=True, manager_defaults=defaults)
             self.assertEqual(active["inactive_managers"], [])
+            issues = collect_dependency_coverage({"files": [], "renovate": active})["schedule_errors"]
+            self.assertEqual(issues, ["Ceratops-Code/renovate-config/org-inherited-config.json: packageRules[1] restricts the Renovate schedule"])
             policy["enabledManagers"] = ["new-opt-in", "disabled-default"]
             inherited.data["content"] = base64.b64encode(json.dumps(policy).encode()).decode()
             remote["db0"]["text"] = "invalid: ["

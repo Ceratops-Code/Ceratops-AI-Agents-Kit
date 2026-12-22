@@ -233,19 +233,61 @@ def test_release_builds_keep_different_target_outputs_separate(tmp_path, monkeyp
 def test_release_builds_preserve_accepted_bytes_receipts_and_original_results(tmp_path, monkeypatch):
     from run_build_operations import prepare_build_operations
 
-    references = _release_build_graph(tmp_path, monkeypatch)
-    path = tmp_path / runner.DEFAULT_CONTRACT
+    primary, task = tmp_path / "primary", tmp_path / "task"
+    primary.mkdir()
+    references = _release_build_graph(primary, monkeypatch)
+    assert run_git(primary, "checkout", "-b", "integ").returncode == 0
+    assert run_git(primary, "worktree", "add", "-b", "codex/reuse", str(task)).returncode == 0
+    path = task / runner.DEFAULT_CONTRACT
     declaration = json.loads(path.read_text())
     engine = declaration["deliverables"]["packages"]["engine"]["actions"]["build"]
     engine["environment-variables"] = ["ENGINE_BUILD_SETTING"]
+    # Core consumes engine when built. Bridge is used only by the second check.
+    regression = references["core"] + ".actions.post-build-checks.check-groups.regression"
+    probe = (
+        "import json, os, pathlib\n"
+        "files = json.loads(os.environ['CERATOPS_TEST_ARTIFACTS'])\n"
+        "assert all(pathlib.Path(paths[0]).is_file() for paths in files.values())\n"
+        "with pathlib.Path('.order').open('a') as log: log.write(json.dumps(files) + '\\n')"
+    )
+    declaration["deliverables"]["packages"]["core"]["actions"]["post-build-checks"] = {
+        "check-groups": {
+            group: {"requires": {"tools": []}, "uses-artifacts": [references[dependency]],
+                    "steps": [{"run": [sys.executable, "-c", probe]}]}
+            for group, dependency in (("regression", "engine"), ("integration", "bridge"))
+        }
+    }
     path.write_text(json.dumps(declaration))
-    assert run_git(tmp_path, "add", str(path)).returncode == 0
-    assert run_git(tmp_path, "commit", "-m", "Declare the engine build setting").returncode == 0
+    assert run_git(task, "add", str(path)).returncode == 0
+    assert run_git(task, "commit", "-m", "Declare the engine build setting").returncode == 0
     request = runner.OperationRequest(references["desktop"] + ".actions.build", {"target": "one"})
-    first = runner.execute_build(tmp_path, [request], qualification_level="beta")
+    first = runner.execute_build(task, [request], qualification_level="beta")
     assert first["status"] == "completed", first
-    second = runner.execute_build(tmp_path, [request], successful_results=first["results"])
+
+    module = runpy.run_path(str(ROOT / "skills/ceratops-repo-lifecycle/scripts/promote-repository.py"))
+    args = module["build_parser"]().parse_args([
+        "--repo-root", str(task), "--source-branch", "codex/reuse", "--parameter", "target=one",
+        "--run-operation", references["desktop"] + ".actions.deploy",
+    ])
+    promoted = module["promote"](args)
+    assert promoted["status"] == "ready", promoted
+    checks = {item["operation"]: item for item in promoted["operations"]["build_results"]}
+    assert checks[regression]["no_op"] == "accepted_artifact_unchanged"
+    assert checks[references["core"] + ".actions.post-build-checks.check-groups.integration"]["status"] == "completed"
+    calls = [json.loads(line) for line in (task / ".order").read_text().splitlines() if line.startswith("{")]
+    [tested] = [files for files in calls if references["engine"] in files]
+    assert set(tested) == {references["core"], references["engine"]}
+    for ref, paths in tested.items():
+        assert "_in-test" in pathlib.Path(paths[0]).parts
+        final = pathlib.Path(first["artifacts"][ref][0])
+        assert "_in-test" not in final.parts and final.is_file()
+    assert sum(references["bridge"] in files for files in calls) == 2
+
+    # Explicitly selecting the same check still sends it to the check runner.
+    second = runner.execute_build(task, [request], successful_results=first["results"],
+                                  validation_operations=[regression])
     assert second["status"] == "completed", second
+    assert next(item for item in second["results"] if item["operation"] == regression)["status"] == "completed"
     for old, new in zip([item for item in first["results"] if item["operation"].endswith(".build")],
                         [item for item in second["results"] if item["operation"].endswith(".build")], strict=True):
         assert new["build_decision"] == "reused"
@@ -262,29 +304,43 @@ def test_release_builds_preserve_accepted_bytes_receipts_and_original_results(tm
         assert new["qualification_level"] == "beta"
     for original in first["results"]:
         if (original["operation"].startswith("deliverables.")
-                and original.get("check_group") != "joint" and not original["operation"].endswith(".build")):
+                and original.get("check_group") not in {"joint", "integration", "regression"}
+                and not original["operation"].endswith(".build")):
             counterpart = next(value for value in second["results"] if value["operation"] == original["operation"])
             assert counterpart == original or counterpart.get("no_op") == "accepted_artifact_unchanged"
-    order = (tmp_path / ".order").read_text().splitlines()
+    order = (task / ".order").read_text().splitlines()
     assert sum(line.startswith("build:") for line in order) == 5
 
     # An unchanged candidate needs no supplier files to decide whether to
     # build. A change to the supplier's recipe still selects the consumer.
     consumer = runner.OperationRequest(references["core"] + ".actions.build", {"target": "one"})
     comparison = {"qualification_level": "beta", "include_checks": False,
-                  "optional_builds": [consumer.operation], "source_base": runner.repository_commit(tmp_path)}
-    assert not prepare_build_operations(tmp_path, [consumer], **comparison)
+                  "optional_builds": [consumer.operation], "source_base": runner.repository_commit(task)}
+    assert not prepare_build_operations(task, [consumer], **comparison)
     with monkeypatch.context() as changed:
         changed.setenv("ENGINE_BUILD_SETTING", "new")
-        selected = prepare_build_operations(tmp_path, [consumer], **comparison)
+        selected = prepare_build_operations(task, [consumer], **comparison)
         assert {item.operation for item in selected} == {consumer.operation, references["engine"] + ".actions.build"}
-    declaration = json.loads(path.read_text())
+    original_declaration = path.read_text()
+    declaration = json.loads(original_declaration)
     engine = declaration["deliverables"]["packages"]["engine"]["actions"]["build"]
     engine["steps"][0]["run"].append("--different-supplier-option")
     path.write_text(json.dumps(declaration))
-    prepared = prepare_build_operations(tmp_path, [consumer], **comparison)
+    prepared = prepare_build_operations(task, [consumer], **comparison)
     assert {item.operation for item in prepared} == {consumer.operation, references["engine"] + ".actions.build"}
-    assert (tmp_path / ".order").read_text().splitlines() == order
+    assert (task / ".order").read_text().splitlines() == order
+
+    # A new supplier version invalidates the consumer even with identical output bytes.
+    path.write_text(original_declaration)
+    monkeypatch.setenv("ENGINE_BUILD_SETTING", "new")
+    changed_build = runner.execute_build(task, [request], qualification_level="beta")
+    assert changed_build["status"] == "completed", changed_build
+    rebuilt = {item["operation"]: item for item in changed_build["results"]}
+    supplier = references["engine"] + ".actions.build"
+    previous = next(item for item in first["results"] if item["operation"] == supplier)
+    assert rebuilt[supplier]["artifact_identity"]["version"] != previous["artifact_identity"]["version"]
+    assert rebuilt[consumer.operation].get("build_decision", "built") == "built"
+    assert rebuilt[regression]["status"] == "completed"
 
 
 def _fixture(root: pathlib.Path):

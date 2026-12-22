@@ -22,6 +22,7 @@ import pytest
 REPOSITORY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY / "mcp-servers"))
 engine_module = importlib.import_module("ceratops_mcp_server_manager.engine")
+SELECT_RUNTIME = engine_module.global_runtime
 storage = importlib.import_module("ceratops_mcp_server_manager.storage")
 contracts = importlib.import_module("ceratops_mcp_server_manager.contracts")
 cli = importlib.import_module("ceratops_mcp_server_manager.cli")
@@ -79,12 +80,12 @@ def test_schema_probe_owns_its_log_outside_the_event_loop(tmp_path, monkeypatch,
 
 
 def make_release(
-    root, version, *, mcp_server="fixture", dependency=False, metadata_name=None
+    root, version, *, mcp_server="fixture", dependency=False, metadata_name=None, requires_python="", tag="py3-none-any"
 ):
     """Create a harmless wheel envelope and register its exact artifact digest."""
     temporary = root / "build"
     temporary.mkdir(exist_ok=True)
-    wheel = temporary / f"{mcp_server}-{version}-py3-none-any.whl"
+    wheel = temporary / f"{mcp_server}-{version}-{tag}.whl"
     module = (
         "ceratops_mcp_server_manager"
         if mcp_server == "ceratops_mcp_server_manager"
@@ -93,7 +94,12 @@ def make_release(
     with zipfile.ZipFile(wheel, "w") as archive:
         archive.writestr(f"{module}/__init__.py", "")
         archive.writestr(f"{module}/__main__.py", "")
-        archive.writestr(f"{mcp_server}-{version}.dist-info/METADATA", f"Metadata-Version: 2.1\nName: {metadata_name or mcp_server}\nVersion: {version}\n" + ("Requires-Dist: missing-dependency\n" if dependency else ""))
+        metadata = f"Metadata-Version: 2.1\nName: {metadata_name or mcp_server}\nVersion: {version}\n"
+        if requires_python:
+            metadata += f"Requires-Python: {requires_python}\n"
+        if dependency:
+            metadata += "Requires-Dist: missing-dependency\n"
+        archive.writestr(f"{mcp_server}-{version}.dist-info/METADATA", metadata)
     manifest = {"schema": 1, "mcp_server_id": mcp_server, "version": version, "distribution": mcp_server, "module": module,
                 "wheels": [{"filename": wheel.name, "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest()}]}
     raw = (json.dumps(manifest) + "\n").encode()
@@ -116,12 +122,24 @@ def deployment(tmp_path, monkeypatch):
     engine = engine_module.Engine()
     engine.running_version = "0.1.0"
     runtime = engine_module.Runtime(tmp_path.parent / "python.exe", tmp_path.parent / "uv.exe", "3.14.7", "0.12.10")
-    monkeypatch.setattr(engine_module, "global_runtime", lambda: runtime)
+    monkeypatch.setattr(engine_module, "global_runtime", lambda target: runtime)
     calls = []
     failure = {"phase": None}
 
     def fake_run(command, *, cwd, env, timeout=120):
         calls.append(command)
+        if "--version" in command:
+            return "uv 0.12.10"
+        if command[1:3] == ["python", "list"]:
+            assert {"--only-installed", "--offline", "--no-python-downloads"} <= set(command)
+            return json.dumps([
+                {"version": f"3.{minor}.7", "version_parts": {"major": 3, "minor": minor, "patch": 7},
+                 "implementation": "cpython", "arch": "x86_64", "os": "windows", "variant": "default",
+                 "path": str(tmp_path / f"python3{minor}.exe")}
+                for minor in (14, 15)
+            ])
+        if "-c" in command:
+            return json.dumps(["cpython", [3, 15 if "python315.exe" in command[0] else 14, 7], "win-amd64", True])
         cache = Path(env["UV_CACHE_DIR"])
         cache.mkdir(parents=True, exist_ok=True)
         (cache / "dependency.bin").write_bytes(b"unpacked wheel")
@@ -152,10 +170,15 @@ def deployment(tmp_path, monkeypatch):
     return engine, calls, failure
 
 
-def test_install_update_previous_and_versions(deployment, tmp_path):
+def test_install_update_previous_and_versions(deployment, tmp_path, monkeypatch):
     engine, calls, _ = deployment
-    make_release(tmp_path, "1.0.0")
-    make_release(tmp_path, "2.0.0")
+    if sys.platform == "win32":
+        for binary in ("uv.exe", "python314.exe", "python315.exe"):
+            (tmp_path / binary).touch()
+        monkeypatch.setattr(engine_module.shutil, "which", {"uv": str(tmp_path / "uv.exe")}.__getitem__)
+        monkeypatch.setattr(engine_module, "global_runtime", SELECT_RUNTIME)
+    make_release(tmp_path, "1.0.0", requires_python=">=3.14,<3.15")
+    make_release(tmp_path, "2.0.0", requires_python=">=3.14", tag="cp315-cp315-win_amd64")
     assert engine.versions("fixture")["installed_version"] is None
     assert engine.install("fixture", "1.0.0")["installed_version"] == "1.0.0"
     first = engine.selected("fixture")
@@ -165,13 +188,24 @@ def test_install_update_previous_and_versions(deployment, tmp_path):
     assert not (tmp_path / "fixture/versions/1.0.0" / first["instance"]).exists()
     assert engine.versions("fixture")["available_versions"] == ["1.0.0", "2.0.0"]
     assert engine.versions("fixture")["running_version"] is None
+    if sys.platform == "win32":
+        assert [Path(command[command.index("--python") + 1]).name for command in calls if "venv" in command] == [
+            "python314.exe", "python315.exe", "python314.exe"
+        ]
+        before = engine.selected("fixture")
+        make_release(tmp_path, "3.0.0", requires_python=">=3.15", tag="cp314-cp314-win_amd64")
+        with pytest.raises(contracts.DeploymentError, match="no installed Windows x64 CPython"):
+            engine.update("fixture", "3.0.0")
+        assert engine.selected("fixture") == before
     assert any("check" in command for command in calls)
     assert not list((tmp_path / "fixture/versions").glob("*/*/tmp"))
-    make_release(tmp_path, "1.0.0", mcp_server="independent")
+    make_release(tmp_path, "1.0.0", mcp_server="independent", requires_python=">=3.15")
     own_selection = (tmp_path / "fixture/current.json").read_bytes()
     own_registry = (tmp_path / "fixture/registry.json").read_bytes()
     with storage.Layout("fixture").lock("deployment"):
         assert engine.install("independent", "1.0.0")["installed_version"] == "1.0.0"
+    if sys.platform == "win32":
+        assert "python315.exe" in [command for command in calls if "venv" in command][-1][-2]
     assert (tmp_path / "fixture/current.json").read_bytes() == own_selection
     assert (tmp_path / "fixture/registry.json").read_bytes() == own_registry
     assert engine.versions("independent")["available_versions"] == ["1.0.0"]

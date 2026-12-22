@@ -914,6 +914,21 @@ def finalize(args: argparse.Namespace) -> int:
     published_count = sum(1 for item in results if item.get("status") == "published")
     resolved_count = sum(1 for item in results if item.get("status") == "resolved_after_refresh")
     queue_present = bool(as_object(final_snapshot.get("outcome")).get("queue_present"))
+    # The adapter reports raw GitHub alerts again. Only an unchanged alert
+    # from this review can retain its informational disposition.
+    open_alerts = as_list(final_snapshot.get("open_dependabot_alerts"))
+    open_prs = final_snapshot.get("open_dependency_prs") or final_snapshot.get("open_dependabot_prs")
+    if queue_present and open_alerts and not open_prs:
+        missing = {
+            (repository["repo"].lower(), alert["number"], alert["manifest_path"], alert.get("updated_at"))
+            for repository in review_result.get("repositories", []) for alert in repository.get("alerts", [])
+            if as_object(alert.get("review")).get("disposition") == "file_missing"
+        }
+        queue_present = any(
+            (str(alert.get("repo") or "").lower(), alert.get("number"), alert.get("manifest_path"),
+             alert.get("updated_at")) not in missing
+            for alert in open_alerts
+        )
     findings = review_summary.get("dependency_findings", []) if saved or not selection else []
     finding_needs_action = any(item.get("kind") != "information" for item in findings)
     summary = {

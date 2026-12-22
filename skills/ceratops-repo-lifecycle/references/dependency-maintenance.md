@@ -135,8 +135,9 @@ first.
   and migration notes as applicable. For every version proposed by either bot,
   the repository's locked setup, build, tests and required CI exercise that
   version. A separate query to a registry, release API or upstream tag to
-  establish its existence is outside PR review and finalization. An alert
-  without a matching PR retains its own remediation research.
+  establish its existence is outside PR review and finalization.
+  Research an alert without a matching PR unless the review reports
+  `file_missing`. Report that status as information and leave the alert open.
 - Use strong current reference repos only when ecosystem-specific update
   patterns are unclear and comparison will reduce risk.
 - Do not infer that an update is safe from version number alone.

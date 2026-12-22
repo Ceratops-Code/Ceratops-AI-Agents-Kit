@@ -4,7 +4,9 @@ updates:
     directory: /
     target-branch: integ
     schedule:
-      interval: weekly
+      interval: cron
+      cronjob: "0 6 * * *"
+      timezone: Asia/Jerusalem
     groups:
       codeql-action-version-updates:
         applies-to: version-updates
@@ -17,7 +19,9 @@ updates:
     directory: /scripts
     target-branch: integ
     schedule:
-      interval: weekly
+      interval: cron
+      cronjob: "0 6 * * *"
+      timezone: Asia/Jerusalem
     labels:
       - dependencies
       - npm
@@ -25,7 +29,9 @@ updates:
     directory: /scripts
     target-branch: integ
     schedule:
-      interval: weekly
+      interval: cron
+      cronjob: "0 6 * * *"
+      timezone: Asia/Jerusalem
     labels:
       - dependencies
       - python

@@ -394,7 +394,23 @@ def _environment_errors(
     if environment.is_symlink() or not (environment / "pyvenv.cfg").is_file() or not interpreter.is_file():
         errors.append("validator environment must contain its own Python interpreter; apply compatibility or run uv sync")
     try:
-        dependabot = yaml.safe_load((root / ".github/dependabot.yml").read_text(encoding="utf-8"))
+        config = root / ".github/dependabot.yml"
+        alternate = config.with_suffix(".yaml")
+        if alternate.is_file():
+            if config.is_file():
+                errors.append("Use one Dependabot configuration in .github, either dependabot.yml or dependabot.yaml")
+            config = alternate
+        dependabot = yaml.safe_load(config.read_text(encoding="utf-8"))
+        if not isinstance(dependabot, dict) or not isinstance(dependabot.get("updates"), list):
+            raise ValueError("Dependabot configuration must contain an updates list")
+        expected = contract["dependency_updates"]["schedule"]
+        groups = dependabot.get("multi-ecosystem-groups", {})
+        if not isinstance(groups, dict):
+            raise ValueError("Dependabot multi-ecosystem-groups must be a mapping")
+        for job in [*dependabot["updates"], *groups.values()]:
+            if not isinstance(job, dict) or job.get("schedule") != expected:
+                errors.append(f"Every Dependabot job must use schedule {json.dumps(expected)}")
+                break
         registrations = [contract["dependency_updates"], contract["ci_dependency_updates"]]
         if has_python_skills:
             project = pathlib.PurePosixPath(contract["skill_python_runtime"]["project"])
@@ -403,10 +419,10 @@ def _environment_errors(
                 "directory": "/" + project.parent.as_posix(),
             })
         for registration in registrations:
-            if not isinstance(dependabot, Mapping) or not any(
+            if not any(
                 isinstance(item, Mapping) and item.get("package-ecosystem") == registration["package-ecosystem"]
                 and (item.get("directory") == registration["directory"] or registration["directory"] in item.get("directories", []))
-                for item in dependabot.get("updates", [])
+                for item in dependabot["updates"]
             ):
                 errors.append("Dependabot must include " + registration["package-ecosystem"] + " at " + registration["directory"])
     except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:

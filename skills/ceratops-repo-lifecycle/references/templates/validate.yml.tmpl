@@ -41,6 +41,8 @@ jobs:
       - name: Check Renovate configuration
         if: steps.renovate_node.outcome == 'success'
         shell: bash
+        env:
+          CERATOPS_RENOVATE_SCHEDULE: '__RENOVATE_SCHEDULE__'
         run: |
           set -euo pipefail
           config_files=()
@@ -65,9 +67,26 @@ jobs:
             exit 0
           fi
           for config_file in "${config_files[@]}"; do
+            # Only the active configuration owns the schedule. Other preset
+            # fragments still go through Renovate's strict configuration check.
+            case "$config_file" in
+              org-inherited-config.json|renovate.json|renovate.jsonc|renovate.json5|.github/renovate.json*|.renovaterc|.renovaterc.json*) ;;
+              *.json) node -e 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, ""))' "$config_file"; continue ;;
+              *) continue ;;
+            esac
             if [[ "$config_file" == *.json ]]; then
-              node -e 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, ""))' "$config_file"
-            fi
+              cat -- "$config_file"
+            else
+              npm exec --yes --package=json5@2.2.3 -- json5 < "$config_file"
+            fi | node -e '
+              const config = JSON.parse(require("node:fs").readFileSync(0, "utf8").replace(/^\uFEFF/, ""));
+              const expected = JSON.stringify(JSON.parse(process.env.CERATOPS_RENOVATE_SCHEDULE));
+              for (const item of [config, ...(config.packageRules ?? [])]) {
+                if ((item === config || "schedule" in item) && JSON.stringify(item.schedule) !== expected) {
+                  throw new Error(process.argv[1] + " requires Renovate schedule " + expected);
+                }
+              }
+            ' "$config_file"
           done
           # This offline check does not inspect Mend jobs or fetch private presets.
           npm exec --yes --package=renovate@__RENOVATE_VERSION__ -- \

@@ -214,7 +214,9 @@ def collect_dependency_coverage(
         local = {"files": sorted(inventory), "texts": texts, "renovate": configuration,
                  "dependabot": {"config_path": config_path, "ecosystems": ecosystems}}
     assert local is not None
-    policy = load_compatibility_contract()["dependency_maintenance"]
+    contract = load_compatibility_contract()
+    policy = contract["dependency_maintenance"]
+    schedule_errors: list[str] = []
     renovate = local.get("renovate", {})
     effective = renovate.get("effective_settings", {})
     policy_errors = [*renovate.get("errors", []), *read_errors]
@@ -250,11 +252,19 @@ def collect_dependency_coverage(
                   for name, paths in metadata.get("ecosystems", {}).items()}
     ecosystems = {name: paths for name, paths in ecosystems.items() if paths}
     if (renovate.get("config_paths") or renovate.get("inherited_policy")) and renovate.get("status") == "ok":
+        source = renovate.get("inherited_policy") if renovate.get("require_config") == "ignored" else None
+        source = source or next(iter(renovate.get("config_paths", [])), "Renovate")
+        rules = renovate.get("package_rule_schedules", effective.get("packageRules", []))
+        for index, rule in enumerate(rules or [], 1):
+            if isinstance(rule, dict) and "schedule" in rule and rule["schedule"] != policy["renovate_expected_settings"]["schedule"]:
+                schedule_errors.append(f"{source}: packageRules[{index}] restricts the Renovate schedule")
         for key, expected in policy["renovate_expected_settings"].items():
             actual = effective.get(key)
             matches = (isinstance(actual, dict) and all(actual.get(k) == v for k, v in expected.items())
                        if isinstance(expected, dict) else actual == expected)
-            if not matches:
+            if not matches and key == "schedule":
+                schedule_errors.append(f"{source}: Renovate schedule must be {json.dumps(expected)}")
+            elif not matches:
                 policy_errors.append(f"Renovate {key} must be {json.dumps(expected)} after presets are applied")
     # Files outside Dependabot's manifest vocabulary must be explicitly covered
     # by Renovate extraction or remain visible as manual maintenance. This is
@@ -296,7 +306,7 @@ def collect_dependency_coverage(
         "config_errors": [],
         "version_update_target_errors": [],
         "updates_present": False,
-        "schedule_present": False,
+        "schedule_errors": schedule_errors,
     }
     errors = result["config_errors"]
     if not ecosystems and not metadata.get("config_path"):
@@ -314,7 +324,16 @@ def collect_dependency_coverage(
             errors.append("updates must be a nonempty list")
         updates = []
     result["updates_present"] = bool(updates)
-    schedules = []
+    expected_schedule = contract["dependency_updates"]["schedule"]
+    ecosystem_groups = document.get("multi-ecosystem-groups", {}) if isinstance(document, dict) else {}
+    if not isinstance(ecosystem_groups, dict):
+        errors.append("Dependabot multi-ecosystem-groups must be a mapping")
+        ecosystem_groups = {}
+    jobs = {f"updates[{index}]": item for index, item in enumerate(updates, 1)}
+    jobs.update({f"multi-ecosystem-groups.{key}": item for key, item in ecosystem_groups.items()})
+    for location, job in jobs.items():
+        if not isinstance(job, dict) or job.get("schedule") != expected_schedule:
+            schedule_errors.append(f"Dependabot {location}.schedule must be {json.dumps(expected_schedule)}")
     manifest_directories: dict[str, str] = {}
     projects: dict[str, dict[str, set[str]]] = {
         name: (
@@ -330,25 +349,22 @@ def collect_dependency_coverage(
         label = f"updates[{index}]"
         if not isinstance(update, dict):
             errors.append(f"{label} must be a mapping")
-            schedules.append(False)
             continue
         ecosystem = update.get("package-ecosystem")
         if not isinstance(ecosystem, str) or not ecosystem:
             errors.append(f"{label}.package-ecosystem must be a nonempty string")
             continue
-        schedule = update.get("schedule")
-        schedules.append(isinstance(schedule, dict) and bool(schedule.get("interval")))
         target = update.get("target-branch")
         limit = update.get("open-pull-requests-limit")
         security_only = type(limit) is int and limit == 0
-        if not security_only and target != "integ":
-            target_branch = load_compatibility_contract()["dependency_updates"]["target-branch"]
+        target_branch = contract["dependency_updates"]["target-branch"]
+        if not security_only and target != target_branch:
             result["version_update_target_errors"].append(
                 f"{label}.target-branch must be {target_branch} for version updates"
             )
         if security_only:
             continue
-        if target not in (None, default_branch, "integ"):
+        if target not in (None, default_branch, target_branch):
             continue
         configured.add(ecosystem)
         plural = "directories" in update
@@ -392,7 +408,6 @@ def collect_dependency_coverage(
                     continue
                 covered[ecosystem].add(directory)
                 pending.extend(projects[ecosystem][directory] - covered[ecosystem])
-    result["schedule_present"] = bool(schedules) and all(schedules)
     result["configured_ecosystems"] = sorted(configured)
     result["missing_ecosystems"] = sorted(set(ecosystems) - configured)
     result["missing_manifest_directories"] = sorted(

@@ -161,11 +161,17 @@ def runtime_files(
         if ".gitignore" in planned_files or not root_ignore.is_file() or root_ignore.read_bytes().decode("utf-8") != existing_root_ignore:
             files[root_ignore] = existing_root_ignore
     dependabot = root / ".github/dependabot.yml"
+    alternate = dependabot.with_suffix(".yaml")
+    if alternate.is_file():
+        if dependabot.is_file():
+            raise RuntimeError("Use one Dependabot configuration in .github, either dependabot.yml or dependabot.yaml")
+        dependabot = alternate
     existing_dependabot = dependabot.read_bytes().decode("utf-8") if dependabot.is_file() else None
     data = yaml.safe_load(existing_dependabot) if existing_dependabot is not None else {"version": 2, "updates": []}
     if not isinstance(data, dict) or data.get("version") != 2 or not isinstance(data.get("updates"), list):
         raise RuntimeError("Dependabot configuration must have version 2 and an updates list")
     target_branch = contract["dependency_updates"]["target-branch"]
+    schedule = contract["dependency_updates"]["schedule"]
     registrations = [
         dict(contract["dependency_updates"]),
         {**contract["ci_dependency_updates"], "target-branch": target_branch},
@@ -175,7 +181,7 @@ def runtime_files(
         registrations.append({
             "package-ecosystem": "npm", "directory": npm_directory,
             "target-branch": target_branch,
-            "schedule": dict(contract["dependency_updates"]["schedule"]),
+            "schedule": dict(schedule),
         })
     if has_python_skills:
         project = pathlib.PurePosixPath(contract["skill_python_runtime"]["project"])
@@ -254,14 +260,70 @@ def runtime_files(
             if owned_dirs & unowned_dirs or any(links.get(directory, set()) & unowned_dirs for directory in owned_dirs):
                 raise RuntimeError("Dependabot workspace updates would include upstream-owned members; specify a maintenance decision for that workspace")
     dependency_policy = contract["dependency_maintenance"]
-    if source_id and renovate.get("require_config", "required") == "required" and not renovate["config_paths"] and coverage["uncovered_dependency_sources"]:
+    unrestricted = dependency_policy["renovate_expected_settings"]["schedule"]
+    config_paths = renovate["config_paths"]
+    if renovate.get("central_only", renovate.get("require_config") == "ignored"):
+        # The hosted app ignores every consumer file in this mode. Point an
+        # actual restriction back to the preset that controls these repositories.
+        if coverage["schedule_errors"] and ("schedule" in declarations or renovate.get("package_rule_schedules")):
+            raise RuntimeError("Apply dependency setup to the shared preset: " + "; ".join(coverage["schedule_errors"]))
+    elif config_paths:
+        # Edit the active declaration in place. JSON5's model preserves comments,
+        # unquoted keys and trailing commas, including in a package.json section.
+        import io
+
+        import json5
+        from json5.dumper import ModelDumper
+        from json5.loader import DefaultLoader, ModelLoader
+        from json5.model import JSONObject
+
+        config_path = root / config_paths[0]
+        if config_path.is_file():
+            raw = config_path.read_bytes().decode("utf-8")
+            model = json5.loads(raw, loader=ModelLoader())
+            loader = DefaultLoader()
+            config = model.value
+            if config_path.name == "package.json":
+                config = next((pair.value for pair in config.key_value_pairs if loader.load(pair.key) == "renovate"), None)
+            if not isinstance(config, JSONObject):
+                raise RuntimeError(f"Expected a Renovate configuration object in {config_paths[0]}")
+            options = {loader.load(pair.key): pair.value for pair in config.key_value_pairs}
+            rules = getattr(options.get("packageRules"), "values", [])
+            modified = False
+            for settings in [config, *rules]:
+                if not isinstance(settings, JSONObject):
+                    raise RuntimeError(f"Expected Renovate package rule objects in {config_paths[0]}")
+                field_names = [loader.load(key) for key in settings.keys]
+                if "schedule" not in field_names and settings is not config:
+                    continue
+                field = json5.loads(json.dumps({"schedule": unrestricted}), loader=ModelLoader()).value
+                if "schedule" in field_names:
+                    index = field_names.index("schedule")
+                    previous = settings.values[index]
+                    if loader.load(previous) == unrestricted:
+                        continue
+                    field.values[0].wsc_before = previous.wsc_before
+                    field.values[0].wsc_after = previous.wsc_after
+                    settings.values[index] = field.values[0]
+                else:
+                    if settings.keys:
+                        indent = " " * (settings.keys[0].col_offset or 0)
+                        newline = "\r\n" if "\r\n" in raw else "\n"
+                        settings.keys[0].wsc_before.insert(0, newline + indent if "\n" in raw else " ")
+                    settings.keys.insert(0, field.keys[0])
+                    settings.values.insert(0, field.values[0])
+                modified = True
+            if modified:
+                output = io.StringIO()
+                json5.dump(model, output, dumper=ModelDumper())
+                files[config_path] = output.getvalue()
+    elif source_id and renovate.get("require_config", "required") == "required" and coverage["uncovered_dependency_sources"]:
         owner, separator, repository_name = source_id.partition("/")
         if not separator or not owner or not repository_name:
             raise RuntimeError("Dependency policy generation requires owner/repository as the source ID")
-        # Shared behavior belongs to the owner's preset. A target root only
-        # names that preset and keeps any explicit ownership restrictions.
         files[root / "renovate.json"] = json.dumps({
-            "extends": [f"github>{owner}/{dependency_policy['renovate_preset_repository']}:org-inherited-config"]
+            "extends": [f"github>{owner}/{dependency_policy['renovate_preset_repository']}:org-inherited-config"],
+            "schedule": unrestricted,
         }, indent=2) + "\n"
     project_directories: dict[str, dict[str, set[str]]] = {name: ({"/": set()} if name == "github-actions" else
                                   _dependabot_project_links(name, paths, dependency_texts))
@@ -272,7 +334,7 @@ def runtime_files(
             registrations.append({
                 "package-ecosystem": ecosystem, "directory": directory,
                 "target-branch": target_branch,
-                "schedule": dict(contract["dependency_updates"]["schedule"]),
+                "schedule": dict(schedule),
                 "groups": dependency_policy["compatible_update_groups"],
             })
     registrations = [registration for registration in registrations if (
@@ -286,7 +348,16 @@ def runtime_files(
                 registrations.append(registration)
     if not all(isinstance(item, dict) for item in data["updates"]):
         raise RuntimeError("Dependabot updates must be objects")
+    groups = data.get("multi-ecosystem-groups", {})
+    if not isinstance(groups, dict) or not all(isinstance(group, dict) for group in groups.values()):
+        raise RuntimeError("Dependabot multi-ecosystem-groups must map names to objects")
     changed = False
+    # Group schedules can override individual jobs. Replace the entire mapping
+    # so an old day or time cannot coexist with the cron expression.
+    for job in [*data["updates"], *groups.values()]:
+        if job.get("schedule") != schedule:
+            job["schedule"] = dict(schedule)
+            changed = True
     version_updates = []
     for item in data["updates"]:
         limit = item.get("open-pull-requests-limit")

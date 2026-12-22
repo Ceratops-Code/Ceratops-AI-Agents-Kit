@@ -22,6 +22,8 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -267,8 +269,7 @@ def rehydrate_selected(engine: Engine, selections: list[dict[str, Any]]) -> list
 
 
 def ensure_launchers(layout: Layout) -> None:
-    """Provision the stable launcher after validating global prerequisites."""
-    global_runtime()
+    """Provision the stable launcher after the manager has been packaged."""
     layout.install_launcher(SOURCE / "launcher.py")
 
 
@@ -318,7 +319,8 @@ def install_manager_if_needed(engine: Engine, result: dict[str, Any]) -> dict[st
     return engine.install(result["mcp_server_name"], result["version"])
 
 
-def package_manager(engine: Engine, runtime: Runtime) -> dict:
+@contextmanager
+def manager_build_environment(engine: Engine, runtime: Runtime) -> Iterator[Callable[..., dict]]:
     """Use the manager's source implementation without preinstalled libraries.
 
     uv installs only hash-locked wheels into disposable bootstrap storage.
@@ -330,7 +332,7 @@ def package_manager(engine: Engine, runtime: Runtime) -> dict:
         libraries = temporary / "libraries"
         lock = temporary / "pylock.toml"
         run([str(runtime.uv), "export", "--project", str(SOURCE.parents[1] / "scripts"),
-             "--package", MCP_SERVER_NAME, "--locked", "--no-dev", "--no-default-groups",
+             "--package", MCP_SERVER_NAME, "--python", str(runtime.python), "--locked", "--no-dev", "--no-default-groups",
              "--no-emit-workspace", "--format", "pylock.toml", "--no-header", "--output-file", str(lock)],
             cwd=SOURCE, env=child_environment(engine.layout, temporary))
         run([str(runtime.uv), "pip", "sync", str(lock), "--python", str(runtime.python),
@@ -340,7 +342,7 @@ def package_manager(engine: Engine, runtime: Runtime) -> dict:
         try:
             from ceratops_mcp_server_manager.packaging import package
 
-            return package(SOURCE)
+            yield package
         finally:
             sys.path.remove(str(libraries))
 
@@ -356,24 +358,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     arguments = parser.parse_args([] if argv is None else argv)
     try:
-        runtime = global_runtime()
+        runtime = global_runtime(SOURCE)
         engine = Engine()
         migration = None
-        if arguments.import_root is not None:
-            selections, imported = import_catalogs(arguments.import_root)
-            migration = {
-                "source_root": str(Path(os.path.abspath(arguments.import_root.expanduser()))),
-                "catalogs": imported,
-                "rehydrated": rehydrate_selected(engine, selections),
-            }
         targets = installed_server_names(engine)
-        result = package_manager(engine, runtime)
-        if result["mcp_server_name"] != MCP_SERVER_NAME:
-            raise DeploymentError(
-                "source project.name must identify the MCP server manager"
-            )
-        ensure_launchers(engine.layout)
-        outcome = install_manager_if_needed(engine, result)
+        # Catalog imports also install from wheels. Keep the manager's locked
+        # packaging library available until all selections have been made.
+        with manager_build_environment(engine, runtime) as package:
+            if arguments.import_root is not None:
+                selections, imported = import_catalogs(arguments.import_root)
+                migration = {
+                    "source_root": str(Path(os.path.abspath(arguments.import_root.expanduser()))),
+                    "catalogs": imported,
+                    "rehydrated": rehydrate_selected(engine, selections),
+                }
+                targets = installed_server_names(engine)
+            result = package(SOURCE)
+            if result["mcp_server_name"] != MCP_SERVER_NAME:
+                raise DeploymentError(
+                    "source project.name must identify the MCP server manager"
+                )
+            ensure_launchers(engine.layout)
+            outcome = install_manager_if_needed(engine, result)
         refreshed: list[dict[str, Any]] = []
         for name in targets:
             try:
