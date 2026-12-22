@@ -1255,12 +1255,14 @@ def test_alert_default_branch_query_keeps_exact_commit_and_failures(monkeypatch,
     assert len(calls) == (0 if fault == "missing_branch" else 2)
 
 
-@pytest.mark.parametrize("source_available", [True, False])
+@pytest.mark.parametrize("source_state", ["present", "unavailable", "missing", "mixed"])
 @pytest.mark.parametrize("interruption", ["none", "before_write", "after_write"])
 def test_alert_review_reads_live_default_tree_without_touching_release_checkout(
-    tmp_path, monkeypatch, source_available, interruption,
+    tmp_path, monkeypatch, source_state, interruption,
 ):
     queue = load_pr_workflow_module(monkeypatch, "dependency_queue")
+    source_available = source_state != "unavailable"
+    missing = source_state in {"missing", "mixed"}
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     for arguments in [("init", "-b", "main"), ("config", "user.name", "Test"),
@@ -1275,10 +1277,24 @@ def test_alert_review_reads_live_default_tree_without_touching_release_checkout(
     lock.unlink()
     assert run_git(checkout, "add", "-A").returncode == 0
     assert run_git(checkout, "commit", "-m", "local release no longer has old tooling").returncode == 0
+    if missing:
+        # A locally present lockfile and an unrelated published root package
+        # must not disguise a deleted manifest on GitHub.
+        (checkout / "old").mkdir()
+        (checkout / "old" / "uv.lock").write_text("local-only copy")
     before = _checkout_state(checkout)
-    alerts = [{"repo": "owner/repo", "number": number, "package": "demo", "ecosystem": "npm",
-               "patched_versions": "1.0.1", "manifest_path": "package-lock.json"} for number in (1, 2)]
-    snapshot = {"outcome": {"blocked": False}, "summary": {"org": "owner"},
+    alerts: list[dict[str, str | int | None]] = [
+        {"repo": "owner/repo", "number": number, "package": "demo", "ecosystem": "npm",
+         "patched_versions": "1.0.1", "manifest_path": "package-lock.json"} for number in (1, 2)
+    ]
+    if missing:
+        alerts = ([] if source_state == "missing" else alerts) + [
+            {"repo": "owner/repo", "number": number, "package": f"pkg-{number}", "ecosystem": "pip",
+             "patched_versions": "2.0.0" if number % 2 else None, "manifest_path": "old/uv.lock"}
+            for number in range(3, 33)
+        ]
+    snapshot = {"outcome": {"blocked": False, "queue_present": True, "initial_attention_required": True},
+                "summary": {"org": "owner", "open_dependabot_alerts": len(alerts)},
                 "open_dependabot_prs": [], "open_dependabot_alerts": alerts}
     monkeypatch.setattr(queue, "refresh_snapshot", lambda *_: (snapshot, subprocess.CompletedProcess([], 0, "", "")))
     monkeypatch.setattr(queue, "fetch_pr_batch", lambda *_: ({}, []))
@@ -1286,7 +1302,8 @@ def test_alert_review_reads_live_default_tree_without_touching_release_checkout(
     monkeypatch.setattr(queue, "queued_repositories", lambda _: [{"repo": "owner/repo", "default_branch": "main"}])
     monkeypatch.setattr(queue, "resolve_checkout", lambda *_, **__: {"status": "found", "path": str(checkout)})
     monkeypatch.setattr(queue, "exact_ci_evidence", lambda _: {"status": "ok"})
-    monkeypatch.setattr(queue, "alert_registry_evidence", lambda _: {"status": "ok"})
+    registry = Mock(return_value={"status": "ok"})
+    monkeypatch.setattr(queue, "alert_registry_evidence", registry)
     monkeypatch.setattr(queue, "emit_result", lambda *_: None)
     heads = []
 
@@ -1321,21 +1338,68 @@ def test_alert_review_reads_live_default_tree_without_touching_release_checkout(
     for _ in range(2):
         previous = len(heads)
         previous_trees = len(tree_reads)
+        registry.reset_mock()
         assert queue.main(argv) == 0
         assert len(heads) == previous + 1
-        assert len(tree_reads) == previous_trees + int(source_available)
+        assert len(tree_reads) == previous_trees + int(source_available) + int(source_state == "mixed")
         payload = json.loads(output.read_text())
         assert payload["outcome"]["blocked"] != source_available
+        assert payload["summary"]["open_dependabot_alerts"] == len(alerts)
+        assert len(payload["repositories"][0]["alerts"]) == len(alerts)
+        assert payload["outcome"]["routine"] == (source_state == "missing")
+        for field in ("queue_present", "attention_required", "initial_attention_required"):
+            assert payload["outcome"][field] == (source_state != "missing")
+        if missing:
+            assert payload["blockers"] == []
+            assert registry.call_count == (2 if source_state == "mixed" else 0)
+            finding, = payload["summary"]["dependency_findings"]
+            assert finding["kind"] == "information" and "old/uv.lock" in finding["message"]
         for alert in payload["repositories"][0]["alerts"]:
             alert_tree = alert["review"]["dependency_tree"]
-            if source_available:
+            if alert["manifest_path"] == "old/uv.lock":
+                assert alert_tree["status"] == alert["review"]["disposition"] == "file_missing"
+                assert alert_tree["commit"] == published and not alert_tree["sources"]
+                assert "registry" not in alert["review"] and "update" not in alert["review"]
+            elif source_available:
                 assert alert_tree["status"] == "ok" and alert_tree["commit"] == published
                 assert alert_tree["sources"][0]["matches"][0]["version"] == "1.0.0"
             else:
                 assert alert_tree["status"] == "unavailable" and alert_tree["sources"] == []
         assert _checkout_state(checkout) == before and not lock.exists()
 
-    if source_available and interruption == "none":
+    if source_state == "missing":
+        # Finalization sees the raw alerts again. Only the same unchanged
+        # alerts are informational, even if another item names the same file.
+        flow = load_pr_workflow_module(monkeypatch, "dependency_finalization")
+        monkeypatch.setattr(flow, "refresh_snapshot", Mock(return_value=(snapshot, subprocess.CompletedProcess([], 0))))
+        monkeypatch.setattr(flow, "run_sync", Mock(return_value=({"repositories": []}, None)))
+        monkeypatch.setattr(flow, "emit_result", Mock())
+        final = tmp_path / "final.json"
+        finalize = ["finalize", "--review", str(output), "--output", str(final),
+                    "--snapshot-helper", str(tmp_path / "snapshot.py"), "--snapshot", str(tmp_path / "snapshot.json"),
+                    "--sync-helper", str(tmp_path / "sync.py"), "--sync-output", str(tmp_path / "sync.json")]
+        if interruption != "none":
+            with monkeypatch.context() as patch:
+                patch.setattr(flow, "write_json", interrupted_write)
+                assert queue.main(finalize) == 1
+            assert final.exists() == (interruption == "after_write")
+        for _ in range(2):
+            assert queue.main(finalize) == 0
+            result = json.loads(final.read_text())
+            assert result["outcome"]["routine"] and not result["outcome"]["attention_required"]
+            assert result["summary"]["open_dependabot_alerts"] == 30
+            assert result["summary"]["dependency_findings"] == payload["summary"]["dependency_findings"]
+            assert not result["blockers"] and not result["release_batches"]
+        for change in ({"number": 62}, {"manifest_path": "scripts/uv.lock"}, {"updated_at": "later"}):
+            snapshot["open_dependabot_alerts"] = [{**alerts[0], **change}, *alerts[1:]]
+            assert queue.main(finalize) == 0
+            assert json.loads(final.read_text())["outcome"]["attention_required"]
+        snapshot["open_dependabot_alerts"] = alerts
+        snapshot["open_dependabot_prs"] = [{"repo": "owner/repo", "number": 1}]
+        assert queue.main(finalize) == 0
+        assert json.loads(final.read_text())["outcome"]["attention_required"]
+
+    if source_state == "present" and interruption == "none":
         snapshot["repositories"] = [{"full_name": "owner/repo", "name": "repo", "fork": True}]
         monkeypatch.setattr(queue, "queued_repositories", Mock(return_value=[{
             "repo": "owner/repo", "default_branch": "main", "fork": True}]))

@@ -981,15 +981,18 @@ def dependency_resolution_evidence(
         for item in changed_files
         if str(item.get("path") or "")
     }
-    relative_paths.update(
-        str(item.get("manifest_path") or "")
-        for item in alerts
-        if item.get("manifest_path")
-    )
+    manifest_paths = {str(item["manifest_path"]) for item in alerts if item.get("manifest_path")}
+    relative_paths.update(manifest_paths)
     relative_paths.update(("package.json", "package-lock.json", "pyproject.toml",
                            "uv.lock", "poetry.lock", "requirements.txt"))
     try:
         reader = _DependencyFileReader(checkout, relative_paths, commit)
+        # An alert names one published manifest. A different file at the
+        # repository root cannot stand in for a removed lockfile.
+        if commit is not None and len(manifest_paths) == 1:
+            manifest = next(iter(manifest_paths))
+            if not reader.is_file(reader.path(manifest)):
+                return {"status": "file_missing", "manifest_path": manifest, "commit": commit, "sources": []}
     except (OSError, ValueError, WorkflowError) as exc:
         return {
             "status": "unavailable", "reason": "dependency_source_unavailable", "commit": commit,

@@ -2538,5 +2538,10 @@ report a placeholder hosted-job status, collect portal links, or block review
 because access to Mend's separate job service is missing. Hosted-job monitoring
 is separate future work; successful local diagnostics do not establish that a
 hosted job succeeded. The same existing PR route handles both bots and leaves
-PRs outside the declared owned paths for review. Alerts keep their package, manifest,
-published fix information and next action, including alerts without a fix PR.
+PRs outside the declared owned paths for review. For an alert without a fix PR,
+the review reads the file named by GitHub at the default branch revision.
+If that file is absent, each affected alert stays visible as `file_missing`
+and the summary reports the path once. No package lookup or repair is needed.
+A failed branch or file read still blocks the affected alert. Finalization
+keeps unchanged missing-file alerts informational. A new or changed alert
+still needs review.
