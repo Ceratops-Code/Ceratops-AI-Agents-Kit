@@ -205,18 +205,22 @@ consume those results and assess purpose, undeclared policy, and exceptions.
 The shared collector `github_contract_engine/collectors/collect_actions_policies.py`
 reads inherited Actions policies for repository and organization checks. It
 preserves inaccessible or unsupported policy data as blocking evidence.
-`expected_actions_event_policies` supplies declared configuration subsets keyed
-by policy ID. In repository scope, `required_actions_workflow_events` maps
-workflow paths to required events. Supply either through the existing
-`--param KEY=JSON` option. Active-policy denials block those requirements;
-evaluate-mode denials are informational. Missing intent remains a review
-decision. Contract collection rejects mutating API methods before any request.
+The repository check reads each workflow’s `on` events from GitHub on the
+default branch and `integ` when present. A matching active policy that blocks
+a declared event produces a finding. Evaluate-mode denials are informational.
+Organization checks inspect the policies themselves. Each repository checks
+inherited restrictions against its own workflows. No caller settings are needed.
+
+For each ruleset that gates a default-branch merge, including on a fork, the
+check looks for a pull-request-only bypass for the organization administrator
+or, on a personal repository, the owner or administrator role. A plan that
+doesn't offer rulesets is reported separately from failed reads and missing
+bypasses. Contract collection rejects mutating API methods before any request.
 `skills/ceratops-repo-lifecycle/references/` owns GitHub org, GitHub repo,
 repo-code, PR readiness, artifact, release, code-comment, and CodeQL disposition
-contracts. Publication and health checks require enabled CodeQL for active public
-repositories and skip private repositories. They accept configured default setup
-or an active repository workflow running CodeQL. The opt-in repair command enables
-default setup only after fresh reads establish that neither setup is enabled.
+contracts. Publication and health checks report active CodeQL on public repositories
+while the project pause is in effect. They leave the setup unchanged and
+skip private or archived repositories.
 `skills/ceratops-skill-lifecycle/references/` owns
 skill-design contracts and skill source-doc tracking. The
 `skills-contract-review` action refreshes those contracts against registered

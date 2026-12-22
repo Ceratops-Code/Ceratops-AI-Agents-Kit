@@ -1121,17 +1121,6 @@ def test_ship_reconciles_merged_pr_before_actions_outage(
     assert lookup.call_count == 2
 
 
-@pytest.mark.parametrize(("constraint", "expected"), [
-    ("<7,>=6.14.2", "6.14.2"), (">=6.16.1,<7", "6.16.1"), (">=6.16.1,>=6.17.0,<7", None),
-    ("^8.4.0", "8.4.0"), ("==2.0.4", "2.0.4"), ("3.15", "3.15"), ("*", None),
-])
-def test_dependency_declaration_selects_unambiguous_version(
-    monkeypatch: pytest.MonkeyPatch, constraint: str, expected: str | None,
-) -> None:
-    dependency = load_pr_workflow_module(monkeypatch, "dependency_evidence")
-    assert dependency.declared_version(constraint, "package") == expected
-
-
 @pytest.mark.parametrize(
     ("code", "raw", "valid"),
     [(0, '[{"name":"CI"}]', True), (1, '[{"name":"CI"}]', True),

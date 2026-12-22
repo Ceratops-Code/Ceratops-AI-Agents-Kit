@@ -1565,9 +1565,11 @@ def test_generated_scripts_and_skill_owned_ci_keep_environments_and_tests_separa
     evidence = tmp_path / "repository-validation.log"
     pr_checks = run_repository_ci_checks(repo, evidence)
     assert pr_checks.returncode == 0, pr_checks.stdout + pr_checks.stderr
+    # A parent -k selection names Kit tests and would deselect the child project’s probe.
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
     failed = source_check("tests")
     assert failed.returncode == 1, failed.stdout + failed.stderr
-    assert "test-gate-evidence" in failed.stderr
+    assert "test-gate-evidence" in failed.stderr, failed.stderr
     probe.write_text("def test_probe():\n    assert True\n")
     passed = source_check("tests")
     assert passed.returncode == 0, passed.stdout + passed.stderr

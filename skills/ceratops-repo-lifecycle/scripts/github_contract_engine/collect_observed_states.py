@@ -83,9 +83,6 @@ RUNTIME_PARAMETER_NAMES = frozenset(
         "current_change_affects_artifact",
         "default_branch",
         "docker_build_push_action_default_provenance_applies",
-        "expected_maintainer_bypass_actors",
-        "expected_actions_event_policies",
-        "required_actions_workflow_events",
         "final_answer_makes_artifact_claim",
         "final_answer_makes_no_artifact_claim",
         "linked_artifacts_claimed",
@@ -113,7 +110,6 @@ CONDITION_STATE_PATTERNS = (
     "current_change_affects_artifact",
     "detected_external_artifact_count",
     "docker_build_push_action_default_provenance_applies",
-    "expected_maintainer_bypass_actors",
     "final_answer_makes_artifact_claim",
     "final_answer_makes_no_artifact_claim",
     "immutable_release_detected",
@@ -144,6 +140,7 @@ CONDITION_STATE_PATTERNS = (
     "repository.pages.build_type",
     "repository.release_branch.deletion_restricted",
     "repository.release_branch.exists",
+    "repository.actions.event_policies.applicable",
     "repository.rulesets.merge_policy.supported",
     "repository.rulesets.merge_policy.classic_protection_supported",
     "repository.security.dependabot_prs.available",
@@ -499,9 +496,6 @@ def collect_observed_states(desired_state: dict[str, Any]) -> dict[str, Any]:
             set(repository.get("types", {}).get("language_or_iac", []))
         ),
         "local_repo_path": parameters.get("local_repo_path"),
-        "expected_maintainer_bypass_actors": parameters.get(
-            "expected_maintainer_bypass_actors", []
-        ),
     }
     observed_states.update(
         {f"api.{check_id}.ok": value.get("ok") for check_id, value in api.items()}

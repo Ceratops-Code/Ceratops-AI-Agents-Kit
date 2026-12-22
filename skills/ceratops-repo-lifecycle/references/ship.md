@@ -14,7 +14,7 @@ Synchronize local main and perform requested installation and task cleanup.
   --head-branch integ --base-branch main --remote-name origin
   --reusable-head`.
   `<skill-root>` is the installed `ceratops-repo-lifecycle` directory.
-  The CI wait defaults to 30 minutes; `--ci-wait-seconds` overrides it.
+  The CI wait defaults to 90 minutes; `--ci-wait-seconds` overrides it.
 - Run the helper before manual readiness or implementation inspection, without
   separate helper-existence or repository-identity checks. `--repo-root`
   identifies the target repository, and the helper infers `OWNER/REPO` from

@@ -21,6 +21,7 @@ def test_policy_collection_is_read_only_and_repeatable(monkeypatch, scope, inter
     policies = importlib.import_module("github_contract_engine.collectors.collect_actions_policies")
     api = importlib.import_module("github_contract_engine.github_api")
     parameters = {"org_login": "owner", "owner": "owner", "repo": "project"}
+    required = {} if scope == "org" else {".github/workflows/check.yml": ["push"]}
     prefix = "/organization/event_policies/" if scope == "org" else "/repository/actions/event_policies/"
     rules = [{"assertions": [{"path": prefix + "available"}]}]
     endpoint = "/enterprises/example/actions/policies/7"
@@ -44,25 +45,26 @@ def test_policy_collection_is_read_only_and_repeatable(monkeypatch, scope, inter
     if interruption:
         with mock.patch.object(policies, "run_gh_api", side_effect=interrupted_reads[interruption]) as calls:
             with pytest.raises(KeyboardInterrupt):
-                policies.collect_actions_event_policies({}, parameters, rules, scope=scope)
+                policies.collect_actions_event_policies({}, parameters, rules, scope=scope, workflow_events=required)
                 raise KeyboardInterrupt()
             assert all(call.args[0] == "GET" for call in calls.call_args_list)
     outcomes = []
     for _ in range(2):
         with mock.patch.object(policies, "run_gh_api", side_effect=[listed, detail]) as calls:
-            outcomes.append(policies.collect_actions_event_policies({}, parameters, rules, scope=scope))
+            outcomes.append(policies.collect_actions_event_policies({}, parameters, rules, scope=scope, workflow_events=required))
             assert len(calls.call_args_list) == 2
             assert all(call.args[0] == "GET" for call in calls.call_args_list)
             assert calls.call_args_list[1].args[1] == endpoint
     assert outcomes[0] == outcomes[1]
     assert outcomes[0]["available"] is True
+    assert bool(outcomes[0]["blocked_workflow_events"]) == (scope == "repo")
     assert outcomes[0]["configuration"]["7"]["source_type"] == "Enterprise"
     for response in (
         api.ApiResult(False, "GET", "list", status=403, message="policy access denied"),
         api.ApiResult(True, "GET", "list", data={"total_count": 2, "policies": []}),
     ):
         with mock.patch.object(policies, "run_gh_api", return_value=response):
-            result = policies.collect_actions_event_policies({}, parameters, rules, scope=scope)
+            result = policies.collect_actions_event_policies({}, parameters, rules, scope=scope, workflow_events=required)
         assert result["available"] is False and result["errors"]
     for changed in ("foreign_url", "wrong_id", "missing_rules", "detail_access", "malformed_links"):
         list_copy, detail_copy = copy.deepcopy(listed), copy.deepcopy(detail)
@@ -77,7 +79,7 @@ def test_policy_collection_is_read_only_and_repeatable(monkeypatch, scope, inter
         else:
             detail_copy = api.ApiResult(False, "GET", endpoint, status=404, message="detail unavailable")
         with mock.patch.object(policies, "run_gh_api", side_effect=[list_copy, detail_copy]) as calls:
-            result = policies.collect_actions_event_policies({}, parameters, rules, scope=scope)
+            result = policies.collect_actions_event_policies({}, parameters, rules, scope=scope, workflow_events=required)
         assert result["available"] is False and result["errors"]
         if changed == "foreign_url":
             assert calls.call_count == 1
@@ -134,7 +136,7 @@ def test_review_collection_reuses_deterministic_results(monkeypatch, tmp_path):
     repo = {"name": "project", "archived": False, "visibility": "public", "owner": {"type": "User"}}
     observed: dict[str, Any] = {"repo": repo, "repository": {"repo": repo, "types": {
         "workflow_surface": ["has_workflows"],
-    }, "actions": {"event_policies": {"available": False, "errors": ["access denied"],
+    }, "actions": {"event_policies": {"applicable": True, "available": False, "errors": ["access denied"],
         "configuration": {}, "blocked_workflow_events": [], "evaluation_denials": []}}},
         "parameters": {}, "local": {}, "api": {}}
     observed["type"] = observed["repository"]["types"]
@@ -151,8 +153,8 @@ def test_review_collection_reuses_deterministic_results(monkeypatch, tmp_path):
         assert all(finding["kind"] == "collection_error" for finding in failures)
         assert all(finding["source_error"]["errors"] == ["access denied"] for finding in failures)
         assert result["observed_states"] is observed
-    args.param = ["expected_actions_event_policies=[]"]
-    with pytest.raises(ValueError, match="must have type object"):
+    args.param = ["unrecognized_policy_setting=[]"]
+    with pytest.raises(ValueError, match="undeclared contract parameter"):
         collector.repo_or_artifact_evidence(args, "repo")
     args.param = []
     for invalid in (["missing.check"], ["actions.event_policies", "actions.event_policies"]):

@@ -74,7 +74,7 @@ class ShipOptions:
     reusable_head: bool = False
     sdlc_contract: pathlib.Path = DEFAULT_SDLC_CONTRACT
     deploy_operation: list[str] | None = None
-    ci_wait_seconds: int = 1800
+    ci_wait_seconds: int = github_ship.DEFAULT_CI_WAIT_SECONDS
     review_wait_seconds: int = 260
     review_replies_request: pathlib.Path | None = None
     interval_seconds: int = 10

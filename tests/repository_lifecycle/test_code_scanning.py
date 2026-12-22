@@ -134,7 +134,11 @@ def test_public_setup_expects_codeql_paused(
 @pytest.mark.parametrize(("visibility", "archived"), [("private", False), ("public", True)])
 def test_inapplicable_repositories_skip_codeql_reads_and_writes(github, visibility, archived):
     github.state.update(visibility=visibility, archived=archived)
-    status, report = github.evaluate(apply=True)
+    with pytest.raises(SystemExit) as blocked:
+        github.evaluate(subset="health", apply=True)
+    assert blocked.value.code == 2
+    assert not github.state["requests"]
+    status, report = github.evaluate(subset="create", apply=True)
     assert status == 0
     assert [item["level"] for item in report["findings"]] == ["SKIP"]
     assert not any("/code-scanning/" in endpoint for _, endpoint, _ in github.state["requests"])
@@ -159,7 +163,7 @@ def test_repeated_apply_keeps_codeql_setup_unchanged(github, setup, expected):
 def test_active_custom_codeql_avoids_default_setup_changes(github):
     github.state["workflows"] = [{"state": "active", "path": WORKFLOW_PATH}]
     for _ in range(2):
-        status, report = github.evaluate(apply=True)
+        status, report = github.evaluate(subset="create", apply=True)
         assert status == 2
         assert [item["level"] for item in report["findings"]] == ["WARN"]
     assert github.state["setup"] == "not-configured"
@@ -169,7 +173,7 @@ def test_active_custom_codeql_avoids_default_setup_changes(github):
 @pytest.mark.parametrize("failure", ["setup_error", "workflow_error"])
 def test_unreadable_configuration_reports_failure_without_effects(github, failure):
     github.state[failure] = "access denied for the configuration"
-    _, report = github.evaluate(apply=True)
+    _, report = github.evaluate(subset="create", apply=True)
     assert all(item["level"] != "PASS" for item in report["findings"])
     assert github.state["effects"] == 0
     assert not any(method == "PATCH" for method, _, _ in github.state["requests"])

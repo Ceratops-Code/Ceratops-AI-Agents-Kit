@@ -289,6 +289,76 @@ class RepositoryHealthTests(unittest.TestCase):
                 self.assertEqual(any("GitHub-managed CodeQL" in item for item in observed[key]), violates)
             self.assertEqual(any("GitHub-managed CodeQL" in item for item in observed["unknown"]), unreadable)
 
+        # The effective-rules endpoint already selects the targeted branch,
+        # including inherited rules. A bypass on one cannot satisfy the other.
+        bypass = compose_desired_state(
+            {"repo": str(contract_path)}, parameters, {"repo": {"process.maintainer_bypass_ruleset"}},
+        )
+        effective = api + "/rules/branches/main?per_page=100"
+        self.assertIn("/repos/${owner}/${repo}/rules/branches/${default_branch}?per_page=100",
+                      [item["endpoint"] for item in bypass["requests"]])
+        owner_admin = {"actor_type": "OrganizationAdmin", "bypass_mode": "pull_request"}
+        repo_admin = {"actor_type": "RepositoryRole", "actor_id": 5, "bypass_mode": "pull_request"}
+        for owner, actors, missing in (
+            ("Organization", [owner_admin], False),
+            ("Organization", [{**owner_admin, "bypass_mode": "always"}, repo_admin], True),
+            ("Organization", [], True), ("User", [repo_admin], False),
+            ("User", [{**repo_admin, "actor_id": 4}], True),
+            ("User", [{"actor_type": "User", "actor_id": 51, "bypass_mode": "pull_request"}], False),
+        ):
+            fork_repo = {**repo, "owner": {"type": owner, "id": 51}, "fork": True}
+            responses = {**fetched, ("GET", api): ApiResult(True, "GET", api, fork_repo),
+                         ("GET", effective): ApiResult(True, "GET", effective, [
+                             {"ruleset_id": 1, "type": "pull_request"},
+                             {"ruleset_id": 1, "type": "required_status_checks"},
+                             {"ruleset_id": 2, "type": "pull_request"},
+                             {"ruleset_id": 3, "type": "deletion"}])}
+            details = [ApiResult(True, "GET", f"{api}/rulesets/{i}", {
+                "id": i, "name": "Protect main", "target": "branch", "enforcement": "active",
+                "bypass_actors": [owner_admin if owner == "Organization" else repo_admin] if i == 1 else actors,
+            }) for i in (1, 2)]
+            for _ in range(2):
+                with mock.patch.object(sys.modules[collect_repository.__module__], "run_gh_api", side_effect=details) as reads:
+                    facts = collect_repository(responses, dict(parameters), {"texts": {}, "files": []}, bypass["rules"])
+                self.assertEqual(reads.call_count, 2)
+                self.assertEqual([row["id"] for row in facts["rulesets"]["missing_bypasses"]], [2] if missing else [])
+                bypass_levels = {item["level"] for item in compare_states({"repo": fork_repo, "repository": facts}, bypass)["findings"]}
+                self.assertEqual(bypass_levels, {"ERROR"} if missing else {"PASS"})
+        for message, key in (("Upgrade to GitHub Pro or make this repository public to enable this feature.", "unsupported"),
+                             ("Resource not accessible by integration", "bypass_errors")):
+            inaccessible = {**fetched, ("GET", effective): ApiResult(False, "GET", effective, status=403, message=message)}
+            facts = collect_repository(inaccessible, dict(parameters), {"texts": {}, "files": []}, bypass["rules"])
+            self.assertEqual(facts["rulesets"][key][0]["message"], message)
+        with mock.patch.object(sys.modules[collect_repository.__module__], "run_gh_api",
+                               side_effect=[details[0], ApiResult(False, "GET", "detail", status=403, message="denied")]):
+            facts = collect_repository(responses, dict(parameters), {"texts": {}, "files": []}, bypass["rules"])
+        self.assertEqual(facts["rulesets"]["bypass_errors"][0]["status"], 403)
+
+        # Trigger declarations come from both GitHub branches, regardless of
+        # whether the caller selected the separate PR policy check.
+        events_only = compose_desired_state(
+            {"repo": str(contract_path)}, parameters, {"repo": {"actions.event_policies"}},
+        )
+        policy_path = api + "/actions/policies?per_page=100&has_parents=true"
+        listing = {"total_count": 1, "policies": [{"id": 7, "_links": {
+            "self": {"href": "https://api.github.com/orgs/owner/actions/policies/7"},
+        }}]}
+        fetched[("GET", policy_path)] = ApiResult(True, "GET", policy_path, listing)
+        policy = ApiResult(True, "GET", "detail", {"id": 7, "enforcement": "active",
+            "rules": [{"type": "restrict_action_events", "parameters": {"allowed_events": ["pull_request"]}}]})
+        with mock.patch.object(sys.modules[collect_repository.__module__], "run_gh_api",
+                               side_effect=[blob, ApiResult(True, "GET", "integ", release_tree), release_blob]), \
+             mock.patch("github_contract_engine.collectors.collect_actions_policies.run_gh_api", return_value=policy):
+            state = collect_repository(fetched, dict(parameters), {"texts": {filename: "on: ignored"}}, events_only["rules"])
+        events = state["actions"]["event_policies"]
+        self.assertEqual(events["workflow_events"], {filename: ["pull_request", "push"]})
+        self.assertEqual(events["blocked_workflow_events"], [{"policy_id": "7", "workflow": filename, "event": "push"}])
+        self.assertIn("ERROR", {f["level"] for f in compare_states({"repo": repo, "repository": state}, events_only)["findings"]})
+        for source in ("on: [push, pull_request]", "'on': {push: null, pull_request: null}"):
+            self.assertEqual(assess_workflow_triggers({filename: source + "\njobs: {}"}, "owner/repo", "main")[
+                "workflow_events"], {filename: ["pull_request", "push"]})
+        self.assertTrue(assess_workflow_triggers({filename: "on: ["}, "owner/repo", "main")["event_errors"])
+
     def test_health_queue_keeps_archived_evidence_out_of_empty_batch(self) -> None:
         scope_config = repository_scopes.RepositoryScopeConfig(
             path=pathlib.Path("scope.json"),
