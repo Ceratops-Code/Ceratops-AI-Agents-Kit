@@ -30,8 +30,8 @@ Use one sentence when one condition determines one required behavior:
 Use the strongest unambiguous wording that accurately expresses the intended
 rule.
 
-Add a relation only when it changes the decision. Keep scenarios outside
-governing instructions and use them as regression evidence.
+Keep scenarios outside governing instructions and use them as regression
+evidence.
 
 Place metadata immediately after the rule body. Use only the parser's closed
 metadata-key and value sets, canonical order, indentation, separators, and ID
@@ -61,9 +61,20 @@ enumeration status requires focused semantic review.
 
 ## Relationships
 
-Use `limits` when an independent guardrail narrows another rule and `overrides`
-when a specific rule wins incompatible application. Do not introduce an
-unresolved interaction in a candidate.
+In every proposal, identify the rules the model routinely needs to consider
+alongside each rule under review. Explain how they apply together, even when
+the final wording needs no link. A shared topic or a hypothetical edge case
+alone does not justify a link.
+
+When A limits how B is routinely applied, follow both rules. Prefer to
+rephrase B so that a model following B respects A's constraint even if it
+misses the link. Preserve both rules' requirements without duplicating A.
+Omit or remove the link only when B makes the constraint clear on its own.
+Otherwise, keep or add `limits` on A pointing to B and explain why.
+
+Use `overrides` when a specific rule takes precedence because both requirements
+cannot be satisfied together. Resolve actual conflicts even if they arise
+rarely. Do not introduce an unresolved interaction in a candidate.
 
 These relations are directional from the declaring rule to the target. Detect
 every directed cycle. An `overrides` cycle is structurally invalid; `limits`
@@ -75,7 +86,7 @@ effect. A confirmed defect belongs in the findings. Before changing either
 rule's behavior, resolve the edge or record the manual decision to retain it.
 
 Merge coextensive guidance into one rule. Keep independently reusable behavior
-separate and express only the directional relationship needed to interpret it.
+separate.
 When evidence cannot select one coherent result, present the exact decision
 point before treating a candidate as complete.
 
