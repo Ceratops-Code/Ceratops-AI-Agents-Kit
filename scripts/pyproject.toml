@@ -7,7 +7,7 @@ dependencies = [
   "PyYAML==6.0.3",
   "json-five==1.1.2",
   "jsonschema==4.26.0",
-  "markdown-it-py==4.3.0",
+  "markdown-it-py==4.4.0",
   "packaging==26.4",
   "tzdata==2026.6",
   "tomlkit==0.15.3",
