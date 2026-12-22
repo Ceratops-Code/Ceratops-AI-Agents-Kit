@@ -175,7 +175,16 @@ def package(source: Path, *, lock_only: bool = False,
             raise DeploymentError("MCP server source must have one canonical lockfile")
         source_lock_name = "uv.lock"
         source_file(source_project, source_lock_name)
-    required_package: tuple[str, str] | None = None
+    runtime = global_runtime(source)
+    python, uv = runtime.python, runtime.uv
+    major, minor, _ = map(int, runtime.python_version.split("."))
+    abi = f"cp{major}{minor}"
+    supported = [
+        *cpython_tags((major, minor), [abi], ["win_amd64"]),
+        *compatible_tags((major, minor), abi, ["win_amd64"]),
+    ]
+    ranks = {tag: index for index, tag in enumerate(supported)}
+    required_package: tuple[str, str, str] | None = None
     package_lock_sha256: str | None = None
     package_project: Path | None = None
     package_project_sha256: str | None = None
@@ -205,11 +214,9 @@ def package(source: Path, *, lock_only: bool = False,
             filename_name, filename_version, _, filename_tags = parse_wheel_filename(package_wheel.name)
         except ValueError as exc:
             raise DeploymentError("package prerequisite must be a standard wheel") from exc
-        supported_tags = set(cpython_tags((3, 14), ["cp314"], ["win_amd64"]))
-        supported_tags.update(compatible_tags((3, 14), "cp314", ["win_amd64"]))
         if (canonicalize_name(filename_name) != canonicalize_name(required_package[0])
                 or str(filename_version) != required_package[1]
-                or not filename_tags.intersection(supported_tags)):
+                or not filename_tags.intersection(ranks)):
             raise DeploymentError("package wheel filename, metadata, or platform does not match")
         project = tomllib.loads(source_file(source, "pyproject.toml").read_text(encoding="utf-8"))["project"]
         dependencies = project.get("dependencies", [])
@@ -231,8 +238,6 @@ def package(source: Path, *, lock_only: bool = False,
     # The stable installed launcher and readiness protocol consume schema 1.
     config = {"schema": 1, "mcp_server_id": identity, "distribution": identity, "module": selected.module}
     layout = Layout(identity)
-    runtime = global_runtime()
-    python, uv = runtime.python, runtime.uv
     layout.directory("staging")
     with tempfile.TemporaryDirectory(prefix="package_", dir=layout.path("staging")) as work:
         temporary = Path(work)
@@ -262,7 +267,7 @@ def package(source: Path, *, lock_only: bool = False,
             lock = temporary / ("pylock.source.toml" if package_lock is None else "pylock.package.toml")
             run([
                 str(uv), "export", "--project", str(canonical_lock.parent),
-                "--locked", "--format", "pylock.toml", "--no-dev",
+                "--locked", "--python", str(python), "--format", "pylock.toml", "--no-dev",
                 "--no-emit-workspace", "--no-default-groups", "--package",
                 required_package[0] if required_package is not None else identity,
                 "--output-file", str(lock),
@@ -275,7 +280,7 @@ def package(source: Path, *, lock_only: bool = False,
         locked = locked_dependencies(lock)
         run([str(uv), "build", str(source), "--wheel", "--out-dir", str(temporary), "--python", str(python), "--no-config", "--no-sources"], cwd=source, env=env)
         wheels = list(temporary.glob("*.whl"))
-        if len(wheels) != 1 or wheel_metadata(wheels[0]) != (identity.replace("-", "_"), version):
+        if len(wheels) != 1 or wheel_metadata(wheels[0])[:2] != (identity.replace("-", "_"), version):
             raise DeploymentError("built wheel does not match source identity and version")
         if package_wheel is not None:
             if wheel_metadata(package_wheel) != required_package:
@@ -303,12 +308,10 @@ def package(source: Path, *, lock_only: bool = False,
                 assert package_project_sha256 is not None
                 if digest(package_project) != package_project_sha256:
                     raise DeploymentError("package pyproject.toml changed during the build")
-        supported = list(cpython_tags((3, 14), ["cp314"], ["win_amd64"])) + list(compatible_tags((3, 14), "cp314", ["win_amd64"]))
-        ranks = {tag: index for index, tag in enumerate(supported)}
         marker_environment = {"implementation_name": "cpython", "implementation_version": runtime.python_version,
                               "os_name": "nt", "platform_machine": "AMD64", "platform_python_implementation": "CPython",
                               "platform_system": "Windows", "python_full_version": runtime.python_version,
-                              "python_version": "3.14", "sys_platform": "win32", "extra": ""}
+                              "python_version": f"{major}.{minor}", "sys_platform": "win32", "extra": ""}
         for dependency in locked.get("packages", []):
             if dependency.get("marker") and not Marker(dependency["marker"]).evaluate(marker_environment):
                 continue

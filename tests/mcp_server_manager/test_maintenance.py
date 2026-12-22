@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -143,7 +144,7 @@ def test_legacy_catalog_import_rejects_tampering_before_writes(tmp_path, monkeyp
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Global runtime prerequisites require Windows")
-@pytest.mark.parametrize("case", ["valid", "missing-python", "missing-uv", "private-runtime", "old-python", "old-uv", "invalid-probe"])
+@pytest.mark.parametrize("case", ["valid", "missing-python", "missing-uv", "private-runtime", "virtual-python", "wrong-arch", "old-uv", "invalid-probe"])
 def test_deploy_completes_launchers_after_runtime_record(tmp_path, monkeypatch, case):
     """Validate the global Runtime record before provisioning either launcher."""
     module = load("deploy-mcp-server-manager")
@@ -157,22 +158,27 @@ def test_deploy_completes_launchers_after_runtime_record(tmp_path, monkeypatch, 
         python.write_bytes(b"stub")
     uv = tmp_path / "uv.exe"
     uv.write_bytes(b"stub")
-    monkeypatch.setattr(engine_module.sys, "base_prefix", str(python_root))
     monkeypatch.setattr(engine_module.shutil, "which", lambda command: None if case == "missing-uv" else str(uv))
 
     def probe(command, **kwargs):
         if "--version" in command:
             return "uv 0.12.9" if case == "old-uv" else "uv 0.12.10 (test)"
-        return "invalid" if case == "invalid-probe" else json.dumps(["cpython", [3, 13, 12] if case == "old-python" else [3, 14, 7], 64])
+        if command[1:3] == ["python", "find"]:
+            assert kwargs["cwd"] == module.SOURCE
+            assert {"--system", "--no-python-downloads", "--offline"} <= set(command)
+            return str(python)
+        return "invalid" if case == "invalid-probe" else json.dumps(
+            ["cpython", [3, 14, 7], "win32" if case == "wrong-arch" else "win-amd64", case != "virtual-python"]
+        )
 
     monkeypatch.setattr(engine_module, "run", probe)
     layout = storage.Layout()
     if case != "valid":
         with pytest.raises(contracts.DeploymentError):
-            module.ensure_launchers(layout)
+            module.global_runtime(module.SOURCE)
         assert not layout.root.exists()
         return
-    runtime = module.global_runtime()
+    runtime = module.global_runtime(module.SOURCE)
     assert runtime.python == python and runtime.uv == uv
     module.ensure_launchers(layout)
     assert layout.path("bin", "ceratops_mcp_server_manager.py").is_file()
@@ -199,7 +205,7 @@ def source_package(tmp_path, monkeypatch, request):
     (project / "pyproject.toml").write_text(f'[project]\nname="{identity}"\nversion="1.0.0"\n')
     (project / "pylock.toml").write_text('lock-version="1.0"\npackages=[]\n')
     runtime = engine_module.Runtime(tmp_path / "python.exe", tmp_path / "uv.exe", "3.14.7", "0.12.10")
-    monkeypatch.setattr(package_module, "global_runtime", lambda: runtime)
+    monkeypatch.setattr(package_module, "global_runtime", lambda source: runtime)
     calls = []
 
     def build(command, **kwargs):
@@ -260,21 +266,28 @@ def test_packaging_refuses_changed_version_and_publishes_atomically(source_packa
     assert not (runtime_root / "fixture/current.json").exists()
 
 
+@pytest.mark.parametrize("minor", [14, 15])
 @pytest.mark.parametrize("corrupt", [False, True])
 def test_dependency_download_uses_five_minute_timeout_and_enforces_hash(
-    source_package, tmp_path, monkeypatch, corrupt
+    source_package, tmp_path, monkeypatch, corrupt, minor
 ):
     """Slow connections get five minutes; downloaded bytes still require the lock hash."""
     project, runtime_root, calls = source_package
+    runtime = engine_module.Runtime(tmp_path / f"python3{minor}.exe", tmp_path / "uv.exe", f"3.{minor}.3", "0.12.10")
+    monkeypatch.setattr(package_module, "global_runtime", {project: runtime}.__getitem__)
     dependency_root = tmp_path / "dependency"
     dependency_root.mkdir()
     bundle = make_release(dependency_root, "1.0.0", mcp_server="locked_dependency")
     dependency_wheel = next(bundle.glob("*.whl"))
+    dependency_wheel = dependency_wheel.rename(dependency_wheel.with_name(
+        f"locked_dependency-1.0.0-cp3{minor}-cp3{minor}-win_amd64.whl"
+    ))
     expected = dependency_wheel.read_bytes()
     url = f"https://files.pythonhosted.org/packages/{dependency_wheel.name}"
     (project / "pylock.toml").write_text(
         'lock-version="1.0"\n[[packages]]\n'
         'name="locked-dependency"\nversion="1.0.0"\n'
+        f'marker="python_version == \'3.{minor}\'"\n'
         f'[[packages.wheels]]\nurl="{url}"\n'
         f'[packages.wheels.hashes]\nsha256="{contracts.digest(dependency_wheel)}"\n',
         encoding="utf-8",
@@ -302,6 +315,7 @@ def test_dependency_download_uses_five_minute_timeout_and_enforces_hash(
         }
         assert (release_dir / dependency_wheel.name).read_bytes() == expected
     assert requests == [(url, 300)]
+    assert calls[0][0][calls[0][0].index("--python") + 1] == str(runtime.python)
     assert len(calls) == 1 and calls[0][0][1] == "build"
     assert not list((runtime_root / "fixture/staging").iterdir())
 
@@ -733,14 +747,14 @@ def test_package_wheel_prerequisite_rejects_invalid_contract_before_build(source
     assert not calls and not (runtime_root / "fixture" / "registry.json").exists()
 
 
-@pytest.mark.parametrize("python_version", ["3.14.0", "3.14.7"])
+@pytest.mark.parametrize("python_version", ["3.14.0", "3.14.7", "3.15.3"])
 def test_cli_lock_refresh_does_not_build_register_or_activate(source_package, capsys, monkeypatch, python_version):
     project, runtime_root, calls = source_package
-    current = package_module.global_runtime()
+    current = package_module.global_runtime(project)
     monkeypatch.setattr(
         package_module,
         "global_runtime",
-        lambda: engine_module.Runtime(current.python, current.uv, python_version, current.uv_version),
+        lambda source: engine_module.Runtime(current.python, current.uv, python_version, current.uv_version),
     )
     (project / "pylock.toml").unlink()
     assert cli.main(["package", "--source", str(project), "--lock"]) == 0
@@ -1002,8 +1016,8 @@ def test_manager_install_scans_only_real_selected_server_directories(
     (broken / "current.json").write_text("{}")
     with pytest.raises(contracts.DeploymentError):
         module.installed_server_names(engine)
-    monkeypatch.setattr(module, "global_runtime", lambda: object())
-    monkeypatch.setattr(module, "package_manager", lambda *_args: pytest.fail("packaging must not start"))
+    monkeypatch.setattr(module, "global_runtime", lambda source: object())
+    monkeypatch.setattr(module, "manager_build_environment", lambda *_args: pytest.fail("packaging must not start"))
     assert module.main() == 2
     assert capsys.readouterr().err
     assert not (tmp_path / "ceratops_mcp_server_manager").exists()
@@ -1070,9 +1084,11 @@ def test_source_install_uses_manager_packaging_and_cleans_temporary_libraries(tm
     monkeypatch.setattr(package_module, "package", package)
     if failure:
         with pytest.raises(contracts.DeploymentError, match="failed"):
-            module.package_manager(engine, runtime)
+            with module.manager_build_environment(engine, runtime) as build:
+                build(module.SOURCE)
     else:
-        assert module.package_manager(engine, runtime)["version"] == "0.2.3"
+        with module.manager_build_environment(engine, runtime) as build:
+            assert build(module.SOURCE)["version"] == "0.2.3"
     assert sys.path == original_path
     assert len(calls) == 1 and not calls[0].parent.exists()
     assert not list(engine.layout.path("staging").iterdir())
@@ -1097,21 +1113,23 @@ def test_source_install_stops_before_later_mutation_on_failure(monkeypatch, caps
         install=install,
     )
 
-    def package_manager(selected_engine, selected_runtime):
+    @contextmanager
+    def manager_build_environment(selected_engine, selected_runtime):
         assert selected_engine is engine and selected_runtime is runtime
         events.append("package")
         if state == "packaging-failed":
             raise contracts.DeploymentError("package failed")
-        return {"mcp_server_name": "other" if state == "wrong-name" else "ceratops_mcp_server_manager", "version": "0.2.3"}
+        result = {"mcp_server_name": "other" if state == "wrong-name" else "ceratops_mcp_server_manager", "version": "0.2.3"}
+        yield {module.SOURCE: result}.__getitem__
 
     def ensure_launchers(layout):
         events.append("launchers")
         if state == "launcher-failed":
             raise contracts.DeploymentError("launcher failed")
 
-    monkeypatch.setattr(module, "global_runtime", lambda: runtime)
+    monkeypatch.setattr(module, "global_runtime", {module.SOURCE: runtime}.__getitem__)
     monkeypatch.setattr(module, "Engine", lambda: engine)
-    monkeypatch.setattr(module, "package_manager", package_manager)
+    monkeypatch.setattr(module, "manager_build_environment", manager_build_environment)
     monkeypatch.setattr(module, "ensure_launchers", ensure_launchers)
     success = state in {"first-install", "already-installed"}
     monkeypatch.setattr(module, "installed_server_names", lambda _engine: [])
@@ -1132,7 +1150,7 @@ def test_source_install_stops_before_later_mutation_on_failure(monkeypatch, caps
 
 def test_first_install_import_needs_no_third_party_site_packages(tmp_path):
     script = ROOT / "scripts/deploy-mcp-server-manager.py"
-    code = "import runpy,sys; sys.path.insert(0,sys.argv[1]); module=runpy.run_path(sys.argv[2]); assert callable(module['package_manager'])"
+    code = "import runpy,sys; sys.path.insert(0,sys.argv[1]); module=runpy.run_path(sys.argv[2]); assert callable(module['manager_build_environment'])"
     result = subprocess.run([sys.executable, "-S", "-B", "-c", code, str(script.parent), str(script)],
                             cwd=tmp_path, capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
@@ -1161,7 +1179,7 @@ from ceratops_mcp_server_manager import packaging, storage
 from ceratops_mcp_server_manager.cli import main
 from ceratops_mcp_server_manager.engine import Engine, Runtime
 storage.INSTALL_ROOT = Path(sys.argv[2])
-packaging.global_runtime = lambda: Runtime(Path(sys.executable), Path('uv.exe'), '3.14.7', '0.12.10')
+packaging.global_runtime = lambda source: Runtime(Path(sys.executable), Path('uv.exe'), '3.14.7', '0.12.10')
 def build(command, **kwargs):
     shutil.copyfile(sys.argv[4], Path(command[command.index('--out-dir') + 1]) / Path(sys.argv[4]).name)
     return ''

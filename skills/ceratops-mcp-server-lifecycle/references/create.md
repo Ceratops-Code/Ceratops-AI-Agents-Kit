@@ -13,8 +13,9 @@ repository.
 2. Declare the MCP server name and exact numeric `major.minor.patch` version in
    `pyproject.toml` with a pinned wheel build backend. Add the schema-2
    `mcp-server.json` readiness-module contract documented in the manager README;
-   it must not duplicate the project name or version. The supported runtime is
-   global Windows x64 CPython 3.14; other formats require manager development.
+   it must not duplicate the project name or version. For each server, uv
+   selects an installed Windows x64 CPython using that project's Python
+   requirements. The manager's own Python version is independent.
 3. Implement the module's fixed `--deployment-check` readiness protocol. Its
    JSON must report exact MCP server identity and installed package version with
    `ready: true`; check required dependencies without modifying user data.

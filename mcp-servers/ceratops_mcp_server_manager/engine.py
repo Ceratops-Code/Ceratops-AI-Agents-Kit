@@ -112,43 +112,77 @@ class Runtime:
     uv_version: str
 
 
-def global_runtime() -> Runtime:
-    """Resolve global CPython and uv outside an MCP server environment.
+def global_runtime(target: Path | dict[str, str]) -> Runtime:
+    """Select an existing global interpreter for a project or a checked wheel set.
 
-    A virtual environment records its base interpreter in sys.base_prefix.
-    Both prerequisites must remain outside the deployment store. Probes are
-    fixed commands, take no caller paths, and run before candidate creation.
+    uv reads the source project's Python request. With only registered artifacts
+    there is no checkout to consult, so match the installed interpreters uv
+    reports against every wheel's Python requirements and compatibility tags.
     """
     if os.name != "nt":
         raise DeploymentError("deployment supports Windows x64")
-    python = Path(sys.base_prefix) / "python.exe"
     selected_uv = shutil.which("uv")
-    if not python.is_file() or selected_uv is None:
-        raise DeploymentError("install global CPython 3.14 and uv 0.12.10 or newer 0.12.x first")
-    python, uv = python.resolve(), Path(selected_uv).resolve()
-    if any(path.is_relative_to(INSTALL_ROOT.resolve()) for path in (python, uv)) or not uv.is_file():
-        raise DeploymentError(
-            "Python and uv must be global installations outside the MCP server store"
-        )
-    env = {key: value for key, value in os.environ.items() if not key.upper().startswith(("PYTHON", "PIP_", "UV_"))}
-    probe = "import json,struct,sys; print(json.dumps([sys.implementation.name,list(sys.version_info[:3]),struct.calcsize('P')*8]))"
+    if selected_uv is None:
+        raise DeploymentError("install global uv 0.12.10 or newer 0.12.x first")
+    uv = Path(selected_uv).resolve()
+    if not uv.is_file() or uv.is_relative_to(INSTALL_ROOT.resolve()):
+        raise DeploymentError("uv must be a global installation outside the MCP server store")
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith(("PYTHON", "PIP_", "UV_", "VIRTUAL_ENV", "CONDA_PREFIX"))}
+    output = run([str(uv), "--version"], cwd=uv.parent, env=env, timeout=15)
+    match = re.match(r"uv (0\.12\.([0-9]+))(?:\s|$)", output)
+    if match is None or int(match[2]) < 10:
+        raise DeploymentError("global uv must be 0.12.10 or a newer 0.12.x release")
+
+    flags = ["--no-python-downloads", "--offline", "--no-config"]
+    if isinstance(target, Path):
+        executable = run([str(uv), "python", "find", "--system", *flags],
+                         cwd=target, env=env, timeout=15).strip()
+    else:
+        # The first manager bootstrap imports this module before its locked
+        # packaging library is available. Only wheel deployment needs it here.
+        from packaging.specifiers import SpecifierSet
+        from packaging.tags import compatible_tags, cpython_tags
+        from packaging.utils import parse_wheel_filename
+
+        requirements = SpecifierSet(",".join(value for value in target.values() if value))
+        wheels = [parse_wheel_filename(name)[3] for name in target]
+        installed = run([str(uv), "python", "list", "--only-installed", "--output-format", "json", *flags],
+                        cwd=uv.parent, env=env, timeout=15)
+        for candidate in json.loads(installed):
+            if (candidate["implementation"] != "cpython" or candidate["arch"] != "x86_64"
+                    or candidate["os"] != "windows" or candidate["variant"] != "default"
+                    or candidate["version"] not in requirements):
+                continue
+            parts = candidate["version_parts"]
+            minor = (parts["major"], parts["minor"])
+            abi = f"cp{minor[0]}{minor[1]}"
+            tags = set(cpython_tags(minor, [abi], ["win_amd64"]))
+            tags.update(compatible_tags(minor, abi, ["win_amd64"]))
+            if all(tags.intersection(wheel) for wheel in wheels):
+                executable = candidate["path"]
+                break
+        else:
+            raise DeploymentError(f"no installed Windows x64 CPython matches the locked wheels ({requirements})")
+
+    python = Path(executable).resolve()
+    if not Path(executable).is_absolute() or not python.is_file() or python.is_relative_to(INSTALL_ROOT.resolve()):
+        raise DeploymentError("Python must be a global installation outside the MCP server store")
+    probe = ("import json,sys,sysconfig; print(json.dumps([sys.implementation.name,"
+             "list(sys.version_info[:3]),sysconfig.get_platform(),sys.prefix == sys.base_prefix]))")
     try:
-        implementation, version, bits = json.loads(run([str(python), "-I", "-B", "-c", probe], cwd=python.parent, env=env, timeout=15))
-        valid_version = isinstance(version, list) and len(version) == 3 and all(type(part) is int for part in version)
-        if implementation != "cpython" or not valid_version or version[:2] != [3, 14] or bits != 64:
-            raise DeploymentError("global Python must be 64-bit CPython 3.14.x")
-        output = run([str(uv), "--version"], cwd=uv.parent, env=env, timeout=15)
-        match = re.match(r"uv (0\.12\.([0-9]+))(?:\s|$)", output)
-        if match is None or int(match[2]) < 10:
-            raise DeploymentError("global uv must be 0.12.10 or a newer 0.12.x release")
+        implementation, version, platform, system = json.loads(
+            run([str(python), "-I", "-B", "-c", probe], cwd=python.parent, env=env, timeout=15)
+        )
     except (TypeError, ValueError) as exc:
-        if isinstance(exc, DeploymentError):
-            raise
         raise DeploymentError("invalid global prerequisite probe") from exc
+    if (implementation != "cpython" or platform != "win-amd64" or system is not True
+            or not isinstance(version, list) or len(version) != 3 or any(type(part) is not int for part in version)):
+        raise DeploymentError("global Python must be Windows x64 CPython")
     return Runtime(python, uv, ".".join(map(str, version)), match[1])
 
 
-def wheel_metadata(path: Path) -> tuple[str, str]:
+def wheel_metadata(path: Path) -> tuple[str, str, str]:
     """Reject unsafe archives before handing supported wheel installs to uv."""
     try:
         with zipfile.ZipFile(path) as archive:
@@ -175,7 +209,8 @@ def wheel_metadata(path: Path) -> tuple[str, str]:
             # Wheel metadata uses packaging separator normalization, while MCP
             # server identities retain their exact spelling. Keep this
             # bootstrap path standard-library-only.
-            return re.sub(r"[-_.]+", "_", str(data["Name"]).lower()), str(data["Version"])
+            return (re.sub(r"[-_.]+", "_", str(data["Name"]).lower()), str(data["Version"]),
+                    str(data.get("Requires-Python", "")))
     except (OSError, zipfile.BadZipFile) as exc:
         raise DeploymentError("invalid wheel") from exc
 
@@ -296,7 +331,7 @@ def preflight_release(
     release: dict[str, Any],
     wheel_paths: list[Path],
     candidate: Path,
-    runtime: Runtime,
+    runtime: Runtime | None = None,
 ) -> None:
     """Install and readiness-check one exact wheel set in an empty candidate.
 
@@ -313,12 +348,13 @@ def preflight_release(
         raise DeploymentError("candidate wheel set does not match release manifest")
     requirements: list[str] = []
     distributions: dict[str, str] = {}
+    wheel_requirements: dict[str, str] = {}
     for filename in sorted(expected):
         wheel = expected[filename]
         path = supplied[filename]
         if not path.is_file() or digest(path) != wheel["sha256"]:
             raise DeploymentError("wheel digest mismatch")
-        name, wheel_version = wheel_metadata(path)
+        name, wheel_version, wheel_requirements[filename] = wheel_metadata(path)
         if name in distributions:
             raise DeploymentError("duplicate distribution in release")
         distributions[name] = wheel_version
@@ -328,6 +364,8 @@ def preflight_release(
     if distributions.get(release["distribution"].replace("-", "_")) != version:
         raise DeploymentError("MCP server distribution version mismatch")
 
+    if runtime is None:
+        runtime = global_runtime(wheel_requirements)
     temporary = candidate / "tmp"
     temporary.mkdir()
     env = child_environment(layout, temporary)
@@ -501,14 +539,13 @@ class Engine:
             for wheel in release["wheels"]:
                 path = layout.path("artifacts", version, sha256, wheel["filename"])
                 wheel_paths.append(path)
-            runtime = global_runtime()
             instance = uuid.uuid4().hex
             candidate = layout.directory("versions", version, instance)
             selection = {"schema": 1, "mcp_server_id": mcp_server_name, "version": version, "manifest_sha256": sha256,
                          "instance": instance, "module": release["module"]}
             committed = False
             try:
-                preflight_release(layout, release, wheel_paths, candidate, runtime)
+                preflight_release(layout, release, wheel_paths, candidate)
                 layout.remove_scratch(candidate / "tmp")
                 layout.atomic_json(candidate / "receipt.json", selection)
                 layout.install_launcher()

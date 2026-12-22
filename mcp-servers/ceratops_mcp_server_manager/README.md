@@ -42,11 +42,17 @@ separately owns skill deployment.
   locks\                            this MCP server's kernel-released locks
 ```
 
-Deployment uses existing global Windows x64 CPython 3.14.x and uv 0.12.10 or
-newer 0.12.x. Both are validated outside the MCP server store before creating an
-installation; the manager never downloads its own Python or uv. Each installed
-version has a separate virtual environment for dependencies. Global Python
-must remain available and compatible while these environments are used.
+The manager and each server use separate Windows x64 CPython environments.
+With source available, uv selects an installed Python in the target project's
+directory. The manager's own project currently selects 3.14. A server that
+requires 3.15 can use 3.15 on the same machine. Packaging uses that server's
+Python for builds, lock markers and Windows wheel selection.
+
+When only a registered release is available, the manager matches the installed
+interpreters reported by uv against every wheel's `Requires-Python` and
+compatibility tags. If no interpreter fits, the active server stays selected.
+Keep the selected base interpreters and uv 0.12.10 or newer 0.12.x outside
+the MCP store. Deployment never downloads Python or uv.
 
 The source's single canonical `pylock.toml` or `uv.lock` records exact dependency
 versions and artifact hashes. Native uv locks are exported with `uv export
@@ -56,8 +62,7 @@ registration. Wheels
 are installed offline with uv's hash enforcement, followed by dependency and
 package readiness checks. A manager update changes its wheel dependencies;
 global Python and uv remain independently maintained prerequisites.
-Lock refresh resolves against the exact patch version of the global Python
-interpreter that will install the locked dependencies.
+Lock refresh uses the exact patch version of the Python selected for the server.
 
 ## Source installation and use
 
