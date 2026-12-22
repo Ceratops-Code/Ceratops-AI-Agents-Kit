@@ -237,24 +237,9 @@
         "target-branch": {
           "const": "integ"
         },
-        "schedule": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "interval"
-          ],
-          "properties": {
-            "interval": {
-              "enum": [
-                "daily",
-                "weekly",
-                "monthly"
-              ]
-            }
-          }
-        }
+        "schedule": {"$ref": "#/$defs/dependabot_schedule"}
       },
-      "description": "Executable: generator registers the validator project with Dependabot without altering other ecosystem entries."
+      "description": "Executable: setup registers the tooling project and applies the same daily schedule to all Dependabot jobs."
     },
     "ci_dependency_updates": {
       "type": "object",
@@ -271,24 +256,9 @@
         "directory": {
           "const": "/"
         },
-        "schedule": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "interval"
-          ],
-          "properties": {
-            "interval": {
-              "enum": [
-                "daily",
-                "weekly",
-                "monthly"
-              ]
-            }
-          }
-        }
+        "schedule": {"$ref": "#/$defs/dependabot_schedule"}
       },
-      "description": "Executable: generator and checker require GitHub Actions dependency maintenance, preserving target schedules."
+      "description": "Executable: GitHub Actions updates follow the same schedule as package updates."
     },
     "dependency_maintenance": {
       "type": "object",
@@ -308,6 +278,7 @@
         },
         "renovate_expected_settings": {
           "const": {
+            "schedule": ["at any time"],
             "baseBranchPatterns": [
               "integ"
             ],
@@ -347,6 +318,9 @@
     }
   },
   "$defs": {
+    "dependabot_schedule": {
+      "const": {"interval": "cron", "cronjob": "0 6 * * *", "timezone": "Asia/Jerusalem"}
+    },
     "strings": {
       "type": "array",
       "minItems": 1,

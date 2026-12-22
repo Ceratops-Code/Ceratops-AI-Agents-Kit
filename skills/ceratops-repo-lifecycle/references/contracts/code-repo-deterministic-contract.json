@@ -208,11 +208,6 @@
           "path": "/repository/content/dependency_updates/updates_present",
           "operator": "equal",
           "expected": true
-        },
-        {
-          "path": "/repository/content/dependency_updates/schedule_present",
-          "operator": "equal",
-          "expected": true
         }
       ]
     },
@@ -223,6 +218,10 @@
       "assertions": [
         {
           "path": "/repository/content/dependency_updates/policy_errors",
+          "operator": "empty"
+        },
+        {
+          "path": "/repository/content/dependency_updates/schedule_errors",
           "operator": "empty"
         }
       ]

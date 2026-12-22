@@ -407,6 +407,8 @@ def prepare_dependency_review(args: argparse.Namespace) -> int:
                 configuration["dependabot_config_errors"] = coverage["config_errors"]
             for message in [*coverage["read_errors"], *coverage["config_errors"]]:
                 dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage", "message": message})
+            for message in coverage["schedule_errors"]:
+                dependency_findings.append({"repo": full_name, "kind": "dependency_schedule", "message": message})
             if coverage["ownership_known"] and not coverage["config_errors"]:
                 for ecosystem, manifest in coverage["uncovered_manifests"]:
                     dependency_findings.append({"repo": full_name, "kind": "ecosystem_coverage",

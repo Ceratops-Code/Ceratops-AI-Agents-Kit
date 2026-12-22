@@ -194,19 +194,24 @@
     "directory": "/scripts",
     "target-branch": "integ",
     "schedule": {
-      "interval": "weekly"
+      "interval": "cron",
+      "cronjob": "0 6 * * *",
+      "timezone": "Asia/Jerusalem"
     }
   },
   "ci_dependency_updates": {
     "package-ecosystem": "github-actions",
     "directory": "/",
     "schedule": {
-      "interval": "weekly"
+      "interval": "cron",
+      "cronjob": "0 6 * * *",
+      "timezone": "Asia/Jerusalem"
     }
   },
   "dependency_maintenance": {
     "renovate_version": "44.240.0",
     "renovate_expected_settings": {
+      "schedule": ["at any time"],
       "baseBranchPatterns": [
         "integ"
       ],

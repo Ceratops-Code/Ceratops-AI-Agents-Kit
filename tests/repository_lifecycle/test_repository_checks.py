@@ -518,7 +518,26 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
         steps = yaml.safe_load(updated)["jobs"]["repository-checks"]["steps"]
         native = [step for step in steps if step.get("name") == "Check Renovate configuration"]
         assert len(native) == 1 and "renovate@" + version in native[0]["run"]
+        assert json.loads(native[0]["env"]["CERATOPS_RENOVATE_SCHEDULE"]) == ["at any time"]
         assert updated.endswith(custom)
+
+    # A dependency-only refresh upgrades existing CI without disturbing other jobs.
+    workflow.write_text(updated.replace('["at any time"]', '["on monday"]'), encoding="utf-8")
+    refreshed_policy = generator.repository_workflow(repo, [], markdown_files={}, sdlc=sdlc, dependency_policy_only=True)
+    assert refreshed_policy is not None and refreshed_policy.replace("\r\n", "\n") == updated
+    workflow.write_bytes(refreshed_policy.encode())
+    assert generator.repository_workflow(repo, [], markdown_files={}, sdlc=sdlc, dependency_policy_only=True) is None
+    # Reject missing, restricted and per-package overrides before npm runs.
+    bash = (pathlib.Path(shutil.which("git") or "git").resolve().parents[1] / "bin/bash.exe"
+            if os.name == "nt" else pathlib.Path(shutil.which("bash") or "bash"))
+    config_path = repo / "renovate.json"
+    for bad in ({}, {"schedule": ["on monday"]}, {"schedule": ["at any time"], "packageRules": [{"schedule": ["every weekend"]}]}):
+        config_path.write_text(json.dumps(bad), encoding="utf-8")
+        rejected = subprocess.run([str(bash), "--noprofile", "--norc", "-c", native[0]["run"]], cwd=repo,
+                                  env={**os.environ, **native[0]["env"], "GITHUB_REPOSITORY": "example/project"},
+                                  capture_output=True, text=True, check=False)
+        assert rejected.returncode and "requires Renovate schedule" in rejected.stderr, rejected.stderr
+    config_path.unlink()
 
     # Each native CI step reads a relative file in its declared directory. The
     # final command omits cwd and must return to the repository root.
@@ -858,9 +877,37 @@ def test_tooling_plan_preserves_existing_project_bytes(
     assert cargo["directory"] == "/packages/app"
     assert cargo["target-branch"] == "integ"
     assert cargo["groups"] == contract["dependency_maintenance"]["compatible_update_groups"]
+    assert all(item["schedule"] == {"interval": "cron", "cronjob": "0 6 * * *", "timezone": "Asia/Jerusalem"} for item in updates)
     assert json.loads(generated[repo / "renovate.json"])["extends"] == ["github>owner/renovate-config:org-inherited-config"]
+    assert json.loads(generated[repo / "renovate.json"])["schedule"] == ["at any time"]
     assert not (repo / "renovate.json").exists()
     assert project.read_bytes() == original
+    # Policy refresh changes only the active configuration, including embedded
+    # package settings, and does not rewrite an already up-to-date file.
+    import json5
+
+    for filename, before in (
+        ("renovate.json5", "{\n  // keep this\n  schedule: ['on monday'], enabled: true,\n}"),
+        ("renovate.jsonc", '{\n  // keep this\n  "enabled": true\n}'),
+        ("package.json", '{"name":"native","renovate":{"enabled":true}}'),
+    ):
+        config = repo / filename
+        config.write_text(before + "\n", encoding="utf-8", newline=newline)
+        observed = {"status": "ok", "config_paths": [filename], "declarations": {}}
+        planned = environment.runtime_files(repo, REPOSITORY_LIFECYCLE_SOURCE, contract, [], renovate=observed, dependency_policy_only=True)
+        rendered = planned[config]
+        if filename == "package.json":
+            document = json.loads(rendered)
+            assert document["name"] == "native"
+            settings = document["renovate"]
+        else:
+            assert "// keep this" in rendered
+            settings = json5.loads(rendered, parse_json5_identifiers=str)
+        assert settings == {"enabled": True, "schedule": ["at any time"]}
+        assert rendered.endswith(newline) and "\r" not in rendered.replace(newline, "") and "\n" not in rendered.replace(newline, "")
+        config.write_bytes(rendered.encode())
+        assert config not in environment.runtime_files(repo, REPOSITORY_LIFECYCLE_SOURCE, contract, [], renovate=observed, dependency_policy_only=True)
+        config.unlink()
     collector = importlib.import_module("github_contract_engine.collectors.local_repository")
     native = Mock(return_value={"status": "ok", "config_paths": ["renovate.json"],
         "errors": [], "declarations": {"renovate.json": {
@@ -875,6 +922,9 @@ def test_tooling_plan_preserves_existing_project_bytes(
         planned = environment.runtime_files(repo, REPOSITORY_LIFECYCLE_SOURCE, contract, [custom_check], source_id="RomanOstr/example", renovate=central)
         assert repo / "renovate.json" not in planned
         assert repo / ".github/dependabot.yml" in planned
+        central["effective_settings"] = {"schedule": ["on saturday"]}
+        with pytest.raises(RuntimeError, match="owner/renovate-config/org-inherited-config.json"):
+            environment.runtime_files(repo, REPOSITORY_LIFECYCLE_SOURCE, contract, [custom_check], renovate=central)
     scoped = environment.runtime_files(repo, REPOSITORY_LIFECYCLE_SOURCE, contract, [custom_check])
     updates = yaml.safe_load(scoped[repo / ".github/dependabot.yml"])["updates"]
     assert updates and all(item["directory"] == "/scripts" for item in updates)

@@ -431,6 +431,8 @@ def test_dependency_review_collects_evidence_after_rebase_wait(
         findings = [(f["repo"], f["message"]) for f in changed["summary"]["dependency_findings"]]
         assert sum("new-ecosystem" in msg for _, msg in findings) == 1
         assert sum("new-opt-in" in msg for _, msg in findings) == 1
+        assert any("updates[1].schedule" in msg and "Asia/Jerusalem" in msg for _, msg in findings)
+        assert any("org-inherited-config.json" in msg and "at any time" in msg for _, msg in findings)
         assert any(name == repo and "scripts/Cargo.toml" in msg for name, msg in findings)
         assert all("vendor/pom.xml" not in msg for name, msg in findings if name == repo)
         assert all("pyproject.toml" not in msg for _, msg in findings)

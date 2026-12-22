@@ -2490,14 +2490,22 @@ Forks need explicit owned paths; upstream alerts remain visible as upstream
 maintenance. A Dependabot entry cannot narrow updates to one file inside a
 directory or exclude members of a workspace. Setup stops before changing such
 an entry when it would also update upstream-owned files. New entries cover the
-actual manifest/workspace directories and group minor/patch updates while
-preserving existing schedules and custom groups. Shared defaults and the native
-Renovate version live in the compatibility contract. For the configured GitHub owners,
+actual manifest/workspace directories and group minor/patch updates. Setup keeps
+custom groups and sets every Dependabot entry and multi-ecosystem group to run
+daily at 06:00 Israel time (`interval: cron`, `cronjob: "0 6 * * *"`,
+`timezone: Asia/Jerusalem`). The compatibility contract also sets Renovate's
+schedule to `["at any time"]`. Setup applies it to the active configuration
+and any package rules that specify their own schedules. This lets Renovate
+update dependencies whenever the service runs. RepoHealth and the weekly
+review report schedules that differ from the contract.
+
+For the configured GitHub owners,
 Ceratops reads `renovate-config/org-inherited-config.json`. When
 `requireConfig` is `ignored`, the owner’s policy controls extraction, including
 `.python-version`. Setup omits the local preset file and its CI steps. The
 weekly review lists an ignored local configuration as an informational finding.
-The shared preset repository keeps the CI checks for the policy it publishes.
+Run setup on the shared preset repository to change the schedule for all
+repositories that inherit it. The preset repository keeps its policy CI checks.
 Other installations can still use a repository config. GitHub alerts and
 Dependabot settings keep their own scope.
 

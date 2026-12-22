@@ -673,12 +673,13 @@ def test_compatibility_routes_existing_dependabot_version_updates(
     create_compatible_repo(repo, "example/dependabot-migration", ["alpha-tool"])
     _write_current_sdlc(repo)
     prepare_linked_worktree(repo)
-    path = repo / ".github" / "dependabot.yml"
+    path = repo / ".github" / ("dependabot.yaml" if security_branch else "dependabot.yml")
     path.parent.mkdir(exist_ok=True)
+    schedule = {"interval": "cron", "cronjob": "0 6 * * *", "timezone": "Asia/Jerusalem"}
     legacy_version = {
         "package-ecosystem": "uv",
         "directories": ["/scripts", "/packages/custom"],
-        "schedule": {"interval": "monthly"},
+        "schedule": {"interval": "monthly", "time": "11:00", "timezone": "UTC"},
         "labels": ["dependencies"],
     }
     custom_version = {
@@ -697,7 +698,8 @@ def test_compatibility_routes_existing_dependabot_version_updates(
     if security_branch is not None:
         security["target-branch"] = security_branch
     path.write_text(
-        yaml.safe_dump({"version": 2, "updates": [legacy_version, custom_version, security]}),
+        yaml.safe_dump({"version": 2, "updates": [legacy_version, custom_version, security],
+                        "multi-ecosystem-groups": {"infra": {"schedule": {"interval": "weekly"}}}}),
         encoding="utf-8",
         newline="\r\n",
     )
@@ -708,23 +710,31 @@ def test_compatibility_routes_existing_dependabot_version_updates(
         assert result.returncode == 0, result.stdout + result.stderr
         raw = path.read_bytes()
         assert b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b"")
-        updates = yaml.safe_load(raw)["updates"]
-        expected_security = dict(security)
+        migrated = yaml.safe_load(raw)
+        assert migrated["multi-ecosystem-groups"]["infra"]["schedule"] == schedule
+        updates = migrated["updates"]
+        expected_security = {**security, "schedule": schedule}
         if security_branch is not None:
             expected_security.pop("open-pull-requests-limit")
             security_groups = security["groups"]
             assert isinstance(security_groups, dict)
             expected_security["groups"] = {**security_groups, "compatible-updates": {"update-types": ["minor", "patch"]}}
         assert updates[:3] == [
-            {**legacy_version, "target-branch": "integ"},
-            {**custom_version, "target-branch": "integ"},
+            {**legacy_version, "target-branch": "integ", "schedule": schedule},
+            {**custom_version, "target-branch": "integ", "schedule": schedule},
             expected_security,
         ]
+        assert all(item["schedule"] == schedule for item in updates)
         assert [item for item in updates if item["package-ecosystem"] == "uv"] == [updates[0]]
         actions = [item for item in updates if item["package-ecosystem"] == "github-actions"]
         assert len(actions) == (1 if security_branch else 2)
         assert actions[-1]["directory"] == "/"
         assert actions[-1]["target-branch"] == "integ"
+
+    checker = importlib.import_module("ceratops_repo_compatibility_engine.validate_ceratops_compatibility")
+    migrated["updates"][-1]["schedule"]["timezone"] = "UTC"
+    path.write_text(yaml.safe_dump(migrated), encoding="utf-8")
+    assert any("Every Dependabot job" in error for error in checker.validate_ceratops_compatibility(repo)["errors"])
 
     # A policy-only refresh must also work for a native non-Python application,
     # without creating tooling projects, changing SDLC, or replacing its CI.
@@ -762,14 +772,19 @@ def test_compatibility_routes_existing_dependabot_version_updates(
         "    runs-on: ubuntu-latest\n    steps:\n      - run: echo native-check\n",
         newline="\r\n",
     )
+    preset = native / "org-inherited-config.json"
+    preset.write_text(json.dumps({
+        "requireConfig": "ignored",
+        "packageRules": [{"matchManagers": ["npm"], "schedule": ["on monday"]}, {"matchManagers": ["cargo"], "enabled": True}],
+    }, indent=2), encoding="utf-8", newline="\r\n")
     prepare_linked_worktree(native)
     arguments = ["apply", "--target-repo-root", str(native),
-                 "--runtime-source-id", "example/native", "--dependency-policy-only"]
+                 "--runtime-source-id", "example/renovate-config", "--dependency-policy-only"]
     original = {name: (native / name).read_bytes() for name in ("package.json", ".git")}
     application = importlib.import_module("ceratops_repo_compatibility_engine.apply_ceratops_compatibility")
     baseline = {path: path.read_bytes() for path in native.rglob('*') if path.is_file()}
     write = pathlib.Path.write_text
-    for target in (native / ".github/dependabot.yml", workflow):
+    for target in (native / ".github/dependabot.yml", workflow, preset):
         for after in (False, True):
             with monkeypatch.context() as context:
                 context.setattr(pathlib.Path, "write_text", partialmethod(
@@ -788,10 +803,16 @@ def test_compatibility_routes_existing_dependabot_version_updates(
         assert not (native / "scripts").exists()
         assert not (native / "skills").exists()
         assert not (native / ".ceratops").exists()
+        assert not (native / "renovate.json").exists()
+        assert json.loads(preset.read_bytes()) == {
+            "requireConfig": "ignored", "schedule": ["at any time"],
+            "packageRules": [{"matchManagers": ["npm"], "schedule": ["at any time"]}, {"matchManagers": ["cargo"], "enabled": True}],
+        }
         policies = yaml.safe_load((native / ".github/dependabot.yml").read_bytes())
         expected_jobs = {(name, f"/projects/{name}") for name in formats} | {("npm", "/"), ("github-actions", "/")}
         assert sorted((item["package-ecosystem"], item["directory"]) for item in policies["updates"]) == sorted(expected_jobs)
         assert all(item["target-branch"] == "integ" for item in policies["updates"])
+        assert all(item["schedule"] == schedule for item in policies["updates"])
         jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
         assert jobs["application"]["steps"] == [{"run": "echo native-check"}]
         assert list(jobs).count("dependency-configuration") == 1
@@ -1269,6 +1290,13 @@ def test_compatibility_materializer_blocks_invalid_assignments_before_writes(
     contract_path = bundle / "references/contracts" / loader.CONTRACT_NAME
     current = json.loads(contract_path.read_text(encoding="utf-8"))
     invalid_values = []
+    for key in ("dependency_updates", "ci_dependency_updates"):
+        stale_job = json.loads(json.dumps(current))
+        stale_job[key]["schedule"]["cronjob"] = "0 6 * * 1-5"
+        invalid_values.append((stale_job, key + "/schedule"))
+    restricted = json.loads(json.dumps(current))
+    restricted["dependency_maintenance"]["renovate_expected_settings"]["schedule"] = ["on monday"]
+    invalid_values.append((restricted, "renovate_expected_settings"))
     unknown = json.loads(json.dumps(current))
     unknown["python_packages"] = ["pytest"]
     invalid_values.append((unknown, "python_packages"))
