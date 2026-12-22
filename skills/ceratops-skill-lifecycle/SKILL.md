@@ -27,17 +27,7 @@ surface for standards refresh, repository consistency, creation, and mutation.
 
 ### Inputs To Capture
 
-- Target skill, installed runtime manifest, repo, branch, and action intent.
-- Which repo-owned surfaces are in scope: source skill folders,
-  `agents/openai.yaml`, `skills/sections/`, `skills/skill-sections.json`,
-  reusable templates, runtime payload declarations, validators, contracts,
-  helper scripts, docs, or runtime generation.
-- Whether `skills/skill-sections.json` declares a stable
-  `runtime_source_id` and either the `ceratops` or `ceratops-compatible`
-  validation profile.
-- Whether the complete intended scope qualifies for `fast-change`.
-- Whether the task should stop at committed task-worktree changes or hand off
-  to `$ceratops-repo-lifecycle`.
+- Identify the requested action and its target.
 
 ## Constraints
 
@@ -62,13 +52,9 @@ surface for standards refresh, repository consistency, creation, and mutation.
   `scripts/deploy-skills.py` for explicitly requested independent
   installation or updates; it overlays selected files without content validation
   or retirement and never dispatches to lifecycle runtime code.
-- Use `fast-change` directly on verified primary `integ` whenever
-  its action contract and one-request orchestrator accept the complete intended
-  scope. The orchestrator owns exact-replacement validation, diff generation,
-  repository-declared Markdown lint, exact helper tests, targeted installation,
-  commit, and compensation. Use a task worktree for `update` and for `create`
-  outside this repo; new Ceratops skills continue through repository lifecycle
-  `promote-and-deploy`.
+- Use `fast-change` for one exact skill-local request accepted by its
+  classifier; otherwise use `update`. Follow the selected action's checkout and
+  repository handoff rules.
 
 ### Boundaries
 

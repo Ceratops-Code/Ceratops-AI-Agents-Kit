@@ -236,12 +236,12 @@ def test_sdlc_passes_requested_test_context_to_checks(
     (repo / ".ceratops/sdlc").mkdir(parents=True)
     record = tmp_path / "test-context.json"
     contract = {
-        "version": 4,
+        "version": 6,
         "kind": "ceratops-sdlc",
         "repository": {
-            "capabilities": {},
+            "tools": {},
             "actions": {"pre-build-checks": {"check-groups": {'source': {
-                    "requires": {"capabilities": []},
+                    "requires": {"tools": []},
                     "steps": [
                         {
                             "run": [
@@ -254,7 +254,7 @@ def test_sdlc_passes_requested_test_context_to_checks(
                         }
                     ],
                 }, 'tests': {
-                    "requires": {"capabilities": []},
+                    "requires": {"tools": []},
                     "steps": [
                         {
                             "run": [

@@ -14,14 +14,6 @@
     }
   ],
   "parameters": {
-    "expected_actions_event_policies": {
-      "type": "object", "required": false, "default": {},
-      "description": "Declared policy subsets keyed by GitHub policy ID; unspecified intent remains agent review."
-    },
-    "required_actions_workflow_events": {
-      "type": "object", "required": false, "default": {},
-      "description": "Declared workflow paths mapped to required event names; only explicit requirements are compared with policy restrictions."
-    },
     "owner": {
       "type": "string",
       "required": true
@@ -38,11 +30,6 @@
     "local_repo_path": {
       "type": "string",
       "required": false
-    },
-    "expected_maintainer_bypass_actors": {
-      "type": "array",
-      "required": false,
-      "default": []
     }
   },
   "required_scopes": [
@@ -176,7 +163,8 @@
           "endpoint": "/repos/${owner}/${repo}/rules/branches/${default_branch}?per_page=100",
           "paginate": true,
           "covers_checks": [
-            "process.default_branch_merge_only_rulesets"
+            "process.default_branch_merge_only_rulesets",
+            "process.maintainer_bypass_ruleset"
           ]
         },
         {
@@ -184,8 +172,7 @@
           "endpoint": "/repos/${owner}/${repo}/rulesets",
           "covers_checks": [
             "process.default_branch_enforcement_present",
-            "process.branch_protection_or_ruleset_posture",
-            "process.maintainer_bypass_ruleset"
+            "process.branch_protection_or_ruleset_posture"
           ]
         },
         {
@@ -197,13 +184,6 @@
             "process.branch_protection_or_ruleset_posture",
             "process.default_branch_merge_commit_classic_protection"
           ]
-        },
-        {
-          "method": "GET",
-          "endpoint": "/repos/${owner}/${repo}/collaborators/${actor}/permission",
-          "covers_checks": [
-            "process.maintainer_bypass_ruleset"
-          ]
         }
       ]
     },
@@ -214,7 +194,8 @@
           "method": "GET",
           "endpoint": "/repos/${owner}/${repo}/git/trees/${default_branch}?recursive=1",
           "covers_checks": [
-            "actions.pull_request_workflow_policy"
+            "actions.pull_request_workflow_policy",
+            "actions.event_policies"
           ]
         },
         {
@@ -667,31 +648,11 @@
     {
       "id": "process.maintainer_bypass_ruleset",
       "kind": "api_composite",
-      "applies_when": "expected_maintainer_bypass_actors is not empty && repo.archived == false && repo.fork == false",
+      "applies_when": "repo.archived == false",
       "assertions": [
-        {
-          "path": "/repository/rulesets/expected_actors_present",
-          "operator": "equal",
-          "expected": true
-        },
-        {
-          "path": "/repository/rulesets/pull_request_only_visible",
-          "operator": "equal",
-          "expected": true,
-          "level": "WARN"
-        },
-        {
-          "path": "/repository/rulesets/default_branch_target_visible",
-          "operator": "equal",
-          "expected": true,
-          "level": "WARN"
-        },
-        {
-          "path": "/repository/rulesets/enforcement_rule_visible",
-          "operator": "equal",
-          "expected": true,
-          "level": "WARN"
-        }
+        {"path": "/repository/rulesets/bypass_errors", "operator": "empty"},
+        {"path": "/repository/rulesets/missing_bypasses", "operator": "empty"},
+        {"path": "/repository/rulesets/unsupported", "operator": "empty", "level": "INFO"}
       ]
     },
     {
@@ -726,11 +687,10 @@
       "id": "actions.event_policies",
       "kind": "api_composite",
       "endpoint": "/repos/${owner}/${repo}/actions/policies?per_page=100&has_parents=true",
-      "applies_when": "repo.archived == false && type.workflow_surface has has_workflows",
+      "applies_when": "repo.archived == false && repository.actions.event_policies.applicable != false",
       "assertions": [
         {"path": "/repository/actions/event_policies/available", "operator": "equal", "expected": true},
         {"path": "/repository/actions/event_policies/errors", "operator": "empty"},
-        {"path": "/repository/actions/event_policies/configuration", "operator": "subset_equal", "expected": "${expected_actions_event_policies}"},
         {"path": "/repository/actions/event_policies/blocked_workflow_events", "operator": "empty"},
         {"path": "/repository/actions/event_policies/evaluation_denials", "operator": "empty", "level": "INFO"}
       ]

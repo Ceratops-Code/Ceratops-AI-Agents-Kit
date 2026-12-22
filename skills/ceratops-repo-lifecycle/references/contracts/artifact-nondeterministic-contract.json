@@ -8,8 +8,8 @@
   "evidence": {
     "command": "python -m github_contract_engine collect --surface artifact --repo OWNER/REPO --local-repo-path PATH --json",
     "notes": [
-      "Pass artifact identities with --param artifact_contracts=[...] when package, image, or registry identity cannot be derived from local manifests.",
-      "The evidence payload includes detected artifact types, release metadata, local signals, and available registry metadata."
+      "Inspect publishing jobs, their reusable workflow calls and explicit destinations on the default branch. An unresolved destination requires the exact job and missing declaration.",
+      "Use the repository's release inventory and the registry's published metadata, versions and downloadable files. Report unavailable evidence separately from a missing package."
     ]
   },
   "review_result_values": {
@@ -31,14 +31,14 @@
       "id": "ND.artifact.real-deliverable-intent",
       "applies_when": "Any artifact detector matches, or no-artifact is claimed.",
       "review_required": "Confirm the real deliverable from project intent, README, release workflow, registry state, and user-facing documentation instead of relying only on manifests.",
-      "evidence_keys": ["artifact.types", "local.manifests", "local.workflows", "repository.stale.releases", "registries"]
+      "evidence_keys": ["artifact.types", "local.manifests", "artifact.workflows", "repository.stale.releases", "registries"]
     },
     {
       "id": "ND.artifact.identity-contract-fit",
       "applies_when": "Any external artifact exists or is planned.",
-      "review_required": "Assess whether declared artifact coordinates, version source, release policy, tag style, changelog source, and consumer checks describe the intended external deliverable; consume deterministic identity-field results.",
+      "review_required": "Assess whether each workflow publisher targets the intended registry and package. For a requested publication, also assess its version, release policy, tag style, changelog and consumer check.",
       "deterministic_check_ids": ["common.identity_contract"],
-      "evidence_keys": ["artifact.contracts", "local.manifests", "registries"]
+      "evidence_keys": ["repository.publication", "artifact.contracts", "registries"]
     },
     {
       "id": "ND.artifact.local-smoke-sufficiency",
@@ -70,62 +70,62 @@
       "id": "ND.artifact.identity-path-fit",
       "applies_when": "A publish workflow exists.",
       "review_required": "Confirm trusted publishing, OIDC, or another short-lived identity path is supported by the registry; otherwise confirm token fallback is explicit and minimally scoped.",
-      "evidence_keys": ["local.workflows", "artifact.contracts"]
+      "evidence_keys": ["artifact.workflows", "artifact.contracts"]
     },
     {
       "id": "ND.artifact.provenance-fit",
       "applies_when": "Attestations, provenance, SBOM, or linked artifact metadata are emitted or claimed.",
       "review_required": "Assess whether provenance describes the actual build, uses authoritative tooling to check its signature, and discloses sensitive or misleading information; consume deterministic permission, tooling-presence, and linked-metadata results.",
       "deterministic_check_ids": ["common.attestation_permissions", "common.linked_artifact_metadata", "docker_oci.provenance_and_sbom", "github_release_assets.attestation_verification"],
-      "evidence_keys": ["local.workflows", "registries"]
+      "evidence_keys": ["artifact.workflows", "registries"]
     },
     {
       "id": "ND.pypi.package-contract-quality",
       "applies_when": "A PyPI or Python package artifact is in scope.",
       "review_required": "Confirm rendering, license metadata, Python support, distribution choices, trusted publishing, exact-version installation, and attestation verification fit the package.",
-      "evidence_keys": ["local.manifests.pypi", "local.workflows", "registries.pypi"]
+      "evidence_keys": ["artifact.workflows", "registries.pypi"]
     },
     {
       "id": "ND.npm.package-contract-quality",
       "applies_when": "An npm package artifact is in scope.",
       "review_required": "Confirm package contents, access mode, scope, dist-tag policy, trusted publishing, approval path, provenance, build path, and consumer installation fit the package.",
-      "evidence_keys": ["local.manifests.npm", "local.workflows", "registries.npm"]
+      "evidence_keys": ["artifact.workflows", "registries.npm"]
     },
     {
       "id": "ND.docker.image-contract-quality",
       "applies_when": "A Docker or OCI image artifact is in scope.",
       "review_required": "Confirm image target, tags, base-image strategy, build context, multi-stage use, non-root practicality, ports, health checks, smoke run, provenance, and SBOM policy fit the image.",
-      "evidence_keys": ["local.manifests.docker", "registries.dockerhub"]
+      "evidence_keys": ["registries.dockerhub"]
     },
     {
       "id": "ND.maven.package-contract-quality",
       "applies_when": "A Maven or Gradle-published artifact is in scope.",
       "review_required": "Confirm coordinates, namespace ownership, signing, source and documentation expectations, portal behavior, and consumer resolution fit the artifact.",
-      "evidence_keys": ["local.manifests.maven", "registries.maven"]
+      "evidence_keys": ["registries.maven"]
     },
     {
       "id": "ND.nuget.package-contract-quality",
       "applies_when": "A NuGet package artifact is in scope.",
       "review_required": "Confirm package ID, metadata, README, license, repository and source-link expectations, trusted publishing, push path, and consumer installation fit the package.",
-      "evidence_keys": ["local.manifests.nuget", "registries.nuget"]
+      "evidence_keys": ["registries.nuget"]
     },
     {
       "id": "ND.crates.package-contract-quality",
       "applies_when": "A crates.io or Cargo artifact is in scope.",
       "review_required": "Confirm crate metadata, publish restrictions, documentation expectations, package contents, dry-run evidence, and consumer installation fit the crate.",
-      "evidence_keys": ["local.manifests.crates", "registries.crates"]
+      "evidence_keys": ["registries.crates"]
     },
     {
       "id": "ND.rubygems.package-contract-quality",
       "applies_when": "A RubyGems artifact is in scope.",
       "review_required": "Confirm gemspec metadata, gem contents, trusted publishing, build and push path, and consumer installation fit the gem.",
-      "evidence_keys": ["local.manifests.rubygems", "registries.rubygems"]
+      "evidence_keys": ["registries.rubygems"]
     },
     {
       "id": "ND.powershell.package-contract-quality",
       "applies_when": "A PowerShell Gallery module or script is in scope.",
       "review_required": "Confirm manifest metadata, tags, license and project links, validation, publish path, and consumer installation or import fit the artifact.",
-      "evidence_keys": ["local.manifests.powershell_gallery", "registries.powershell_gallery"]
+      "evidence_keys": ["registries.powershell_gallery"]
     },
     {
       "id": "ND.github-packages.contract-quality",
@@ -143,7 +143,7 @@
       "id": "ND.docs-site.contract-quality",
       "applies_when": "A GitHub Pages or static documentation site artifact is in scope.",
       "review_required": "Confirm the site is a real deliverable, the live URL and homepage are correct, navigation checks are meaningful, and stale published documentation is classified.",
-      "evidence_keys": ["artifact.types", "local.workflows"]
+      "evidence_keys": ["artifact.types", "artifact.workflows"]
     },
     {
       "id": "ND.iac-module.contract-quality",

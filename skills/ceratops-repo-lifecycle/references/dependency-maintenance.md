@@ -26,13 +26,13 @@ first.
 - (D) Dependency-queue finalization: `python -m github_pr_workflow
   dependency-finalize --snapshot-helper PATH --sync-helper PATH
   --review PATH --snapshot PATH --sync-output PATH --output PATH
-  [--pr PR_URL] [--approved-pr PR] [--admin]`
+  [--pr PR_URL] [--approved-pr PR]`
 - (D) Automation review, from this skill's root:
   `python scripts/github_pr_workflow/__main__.py dependency-review
   --automation-dir PATH [--pr PR_URL]`.
 - (D) Automation finalization, from this skill's root:
   `python scripts/github_pr_workflow/__main__.py dependency-finalize
-  --automation-dir PATH [--pr PR_URL] [--approved-pr PR] [--admin]`.
+  --automation-dir PATH [--pr PR_URL] [--approved-pr PR]`.
 - `PATH` is the caller's installed automation directory. The entrypoint
   reads its repository-scope configuration and binds its independent adapters;
   explicit options override defaults. It owns current-report retirement and
@@ -116,15 +116,14 @@ first.
   update PRs.
 - Treat Dependabot or Renovate PRs as first-class queue items even when no
   security alert is open.
-- The review compares the PR's changed files at its common ancestor with the base
-  branch and at its exact head. Each update names its file, declaration, old and
-  new values, and whether it changes a runtime, package, action or tool. The
-  version change (major, minor or patch) is reported separately. Read failures
-  and unsupported files appear as blockers for that PR. Give the model the exact
-  PR diff for its scope, test and readiness review. Report the PR GitHub links
-  to an alert and any candidate PRs that change the affected dependency. Apply
-  the usual release checks to selected PRs. Report the alert's status from
-  GitHub after the change reaches the default branch.
+- Read the Git diff from the common ancestor of the PR and its base to the
+  reviewed head. Use the diff, GitHub alerts and check results to assess what
+  changed, compatibility risks and the tests needed. The helper reports the
+  exact patch and any Git read failure. A readable patch can be reviewed in
+  any file format.
+- Report GitHub's alert links separately from any fixes you infer from the
+  diff. Apply the usual release checks to selected PRs and report the alert's
+  status from GitHub after publication.
 - For each queued PR or alert, capture whether it is security-linked or routine,
   severity, affected package or action, ecosystem, path, patched or target
   versions, update size, exploitability, reachability when relevant, branch
@@ -147,10 +146,14 @@ first.
 - Publish dependency updates through `integ` in every repository.
   Preserve the source PR readiness and Codex review gates, then use the
   repository shipping workflow for the assembled release.
-- The task worktree receives the exact reviewed heads of selected open PRs.
-  A PR already merged into GitHub's `integ` arrives with the staging
-  history during shared release preparation. Publication completes when the
-  approved changes reach the default branch and Ship finishes local cleanup.
+- Finalization checks each selected open PR against its reviewed GitHub head
+  and merges that commit into the task worktree. Promote takes the whole
+  prepared branch, including local commits needed to resolve conflicts,
+  set versions, or prepare packages. Finalization checks unpublished work
+  on both local and remote `integ` separately. A PR already merged into
+  GitHub's `integ` arrives with the staging history. Publication completes
+  when the approved changes reach the default branch and Ship finishes
+  local cleanup.
   Repeating finalization after the merge uses the recorded acceptance to finish
   that cleanup from the primary checkout, even when GitHub has removed the PR ref.
 - Pass every model-approved PR to queue finalization. Process all eligible

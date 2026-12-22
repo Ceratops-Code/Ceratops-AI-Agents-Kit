@@ -40,12 +40,14 @@ credential-bound fixes precisely.
   Dashboard and the repository’s Dependabot settings on GitHub. Workspace
   declarations on the scanned branch can include projects outside the
   declaring directory.
-- SDLC package artifact fields describe build outputs. Supply
-  `artifact_contracts` for external registry, version, changelog, and
-  release-policy checks when applicable. Routine health reads registry metadata
-  for identified packages and images. A missing package and an unavailable
-  registry both appear in the report. Publication, builds and installs have
-  their own triggers.
+- Single and batch health audits discover publishers in the default branch's
+  workflow YAML, including called reusable workflows. The audit reads GitHub
+  Releases by full repository name and queries supported registries for the
+  declared package, published version and downloadable files. An unresolved
+  destination identifies the workflow, job and missing declaration. A failed
+  registry read leaves coverage blocked. A missing package is a separate finding.
+  This inspection is read-only. The repository's release workflow owns publishing
+  and can be dispatched through its SDLC action.
 - Report each `content.sdlc_migration` finding as an advisory proposal naming
   the repository, current and recommended SDLC versions, and reason.
   Supported contracts remain usable; automatic migration is outside this action.
@@ -90,8 +92,7 @@ the caller's lower limit.
 
 - Target repo and any expected posture that differs from the GitHub repo, code
   repo, or artifact contracts.
-- Local repo path, repository-owned release and artifact identity, and local
-  consumers needed to classify stale or risky side effects.
+- Checkout path and any local consumers relevant to stale or risky side effects.
 
 ## Constraints
 

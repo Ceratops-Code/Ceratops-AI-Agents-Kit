@@ -687,8 +687,15 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
                               Mock(ok=True)])
         api = Mock(side_effect=responses)
         monkeypatch.setattr(queue, "run_gh_api", api)
-        no_link = {"data": {"repository": {"nameWithOwner": repo, "vulnerabilityAlert": None}}}
-        monkeypatch.setattr(queue, "run_gh_graphql", Mock(return_value=Mock(ok=True, message=None, data=no_link)))
+        no_link = {"data": {"repository": {"vulnerabilityAlert": None}}}
+        linked = {"data": {"repository": {"vulnerabilityAlert": {
+            "state": "OPEN", "dependabotUpdate": {"pullRequest": {
+                "number": 60, "baseRepository": {"nameWithOwner": repo},
+            }},
+        }}}}
+        monkeypatch.setattr(queue, "run_gh_graphql", Mock(side_effect=[
+            Mock(ok=True, data=link) for link in (no_link, linked, no_link)
+        ]))
         monkeypatch.setattr(queue, "read_renovate_configuration", Mock(return_value={"status": "ok"}))
         monkeypatch.setattr(queue, "branch_freshness", Mock(return_value={"status": "current"}))
         monkeypatch.setattr(queue, "resolve_checkout", Mock(return_value={"status": "found", "path": str(checkout)}))
@@ -704,9 +711,10 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
         assert [(row["repo"], pr["number"]) for row in reviewed["repositories"] for pr in row["pull_requests"]] == targets
         for record in reviewed["repositories"]:
             pull = record["pull_requests"][0]
-            assert (pull["update"]["package"], pull["update"]["update_type"]) == ("vite", "minor")
+            diff = pull["dependency_comparison"]
             expected_files = {"package-lock.json"} if custom else {"package.json", "package-lock.json"}
-            assert {item["file"] for item in pull["update"]["sources"]} == expected_files
+            assert set(diff["files"]) == expected_files
+            assert "8.3.8" in diff["diff"]["content"] and "8.4.0" in diff["diff"]["content"]
         assert [(entry.args[0][1:4], entry.args[0][5].lower()) for entry in detailed.call_args_list] == [
             (["pr", "view", str(n)], name.lower()) for name, n in targets] * 2
         assert [entry.args for entry in lookup.call_args_list] == [("GET", f"repos/{name.lower()}/issues/{n}") for name, n in targets]
@@ -759,7 +767,9 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
     final = root / "dependabot-repository-finalize.json"
     options = ["--output", str(selected)] if custom else []
     if phase == "finalize":
-        options += ["--approved-pr", "https://github.com/scope-owner/repo/pull/1", "--admin", "--wait-seconds", "7"]
+        options += ["--approved-pr", "https://github.com/scope-owner/repo/pull/1", "--wait-seconds", "7"]
+        assert call(phase, *options, "--admin") == 2
+        assert json.loads(selected.read_text())["failure"]["exit_code"] == 2
     elif custom:
         options.append("--retarget-dependency-prs")
     def handler(args: argparse.Namespace) -> int:
@@ -768,7 +778,7 @@ def test_dependency_automation_public_entrypoint_keeps_scope_options_and_reports
         assert args.snapshot == root / "dependabot-repository-queue-snapshot.json"
         assert not selected.exists() and not queue.failure_partial_path(selected).exists()
         if phase == "finalize":
-            assert args.admin and args.wait_seconds == 7 and len(args.approved_pr) == 1
+            assert not hasattr(args, "admin") and args.wait_seconds == 7 and len(args.approved_pr) == 1
             assert args.sync_helper == root / "sync-local-repo-checkouts.py"
         else:
             assert not final.exists()

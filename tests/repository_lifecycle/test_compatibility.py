@@ -269,7 +269,13 @@ def test_compatibility_materializer_supplies_target_identity_and_assignments(
             "root-dir": "mcp-servers/custom-mcp-server",
             "manifest": "mcp-servers/custom-mcp-server/mcp-server.json",
             "build-after": [],
-            "actions": {"pre-build-checks": {"check-groups": {'source': {"requires": {"tools": []}, "no-op": "Covered by repository source checks."}}}, "deploy": {"requires": {"tools": []}, "steps": [{"run": [sys.executable, "-V"]}]}, "publish": {"requires": {"tools": []}, "steps": [{"run": [sys.executable, "-V"]}]}},
+            "actions": {
+                "pre-build-checks": {"check-groups": {"source": {
+                    "requires": {"tools": []}, "no-op": "Covered by repository source checks.",
+                }}},
+                "deploy": {"requires": {"tools": []}, "parameters": [], "steps": [{"run": [sys.executable, "-V"]}]},
+                "publish": {"requires": {"tools": []}, "steps": [{"run": [sys.executable, "-V"]}]},
+            },
         }}},
     )
     if primary:

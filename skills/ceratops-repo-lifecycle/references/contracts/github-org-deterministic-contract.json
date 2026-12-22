@@ -5,10 +5,6 @@
   "captured_from": "Ceratops-Code",
   "captured_on": "2026-05-01",
   "parameters": {
-    "expected_actions_event_policies": {
-      "type": "object", "required": false, "default": {},
-      "description": "Declared inherited policy subsets keyed by GitHub policy ID; unspecified intent remains agent review."
-    },
     "org_login": {
       "type": "string",
       "required": true
@@ -474,10 +470,7 @@
       "endpoint": "/orgs/${org_login}/actions/policies?per_page=100&has_parents=true",
       "assertions": [
         {"path": "/organization/event_policies/available", "operator": "equal", "expected": true},
-        {"path": "/organization/event_policies/errors", "operator": "empty"},
-        {"path": "/organization/event_policies/configuration", "operator": "subset_equal", "expected": "${expected_actions_event_policies}"},
-        {"path": "/organization/event_policies/blocked_workflow_events", "operator": "empty"},
-        {"path": "/organization/event_policies/evaluation_denials", "operator": "empty", "level": "INFO"}
+        {"path": "/organization/event_policies/errors", "operator": "empty"}
       ]
     },
     {

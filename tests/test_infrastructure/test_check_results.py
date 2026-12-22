@@ -443,6 +443,8 @@ def test_declared_writer_preserves_actual_attempt_and_original_timing(
 
 
 def test_complete_suite_summary_omits_duplicate_local_links(check_writer, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
     monkeypatch.chdir(tmp_path)
     context = _context(tmp_path)
     reader = runpy.run_path(str(ROOT / "skills/ceratops-repo-lifecycle/scripts/retain_check_results.py"))
@@ -489,6 +491,33 @@ def test_complete_suite_summary_omits_duplicate_local_links(check_writer, tmp_pa
     # Without complete embedded facts, a local reference must remain available.
     incomplete = {**children, "checks": [observed[0]]}
     assert check_writer["summarize_check_result"]({}, incomplete)["checks"] == [observed[0]]
+
+    # A filtered local pass is newer, but only the committed pass matches
+    # the full suite. The parent must retain the exact result it selected.
+    current = check_writer["CurrentCheckResults"](tmp_path)
+    target = {"platform": platform.system(), "architecture": platform.machine()}
+    selected = {**children["checks"][0], "completed_ns": 1, "reused": True}
+    local = {"nodeid": selected["id"], "result_id": "filtered", "outcome": "passed",
+             "completed_ns": 2, "inputs_digest": "e" * 64, "inputs": {"check_inputs": facts}}
+    current.put("pytest", selected["id"], target, local)
+    report = Mock(return_value={**children, "checks": [selected]})
+    request = _request(current.path, "whole-suite")
+    for _ in range(2):
+        assert check_writer["run_recorded_check"](execute, request, {}, summary=report) == 0
+    report.assert_called_once()
+    saved_suite = reader["read_check_result"](current.path, request.result_id)["check_summary"]
+    included = saved_suite["checks"][0]
+    assert included["result_id"] == selected["result_id"] and included["reused"]
+    assert saved_suite["checkGroups"][included["checkGroup"]] == facts
+    assert current.records("pytest", target=target) == [local]
+    # Replacing the suite drops its obsolete reference, never the local outcome.
+    assert check_writer["run_recorded_check"](execute, _request(current.path, "other-suite"), {}) == 0
+    assert current.records("pytest") == [local]
+    for newer in ({"outcome": "failed"}, {"inputs_digest": selected["inputs_digest"]},
+                  {"completed_ns": 2 ** 63 - 1}):
+        current.put("pytest", selected["id"], target, {**local, **newer})
+        assert check_writer["run_recorded_check"](execute, request, {}, summary=report) == 2
+        assert current.records("pytest") == [{**local, **newer}]
 
 
 def test_compact_repository_summary_keeps_scope_inputs_and_original_result(

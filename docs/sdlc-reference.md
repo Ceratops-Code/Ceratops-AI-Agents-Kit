@@ -224,6 +224,15 @@ inside the checkout and be tracked by Git.
 | Commands | `read` prints one version. `write` sets it. Both are nonempty argument lists. Include a separate `"{version}"` argument in `write`. `files` lists the unique affected paths, at least one. |
 | Receipt | `mode: receipt-only` keeps the version in the build record without writing a source version file. |
 
+For an MCP server with Deploy and no Build, the installer uses
+`project.version` in the server's `pyproject.toml`. When promotion selects
+that server, it compares the server's sources with `integ` and checks which
+local wheel the server pins. If the sources or wheel change, the version
+decision includes the server. Supply a patch, minor or major bump with a
+compatibility reason. Promote prepares the server version, wheel version
+and exact dependency pin together before checks. The installer still rejects
+different contents registered under the same server version.
+
 `repository.release-bundles` is an optional nonempty mapping of bundle names.
 Each requires `members`, a nonempty unique list of product references, and
 `version`, one of the forms above. List products released together explicitly.

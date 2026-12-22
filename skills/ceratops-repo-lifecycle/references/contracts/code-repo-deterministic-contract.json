@@ -42,11 +42,6 @@
     "repository_validation_evidence_file": {
       "type": "string",
       "required": false
-    },
-    "expected_maintainer_bypass_actors": {
-      "type": "array",
-      "required": false,
-      "default": []
     }
   },
   "required_scopes": [

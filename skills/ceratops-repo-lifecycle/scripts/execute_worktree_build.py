@@ -148,10 +148,9 @@ def write_declared_version(root: pathlib.Path, declaration: Mapping[str, Any], v
     return paths
 
 
-def _commit_source(allocation: store_artifacts.ArtifactVersionAllocation, paths: Sequence[str], *,
-                   operation: str, source_commit: str) -> str:
+def _commit_source(root: pathlib.Path, paths: Sequence[str], *,
+                   allocations: Mapping[str, store_artifacts.ArtifactVersionAllocation], source_commit: str) -> str:
     """Commit only the caller's paths; unrelated staged/unstaged files stay intact."""
-    root = allocation.repo_root
     if paths:
         # Read Git's changed paths once per index/worktree view. Source names
         # stay in memory; Git receives the changed names through standard input.
@@ -180,7 +179,9 @@ def _commit_source(allocation: store_artifacts.ArtifactVersionAllocation, paths:
         if commit_paths:
             from git_branch_operations import SHIP_TASK_BRANCH
 
-            if allocation.branch == SHIP_TASK_BRANCH:
+            owner = next(iter(allocations), '')
+            allocation = allocations.get(owner)
+            if allocation is not None and allocation.branch == SHIP_TASK_BRANCH:
                 # Before Git exposes the native version change, bind the exact
                 # staged tree to its parent in the worktree's pending build.
                 # The builder replaces this with its actual source commit and
@@ -189,13 +190,16 @@ def _commit_source(allocation: store_artifacts.ArtifactVersionAllocation, paths:
 
                 tree = _git(root, 'write-tree')
                 _require_command(tree, root=root)
+                operation = owner + '.actions.build'
                 CurrentCheckResults(root).put('pending-build', operation, {'target': allocation.required_targets[0]}, {
                     'operation': operation, 'version': allocation.version, 'source_parent': source_commit,
                     'source_tree': tree.stdout.strip(), 'source_attempt': allocation.attempt_id,
                 })
-            _require_command(_git(root, 'commit', '--only', '--no-gpg-sign', '-m',
-                                  f'Prepare {allocation.release_bundle} {allocation.version}\n\n'
-                                  f'Ceratops-Source-Build: {allocation.release_bundle}/{allocation.version} {allocation.attempt_id}',
+            message = 'Prepare MCP deployment versions'
+            if allocation is not None:
+                message = (f'Prepare {allocation.release_bundle} {allocation.version}\n\n'
+                           f'Ceratops-Source-Build: {allocation.release_bundle}/{allocation.version} {allocation.attempt_id}')
+            _require_command(_git(root, 'commit', '--only', '--no-gpg-sign', '-m', message,
                                   '--pathspec-from-file=-', '--pathspec-file-nul',
                                   input=''.join(path + '\0' for path in commit_paths)), root=root)
     head = _git(root, 'rev-parse', 'HEAD')
@@ -204,7 +208,7 @@ def _commit_source(allocation: store_artifacts.ArtifactVersionAllocation, paths:
 
 
 def prepare_package_versions(root, contract, declarations, versions, *, targets, qualification_level,
-                             build_references, explicit_versions, contract_path=None):
+                             build_references, explicit_versions, deployment_versions=None, contract_path=None):
     """Prepare selected versions and linked Python requirements before any check.
 
     Native manifests identify local consumers; packaging parses requirements and
@@ -226,7 +230,8 @@ def prepare_package_versions(root, contract, declarations, versions, *, targets,
     from packaging.utils import canonicalize_name
     from packaging.version import Version
 
-    if not build_references:
+    deployment_versions = deployment_versions or {}
+    if not build_references and not deployment_versions:
         return {}
     head = _git(root, 'rev-parse', 'HEAD')
     _require_command(head, root=root)
@@ -353,6 +358,9 @@ def prepare_package_versions(root, contract, declarations, versions, *, targets,
                     continue
                 linked_requirements.append((path, location, index, text, requirement, reference, previous))
     required = set(build_references)
+    # Deploy-only servers own a native version but have no builder, target,
+    # artifact allocation or receipt. Their pins may use an already built wheel.
+    server_paths = {projects[ref] for ref in deployment_versions}
     allocations: dict[str, store_artifacts.ArtifactVersionAllocation] = {}
     while True:
         missing_choices = {ref for ref in required - set(build_references) - set(explicit_versions)
@@ -374,13 +382,15 @@ def prepare_package_versions(root, contract, declarations, versions, *, targets,
         edits: dict[pathlib.Path, list[tuple[tuple[str, ...], int, str]]] = {}
         conflicts = []
         lock_roots = {lock_owners[projects[reference]] for reference in allocations if reference in projects}
+        lock_roots.update(lock_owners[path] for path in server_paths)
         for path, location, index, text, requirement, reference, previous in linked_requirements:
-            if reference in allocations:
-                version = allocations[reference].version
+            server_pin = path in server_paths and location == ('project', 'dependencies')
+            if reference in allocations or server_pin:
+                version = allocations[reference].version if reference in allocations else versions[reference]
                 lock_roots.add(lock_owners[path])
                 specifications = list(requirement.specifier)
                 if (len(specifications) == 1 and specifications[0].operator == '=='
-                        and specifications[0].version in previous
+                        and (specifications[0].version in previous or server_pin)
                         and location[-1] not in {'constraint-dependencies', 'override-dependencies'}):
                     if specifications[0].version != version:
                         before, separator, marker = text.partition(';')
@@ -396,6 +406,7 @@ def prepare_package_versions(root, contract, declarations, versions, *, targets,
             [declarations[reference]['version']['file']] if 'file' in declarations[reference]['version']
             else declarations[reference]['version'].get('files', []))}
         changed_metadata.update(edits)
+        changed_metadata.update(server_paths)
         changed_metadata.update(directory / 'uv.lock' for directory in lock_roots if (directory / 'uv.lock').is_file())
         changed_names = {path.relative_to(root).as_posix() for path in changed_metadata}
         affected = {ref for ref, names in paths_by_reference.items() if changed_names.intersection(names)}
@@ -410,15 +421,14 @@ def prepare_package_versions(root, contract, declarations, versions, *, targets,
                 'version_choices': {row['reference']: {'version': '<compatible complete version>'} for row in conflicts}}}
         raise error
     locks = {directory / 'uv.lock' for directory in lock_roots if (directory / 'uv.lock').is_file()}
-    metadata = {root / path for reference in allocations for product in [declarations[reference]] for path in (
-        [product['version']['file']] if 'file' in product['version'] else product['version'].get('files', []))}
-    metadata.update(edits)
-    metadata.update(locks)
+    metadata = changed_metadata
     original = {path: path.read_bytes() for path in metadata}
     committed = False
     try:
         for reference, allocation in allocations.items():
             write_declared_version(root, declarations[reference], allocation.version, reference=reference)
+        for reference, version in deployment_versions.items():
+            write_declared_version(root, declarations[reference], version, reference=reference)
         for path, changes in edits.items():
             raw = path.read_bytes()
             document = tomlkit.parse(raw.decode('utf-8'))
@@ -444,9 +454,7 @@ def prepare_package_versions(root, contract, declarations, versions, *, targets,
                 capture_output=True, text=True, check=False), root=root)
         owned = {name for paths in paths_by_reference.values() for name in paths}
         owned.update(path.relative_to(root).as_posix() for path in metadata)
-        owner = next(iter(allocations))
-        commit = _commit_source(allocations[owner], sorted(owned), operation=owner + '.actions.build',
-                                source_commit=source_commit)
+        commit = _commit_source(root, sorted(owned), allocations=allocations, source_commit=source_commit)
         committed = True
         for reference, allocation in list(allocations.items()):
             if not isinstance(allocation, store_artifacts.ArtifactVersionTransaction):
@@ -544,7 +552,10 @@ def execute_build(
     """
     import repository_operation as operations
     import reuse_operation_checks
+    from ceratops_repo_compatibility_engine.sdlc_contract_validation import deliverable_source_files
     from github_pr_workflow.command import CommandError, report_failure
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
     from packaging.version import Version
     from run_build_operations import (
         build_dependencies,
@@ -588,6 +599,11 @@ def execute_build(
                                    for request in requests):
                             requests.append(operations.OperationRequest(location, parameters_if_declared={
                                 **(promotion_parameters or {}), 'target': target}))
+            # A post-Ship MCP install also consumes the versions prepared here.
+            # Delivery stays deferred until the accepted candidate is shipped.
+            requests.extend(operations.OperationRequest(name, parameters_if_declared=promotion_parameters)
+                            for name in deferred_installs if name.startswith('deliverables.mcp-servers.')
+                            and name in entries and not run_delivery)
             requested_operations = [item.operation for item in requests]
             if run_delivery and requests and all(
                     request.operation.endswith(".actions.deploy") and operations.DEPLOY_ARTIFACT_INPUTS.intersection(
@@ -676,13 +692,67 @@ def execute_build(
                       declaration['deliverables'][item.operation.split('.')[1]][item.operation.split('.')[2]]
                       for _, batch in batches for item in batch if item.result_schema == 'ceratops-builder-output'}
             owners.update({'repository.release-bundles.' + name: bundle_declarations[name] for name in bundles})
+            # The MCP installer registers project.version even when only its
+            # supplier has an SDLC Build. Compare the selected servers with
+            # integ before changing either side of the linked requirement.
+            deployments: dict[str, dict[str, Any]] = {}
+            for _, batch in batches:
+                for item in batch:
+                    if (compare_builds_from is None or item.category != 'deploy-local'
+                            or not item.mcp_source or item.no_op_reason):
+                        continue
+                    reference = item.operation.rsplit('.actions.', 1)[0]
+                    path = pathlib.PurePosixPath(item.mcp_source, 'pyproject.toml').as_posix()
+                    if reference in owners or not (root / path).is_file():
+                        continue
+                    product = declaration['deliverables']['mcp-servers'][reference.split('.')[2]]
+                    manifest = (root / path).resolve()
+                    if not manifest.is_relative_to(root):
+                        raise operations.OperationError(f'{reference}: server version file escapes the checkout.')
+                    document = tomlkit.parse(manifest.read_text(encoding='utf-8'))
+                    project = document.get('project', {})
+                    if not project.get('version'):
+                        continue
+                    previous = _git(root, 'ls-tree', '--name-only', compare_builds_from, '--', path)
+                    _require_command(previous, root=root)
+                    previous_version = None
+                    if previous.stdout:
+                        previous = _git(root, 'show', compare_builds_from + ':' + path)
+                        _require_command(previous, root=root)
+                        previous_version = tomlkit.parse(previous.stdout).get('project', {}).get('version')
+                    # A server introduced on this task has no integ version.
+                    # Keep its original proposal as the base on an answered retry.
+                    initial_version = previous_version or str(project['version'])
+                    if not previous_version and version_source_commit and reference in version_choices:
+                        initial = _git(root, 'show', version_source_commit + ':' + path)
+                        _require_command(initial, root=root)
+                        initial_version = tomlkit.parse(initial.stdout)['project']['version']
+                    inputs = list(product.get('additional-source-files', []))
+                    shared = document.get('tool', {}).get('ceratops', {}).get('dependency-project')
+                    if shared:
+                        workspace = (root / item.mcp_source / shared).resolve().relative_to(root)
+                        inputs.extend((workspace / name).as_posix() for name in ('uv.lock', 'pyproject.toml'))
+                    owners[reference] = {**product, 'additional-source-files': inputs,
+                        'version': {'file': path, 'field': 'project.version'}}
+                    requirements = {canonicalize_name(req.name): req for req in map(Requirement, project.get('dependencies', []))}
+                    wheels = {}
+                    for name, package in item.mcp_package_records().items():
+                        artifact = package.get('artifact', {})
+                        if artifact.get('type') != 'python-wheel':
+                            continue
+                        requirement = requirements.get(canonicalize_name(artifact['distribution']))
+                        if requirement is not None:
+                            wheels['deliverables.packages.' + name] = requirement
+                    deployments[reference] = {'previous_version': previous_version, 'base_version': initial_version, 'wheels': wheels,
+                        'current_version': str(project['version']), 'source_base': compare_builds_from}
             declared_owners = {f'deliverables.{kind}.{name}' for kind, products in declaration.get('deliverables', {}).items()
                                for name, product in products.items() if 'version' in product}
+            declared_owners.update(deployments)
             declared_owners.update('repository.release-bundles.' + name for name in bundle_declarations)
             if set(version_choices) - declared_owners:
                 raise operations.OperationError('Version choices name undeclared products: ' + ', '.join(sorted(set(version_choices) - declared_owners)))
             # Promote/Ship may pass the complete decision into several phases.
-            # A phase writes only the products whose builds it actually needs.
+            # Each phase writes versions only for the products it needs.
             version_choices = {reference: choice for reference, choice in version_choices.items() if reference in owners}
             current_commit = operations.repository_commit(root)
             selected_versions = {}
@@ -691,17 +761,29 @@ def execute_build(
             for reference, product in owners.items():
                 member = next((item for _, batch in batches for item in batch
                                if item.operation == reference + '.actions.build'), None)
-                current = member.current_version if member is not None else read_declared_version(root, product, reference=reference)
+                if reference in deployments:
+                    current = deployments[reference]['current_version']
+                else:
+                    current = member.current_version if member is not None else read_declared_version(root, product, reference=reference)
                 current_versions[reference] = current
                 choice = version_choices.get(reference)
                 if choice is not None:
-                    if (not isinstance(choice, Mapping) or set(choice) - {'version', 'bump', 'base_version'}
+                    if reference in deployments:
+                        if (not isinstance(choice, Mapping) or set(choice) != {'bump', 'reason'}
+                                or choice['bump'] not in {'major', 'minor', 'patch'}
+                                or not isinstance(choice['reason'], str) or not choice['reason'].strip()):
+                            raise operations.OperationError(f'{reference}: supply a patch, minor or major bump and compatibility reason.')
+                    elif (not isinstance(choice, Mapping) or set(choice) - {'version', 'bump', 'base_version'}
                             or ('version' in choice) == ('bump' in choice)):
                         raise operations.OperationError(f'{reference}: supply version or bump, with optional base_version for a bump.')
                     if 'version' in choice:
                         version = choice['version']
                     else:
                         base = choice.get('base_version', current)
+                        if reference in deployments:
+                            # Retrying a prepared source must select the same
+                            # version, even if the server manifest already moved.
+                            base = deployments[reference]['base_version']
                         if base is None:
                             raise operations.OperationError(f'{reference}: the first build requires an exact version.')
                         numbers = list(Version(base).release)
@@ -712,7 +794,8 @@ def execute_build(
                             numbers[position] += 1
                             numbers[position + 1:] = [0] * (2 - position)
                         version = '.'.join(map(str, numbers))
-                        version += {'alpha': 'a1', 'beta': 'b1', 'rc': 'rc1'}.get(qualification_level, '')
+                        if reference not in deployments:
+                            version += {'alpha': 'a1', 'beta': 'b1', 'rc': 'rc1'}.get(qualification_level, '')
                     if not isinstance(version, str) or not store_artifacts.FULL_VERSION_RE.fullmatch(version):
                         raise operations.OperationError(f'{reference}: unsupported requested version {version!r}.')
                     selected_versions[reference] = version
@@ -815,6 +898,36 @@ def execute_build(
                                     (not item.current_version or Version(item.current_version).pre is None)):
                                 needs_decision.add(reference)
             batches = adjusted_batches
+            deployment_versions: dict[str, str] = {}
+            if deployments and compare_builds_from is not None:
+                changes = _git(root, 'diff', '--name-only', '--no-renames', '-z', compare_builds_from, '--')
+                untracked = _git(root, 'ls-files', '--others', '--exclude-standard', '-z')
+                _require_command(changes, root=root)
+                _require_command(untracked, root=root)
+                changed_paths = set(changes.stdout.split('\0')) | set(untracked.stdout.split('\0'))
+                for reference, server in deployments.items():
+                    product = owners[reference]
+                    sources = set(deliverable_source_files(root, product, include_deleted=True))
+                    sources.update(deliverable_source_files(root, product, commit=compare_builds_from))
+                    server['sources'] = sources
+                    wheel_changes = {}
+                    for supplier, pin in server['wheels'].items():
+                        if supplier not in selected_versions:
+                            continue
+                        wheel_version = selected_versions[supplier]
+                        if supplier in rebuilt or str(pin.specifier) != '==' + wheel_version:
+                            wheel_changes[supplier] = {'requirement': str(pin), 'current_version': current_versions[supplier],
+                                'selected_version': None if supplier in needs_decision else wheel_version,
+                                'rebuild_reasons': [reason for (operation, _), facts in comparisons.items()
+                                    if operation == supplier + '.actions.build' for reason in facts['rebuild_reasons']]}
+                    server['wheel_changes'] = wheel_changes
+                    if not wheel_changes and not sources.intersection(changed_paths):
+                        continue
+                    if (stale_choice or reference not in version_choices
+                            or Version(selected_versions[reference]) < Version(server['current_version'])):
+                        needs_decision.add(reference)
+                    elif wheel_changes or selected_versions[reference] != current_versions[reference]:
+                        deployment_versions[reference] = selected_versions[reference]
             for name in dict.fromkeys(bundles):
                 reference = 'repository.release-bundles.' + name
                 current = current_versions[reference]
@@ -834,18 +947,17 @@ def execute_build(
                     key = (sdlc_results.artifact_storage_key(bundle=reference.removeprefix('repository.release-bundles.'))
                            if reference.startswith('repository.release-bundles.')
                            else sdlc_results.artifact_storage_key(deliverable=reference))
-                    previous_builds = sdlc_results.select_build_check_summaries(root, qualification_level='final', unit=key)
+                    deployment = deployments.get(reference)
+                    previous_builds = [] if deployment else sdlc_results.select_build_check_summaries(root, qualification_level='final', unit=key)
                     release = max(previous_builds, key=lambda record: Version(record['receipt']['identity']['version']), default=None)
-                    # With no release, show all tracked source as the initial
-                    # product, not just the most recent commit's changes.
-                    from ceratops_repo_compatibility_engine.sdlc_contract_validation import (
-                        deliverable_source_files,
-                    )
-
                     related = (bundle_declarations[reference.removeprefix('repository.release-bundles.')]['members']
                                if reference.startswith('repository.release-bundles.') else [reference])
-                    owned_paths = {path for member in related for path in deliverable_source_files(root,
-                        declaration['deliverables'][member.split('.')[1]][member.split('.')[2]], include_deleted=True)}
+                    owned_paths = set(deployment['sources']) if deployment else set()
+                    for member in deployment['wheel_changes'] if deployment else related:
+                        product = declaration['deliverables'][member.split('.')[1]][member.split('.')[2]]
+                        owned_paths.update(deliverable_source_files(root, product, include_deleted=True))
+                        if deployment:
+                            owned_paths.update(deliverable_source_files(root, product, commit=compare_builds_from))
                     source = owners[reference]['version']
                     paths = sorted(owned_paths | set([source['file']] if 'file' in source else source.get('files', []))
                                    | {str(contract_path or operations.DEFAULT_CONTRACT)})
@@ -854,7 +966,9 @@ def execute_build(
                         if 'sourceDefinition' in release['receipt']:
                             paths = sorted(set(paths) | set(deliverable_source_files(root,
                                 release['receipt']['sourceDefinition'], commit=release['receipt']['preTestCommit'])))
-                    if release:
+                    if deployment:
+                        base = deployment['source_base']
+                    elif release:
                         base = release['tag']
                     else:
                         empty = _git(root, 'hash-object', '-t', 'tree', '--stdin', input='')
@@ -876,7 +990,7 @@ def execute_build(
                     new_files = sorted(owned.intersection(name for name in untracked.stdout.split('\0') if name))
                     questions.append({'reference': reference, 'current_version': current_versions[reference],
                         'requested_version': incompatible_versions.get(reference),
-                        'required_qualification': qualification_level,
+                        'required_qualification': 'final' if deployment else qualification_level,
                         'previous_release': None if release is None else {'version': release['receipt']['identity']['version'], 'tag': release['tag']},
                         'changed_files': [status + '\t' + path for status, path in changed_files if path in owned]
                             + ['A\t' + name for name in new_files],
@@ -884,11 +998,19 @@ def execute_build(
                         'new_files': {name: (root / name).read_bytes().decode('utf-8', errors='backslashreplace')
                             for name in new_files},
                         'choices': ['keep-base', 'patch', 'minor', 'major', 'exact-version']})
+                    if deployment:
+                        questions[-1].update(choices=['patch', 'minor', 'major'],
+                            previous_version=deployment['previous_version'], wheel_changes=deployment['wheel_changes'])
                 return {'status': 'version_decision_required', 'source_commit': current_commit,
-                    'message': 'Recommend whether to bump and the exact version for each requested decision.',
+                    'message': ('Choose patch, minor or major with a compatibility reason for each MCP server. '
+                                'Supply complete versions for the requested builds.' if needs_decision & deployments.keys()
+                                else 'Recommend whether to bump and the exact version for each requested decision.'),
                     'version_decisions': questions, 'completed_operations': [], 'pending_operations': requested_operations,
                     'answer_schema': {'version_source_commit': current_commit,
-                        'version_choices': {question['reference']: {'version': '<recommended complete version>'} for question in questions}}}
+                        'version_choices': {**({} if stale_choice else version_choices), **{ref: (
+                            {'bump': '<patch|minor|major>', 'reason': '<compatibility reason>'}
+                            if ref in deployments else {'version': '<recommended complete version>'})
+                            for ref in sorted(needs_decision)}}}}
             result = {"status": "completed", "results": [], "completed_operations": [], "pending_operations": []}
             build_context: dict[str, Any] = {"transactions": {}, "prepared": {}, "receipts": {}, "contract_path": contract_path,
                              "targets": {}, "supplied_results": supplied_results, 'comparisons': comparisons}
@@ -920,7 +1042,9 @@ def execute_build(
                     continue
                 versions_to_prepare[reference] = version
                 build_context['targets'][reference] = targets
-            allocations = prepare_package_versions(root, declaration, owners, selected_versions,
+            allocations = prepare_package_versions(root, declaration, owners,
+                {ref: version for ref, version in selected_versions.items() if ref not in deployments},
+                deployment_versions=deployment_versions,
                 targets=build_context['targets'], qualification_level=qualification_level,
                 build_references=versions_to_prepare, contract_path=contract_path,
                 explicit_versions={item.operation.rsplit('.actions.', 1)[0] for _, batch in batches
@@ -929,7 +1053,7 @@ def execute_build(
             # Native version preparation can commit source metadata. Bind all
             # command categories to that source; the executor still rejects
             # any later HEAD change before running an effect.
-            prepared_commit = operations.repository_commit(root) if allocations else None
+            prepared_commit = operations.repository_commit(root) if allocations or deployment_versions else None
             for reference, allocation in allocations.items():
                 if reference.startswith('repository.release-bundles.'):
                     name = reference.removeprefix('repository.release-bundles.')
@@ -960,10 +1084,10 @@ def execute_build(
                     item = build_context["prepared"].get(package_key)
                     if item is None or package_key in build_context["receipts"]:
                         continue
-                    required = [check.operation for check in prepared if check.check_phase and (
+                    required = {check.operation: check for check in prepared if check.check_phase and (
                         check.operation.startswith(package_reference + ".actions.") or
                         (check.operation.startswith("repository.") and
-                         (not check.artifact_references or package_reference in check.artifact_references)))]
+                         (not check.artifact_references or package_reference in check.artifact_references)))}
                     if any(outcomes.get(name, {}).get("status") not in {"completed", "no_op"}
                            for name in [item.operation, *required]):
                         continue
@@ -979,6 +1103,7 @@ def execute_build(
                                     {**waiting, "completed_checks": checks})
                     receipt_inputs[package_key] = {
                         "prepared_operation": item, "command_result": produced,
+                        "required_checks": required,
                         "completed_results": [*checks, *suppliers, *supplied_results],
                         "check_summaries": _summaries({"results": [produced, *checks]}),
                     }

@@ -467,7 +467,9 @@ def _source_collection_error(
     local = observed_states.get("local", {})
     if path.startswith("/local/") and local.get("available") is False:
         return {"errors": local.get("errors", ["local repository was not collected"])}
-    if path == "/artifact/live_metadata/all_resolved":
+    if path == "/repository/publication/errors":
+        return observed_states.get("repository", {}).get("publication", {}).get("errors") or None
+    if path == "/artifact/live_metadata/all_resolved" or path.startswith("/registries/"):
         failures = [
             {
                 "registry": registry,
@@ -476,6 +478,7 @@ def _source_collection_error(
                 "error": metadata.get("error") or metadata.get("message"),
             }
             for registry, state in observed_states.get("registries", {}).items()
+            if not path.startswith("/registries/") or path.split("/")[2] == registry
             for identity, metadata in state.get("packages", {}).items()
             if isinstance(metadata, dict)
             and metadata.get("ok") is False

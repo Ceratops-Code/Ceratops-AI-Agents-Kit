@@ -34,6 +34,7 @@ from .command import (
     require_success,
 )
 
+DEFAULT_CI_WAIT_SECONDS = 90 * 60
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 

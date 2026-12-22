@@ -52,9 +52,10 @@ block cleanup. Both operations support fresh calls after an
 interruption and preserve unrelated output. The two skills exchange repository
 results through the model; their scripts remain inside their own skill.
 
-Dependency queue finalization stages approved PR heads together in a thread
-worktree and publishes through `integ` using the existing promotion
-and shipping workflow. Preflight keeps package/version identification from PR
+Dependency queue finalization stages approved PR heads in a thread worktree.
+Promote takes that complete branch, including local fixes needed to prepare
+the updates. Finalization checks local and remote `integ` separately for
+unrelated unpublished work. Preflight reads package names and versions from PR
 titles and reads dependency files from each exact PR commit, including when
 local unpublished work moved or deleted them. A missing commit is fetched
 without changing the checkout; read failures block review and retain their
@@ -204,18 +205,22 @@ consume those results and assess purpose, undeclared policy, and exceptions.
 The shared collector `github_contract_engine/collectors/collect_actions_policies.py`
 reads inherited Actions policies for repository and organization checks. It
 preserves inaccessible or unsupported policy data as blocking evidence.
-`expected_actions_event_policies` supplies declared configuration subsets keyed
-by policy ID. In repository scope, `required_actions_workflow_events` maps
-workflow paths to required events. Supply either through the existing
-`--param KEY=JSON` option. Active-policy denials block those requirements;
-evaluate-mode denials are informational. Missing intent remains a review
-decision. Contract collection rejects mutating API methods before any request.
+The repository check reads each workflow’s `on` events from GitHub on the
+default branch and `integ` when present. A matching active policy that blocks
+a declared event produces a finding. Evaluate-mode denials are informational.
+Organization checks inspect the policies themselves. Each repository checks
+inherited restrictions against its own workflows. No caller settings are needed.
+
+For each ruleset that gates a default-branch merge, including on a fork, the
+check looks for a pull-request-only bypass for the organization administrator
+or, on a personal repository, the owner or administrator role. A plan that
+doesn't offer rulesets is reported separately from failed reads and missing
+bypasses. Contract collection rejects mutating API methods before any request.
 `skills/ceratops-repo-lifecycle/references/` owns GitHub org, GitHub repo,
 repo-code, PR readiness, artifact, release, code-comment, and CodeQL disposition
-contracts. Publication and health checks require enabled CodeQL for active public
-repositories and skip private repositories. They accept configured default setup
-or an active repository workflow running CodeQL. The opt-in repair command enables
-default setup only after fresh reads establish that neither setup is enabled.
+contracts. Publication and health checks report active CodeQL on public repositories
+while the project pause is in effect. They leave the setup unchanged and
+skip private or archived repositories.
 `skills/ceratops-skill-lifecycle/references/` owns
 skill-design contracts and skill source-doc tracking. The
 `skills-contract-review` action refreshes those contracts against registered
@@ -341,6 +346,19 @@ required checks and affected builds there before advancing `integ`.
 The final update requires release to still name the commit seen at the start.
 A failed check or pending decision leaves release unchanged. Checks reuse
 applicable passing results; accepted packages keep their original acceptance.
+
+After `integ` advances, Promote updates the submitted branches and the task
+branch before Deploy or Ship. For example, if A and B are combined in A,
+both receive the accepted changes. C stays untouched. The `branch_updates`
+result lists the checkout, previous and resulting commits and outcome for
+each participating branch.
+
+If Promote reports `branch_sync_incomplete`, the release is already accepted.
+For a conflict on B, merge the returned `accepted_commit` into B, resolve
+and commit there, then repeat the original Promote command. The retry finishes
+missing updates without repeating accepted checks. B's resolution stays local
+to B. Ambiguous acceptance stops the operation before it changes a branch.
+
 Promotion selects affected builds by comparing the candidate with the current
 release. The comparison includes each builder's declared inputs, settings,
 tools, and consumed packages. Before skipping a previously built package,
@@ -484,10 +502,14 @@ not stored. `sourceDefinition` names the SDLC file and deliverable at
 `preTestCommit`; filenames are expanded in memory from that Git tree.
 `artifactInputs` retains exact non-Git inputs, while `dependencies` records
 consumed artifacts with their original versions and acceptance identities.
-If a later commit fixes a test while the package is pending, its receipt keeps the
-original build commit and records the revision that passed as `testedCommit`.
-The receipts commit is a direct child of that tested revision. The package and
-its installer dependencies keep their original identities and exact bytes.
+When a pending package is accepted at a later revision, `preTestCommit` keeps
+the original build revision and `testedCommit` identifies the parent of the
+receipt commit. Each reused check keeps its original revision and result.
+Build requires the checks declared for that package. If a check uses an
+artifact, its pass must cover the selected files and their checksums. A package
+with only pre-build checks needs no additional check of its output. Build still
+compares the files on disk with the builder's recorded sizes and checksums.
+The package and its installer dependencies keep their original identities and bytes.
 Older accepted receipts keep their original file records and check identities.
 For a build using `--artifacts`, supplied dependency files stay beside their
 completed artifact receipt. Build reads that receipt before running commands and
@@ -1004,7 +1026,7 @@ policy. These are the runtime paths used by the foundation and update workflow:
 | --- | --- | --- |
 | `<automation-dir>/dependabot-repository-{preflight,finalize}.json` and the selected output's `.<name>.failed.tmp` | One current report per phase and its temporary failure write; the lifecycle skill's dependency queue entrypoint | `--automation-dir` reads the caller-owned repository scopes and binds the independent snapshot/sync adapters. Preflight retires the preceding final report; each phase retires its selected report and partial before execution. Missing results or operational failures produce dated unavailable-state reports. Atomic failure writing and the next ordinary call remove only that report's partial. Explicit output overrides retain unrelated reports. |
 | `<shared-git-directory>/ceratops/artifacts/worktrees/<checkout>/_in-test/<unit>/<version>/` | Temporary build/test output; `store_artifacts.py` and build completion | One build runs per worktree. Allocation removes unfinished output only for that checkout/item. Passing receipts or saved check outcomes preserve checked files until completion; success removes the temporary copy. |
-| `.ceratops/build/<unit>/<version>/build_receipt.json` and its sibling `check_summary.json`, with an optional `<target>/` | Committed Build results | After the whole Build succeeds, Git commits all selected packages' receipts and summaries together from the shared pending-build entries. The receipt identifies the summary by its hash. Check reuse reads the tagged summary. Install uses the tagged receipt and retained package. Earlier versions keep their original paths and tags. |
+| `.ceratops/build/<unit>/<version>[/<target>]/build_receipt.json` and its sibling `build_check_summary.json` | Committed Build results | After the whole Build succeeds, Git commits the selected packages’ receipts and summaries together. Each receipt names its own summary at the build tag and records the size and SHA-256. Deployment uses the tagged receipt and retained package. Earlier versions keep their original paths and tags. |
 | `artifacts/<unit>/<version>/.diagnostics/<target>.json` | One bounded current failure report per version/target; `complete_artifact_builds.py` | Direct writes replace older or interrupted diagnostics. Receipt/tag completion removes resolved reports. No temporary copy or cross-version write lock. |
 | `artifacts/<unit>/<version>/` with optional `<target>/` | Final output; allocator, builder and completion owner | Exclusive directory creation selects the version before source version preparation and B. Existing tags stay occupied after byte pruning. Untagged directories and outstanding requests stay out of retention. Scoped originals keep the named worktree's latest approved build. |
 | `artifacts/beta-stable/<unit>/<version>/<target>/` and `<destination>/deployed/<unit>/<existing-generation>/<target>/` | Complete retained copies; `retain_artifact_versions.py`, called by the store or installer owner | At scoped retention calls, keep the finite slots above within the requested group; no file-use information is required. Copy first, record the complete choice, then remove obsolete owned copies. No scan of unrelated groups and no deletion of historical Git acceptance. |
@@ -1284,7 +1306,16 @@ Each repository owns one lifecycle contract:
 - `skills/ceratops-repo-lifecycle/references/contracts/artifact-deterministic-contract.json`
   defines external artifact checks for PyPI, npm, DockerHub or OCI registries,
   GitHub Container Registry, GitHub releases, docs sites, and other package
-  registries. npm runtime requirements use the declarations preceding each
+  registries. Standalone and batch health audits read GitHub's default-branch
+  workflow files and resolve reusable calls. The publishing job identifies the
+  destination. For example, a PyPI publish action can name its project with
+  `environment.url: https://pypi.org/p/pdf-form-tools`. GitHub Releases use the
+  full repository name. Registry results include the published version and
+  distribution files. Unresolved destinations name the workflow and job, and
+  service failures stay distinct from missing packages. The audit does not run
+  workflow code or publish anything. A release stays with the repository's
+  workflow, optionally invoked through its SDLC publish action.
+  npm runtime requirements use the declarations preceding each
   publishing command in its own job; unrelated jobs and later setup steps do
   not supply version evidence. Unresolved versions remain blocking findings.
 - `skills/ceratops-skill-lifecycle/references/contracts/skill-contract-source-docs.json`
@@ -1615,9 +1646,11 @@ Repository checks and skill-update checks use this same file. Skill-update reque
 reports remain request diagnostics; closing a request keeps its saved check
 outcomes. References to current results name the original entry ID and hash,
 so another check can update the file without changing that entry's identity.
-Completed build receipts reference `.ceratops/build/<unit>/<version>[/<target>]/check_summary.json`
-by Git path and hash in the tagged commit. Failed/test-only calls create no
-completed build receipt or tag. Deleting local results does not change a tag.
+Each new build writes `.ceratops/build/<unit>/<version>[/<target>]/build_check_summary.json`.
+Readers follow `checkSummary.path` in the tagged receipt, so an older package
+keeps its original results without moving or renaming files. Failed builds and
+test-only runs create no completed build receipt or tag. Deleting local results
+does not change a tag.
 
 Run `uv run --project scripts --locked python scripts/testing/run-tests.py
 --consolidate-results [WORKTREE]`
@@ -1735,8 +1768,8 @@ results survive for the next attempt.
 Promotion merges submitted commits and current release in the task worktree,
 then runs required checks/builds there. Only success permits the expected-old-ref
 update of `integ`. Another writer's newer release is incorporated before
-another attempt. Installation receives the accepted files afterward and cannot
-undo promotion. Original task commits remain intact.
+another attempt. Participating branches receive the accepted commit before
+installation. An installation failure preserves completed promotion.
 
 Repository scripts own their output paths and Git ignore rules. Saved results
 are local working data and do not authorize deployment. Deployment retains its
@@ -2266,7 +2299,7 @@ Local `--auto` and promotion checks read the current worktree's
 `.ceratops/build/<unit>/<version>/build_receipt.json` records, with `<target>/`
 below the
 version where required. For each unit/target they choose the newest completed
-eligible version, then read that version's receipt and `check_summary.json`
+eligible version, then read that version's receipt and the summary it names
 directly from its `<unit>/<version>` Git tag. They do not walk commit ancestry,
 search another worktree or select by deployment. Local alpha and beta checks can
 reuse passes at any of the four levels. RC requires an RC or final pass, and final

@@ -14,7 +14,7 @@ from . import collect_observed_states, compare_states, compose_desired_state
 from .compose_desired_state import check_ids
 from .format_report import write_json
 from .github_api import default_contract_path, load_json
-from .repository_artifact_contracts import resolve_repository_artifact_contracts
+from .repository_validator import _parameters
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent.parent
 
@@ -115,28 +115,6 @@ def org_evidence(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def _repo_parameters(
-    args: argparse.Namespace, contracts: dict[str, dict[str, Any]]
-) -> dict[str, Any]:
-    if not args.repo or "/" not in args.repo:
-        raise ValueError("--repo must be OWNER/REPO")
-    owner, repo = args.repo.split("/", 1)
-    parameters = _overrides(
-        args,
-        {
-            **_defaults(list(contracts.values())),
-            "owner": owner,
-            "repo": repo,
-            "audit_only": True,
-        },
-    )
-    parameters["artifact_contracts"] = resolve_repository_artifact_contracts(
-        parameters.get("local_repo_path"),
-        parameters.get("artifact_contracts"),
-    )
-    return parameters
-
-
 def repo_or_artifact_evidence(args: argparse.Namespace, surface: str) -> dict[str, Any]:
     paths = {
         "repo": args.github_contract,
@@ -147,7 +125,7 @@ def repo_or_artifact_evidence(args: argparse.Namespace, surface: str) -> dict[st
     review_contract, nd_checks = _load_nd_contract(
         paths[surface], contracts[surface]
     )
-    parameters = _repo_parameters(args, contracts)
+    parameters = _parameters(args, contracts)
     selected: dict[str, set[str] | None] = {
         name: (
             check_ids(contracts[name]) - NON_DETERMINISTIC_COLLECTION_EXCLUSIONS

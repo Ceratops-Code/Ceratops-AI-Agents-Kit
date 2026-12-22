@@ -147,8 +147,12 @@ review and promotion through `integ`; they do not grant merge approval.
 Routine Dependabot PRs target `integ`. Authorized dependency preflight
 moves same-repository bot PRs from the default branch when the published
 release branch exists, and reads the new PR target before collecting checks.
-Finalization binds approval to the reviewed head and release target. It reads
-the repository's default branch separately for shipping, and reports a
+Finalization binds each PR to its reviewed head and release target. It checks
+local and remote `integ` for unrelated work before publication. Under the
+release lock it checks that the local release still matches that selection,
+then calls Promote on the whole task branch. Promote reads the current tip
+from Git, including local conflict resolutions and package preparation.
+Finalization reads the default branch separately for shipping and reports a
 published dependency only after that branch contains the approved commit.
 
 Android application-plugin updates resolve their exact release coordinates in
@@ -616,8 +620,9 @@ Completing a build never clears it. Normal calls touch only their worktree;
 dedicated worktree retirement removes it in step 20C. Old-file conversion is an
 explicit `run-tests.py --consolidate-results` call, not startup discovery.
 
-Build reuse reads a committed receipt and its `check_summary.json` at an
-eligible completed-build tag reachable from the checkout's HEAD.
+Build reuse reads the receipt at an eligible build tag reachable from HEAD.
+It reads only the sibling named in `checkSummary.path` at that same tag.
+Previously accepted packages retain their original file names and results.
 Promote records portable repository check and test passes in the one tracked
 `.ceratops/check_summary.json` before advancing `integ`. Ship merges
 the branch tip, which can also include direct commits. Release updates the same
@@ -813,6 +818,11 @@ their complete canonical contents. `docs/result_records.py.tmpl` owns repository
 check exports and its generated consumers; the reader rejects a summary that
 contradicts its executed parent. Skips retain a reason and never become passes.
 The envelope contains the facts needed for reuse without following old reports.
+If a filtered run has a newer local pass for different inputs, the full suite
+can still cite the matching committed pass. The writer keeps that original
+result under the suite's target in the same worktree file and removes it when
+the suite stops referencing it. The filtered result stays current for its own
+inputs. A newer failure or a result replaced during the run blocks the write.
 The reporting helper's source version is preserved in that original record,
 not compared as an input of every test. Explicit file ownership takes precedence
 over a full-suite trigger when computing dependencies. Comparing a prior result
@@ -823,9 +833,9 @@ Tests of the changed helper retain their ordinary product/check dependencies.
 reused outcome. Build completion checks those bytes and the original check
 inputs; the original input table, result ID and check version remain unchanged.
 Existing aggregate records own their bounded copy. The completed build owns
-its tracked `check_summary.json` beside `build_receipt.json`; tests alone do not
-create build versions. The receipt's `tag` and `checkSummary` path/size/SHA-256
-bind the summary to the intended `<unit>/<version>` tag. Receipt and summary enter
+its tracked `build_check_summary.json` beside `build_receipt.json`. Tests alone
+do not create build versions. The receipt records the tag, summary path, size
+and SHA-256 for that `<unit>/<version>`. Receipt and summary enter
 the same result-only commit; artifact binding follows, and tag creation is last.
 
 `sdlc_results.select_build_check_summaries()` reads only completed-build tags
@@ -1107,10 +1117,12 @@ a version, artifact receipt, tag or empty receipt-only commit.
    Targets share final receipt commit C, with separate artifact inventories,
    toolchain identities and test outcomes. If a pending package passes on a
    descendant of build commit B, its receipt keeps B and records the tested
-   parent of C in `testedCommit`. The original build inputs and supplier
-   identities must still match, and a passing check must identify that tested
-   revision and the exact packages. The branch can advance to C only from that
-   parent.
+   parent of C in `testedCommit`. Original build inputs, supplier identities
+   and output file checksums must still match. Each required check must pass
+   or have an applicable saved pass. Only checks that consume artifacts need
+   evidence for those files. Reused passes keep their actual execution revisions,
+   which can differ from both B and the parent of C. The branch can advance
+   to C only from that parent.
 5. Only the receipt and check summary may differ between the tested parent and
    C. Test code, check code, source, build configuration and locks are inputs.
    Account for changed inputs in the index and working folder, including new
@@ -1630,8 +1642,23 @@ then fast-forward to the exact accepted commit with an expected-old guard and
 update the owning release checkout/index. A manual release move that bypasses
 the helper returns to merge-back and affected-work selection rather than
 overwriting newer work. These loops remain steps 9/22, not a 3A Git-policy change.
-Normal retries reuse applicable accepted results. Never rebase or discard
-newer work.
+Before acceptance, retries reuse applicable passing results. After acceptance,
+Promote updates each submitted branch and the task branch once under the
+release lock. The target is the accepted commit including any check summary.
+Git ancestry determines which branches already contain it. A clean checkout
+can fast-forward or merge while keeping later local commits. For a branch
+without a checkout, Git constructs any required merge in the object store
+and updates the ref only if its observed head still matches.
+
+If an update stops, `branch_updates` records the completed changes and
+identifies the blocked and pending branches. Deployment and Ship wait.
+A conflict on B leaves the release intact. The caller merges the accepted
+revision into B, resolves and commits there, then repeats the same command.
+Under the lock, Promote reads the task history and reachable results-only
+commits before assembling a candidate. For the same accepted work it finishes
+only missing updates. No checkpoint or progress report controls the retry.
+Multiple matching results stop the operation. A later release cannot replace
+the original target for synchronization or delivery.
 
 Promotion qualifies actual beta artifacts through the shared Build operation.
 After merge-back, run affected qualification and assign a subsequent beta version
@@ -1646,8 +1673,8 @@ active operations/rollback.
 Promote merges the task changes with the local release in a task worktree.
 After the required source checks and builds pass, it records reusable repository
 checks and tests in the tracked file .ceratops/check_summary.json. That results
-commit enters integ with its tested source. The normal retry uses the
-existing per-worktree results file in the Git common directory.
+commit enters `integ` with its tested source. Participating branches receive
+that revision before deployment or shipping can remove their worktrees.
 
 Ship takes the current `integ` commit through the GitHub PR gates.
 Ordinary GitHub CI checks repository health and PR ancestry. If main has
@@ -2089,11 +2116,10 @@ release batches require no remote fetch; initial release setup still refreshes
 main. Setup repair changes only refs still equal to what that setup wrote.
 
 Deployment completion must be verifiable against the selected commit,
-installed skills, destination, outcome, and cleanup debt. Promotion finalization
-removes only its owned temporary record after validating completion. It
-preserves failed, incomplete, mismatched, or changed records. Cleanup must
-never rerun deployment. A bare `OK` detached from the recorded operation does
-not prove that an arbitrary saved record is eligible for removal.
+installed skills, destination, outcome, and cleanup debt. An unfinished branch
+update leaves acceptance intact. Once synchronization finishes, a fresh
+Promote can use the accepted checkout's tagged build receipts for deployment.
+Cleanup must never rerun deployment.
 
 The skill-lifecycle managed installer owns source-based deployment as one
 callable operation; its CLI only supplies inputs and presents the result.

@@ -578,6 +578,9 @@ def test_all_public_parsers_accept_selected_diagnostic_path(report_repo, module,
     _, path = report_repo
     args = module.build_parser().parse_args([*extra, "--report-directory", str(path.parents[2])])
     assert args.report_directory == path.parents[2]
+    if module in (ship_cli, ship_pull_request):
+        assert args.ci_wait_seconds == 5400
+        assert module.build_parser().parse_args([*extra, "--ci-wait-seconds", "75"]).ci_wait_seconds == 75
 
 
 @pytest.mark.parametrize("workflow", ["promote", "ship", "github-ship"])

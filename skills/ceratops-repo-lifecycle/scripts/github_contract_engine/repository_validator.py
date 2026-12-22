@@ -59,7 +59,7 @@ def split_repo(value: str) -> tuple[str, str]:
 def _parameters(
     args: argparse.Namespace, contracts: dict[str, dict[str, Any]]
 ) -> dict[str, Any]:
-    owner, repo = split_repo(args.repo)
+    owner, repo = split_repo(args.repo or "")
     parameters: dict[str, Any] = {"owner": owner, "repo": repo, "audit_only": True}
     for contract in contracts.values():
         for name, specification in contract.get("parameters", {}).items():
@@ -67,7 +67,7 @@ def _parameters(
                 parameters.setdefault(name, specification["default"])
     if args.local_repo_path:
         parameters["local_repo_path"] = args.local_repo_path
-    if args.evidence_file:
+    if getattr(args, "evidence_file", None):
         parameters["repository_validation_evidence_file"] = str(
             args.evidence_file.expanduser().resolve()
         )
@@ -79,10 +79,17 @@ def _parameters(
             parameters[name] = json.loads(raw)
         except json.JSONDecodeError:
             parameters[name] = raw
-    parameters["artifact_contracts"] = resolve_repository_artifact_contracts(
-        parameters.get("local_repo_path"),
-        parameters.get("artifact_contracts"),
+    health = getattr(args, "subset", None) == "health" or any(
+        selection.endswith(":health") for selection in getattr(args, "select", None) or []
     )
+    if health and (parameters["audit_only"] is not True or getattr(args, "apply", False)):
+        raise ValueError("Repository health audits are read-only")
+    if parameters["audit_only"] is False:
+        parameters["artifact_contracts"] = resolve_repository_artifact_contracts(
+            parameters.get("local_repo_path"), parameters.get("artifact_contracts")
+        )
+    elif "artifact_contracts" in parameters:
+        raise ValueError("Audits read publication destinations from GitHub. Explicit identities require a publication plan.")
     return parameters
 
 

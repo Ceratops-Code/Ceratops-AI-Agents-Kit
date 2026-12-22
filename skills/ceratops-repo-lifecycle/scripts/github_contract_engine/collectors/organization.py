@@ -17,7 +17,9 @@ def collect_organization(
 ) -> dict[str, Any]:
     """Collect selected avatar and inherited Actions-policy facts without writes."""
 
-    state = {"event_policies": collect_actions_event_policies(fetched, parameters, rules, scope="org")}
+    # The organization has no workflow files of its own. Repository collection
+    # applies inherited policies to each targeted repository’s actual triggers.
+    state = {"event_policies": collect_actions_event_policies(fetched, parameters, rules, scope="org", workflow_events={})}
 
     avatar_needed = any(
         str(assertion.get("path", "")).startswith("/organization/avatar/")

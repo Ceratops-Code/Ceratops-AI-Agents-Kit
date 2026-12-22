@@ -4,8 +4,10 @@
 
 Merge the selected task commits with current `integ` in the promoting
 chat's task worktree. Run the required SDLC checks and builds there, then advance
-`integ` to that commit. For `promote-and-deploy`, install the files through the
-requested `deploy-local` actions after release advances. Composed shipping owns
+`integ` to that commit. Promote brings the submitted branches and the task
+branch up to the accepted commit before any requested deployment or Ship.
+For `promote-and-deploy`, installation uses the selected `deploy-local` actions.
+Composed shipping owns
 its GitHub gates, synchronization and shipped-task cleanup.
 
 ## Context
@@ -81,7 +83,9 @@ After success, `fast_forward_branch(expected_old_commit=...)` advances release
 only from the commit read before integration. If another writer changed release,
 the helper incorporates that commit in the task worktree and checks the affected
 work before another update. It never rolls release back over another writer.
-Original task commits remain intact; no automatic rebase is performed.
+Original task commits remain intact. Each participating branch receives the
+accepted revision once. A later local commit stays on its own branch.
+Unselected branches keep their previous state.
 
 `_deploy_completed_promotion()` receives the accepted files, receipts and prepared
 installation operations. It runs those installation operations only. A failed
@@ -123,8 +127,8 @@ The primary checkout uses `primary`. A linked checkout uses `worktree-` followed
 by its Git registration name. The action is `promote` or `deploy`.
 
 Each report holds the original redacted errors and references to existing test
-and build results. Promote clears its report as soon as it accepts the release
-commit. Successful deployment, including a standalone repository Deploy,
+and build results. Promote clears its report after acceptance and successful
+branch updates. Successful deployment, including a standalone repository Deploy,
 clears that checkout's deployment report even if another package failed earlier.
 Passing individual checks and requests for a version or runtime leave the
 reports in place. Empty report directories are removed. Ship retires both
@@ -221,19 +225,30 @@ When the task and local release still match the accepted commit and it contains
 both remote tips, Ship publishes it from the primary checkout under the same
 lock without repeating checks. A changed remote tip returns to the same loop.
 The push remains conditional on the observed staging tip.
-Dependency finalization supplies each selected GitHub head as
-`--reviewed-pr-commit COMMIT`. Promote checks the selection under the release
-lock. Unpublished release commits outside the selection require explicit authority.
+Dependency finalization checks the selected PRs against GitHub and checks
+unpublished work on local and remote `integ` separately. Under the release
+lock, Promote reads the selected task branch's current tip from Git and takes
+the whole branch, including committed conflict resolutions, version changes,
+and package preparation. Unrelated staging work requires explicit authority.
 The same release checks apply to selected security updates. Dependency review
 reports GitHub's alert status for the published default branch.
 
-Every submitted branch is merged into the task worktree before checks start.
-The returned result distinguishes submitted commits, the tested commit and the
-accepted commit. A failure returns its operation, cause and promoting worktree;
-an isolated branch failure can be assigned to that branch's owner only when
-evidence identifies that branch. Combined failures and merge conflicts remain
-with the promoting chat. A fresh call incorporates corrections and current
-release. Installation uses repository-declared operations, never a guessed script.
+Every submitted commit enters the task worktree before checks start. A failure
+before acceptance leaves the release unchanged. The result identifies the
+operation, cause and task worktree. An isolated failure belongs to a source
+branch only when the evidence identifies it. Combined failures and conflicts
+remain with the promoting chat. A fresh call incorporates corrections and the
+current release. Installation uses repository-declared operations.
+
+After acceptance, `branch_sync_incomplete` means the release succeeded and
+deployment and shipping have not started. The result identifies the affected
+branch, cause, remaining work and `next_command`. For a conflict, the helper
+has aborted its own merge. The model or CLI operator merges the reported
+`accepted_commit` into the affected branch, resolves and commits there,
+then repeats the original Promote command. A retry for the same accepted
+work finishes missing updates without repeating checks or moving `integ`.
+Ambiguous results stop the retry. If `integ` has moved, Promote cannot deploy
+or ship the newer release as part of that repair.
 
 Promote returns the accepted commit, check outcomes and elapsed times to its caller.
 Build receipts and saved check results retain their existing identities.
@@ -252,7 +267,8 @@ returns its result to its own caller.
 ### Completion Gate
 
 - The checkout is clean on the reported local promotion branch.
-- Every selected branch is contained in the reported release commit.
+- The release contains every submitted commit. Before delivery, each
+  participating branch contains the accepted revision.
 - Original task commits remain intact. Failed checks or integration do not move
   release; a completed release update is not undone by installation failure.
 - The assembled commit passed its required checks and tests. In composed mode,
@@ -266,6 +282,10 @@ returns its result to its own caller.
 
 On local success the CLI prints a final `ready` JSON object with the accepted
 revision, elapsed time, build decisions, and installation outcomes when requested.
+`branch_updates` gives each participant's branch, worktree (null if absent),
+`before` and `after` commits and status. Completed entries are `updated` or
+`already_current`. A stopped update shows `needs_attention` and leaves later
+entries `pending`. The CLI prints the JSON for its caller, including Codex.
 `check_totals.passed` counts individual passing checks and `check_totals.reused`
 counts how many of those passes came from earlier runs. A group with individual
 results contributes its children. A completed check without children counts
