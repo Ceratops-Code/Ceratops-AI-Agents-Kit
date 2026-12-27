@@ -44,8 +44,8 @@ separately owns skill deployment.
 
 The manager and each server use separate Windows x64 CPython environments.
 With source available, uv selects an installed Python in the target project's
-directory. The manager's own project currently selects 3.14. A server that
-requires 3.15 can use 3.15 on the same machine. Packaging uses that server's
+directory. The manager and source-search projects select Python 3.15.3.
+Other servers can select their own Python versions. Packaging uses the server's
 Python for builds, lock markers and Windows wheel selection.
 
 When only a registered release is available, the manager matches the installed
