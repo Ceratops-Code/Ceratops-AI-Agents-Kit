@@ -746,6 +746,7 @@ def test_worktree_build_failure_preserves_cause_without_receipt_or_tag(tmp_path,
             return
         if failure == "decision-cli":
             request = options["requests"][0]
+            assert runner.__file__ is not None
             command = [sys.executable, runner.__file__, "--repo-root", str(repository),
                        "--operation", request.operation, "--qualification-level", "beta"]
             for name, value in request.parameters.items():

@@ -44,7 +44,6 @@ CATALOG_INPUT_SCHEMA = {
             "properties": {
                 "observations": {
                     "items": {"$ref": "#/$defs/Observation"},
-                    "title": "Observations",
                     "type": "array",
                 }
             },
@@ -55,8 +54,8 @@ CATALOG_INPUT_SCHEMA = {
         "Observation": {
             "additionalProperties": False,
             "properties": {
-                "kind": {"title": "Kind", "type": "string"},
-                "value": {"title": "Value", "type": "string"},
+                "kind": {"type": "string"},
+                "value": {"type": "string"},
             },
             "required": ["kind", "value"],
             "title": "Observation",
@@ -66,13 +65,11 @@ CATALOG_INPUT_SCHEMA = {
     "properties": {
         "metadata": {
             "additionalProperties": True,
-            "title": "Metadata",
             "type": "object",
         },
         "records": {"$ref": "#/$defs/CatalogBatch"},
     },
     "required": ["records", "metadata"],
-    "title": "catalogArguments",
     "type": "object",
 }
 
@@ -517,8 +514,8 @@ def test_lifecycle_contract_uses_actual_list_tools_nested_schema_and_opaque_allo
 
         assert published["catalog"] == CATALOG_INPUT_SCHEMA
         assert published["catalog"]["$defs"]["Observation"]["properties"] == {
-            "kind": {"title": "Kind", "type": "string"},
-            "value": {"title": "Value", "type": "string"},
+            "kind": {"type": "string"},
+            "value": {"type": "string"},
         }
         assert contracts.published_tool_input_schemas(canonical, published) == published
 
