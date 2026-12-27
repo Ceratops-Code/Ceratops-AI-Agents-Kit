@@ -28,7 +28,7 @@ members = ["../mcp-servers/source_search_mcp", "../mcp-servers/ceratops_mcp_serv
 managed = true
 
 [tool.ruff]
-target-version = "py314"
+target-version = "py315"
 
 [tool.ruff.lint]
 select = [
