@@ -2,11 +2,10 @@
 
 ## Goal
 
-Handle repository dependencies as an end-to-end maintenance loop. Prefer safe
-automation for security, patch, and minor updates; stop on ambiguous major
-upgrades, production risk, unavailable credentials, or paid requirements; and
-ground queue handling and merge decisions in bundled GitHub helper scripts
-first.
+Handle dependency-bot PRs and security alerts end to end. Select updates using
+the criteria below. Ground queue handling and merge decisions in the bundled
+GitHub helpers. Stop on ambiguous major upgrades, production risk, unavailable
+credentials, or paid requirements.
 
 ## Context
 
@@ -90,8 +89,9 @@ first.
   declarations and locks, CI, and security settings.
 - Check access to GitHub when review needs it. Diagnose package registry
   access if the repository's locked install or a standalone alert lookup fails.
-- Build an update queue from live dependency-bot PRs, alerts, alert-linked
-  update PRs, and local manifests; classify each update by risk.
+- Build the update queue from live Dependabot and Renovate PRs and security
+  alerts. Use local manifests and locks to identify affected dependencies and
+  versions. Classify each queued update by risk.
 - When a caller supplies a complete queue-snapshot adapter, use its review
   as the queue and evidence gate for repository edits and PR finalization.
 - Block only actions whose required evidence is missing, invalid, or failed;
@@ -129,8 +129,23 @@ first.
   versions, update size, exploitability, reachability when relevant, branch
   freshness, checks, review state, mergeability, and policy fit.
 
-#### 2. Research update evidence
+#### 2. Select updates and research evidence
 
+- Select an update when it meets one of these criteria.
+  - Fixes a security advisory that applies to the pinned version. Use the
+    smallest compatible fix and keep unresolved alerts visible.
+  - Moves off a dependency or release that is unsupported, deprecated, retiring,
+    or within 90 days of losing support.
+  - Moves a runtime from short-term support to LTS or to a newer LTS generation.
+    Preserve older test targets that deliberately cover supported versions.
+  - Moves from prerelease to stable.
+  - Moves from major version zero to version 1 or later.
+- Read bot evidence first. Consult the vendor for missing support dates or LTS
+  status when the dependency has a published support policy. Use the incoming
+  queue and avoid independent searches for updates or speculative benefits.
+- In a grouped PR, retain qualifying updates and their required dependencies.
+  Close an update that meets no criterion with a short reason when authorized.
+  Reconsider a rejected proposal only when new qualifying evidence appears.
 - Review compatibility and security using the committed changes, advisories
   and migration notes as applicable. For every version proposed by either bot,
   the repository's locked setup, build, tests and required CI exercise that
@@ -178,7 +193,7 @@ first.
   otherwise.
 - Group fixes only when their dependency or validation behavior is clearly
   coupled and testable together.
-- Process already-open routine dependency PRs when in scope and low-risk.
+- Process eligible open PRs through the same checks as new PRs.
 - Inspect the diff, manifest changes, lockfile changes, transitive changes, CI
   impact, and release impact for each update.
 - Refresh lockfiles or generated dependency metadata using the project package
