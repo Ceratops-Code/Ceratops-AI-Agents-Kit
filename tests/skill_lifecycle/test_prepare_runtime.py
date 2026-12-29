@@ -178,6 +178,8 @@ def test_bootstrap_full_install_materializes_lifecycle_bundle_with_source_runtim
     assert set(receipt["deployed"]) == set(expected)
     assert not receipt["cleanup_debt"]
     assert managed_source.resolve().parent == tmp_path.resolve()
+    # The test runner owns cleanup of read-only Git objects on Windows.
+    (managed_source / ".git").rename(tmp_path / ".managed-source.git")
     shutil.rmtree(managed_source)
     for skill, script in (("ceratops-skill-lifecycle", "skill-update-workflow.py"),
                           ("ceratops-repo-lifecycle", "promote-repository.py")):
@@ -685,6 +687,7 @@ def test_public_installers_build_packages_in_the_selected_checkout(tmp_path, ent
         assert pathlib.Path(origin.stdout.strip()).resolve() == package.resolve()
     assert selected[0] == selected[1]
     assert repo.resolve().parent == tmp_path.resolve()
+    (repo / ".git").rename(tmp_path / ".source.git")
     shutil.rmtree(repo)
     usable = subprocess.run([selected[-1], "-I", "-c", "import checkout_probe; print(checkout_probe.VALUE)"],
                             cwd=tmp_path, capture_output=True, text=True, check=False)
