@@ -1483,12 +1483,19 @@ def collect_repository(
         if plan:
             # Explicit plans own registry lookups. Workflow evidence must agree with the plan.
             declared = parameters.get("artifact_contracts", [])
+            declared_identities = set()
+            for record in declared:
+                artifact_type = record.get("artifact_type")
+                package_name = str(record.get("package_or_image_name", "")).casefold()
+                if artifact_type == "github_packages_npm":
+                    package_name = package_name.removeprefix(f"@{parameters['owner'].casefold()}/")
+                declared_identities.add((artifact_type, package_name))
             for destination in publication["destinations"]:
-                if destination["artifact_type"] in {"npm_package", "nuget_package", "github_packages_npm", "github_packages_nuget"} and not any(
-                    record.get("artifact_type") == destination["artifact_type"]
-                    and str(record.get("package_or_image_name", "")).casefold() == destination["package_or_image_name"].casefold()
-                    for record in declared
-                ):
+                artifact_type = destination["artifact_type"]
+                identity = (artifact_type, destination["package_or_image_name"].casefold())
+                if artifact_type in {
+                    "npm_package", "nuget_package", "github_packages_npm", "github_packages_nuget",
+                } and identity not in declared_identities:
                     publication["unresolved"].append(
                         f"{destination['workflow']}: {destination['job']}: destination disagrees with publication plan"
                     )

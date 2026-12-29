@@ -1586,6 +1586,22 @@ jobs:
             self.assertEqual(bool(evidence["missing_packages"]), not github_permissions)
             self.assertEqual(evidence["workflows"]["npm_publishing"]["node_versions"], ["22.14.0"])
 
+        for package_name, matches in (
+            ("workbench", True), ("@owner/workbench", True), ("@OWNER/Workbench", True),
+            ("@other/workbench", False), ("@owner/other", False),
+        ):
+            with self.subTest(package_name=package_name):
+                package = {"artifact_type": "github_packages_npm", "registry": "npm.pkg.github.com",
+                           "package_or_image_name": package_name}
+                source = json.dumps({"jobs": {"publish": github_npm}})
+                result = collect_repository(
+                    {}, {"owner": "owner", "repo": "tool", "audit_only": False, "artifact_contracts": [package]},
+                    {"files": [path], "texts": {path: source}}, rules, contract["artifact_type_system"],
+                )
+                evidence = result["publication"]
+                self.assertEqual(evidence["destinations"], [package])
+                self.assertEqual(bool(evidence["unresolved"]), not matches)
+
     def test_compact_health_result_reports_community_profile_score(self) -> None:
         result = health_targets.compact_contract_result(
             {
