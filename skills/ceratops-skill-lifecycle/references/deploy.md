@@ -23,8 +23,8 @@ deployment operations or the independent bootstrap installer.
 
 ### Inputs To Capture
 
-- Source checkout, installation destination, and deployment mode; the source
-  manifest supplies its profile.
+- Clean Git checkout with a commit, installation destination and deployment
+  mode. The source manifest supplies its profile.
 - Exact selected or removed skills when the mode is not all-managed.
 - Full base revision only for an explicitly requested affected-set deployment.
 - For an authorized source-identity rename, bind `<id>` to the exact previous

@@ -21,6 +21,7 @@ from tests.skill_lifecycle.support import (
     add_action_sections,
     install_packet_checker,
     load_source_validator,
+    prepare_skill_source,
     write_multi_action_skill,
 )
 from tests.support.repositories import (
@@ -210,6 +211,7 @@ def test_consistency_review_packet_uses_tracked_helpers_and_repo_resources(
 def test_bootstrap_native_roots_preserve_profile_and_repeat(tmp_path, renderer):
     repo = tmp_path / "source"
     create_compatible_repo(repo, "test-source", ["alpha-tool"])
+    prepare_skill_source(repo)
     profile = tmp_path / "profile"
     profile.mkdir()
     config = profile / "config.toml"
@@ -307,6 +309,7 @@ def test_bootstrap_native_roots_use_primary_checkout_and_explicit_environment(tm
 def test_bootstrap_native_roots_repeat_after_interrupted_effect(tmp_path, monkeypatch, renderer, effect, after):
     repo = tmp_path / "source"
     create_compatible_repo(repo, "test-source", ["alpha-tool"])
+    prepare_skill_source(repo)
     profile = tmp_path / "profile"
     destination = profile / "skills"
     installer = runpy.run_path(str(renderer))
@@ -372,6 +375,7 @@ def test_skills_audit_requires_roots_in_native_config_even_when_inherited(tmp_pa
 def test_bootstrap_native_roots_preserve_concurrent_profile_changes(tmp_path, renderer, monkeypatch, capsys):
     repo = tmp_path / "source"
     create_compatible_repo(repo, "test-source", ["alpha-tool"])
+    prepare_skill_source(repo)
     profile = tmp_path / "profile"
     profile.mkdir()
     config = profile / "config.toml"

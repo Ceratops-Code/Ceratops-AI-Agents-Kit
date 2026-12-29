@@ -313,7 +313,7 @@ without repository deduplication.
 | `skills/ceratops-skill-lifecycle/scripts/skills-consistency-source-validator.py` | Source, metadata, runtime-input, contract, and portability validator invoked by source-validate and explicit skill workflows. It accepts optional skill-local `README.md` design documentation and a matching relative README Skills-table link. Full validation and selected skill-lifecycle validation check the deterministic contract against its closed schema, supported command arguments, and existing helper paths. The schema identifies descriptive fields as annotations; validation never executes contract-supplied commands. |
 | `skills/ceratops-skill-lifecycle/scripts/check_skill_runtime_inputs.py` | Checks runtime payload paths, shared Python declarations, and source files destined for installed skills. Imported by the source checker with an explicit repository and skill selection; writes no files and adds no separate command. |
 | `skills/ceratops-skill-lifecycle/scripts/skill_update_state.py` | Owns update state, filesystem boundaries and cleanup-record validation; successful successor finalization removes only unchanged inherited disposable records and preserves protected inputs. |
-| `skills/ceratops-skill-lifecycle/scripts/fast-change.py` | Classifies exact structured replacements, generates their diff, and owns the eligible direct-release change through declared Markdown lint, exact helper tests, targeted installation, commit, and failure compensation. |
+| `skills/ceratops-skill-lifecycle/scripts/fast-change.py` | Classifies exact replacements, applies the diff, runs declared checks, commits the edit and installs the selected skills from that commit. |
 
 Lifecycle helpers suppress successful subcommand output and return `OK` or
 compact structured results. This repo keeps scripts only where they add
@@ -339,7 +339,9 @@ multiple files and skills. The repository lifecycle helper prepares
 `integ`; one `fast-change.py` request then classifies the complete
 scope before mutation and owns exact-match validation, diff generation,
 application, repository-declared Markdown lint, exact helper tests when
-required, targeted installation, staging, commit, and compensation.
+required, staging, commit and targeted installation. A failed check or commit
+leaves the installed skills untouched. If installation fails after the commit,
+keep the commit and retry deployment of the selected skills.
 
 Promotion merges the current release into the task worktree and runs the
 required checks and affected builds there before advancing `integ`.
@@ -1879,8 +1881,8 @@ selected checkout. Builds and installation from the primary or release checkout
 stay inside the managed installer's existing release-source lock. Completed
 files use temporary deployment staging. Runtime manifests record the repository
 identity, primary checkout path, relative skill path and the full Git commit
-when the installed source has no local changes. Uncommitted and non-Git source
-can still be installed, but has no exact commit for later source comparison.
+for every installation. Start at the root of a clean Git checkout. Commit
+staged, unstaged and new source files before deploying.
 
 `read_skill_sources.py` reads the recorded commit from the repository named by
 the comparison request. It reads Git blobs directly without changing the branch
@@ -1891,9 +1893,9 @@ directly in the existing review temp directory. Within that run each repository
 gets a number. Skills from its first repository at the same commit share
 `sources/1/<commit>/` until the last review finishes. The next global
 review clears files abandoned by a stopped helper and leaves live reviews alone.
-An unavailable commit or an installation with no recorded clean commit blocks
-exact comparison; the current checkout never substitutes for the installed
-source. Installers create no source archives or additional source-history store.
+An unavailable or missing commit blocks exact comparison. The current checkout
+never substitutes for the installed source. Installers create no source
+archives or additional source-history store.
 
 For another Ceratops-compatible repo, run its versioned repository installer:
 

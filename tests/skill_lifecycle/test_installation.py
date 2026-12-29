@@ -26,6 +26,7 @@ from tests.skill_lifecycle.support import (
     add_action_sections,
     install_bundle_manifest,
     load_runtime_installer,
+    prepare_skill_source,
     run_builder,
     runtime_owner,
 )
@@ -96,6 +97,7 @@ def test_external_installer_needs_no_ceratops_bundle(tmp_path: pathlib.Path) -> 
     install_root = tmp_path / "installed"
     create_compatible_repo(repo, "example/external", ["alpha-tool"])
     prepare_script_environment(repo)
+    prepare_skill_source(repo)
     env = {**os.environ, "CODEX_HOME": str(codex_home)}
 
     result = subprocess.run(
@@ -137,6 +139,7 @@ def test_external_installer_rejects_unresolved_or_malformed_input_without_fallba
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["skills"]["alpha-tool"] = ["missing-section"]
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8", newline="\n")
+    prepare_skill_source(repo)
     unresolved = subprocess.run(
         [sys.executable, str(repo / "scripts" / "deploy-skills.py"), "--repo-root", str(repo), "--install-root", str(install_root)],
         capture_output=True, text=True, check=False, env=environment,
@@ -147,6 +150,7 @@ def test_external_installer_rejects_unresolved_or_malformed_input_without_fallba
     assert not list(install_root.iterdir())
 
     manifest_path.write_text("[]\n", encoding="utf-8", newline="\n")
+    prepare_skill_source(repo)
     malformed = subprocess.run(
         [sys.executable, str(repo / "scripts" / "deploy-skills.py"), "--repo-root", str(repo), "--install-root", str(install_root)],
         capture_output=True, text=True, check=False, env=environment,
@@ -279,6 +283,7 @@ def test_bootstrap_retains_retired_skills_without_content_validation(
     undeclared = repo / "skills" / "unselected-source"
     undeclared.mkdir()
     (undeclared / "SKILL.md").write_text("invalid source\n", encoding="utf-8")
+    prepare_skill_source(repo)
     retired = install_root / "retired-skill"
     retired.mkdir(parents=True)
     (retired / "SKILL.md").write_text("retain retired skill\n", encoding="utf-8")
@@ -309,6 +314,7 @@ def test_bootstrap_does_not_follow_existing_destination_links(
     repo = tmp_path / "compatible"
     create_compatible_repo(repo, "example/external", ["alpha-tool"])
     prepare_script_environment(repo)
+    prepare_skill_source(repo)
     outside = tmp_path / "outside"
     outside.mkdir()
     sentinel = outside / "SKILL.md"
@@ -341,6 +347,7 @@ def test_bootstrap_cleans_owned_state_after_copy_failure(
     repo = tmp_path / "compatible"
     create_compatible_repo(repo, "example/external", ["alpha-tool"])
     prepare_script_environment(repo)
+    prepare_skill_source(repo)
     install_root = tmp_path / "installed"
     target = install_root / "alpha-tool"
     target.mkdir(parents=True)
@@ -461,6 +468,7 @@ def test_runtime_manifest_uses_schema_without_installer_version(
         encoding="utf-8",
         newline="\n",
     )
+    prepare_skill_source(repo)
 
     result = run_builder(repo, install_root, "--skill", "alpha-tool")
 
@@ -532,6 +540,7 @@ def test_full_install_does_not_run_source_validation(tmp_path: pathlib.Path) -> 
         newline="\n",
     )
 
+    prepare_skill_source(repo)
     result = subprocess.run(
         [
             sys.executable,
@@ -567,6 +576,7 @@ def test_targeted_install_checks_only_selected_rendering_inputs(
     )
     install_bundle_manifest(installed_bundle)
     (repo / "skills" / "broken-tool" / "SKILL.md").write_text("invalid\n", encoding="utf-8", newline="\n")
+    prepare_skill_source(repo)
 
     result = subprocess.run(
         [
@@ -590,6 +600,7 @@ def test_targeted_install_checks_only_selected_rendering_inputs(
     assert not (install_root / "broken-tool").exists()
 
     (repo / "skills" / "alpha-tool" / "SKILL.md").write_text("invalid\n", encoding="utf-8", newline="\n")
+    prepare_skill_source(repo)
     invalid_selected = subprocess.run(
         [
             sys.executable,
@@ -709,6 +720,7 @@ def test_runtime_inventory_lists_direct_manifests_and_malformed_blockers(
     install_root = tmp_path / "installed"
     create_compatible_repo(repo, "example/compatible", ["alpha-tool", "beta-tool"])
     prepare_script_environment(repo)
+    prepare_skill_source(repo)
     assert run_builder(repo, install_root, "--all-managed").returncode == 0
     malformed = install_root / "broken-tool"
     malformed.mkdir()
@@ -760,6 +772,7 @@ def test_action_sections_match_across_installation_paths(
     add_action_sections(repo)
     action = repo / "skills/alpha-tool/references/review.md"
     action.write_text(action.read_text(encoding="utf-8"), encoding="utf-8", newline=newline)
+    prepare_skill_source(repo)
     source_before = {p.relative_to(repo): p.read_bytes() for p in repo.rglob("*") if p.is_file()}
     outputs = []
     for renderer in (BOOTSTRAP, INSTALLER_TEMPLATE, BUILDER):
@@ -831,6 +844,7 @@ def test_action_sections_reject_invalid_assignments(tmp_path: pathlib.Path, rend
             "aliased-inherited-section": ["core-alias"], "empty-sections": [], "section-list-type": "review-policy", "section-id-type": [{}],
         }[case]
     (repo / "skills/skill-sections.json").write_text(json.dumps(manifest), encoding="utf-8")
+    prepare_skill_source(repo)
     destination = tmp_path / "installed"
     destination.mkdir()
     retained = destination / "user.txt"
@@ -992,6 +1006,7 @@ def test_action_removal_and_selected_input_boundary(tmp_path: pathlib.Path, rend
     manifest["actions"]["beta-tool"] = []
     manifest_path = repo / "skills/skill-sections.json"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    prepare_skill_source(repo)
     destination = tmp_path / "installed"
     command = [sys.executable, str(renderer), "--repo-root", str(repo), "--install-root", str(destination), "--skill", "alpha-tool"]
     result = subprocess.run(command, capture_output=True, text=True, check=False)
@@ -1000,6 +1015,7 @@ def test_action_removal_and_selected_input_boundary(tmp_path: pathlib.Path, rend
     assert "Shared review-policy." in installed.read_text(encoding="utf-8")
     manifest["actions"].pop("alpha-tool")
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    prepare_skill_source(repo)
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     assert installed.read_bytes() == (repo / "skills/alpha-tool/references/review.md").read_bytes()
@@ -1014,19 +1030,22 @@ def test_installer_completion_receipt_identifies_actual_transaction(tmp_path: pa
     destination = tmp_path / "installed"
     create_compatible_repo(repo, "example/receipt", ["alpha-tool", "beta-tool"])
     prepare_script_environment(repo)
-    for args in (("init", "-b", "main"), ("config", "user.email", "test@example.invalid"),
-                 ("config", "user.name", "Test Agent"), ("add", "."), ("commit", "-m", "source")):
-        assert run_git(repo, *args).returncode == 0
+    prepare_skill_source(repo)
     commit = run_git(repo, "rev-parse", "HEAD").stdout.strip()
     if mode == "dirty":
         (repo / "untracked.txt").write_text("dirty source")
     flags = ["--skill", "alpha-tool"] if mode == "selected" else ["--base-revision", commit] if mode == "no-op" else []
     result = subprocess.run([sys.executable, str(RUNTIME_INSTALLER), "--repo-root", str(repo),
                              "--install-root", str(destination), *flags], capture_output=True, text=True, check=False)
+    if mode == "dirty":
+        assert result.returncode == 1
+        assert json.loads(result.stderr)["phase"] == "source_identity"
+        assert not destination.exists()
+        return
     assert result.returncode == 0, result.stderr
     receipt = json.loads(result.stdout)
     assert receipt["schema"] == "ceratops-deployment-completion.v1"
-    assert receipt["commit"] == (None if mode == "dirty" else commit)
+    assert receipt["commit"] == commit
     assert receipt["repo_root"] == str(repo) and receipt["install_root"] == str(destination)
     assert receipt["status"] == ("no_op" if mode == "no-op" else "completed")
     expected = [] if mode == "no-op" else ["alpha-tool"] if mode == "selected" else ["alpha-tool", "beta-tool"]
@@ -1034,6 +1053,7 @@ def test_installer_completion_receipt_identifies_actual_transaction(tmp_path: pa
     assert receipt["cleanup_debt"] == []
     for skill in expected:
         assert (destination / skill / "SKILL.md").is_file()
+        assert json.loads((destination / skill / RUNTIME_MANIFEST).read_bytes())["source_commit"] == commit
 
 
 @pytest.mark.parametrize("invalid", [
@@ -1080,7 +1100,7 @@ def test_managed_deploy_preflight_failure_has_no_effects(tmp_path, monkeypatch, 
         destination.write_text("not a directory")
     else:
         values["skill"] = "alpha-tool"
-    monkeypatch.setitem(owner, "_source_commit", lambda root: None)
+    monkeypatch.setitem(owner, "_source_commit", lambda root: pytest.fail("preflight read source commit"))
     monkeypatch.setattr(installer["subprocess"], "run", lambda *args, **kwargs: pytest.fail("preflight launched a command"))
     monkeypatch.setattr(installer["runtime_builder"], "install_transaction", lambda *args, **kwargs: pytest.fail("preflight installed"))
     monkeypatch.setitem(owner, "write_inventory", lambda *args: pytest.fail("preflight wrote inventory"))

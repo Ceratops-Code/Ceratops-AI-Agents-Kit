@@ -10,7 +10,7 @@ import sys
 import time
 from typing import Any
 
-from tests.support.repositories import ROOT, run_git
+from tests.support.repositories import ROOT, create_compatible_repo, run_git
 
 LIFECYCLE_SOURCE = ROOT / "skills" / "ceratops-skill-lifecycle"
 VALIDATOR = LIFECYCLE_SOURCE / "scripts" / "skills-consistency-source-validator.py"
@@ -26,7 +26,28 @@ FAST_CHANGE = LIFECYCLE_SOURCE / "scripts" / "fast-change.py"
 SKILL_UPDATE_WORKFLOW = LIFECYCLE_SOURCE / "scripts" / "skill-update-workflow.py"
 RUNTIME_MANIFEST = ".runtime-manifest.json"
 RUNTIME_MANIFEST_SCHEMA = "ceratops-runtime-skill.v3"
-INSTALLER_VERSION = 23
+INSTALLER_VERSION = 24
+
+
+def prepare_skill_source(repo: pathlib.Path, *, committed: bool = True) -> pathlib.Path:
+    """Create the source fixture if needed and commit its current files for deployment."""
+    assert repo.resolve() != ROOT.resolve()
+    if not repo.exists():
+        create_compatible_repo(repo, "test/retained-source", ["alpha-tool", "beta-tool"])
+        checker = repo / "skills/ceratops-skill-lifecycle/scripts/skills-consistency-source-validator.py"
+        checker.parent.mkdir(parents=True)
+        checker.write_text("raise SystemExit(0)\n", encoding="utf-8")
+    if not committed:
+        return repo
+    if not (repo / ".git").exists():
+        for setup in (("init", "-b", "main"), ("config", "user.email", "test@example.invalid"),
+                      ("config", "user.name", "Test"), ("config", "core.autocrlf", "false")):
+            result = run_git(repo, *setup)
+            assert result.returncode == 0, result.stderr
+    for arguments in (("add", "-A"), ("commit", "-m", "source")):
+        result = run_git(repo, *arguments)
+        assert result.returncode == 0, result.stdout + result.stderr
+    return repo
 
 
 def prepare_fast_change_repo(tmp_path: pathlib.Path) -> pathlib.Path:
@@ -64,9 +85,12 @@ def prepare_fast_change_repo(tmp_path: pathlib.Path) -> pathlib.Path:
     runtime = tmp_path / "profile/skills/ceratops-skill-lifecycle/scripts/runtime"
     runtime.mkdir(parents=True)
     (runtime / "install-managed-skills.py").write_text(
-        "import os, pathlib\n"
+        "import os, pathlib, subprocess\n"
         "from types import SimpleNamespace as DeployOptions\n"
         "def deploy_managed_skills(options):\n"
+        "    git = ['git', '-C', str(options.repo_root)]\n"
+        "    assert not subprocess.check_output([*git, 'status', '--porcelain'])\n"
+        "    head = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip()\n"
         "    log = options.repo_root.parent / 'install.log'\n"
         "    argv = ['--repo-root', str(options.repo_root)]\n"
         "    if options.install_root is not None:\n"
@@ -75,7 +99,7 @@ def prepare_fast_change_repo(tmp_path: pathlib.Path) -> pathlib.Path:
         "        argv.extend(['--skill', skill])\n"
         "    with log.open('a', encoding='utf-8') as stream:\n"
         "        stream.write(' '.join(argv) + '\\n')\n"
-        "    return {'status': 'failed' if os.environ.get('FAST_INSTALL_FAIL') else 'completed'}\n",
+        "    return {'status': 'failed' if os.environ.get('FAST_INSTALL_FAIL') else 'completed', 'commit': head}\n",
         encoding="utf-8",
         newline="\n",
     )

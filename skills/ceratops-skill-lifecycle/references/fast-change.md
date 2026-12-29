@@ -2,9 +2,8 @@
 
 ## Goal
 
-Apply one exact classified change directly on a clean primary local
-`integ` checkout, update only its affected runtime skills, and commit
-once.
+Apply one exact classified change on the clean primary `integ` checkout,
+commit it once, then install the selected skills from that commit.
 Prefer this action whenever its complete scope is eligible.
 
 ## Context
@@ -67,12 +66,12 @@ Infer these inputs from the exact approved change before asking.
    repository-declared `lint:markdown` package script when any edit path is
    Markdown. Rules-only requests run no other validation or tests; helper
    requests then run only the declared pytest nodes.
-5. The helper invokes the installer once for the exact selected skills, stages
-   only edit paths, commits once, then removes the exact request and its empty
-   task-temp directory.
-6. On apply, lint, test, install, staging, or commit failure, the helper
-   reverses only its generated diff, preserves the request, and, if runtime
-   activation completed, reinstalls the restored selected snapshot.
+5. The helper stages only edit paths and commits once before installing the
+   selected skills. Success removes the request and its empty task directory.
+6. Before commit, failure preserves the request and reverses only the generated
+   diff once all commands have stopped. After commit, report any installation
+   failure with the commit and selected skills. Retry through `deploy` without
+   reapplying the edit.
 7. If classification returns `decision_required`, preserve the request as the
    `update` change specification and report the exact reason, files, skills,
    and required checks.
@@ -86,9 +85,8 @@ Infer these inputs from the exact approved change before asking.
 - The committed diff contains only declared eligible paths.
 - Repository-declared Markdown lint passed when selected by the edit paths.
 - Every changed helper behavior passed its declared existing test.
-- The exact selected runtime batch installed once.
-- Compensation completed after any failed mutated run, or its exact failure is
-  reported.
+- The installer confirmed the selected skills at the new commit.
+- Report any failure and whether the source was restored or the commit retained.
 - No semantic rules-only validation, broad source validation, runtime
   validation, promotion scope, deployment operation, or model-mediated handoff
   ran.
