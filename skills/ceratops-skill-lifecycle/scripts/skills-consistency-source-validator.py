@@ -1103,7 +1103,7 @@ def check_skill(
             errors.append(f"{name}: {exc}")
             interface = {}
         default_prompt = interface.get("default_prompt")
-        if default_prompt is not None and f"${name}" not in default_prompt:
+        if default_prompt is not None and not re.search(rf"\${re.escape(name)}(?![A-Za-z0-9_-])", default_prompt):
             errors.append(f"{name}: default_prompt should mention ${name}")
         short_description = interface.get("short_description")
         if short_description is not None and not 25 <= len(short_description.strip()) <= 64:

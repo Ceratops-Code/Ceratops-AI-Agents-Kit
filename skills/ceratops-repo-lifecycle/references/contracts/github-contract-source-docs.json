@@ -307,6 +307,27 @@
       "url": "https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry"
     },
     {
+      "id": "github.packages.npm_registry",
+      "scope": [
+        "artifact"
+      ],
+      "url": "https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-npm-registry"
+    },
+    {
+      "id": "github.packages.nuget_registry",
+      "scope": [
+        "artifact"
+      ],
+      "url": "https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-nuget-registry"
+    },
+    {
+      "id": "github.packages.publishing_workflows",
+      "scope": [
+        "artifact"
+      ],
+      "url": "https://docs.github.com/en/packages/managing-github-packages-using-github-actions-workflows/publishing-and-installing-a-package-with-github-actions"
+    },
+    {
       "id": "github.actions.oidc",
       "scope": [
         "repo",

@@ -123,14 +123,6 @@ Infer the source identity from stable repository evidence before asking.
   `uv run --project scripts --locked python <script.py>`.
   Keep their project and lock in `scripts`; uv owns Python selection and
   dependency synchronization. Do not inject environment bootstrap code.
-- Generate `scripts/run-tests.py` when compatibility infers repository test
-  ownership and selects that runner in SDLC. Preserve explicit SDLC test
-  ownership without creating an unused runner; generated Python test commands
-  use the scripts project and pass `--temporary-root "{temporary_root}"`. The
-  runner requires this option for execution. SDLC supplies the external
-  project/task temp directory; the runner owns its per-run folders and cleanup.
-  CI uses the same parameter and runs source checks and tests without executing
-  skill handoffs.
 - Review custom validators and configuration-defined scripts to ensure they
   never run tests. Move test execution into SDLC test operations without losing
   target behavior before claiming compatibility. Detection cannot prove this
@@ -190,11 +182,7 @@ Infer the source identity from stable repository evidence before asking.
   Generated check groups use those defaults unless the repository supplies its
   own configuration. Preserve existing settings and target-owned checks.
 
-- Generate one SDLC group per applicable source check from the repository
-  check contract. Create a missing `.github/workflows/validate.yml` for every
-  repository, including repositories with no skills. Generate CI from the
-  declared repository check and test commands. Preserve repository-owned
-  workflows and report missing command coverage.
+- Preserve repository-owned workflows and report missing command coverage.
 - When skills exist, the compatibility apply helper synchronizes the
   independent `scripts/deploy-skills.py`. Retain a same- or
   higher-version bootstrap and replace only a missing or lower version.
@@ -232,10 +220,8 @@ Infer the source identity from stable repository evidence before asking.
   SDLC contracts, and a supported standalone
   installer. Skillless repositories retain only repository capabilities and
   target-owned deliverables.
-- Every target has the isolated validator environment, separate test
-  declarations, and CI action wiring. Python-test repositories also have their
-  runner. Structural checks and applicable validation and tests pass separately;
-  deferred CI handoffs remain for the owning skill action to resolve.
+- Structural checks and applicable validation and tests pass separately.
+  The owning skill action resolves deferred CI handoffs.
 - Any caught blocker after mutation restores the exact prior target files and
   reports completed or failed rollback state.
 - Any requested repository-lifecycle handoff completed or its blocker is

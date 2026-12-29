@@ -471,26 +471,32 @@ def collect_release_assets(
             reusable = str(job.get("uses") or "")
             if canonical and reusable and publication is None and reusable.removeprefix("./") not in (workflows or {}):
                 facts["unknown_summary_policy"].append(f"{location}: release workflow calls {reusable}")
-            for step in job.get("steps") or []:
-                if not isinstance(step, dict) or str(step.get("if", "")).lower().strip(" $}{") == "false":
+            npm_registry = ""
+            nuget_login = False
+            installed_dependencies = False
+            for index, step in enumerate(job.get("steps") or [], 1):
+                if not isinstance(step, dict) or str(step.get("if", "")).lower().strip(" ${}") == "false":
                     continue
                 if publication is not None:
+                    action = str(step.get("uses", "")).partition("@")[0].lower()
+                    options = step.get("with")
+                    options = options if isinstance(options, dict) else {}
+                    if action == "actions/setup-node":
+                        npm_registry = str(options.get("registry-url") or "")
+                    if action == "nuget/login" and not step.get("if") and not step.get("continue-on-error"):
+                        nuget_login = True
                     for kind, operation, arguments in _workflow_publishers(step):
                         variables = {key: value for scope in (workflow, job, step) if isinstance(scope.get("env"), dict)
                                      for key, value in scope["env"].items()}
+                        if kind == "npm_package" and npm_registry:
+                            variables.setdefault("NPM_CONFIG_REGISTRY", npm_registry)
                         environment = job.get("environment")
                         url = environment.get("url") if isinstance(environment, dict) else ""
-                        options = step.get("with")
                         identities = _publication_identities(
-                            kind, arguments, str(url or ""), options if isinstance(options, dict) else {}, variables, repository,
+                            kind, arguments, str(url or ""), options, variables, repository,
                         )
-                        origin = f"{location}: {operation}"
+                        origin = f"{location}: step {index}: {operation}"
                         publication["publishers"].append(origin)
-                        permissions = job.get("permissions", workflow.get("permissions"))
-                        if kind in publication["missing_tokens"] and not (
-                            isinstance(permissions, dict) and permissions.get("id-token") == "write"
-                        ):
-                            publication["missing_tokens"][kind].append(origin)
                         if not identities:
                             publication["unresolved"].append(
                                 f"{origin}: declare the registry and package in the publishing job's environment.url "
@@ -498,9 +504,37 @@ def collect_release_assets(
                             )
                         for artifact_type, host, identifier in identities:
                             publication["destinations"].append({
-                                "workflow": path, "job": str(name), "publisher": operation,
+                                "workflow": path, "job": str(name), "step": index, "publisher": operation,
                                 "artifact_type": artifact_type, "registry": host, "package_or_image_name": identifier,
                             })
+                            permissions = job.get("permissions", workflow.get("permissions"))
+                            if artifact_type in publication["missing_tokens"] and not (
+                                isinstance(permissions, dict) and permissions.get("id-token") == "write"
+                            ):
+                                publication["missing_tokens"][artifact_type].append(origin)
+                            if artifact_type in {"github_packages_npm", "github_packages_nuget"}:
+                                job_permissions = job.get("permissions")
+                                has_write = isinstance(job_permissions, dict) and job_permissions.get("packages") == "write"
+                                credential = " ".join(str(value) for value in (
+                                    variables.get("NODE_AUTH_TOKEN"), variables.get("NUGET_AUTH_TOKEN"),
+                                    variables.get("GITHUB_TOKEN"), options.get("token"), arguments,
+                                ))
+                                if re.search(r"\b(?:secrets\.GITHUB_TOKEN|github\.token|GITHUB_TOKEN)\b", credential, re.I):
+                                    if not has_write:
+                                        publication["missing_packages"].append(origin)
+                                elif not has_write or re.search(r"\bsecrets\.", credential, re.I):
+                                    publication["unknown_credentials"].append(origin)
+                            if artifact_type == "nuget_package" and not nuget_login:
+                                publication["missing_login"].append(origin)
+                            if artifact_type == "npm_package":
+                                if not re.fullmatch(r"npm\s+(?:stage\s+)?publish", operation, re.I):
+                                    publication["missing_npm_command"].append(origin)
+                                if not installed_dependencies and not re.search(
+                                    r"\b(?:npm ci|pnpm install|yarn install)\b", str(step.get("run", ""))
+                                ):
+                                    publication["missing_install"].append(origin)
+                    if re.search(r"\b(?:npm ci|pnpm install|yarn install)\b", str(step.get("run", ""))):
+                        installed_dependencies = True
                 action = str(step.get("uses", "")).partition("@")[0].lower()
                 if action in {"softprops/action-gh-release", "ncipollo/release-action", "actions/create-release"}:
                     options = step.get("with") or {}
@@ -1408,17 +1442,64 @@ def collect_repository(
     releases = _items(release_response.data)
     publication: dict[str, Any] = {}
     release_workflows = default_workflows if check_summaries else None
-    if discover:
-        publication = {"destinations": [], "publishers": [], "unresolved": [], "errors": list(release_read_errors),
-                       "missing_tokens": {kind: [] for kind in ("pypi_python_package", "npm_package", "nuget_package", "rubygems_package")}}
-        release_workflows, publication["workflows"] = _workflow_files(
-            {"texts": default_workflows or {}}, repository=slug, errors=publication["errors"],
-        )
-        if not release_response.ok and release_response.message != "response was not collected":
-            publication["errors"].append(f"{slug}: GitHub Releases: {release_response.message or release_response.status}")
+    plan = not parameters.get("audit_only", True) and any(rule.get("surface") == "artifact" for rule in rules)
+    if discover or plan:
+        publication = {
+            "destinations": [], "publishers": [], "unresolved": [],
+            "errors": list(release_read_errors) if discover else [],
+            "missing_tokens": {kind: [] for kind in (
+                "pypi_python_package", "npm_package", "nuget_package", "rubygems_package",
+            )},
+            "missing_packages": [], "unknown_credentials": [], "missing_login": [],
+            "missing_npm_command": [], "missing_install": [],
+        }
+        if discover:
+            release_workflows, publication["workflows"] = _workflow_files(
+                {"texts": default_workflows or {}}, repository=slug, errors=publication["errors"],
+            )
+            if not release_response.ok and release_response.message != "response was not collected":
+                publication["errors"].append(f"{slug}: GitHub Releases: {release_response.message or release_response.status}")
+        else:
+            release_workflows, publication["workflows"] = _workflow_files(
+                local, repository=slug, errors=publication["errors"],
+            )
     release_assets = collect_release_assets(
         releases, workflows=release_workflows, publication=publication or None, repository=slug,
     )
+    if publication:
+        # Only public npm publishers require the npm trusted-publishing minimums.
+        npm_steps = {
+            (item["workflow"], item["job"], item["step"])
+            for item in publication["destinations"] if item["artifact_type"] == "npm_package"
+        }
+        runtimes = publication["workflows"]["npm_publishing"]
+        environments = [
+            item for item in runtimes["environments"]
+            if (item["workflow"], item["job"], item["step"]) in npm_steps
+        ]
+        for field in ("node_versions", "npm_versions"):
+            runtimes[field] = [version for item in environments for version in item[field]]
+        runtimes["environments"] = environments
+        if plan:
+            # Explicit plans own registry lookups. Workflow evidence must agree with the plan.
+            declared = parameters.get("artifact_contracts", [])
+            declared_identities = set()
+            for record in declared:
+                artifact_type = record.get("artifact_type")
+                package_name = str(record.get("package_or_image_name", "")).casefold()
+                if artifact_type == "github_packages_npm":
+                    package_name = package_name.removeprefix(f"@{parameters['owner'].casefold()}/")
+                declared_identities.add((artifact_type, package_name))
+            for destination in publication["destinations"]:
+                artifact_type = destination["artifact_type"]
+                identity = (artifact_type, destination["package_or_image_name"].casefold())
+                if artifact_type in {
+                    "npm_package", "nuget_package", "github_packages_npm", "github_packages_nuget",
+                } and identity not in declared_identities:
+                    publication["unresolved"].append(
+                        f"{destination['workflow']}: {destination['job']}: destination disagrees with publication plan"
+                    )
+            publication["destinations"] = declared
     if check_summaries:
         release_assets["unknown_summary_policy"].extend(release_read_errors)
     declared_artifact_types = [
@@ -1429,7 +1510,6 @@ def collect_repository(
         and contract.get("artifact_type") != "no_artifact"
     ]
     if publication:
-        declared_artifact_types.extend(kind for kind, gaps in publication["missing_tokens"].items() if gaps)
         # Only the GitHub jobs and release inventory establish publication.
         # Local manifests are candidate build inputs, never registry coordinates.
         artifact_type_system = {**(artifact_type_system or {}), "external_publish_detectors": [

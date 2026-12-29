@@ -1048,6 +1048,17 @@ def test_compatibility_materializer_preserves_existing_check_and_ci(
     assert any("CI workflow must run the declared command" in error
                and "fail on errors" in error for error in checked["errors"])
 
+    job = payload["jobs"]["checks"]
+    job["steps"][0].pop("continue-on-error")
+    for condition in (False, "${{ false }}", "false", "${{ github.event_name == 'pull_request' }}"):
+        job["if"] = condition
+        workflow.write_text(yaml.safe_dump(payload), encoding="utf-8")
+        errors = checker.validate_ceratops_compatibility(repo)["errors"]
+        assert any("CI workflow must run the declared command" in error for error in errors) == (
+            condition != "${{ github.event_name == 'pull_request' }}"
+        ), (condition, errors)
+    job.pop("if")
+
     declaration = repo / ".ceratops/sdlc/sdlc.yml"
     document = yaml.safe_load(declaration.read_text(encoding="utf-8"))
     groups = document["repository"]["actions"]["pre-build-checks"]["check-groups"]
