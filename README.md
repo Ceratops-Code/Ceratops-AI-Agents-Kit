@@ -2224,7 +2224,9 @@ that skill, while multi-skill executable sources belong under
 always checks manifest identity and profile, source skill structure,
 shared-section assignments and rendering, payload portability, Codex metadata
 and relative icon existence, the README Skills table, cross-skill references,
-and high-confidence secret or private-path patterns. The `ceratops` profile
+and high-confidence secret or private-path patterns. The cross-skill reference
+check excludes `.ceratops/check_summary.json` because test names can contain
+fictional skill names. The `ceratops` profile
 additionally checks the shared Ceratops icon, lifecycle contracts, retired
 Ceratops artifacts, and repository-specific governance; the
 `ceratops-compatible` profile skips only those Ceratops-specific additions.

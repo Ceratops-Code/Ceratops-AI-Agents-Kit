@@ -1040,6 +1040,9 @@ def test_full_validation_excludes_git_ignored_files(tmp_path: pathlib.Path) -> N
         encoding="utf-8",
         newline="\n",
     )
+    summary = repo / ".ceratops/check_summary.json"
+    summary.write_text(json.dumps({"checks": [{"name": "test_prompt[Use $unknown-skill]"}]}))
+    assert run_git(repo, "add", ".ceratops/check_summary.json").returncode == 0
 
     result = subprocess.run(
         [sys.executable, str(VALIDATOR), "--repo-root", str(repo), "--mode", "full"],
@@ -1050,6 +1053,13 @@ def test_full_validation_excludes_git_ignored_files(tmp_path: pathlib.Path) -> N
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok: 1"
+
+    instructions = summary.with_name("instructions.json")
+    instructions.write_text(json.dumps({"prompt": "Use $unknown-skill"}))
+    blocked = subprocess.run(result.args, capture_output=True, text=True, check=False)
+    assert blocked.returncode != 0
+    assert "instructions.json: unknown skill reference $unknown-skill" in blocked.stderr
+    assert "check_summary.json" not in blocked.stderr
 
 
 def test_full_validation_scans_manifest_runtime_inputs_only(tmp_path: pathlib.Path) -> None:

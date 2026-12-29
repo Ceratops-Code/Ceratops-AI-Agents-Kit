@@ -469,10 +469,12 @@ def check_retired_baseline_absent() -> list[str]:
 def iter_repo_text_files() -> list[pathlib.Path]:
     """Return governed data and documentation files carrying skill references."""
 
+    # Saved test names contain fixture prompts, including deliberately unknown skills.
+    results = ROOT / ".ceratops" / "check_summary.json"
     return [
         path
         for path in iter_repo_source_files()
-        if path.suffix.lower() in GOVERNED_TEXT_SUFFIXES
+        if path != results and path.suffix.lower() in GOVERNED_TEXT_SUFFIXES
     ]
 
 
