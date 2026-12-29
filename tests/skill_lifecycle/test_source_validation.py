@@ -750,7 +750,12 @@ def test_source_validator_enforces_description_boundaries(
 
 @pytest.mark.parametrize(
     "metadata",
-    [None, "interface:\n  display_name: Workflow Desk\n  short_description: Check product release evidence\n"],
+    [
+        None,
+        "interface:\n  display_name: Workflow Desk\n  short_description: Check product release evidence\n",
+        "interface:\n  default_prompt: Use $alpha-tool\n",
+        "interface:\n  default_prompt: Use $alpha-tool, then report the result.\n",
+    ],
 )
 def test_source_validator_accepts_published_skill_format(
     tmp_path: pathlib.Path,
@@ -877,6 +882,14 @@ def test_source_validator_checks_optional_openai_metadata_and_invocation(
 @pytest.mark.parametrize(
     ("declaration", "expected_error"),
     [
+        (
+            "interface:\n  default_prompt: Use $alpha-tool-extra\n",
+            "default_prompt should mention $alpha-tool",
+        ),
+        (
+            "interface:\n  default_prompt: Use alpha-tool\n",
+            "default_prompt should mention $alpha-tool",
+        ),
         (
             "dependencies:\n  tools: {}\n",
             "openai.yaml dependencies.tools must be an array",

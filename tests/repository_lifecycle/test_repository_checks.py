@@ -144,7 +144,7 @@ esac
 
 
 @pytest.mark.parametrize("scenario,passes", [
-    ("isolated", True), ("old-node", False), ("old-npm", False),
+    ("isolated", True), ("escaped-newline", True), ("old-node", False), ("old-npm", False),
     ("missing", False), ("later-setup", False), ("node-reset", False),
     ("conditional", False), ("matrix", True), ("unknown-matrix", False),
     ("malformed", False), ("range", False), ("other-publisher", False),
@@ -206,7 +206,8 @@ def test_npm_runtime_contract_uses_each_publishing_environment(
     workflows = tmp_path / ".github/workflows"
     workflows.mkdir(parents=True)
     path = workflows / "publish.yml"
-    path.write_text("jobs: [\nnpm publish" if scenario == "malformed" else yaml.safe_dump({"jobs": jobs}), encoding="utf-8")
+    source = json.dumps({"jobs": jobs}) if scenario == "escaped-newline" else yaml.safe_dump({"jobs": jobs})
+    path.write_text("jobs: [\nnpm publish" if scenario == "malformed" else source, encoding="utf-8")
     original = path.read_bytes()
     contract = json.loads((REPOSITORY_LIFECYCLE_SOURCE / "references/contracts/artifact-deterministic-contract.json").read_text(encoding="utf-8"))
     rule = next(item for item in contract["checks"] if item["id"] == "npm.trusted_publishing_and_provenance")

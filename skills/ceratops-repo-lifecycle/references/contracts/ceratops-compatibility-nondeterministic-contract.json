@@ -20,7 +20,7 @@
     {
       "id": "ND.COMPATIBILITY.TESTS",
       "applies_when": "The repository declares deliverables or contains supported test sources, including Python tests or Android JVM tests under a module's src/test source set.",
-      "review_required": "Repository validation never executes tests. SDLC declares separate tests for each deliverable, with explicit no-op reasons when appropriate; repository tests may cover shared behavior. Each SDLC test operation invokes a repository-owned runner that owns framework task selection and retained results, so local and CI workflows do not duplicate commands. Python test repositories have the template-created scripts/run-tests.py and SDLC wiring. Android JVM tests use the module's conventional src/test source set, such as app/src/test, and an existing repository-owned runner; compatibility preserves ecosystem-specific frameworks, tasks, test cases, and application dependencies rather than generating a Python runner. Review ambiguous detection. Generated Python tests use the scripts project; confirm it declares all dependencies those tests import. Promotion, shipping and CI require their applicable validation and test results separately.",
+      "review_required": "Review whether custom commands cover the intended tests, whether no-op reasons hold, and whether each applicable gate has execution evidence. Android JVM tests use the module's conventional src/test source set, such as app/src/test, and an existing repository-owned runner; compatibility preserves ecosystem-specific frameworks, tasks, test cases, and application dependencies rather than generating a Python runner. Review ambiguous detection. Generated Python tests use the scripts project; confirm it declares all dependencies those tests import.",
       "evidence_keys": [
         "repository.test_configuration",
         "sdlc.tests",
@@ -43,7 +43,7 @@
     {
       "id": "ND.COMPATIBILITY.LIFECYCLE",
       "applies_when": "The repository declares lifecycle operations or deliverables.",
-      "review_required": "Owning helpers select and execute validation and tests from SDLC before the selected mutation, stop on failure, and clean their owned temporary artifacts. CI never dispatches skill handoffs and reports deferred routes separately. Skill callers may execute registered deterministic handoffs; unresolved routes remain pending and cannot authorize later mutation. Generic lifecycle helpers do not hardcode skill implementations. SDLC execution and schemas stay in the lifecycle skill. CI obtains that implementation through its pinned GitHub action without installed Codex skills or generated engine copies. Confirm the pinned revision is published and custom CI conditions and inputs cover the intended repository and required gates.",
+      "review_required": "Owning helpers select and execute validation and tests from SDLC before the selected mutation, stop on failure, and clean their owned temporary artifacts. CI never dispatches skill handoffs and reports deferred routes separately. Skill callers may execute registered deterministic handoffs; unresolved routes remain pending and cannot authorize later mutation. Generic lifecycle helpers do not hardcode skill implementations. SDLC execution and schemas stay in the lifecycle skill. Review whether custom CI conditions and inputs cover the intended repository and required gates. Confirm that any pinned external action revision is published.",
       "evidence_keys": [
         "sdlc.operations",
         "lifecycle.callers",

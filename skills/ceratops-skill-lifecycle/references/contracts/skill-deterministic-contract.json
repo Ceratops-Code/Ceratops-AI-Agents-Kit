@@ -133,7 +133,7 @@
         "skills/ceratops-skill-lifecycle/references/templates/ceratops-logo-500.png",
         "source SKILL.md description"
       ],
-      "pass_condition": "The agents/openai.yaml file is optional. When supplied, interface fields are strings, a supplied default_prompt names the skill, and a supplied short_description contains 25 to 64 characters. When present, dependencies.tools is an array of supported tool dependency objects and policy.allow_implicit_invocation is Boolean. The ceratops profile uses the enabled implicit-invocation default or an explicit true and requires any supplied icon fields to use the shared Ceratops icon and matching bytes."
+      "pass_condition": "The agents/openai.yaml file is optional. When supplied, interface fields are strings, a supplied default_prompt contains the complete $skill-name token, and a supplied short_description contains 25 to 64 characters after trimming surrounding whitespace. When present, dependencies.tools is an array of supported tool dependency objects and policy.allow_implicit_invocation is Boolean. The ceratops profile uses the enabled implicit-invocation default or an explicit true and requires any supplied icon fields to use the shared Ceratops icon and matching bytes."
     },
     {
       "id": "skill.shared_section_generation",

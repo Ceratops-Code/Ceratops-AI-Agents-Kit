@@ -151,6 +151,13 @@
         "common.linked_artifact_metadata"
       ],
       "reason": "Needed only when the workflow intentionally records linked artifact metadata."
+    },
+    {
+      "permission": "packages: write",
+      "enables": [
+        "github_packages.publish_guard"
+      ],
+      "reason": "Required on GitHub Packages publishing jobs that use GITHUB_TOKEN."
     }
   ],
   "source_docs_ref": "github-contract-source-docs.json",
@@ -826,13 +833,11 @@
         },
         {
           "path": "/repository/publication/errors",
-          "operator": "empty",
-          "when": "audit_only == true"
+          "operator": "empty"
         },
         {
           "path": "/repository/publication/unresolved",
           "operator": "empty",
-          "when": "audit_only == true",
           "level": "NEEDS_AI_AGENT_REVIEW"
         }
       ]
@@ -923,6 +928,7 @@
         {
           "path": "/artifact/workflows/any_write/id-token",
           "operator": "not_empty",
+          "when": "artifact_type intersects pypi_python_package,rubygems_package,crates_package,docker_oci_image,generic_oci_registry_image,maven_package,gradle_maven_package,powershell_gallery_module,terraform_module,helm_chart",
           "level": "NEEDS_AI_AGENT_REVIEW"
         }
       ]
@@ -1166,23 +1172,15 @@
       "assertions": [
         {
           "path": "/repository/publication/missing_tokens/npm_package",
+          "operator": "empty"
+        },
+        {
+          "path": "/repository/publication/missing_npm_command",
+          "operator": "empty"
+        },
+        {
+          "path": "/repository/publication/missing_install",
           "operator": "empty",
-          "when": "audit_only == true"
-        },
-        {
-          "path": "/artifact/workflows/any_write/id-token",
-          "operator": "not_empty",
-          "when": "audit_only == false"
-        },
-        {
-          "path": "/artifact/workflows/text",
-          "operator": "matches",
-          "expected": "npm\\s+(?:stage\\s+)?publish"
-        },
-        {
-          "path": "/artifact/workflows/text",
-          "operator": "matches",
-          "expected": "npm ci|pnpm install|yarn install",
           "level": "WARN"
         },
         {
@@ -1405,18 +1403,11 @@
       "assertions": [
         {
           "path": "/repository/publication/missing_tokens/nuget_package",
-          "operator": "empty",
-          "when": "audit_only == true"
+          "operator": "empty"
         },
         {
-          "path": "/artifact/workflows/any_write/id-token",
-          "operator": "not_empty",
-          "when": "audit_only == false"
-        },
-        {
-          "path": "/artifact/workflows/text",
-          "operator": "matches",
-          "expected": "(?i)nuget/login@"
+          "path": "/repository/publication/missing_login",
+          "operator": "empty"
         }
       ]
     },
@@ -1630,6 +1621,15 @@
         {
           "path": "/artifact/workflows/top_level_write/packages",
           "operator": "empty"
+        },
+        {
+          "path": "/repository/publication/missing_packages",
+          "operator": "empty"
+        },
+        {
+          "path": "/repository/publication/unknown_credentials",
+          "operator": "empty",
+          "level": "NEEDS_AI_AGENT_REVIEW"
         },
         {
           "path": "/artifact/publish_requested",
