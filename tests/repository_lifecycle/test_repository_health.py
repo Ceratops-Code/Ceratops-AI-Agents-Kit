@@ -1391,7 +1391,8 @@ jobs:
         with mock.patch.object(sys, "path", [str(HEALTH_TARGETS_PATH.parent), *sys.path]):
             from github_contract_engine import repository_validator
             from github_contract_engine.collectors import registries
-            from github_contract_engine.github_api import ApiResult
+        from github_contract_engine.collectors.repository import collect_repository
+        from github_contract_engine.github_api import ApiResult
 
         root = "/repos/owner/tool"
         tree = root + "/git/trees/trunk?recursive=1"
@@ -1413,7 +1414,43 @@ jobs:
         public_package = {"environment": {"url": "https://pypi.org/p/sample"}, "steps": [upload]}
         image = {"uses": "docker/build-push-action@v6",
                  "with": {"push": True, "tags": "ghcr.io/${{ github.repository }}:latest"}}
+        github_npm = {
+            "permissions": {"packages": "write"},
+            "environment": {"url": "https://github.com/orgs/owner/packages/npm/package/workbench"},
+            "steps": [
+                {"uses": "actions/setup-node@v6", "with": {"registry-url": "https://npm.pkg.github.com"}},
+                {"run": "npm publish", "env": {"NODE_AUTH_TOKEN": "${{ secrets.GITHUB_TOKEN }}"}},
+            ],
+        }
+        github_nuget: dict[str, Any] = {
+            "permissions": {"packages": "write"},
+            "environment": {"url": "https://github.com/orgs/owner/packages/nuget/package/Demo"},
+            "steps": [{"run": "dotnet nuget push Demo.nupkg --source https://nuget.pkg.github.com/owner/index.json "
+                              "--api-key ${{ github.token }}"}],
+        }
+        npm = {
+            "permissions": {"id-token": "write"},
+            "environment": {"url": "https://www.npmjs.com/package/@group/workbench"},
+            "steps": [
+                {"uses": "actions/setup-node@v6", "with": {"node-version": "22.14.0"}},
+                {"run": "npm install -g npm@11.5.1"},
+                {"run": "npm ci\nnpm publish"},
+            ],
+        }
+        nuget: dict[str, Any] = {
+            "permissions": {"id-token": "write"},
+            "environment": {"url": "https://www.nuget.org/packages/Demo"},
+            "steps": [{"uses": "NuGet/login@v1"}, {"run": "dotnet nuget push Demo.nupkg"}],
+        }
         cases = [
+            ({"jobs": {"npm": github_npm, "nuget": github_nuget}}, "github"),
+            ({"jobs": {"npm": npm, "nuget": nuget}}, "public"),
+            ({"jobs": {"github": github_npm, "npm": npm, "nuget": github_nuget}}, "mixed"),
+            ({"jobs": {"github": {**github_npm, "permissions": {}}, "sibling": github_nuget}}, "missing packages"),
+            ({"jobs": {"npm": {**npm, "permissions": {}}, "sibling": nuget}}, "missing token"),
+            ({"jobs": {"nuget": {**nuget, "steps": nuget["steps"][1:]}, "sibling": npm}}, "missing login"),
+            ({"jobs": {"publish": {**github_npm, "environment": npm["environment"]}}}, "unresolved"),
+            ({"jobs": {"publish": {"steps": github_nuget["steps"]}}}, "unresolved"),
             (caller, "found"),
             ({"jobs": {"test": test_package, "publish": public_package}}, "two registries"),
             ({"jobs": {"push": {"steps": [image]}}}, "image"),
@@ -1459,12 +1496,43 @@ jobs:
                         "urls": [{"filename": "sample.whl", "url": "https://files.pythonhosted.org/sample.whl"}]}
                 versions = "/users/owner/packages/container/tool/versions?per_page=100"
                 packages.return_value = ApiResult(True, "GET", versions, [{"name": "sha256:1234"}])
-                repository_validator.main(args)
+                case_args = list(args)
+                checked_publishers = outcome in {"github", "public", "mixed", "missing packages", "missing token", "missing login"}
+                if checked_publishers:
+                    case_args.extend(("--levels", "PASS,ERROR,SKIP,WARN,NEEDS_AI_AGENT_REVIEW"))
+                    for check in ("github_packages.publish_guard", "npm.trusted_publishing_and_provenance",
+                                  "nuget.trusted_publishing", "common.short_lived_identity_policy"):
+                        case_args.extend(("--check-id", check))
+                    packages.return_value = ApiResult(True, "GET", versions, [{"name": "1.0.0"}])
+                    registry.side_effect = lambda url: (
+                        {"versions": ["1.0.0"]} if "nuget.org" in url else registry.return_value
+                    )
+                repository_validator.main(case_args)
                 summary = report.call_args.args[0]
                 actual = summary["publication"]
                 self.assertTrue(all(call.args[0] == "GET" for call in inventory.call_args_list))
                 self.assertIn(mock.call("GET", releases, paginate=True), inventory.call_args_list)
-                if outcome == "found":
+                if checked_publishers:
+                    findings = {item["check_id"]: item["level"] for item in summary["findings"]}
+                    self.assertEqual(actual["unresolved"], [])
+                    self.assertEqual(findings["github_packages.publish_guard"],
+                                     "ERROR" if outcome == "missing packages" else
+                                     "PASS" if outcome in {"github", "mixed"} else "SKIP")
+                    self.assertEqual(findings["npm.trusted_publishing_and_provenance"],
+                                     "ERROR" if outcome == "missing token" else
+                                     "SKIP" if outcome in {"github", "missing packages"} else "PASS",
+                                     [item for item in summary["findings"] if item["check_id"].startswith("npm.")])
+                    self.assertEqual(findings["nuget.trusted_publishing"],
+                                     "ERROR" if outcome == "missing login" else
+                                     "PASS" if outcome in {"public", "missing token"} else "SKIP")
+                    self.assertEqual(findings["common.short_lived_identity_policy"], "PASS")
+                    if outcome in {"github", "missing packages"}:
+                        registry.assert_not_called()
+                        self.assertEqual({item["artifact_type"] for item in actual["destinations"]},
+                                         {"github_packages_npm", "github_packages_nuget"})
+                    if outcome == "github":
+                        self.assertEqual(findings["common.live_registry_verification"], "PASS")
+                elif outcome == "found":
                     contents.assert_called_once_with("GET", endpoint)
                     registry.assert_called_once_with("https://registry.npmjs.org/@group%2Fworkbench")
                     self.assertEqual(actual["packages"][0]["version"], "2.1.0")
@@ -1489,6 +1557,50 @@ jobs:
                 else:
                     self.assertEqual(actual["errors"] + actual["unresolved"], [])
 
+        # A publication plan uses the local workflow for job evidence and the
+        # explicit contract for registry coordinates.
+        declared = [
+            {"artifact_type": "npm_package", "registry": "npmjs.com", "package_or_image_name": "@group/workbench"},
+            {"artifact_type": "github_packages_nuget", "registry": "nuget.pkg.github.com", "package_or_image_name": "Demo"},
+        ]
+        contract_path = REPO_ROOT / "skills/ceratops-repo-lifecycle/references/contracts/artifact-deterministic-contract.json"
+        contract = json.loads(contract_path.read_text(encoding="utf-8"))
+        rules = [{**rule, "surface": "artifact"} for rule in contract["checks"]
+                 if rule["id"] in {"npm.trusted_publishing_and_provenance", "github_packages.publish_guard"}]
+        for npm_permissions, github_permissions in (({}, {}), (npm["permissions"], github_nuget["permissions"])):
+            jobs = {
+                "npm": {**npm, "permissions": npm_permissions},
+                "github": {**github_nuget, "permissions": github_permissions},
+                "unrelated": {"permissions": {"id-token": "write", "packages": "write"}, "steps": []},
+            }
+            path = ".github/workflows/publish.yml"
+            result = collect_repository(
+                {}, {"owner": "owner", "repo": "tool", "audit_only": False, "artifact_contracts": declared},
+                {"files": [path], "texts": {path: json.dumps({"jobs": jobs})}},
+                rules, contract["artifact_type_system"],
+            )
+            evidence = result["publication"]
+            self.assertEqual(evidence["destinations"], declared)
+            self.assertEqual(evidence["unresolved"], [])
+            self.assertEqual(bool(evidence["missing_tokens"]["npm_package"]), not npm_permissions)
+            self.assertEqual(bool(evidence["missing_packages"]), not github_permissions)
+            self.assertEqual(evidence["workflows"]["npm_publishing"]["node_versions"], ["22.14.0"])
+
+        for package_name, matches in (
+            ("workbench", True), ("@owner/workbench", True), ("@OWNER/Workbench", True),
+            ("@other/workbench", False), ("@owner/other", False),
+        ):
+            with self.subTest(package_name=package_name):
+                package = {"artifact_type": "github_packages_npm", "registry": "npm.pkg.github.com",
+                           "package_or_image_name": package_name}
+                source = json.dumps({"jobs": {"publish": github_npm}})
+                result = collect_repository(
+                    {}, {"owner": "owner", "repo": "tool", "audit_only": False, "artifact_contracts": [package]},
+                    {"files": [path], "texts": {path: source}}, rules, contract["artifact_type_system"],
+                )
+                evidence = result["publication"]
+                self.assertEqual(evidence["destinations"], [package])
+                self.assertEqual(bool(evidence["unresolved"]), not matches)
 
     def test_compact_health_result_reports_community_profile_score(self) -> None:
         result = health_targets.compact_contract_result(

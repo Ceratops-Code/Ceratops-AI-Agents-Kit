@@ -863,7 +863,8 @@ def _npm_publishing_runtimes(workflows: dict[str, str]) -> dict[str, Any]:
             environments[-1]["reason"] = reason
 
     for path, text in sorted(workflows.items()):
-        if not publish.search(text):
+        # An escaped newline in a quoted YAML string can hide the command boundary.
+        if "npm" not in text.lower():
             continue
         try:
             workflow = yaml.safe_load(text)

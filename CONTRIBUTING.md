@@ -49,7 +49,9 @@ uv run --project scripts --locked python -m mypy --config-file scripts/pyproject
 uv run --project scripts --locked python scripts/testing/run-tests.py --all
 ```
 
-CI runs these source checks and the separate test group from `.ceratops/sdlc/sdlc.yml`.
+Pull-request CI runs the source checks.
+Release CI accounts for the full test suite through
+`scripts/testing/run-tests.py --all --release-summary`.
 The test suite needs `rg` (ripgrep) on `PATH`.
 
 Run full skill-source validation separately when skill source, metadata, shared

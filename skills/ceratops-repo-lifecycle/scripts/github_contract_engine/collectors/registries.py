@@ -255,17 +255,47 @@ def _publication_identities(
         return sorted(images)
     if kind not in PACKAGE_PAGES:
         return []
+    # A package page cannot override an explicit upload endpoint. An unknown
+    # registry must not cause a query to a similarly named public package.
+    override = str(
+        options.get("repository-url") or options.get("repository_url") or options.get("registry") or options.get("registry-url")
+        or flags.get("--repository-url") or flags.get("--publish-url") or flags.get("--registry")
+        or flags.get("--source") or (flags.get("-s") if kind == "nuget_package" else None) or flags.get("-Repository") or flags.get("--repository")
+        or variables.get("TWINE_REPOSITORY_URL") or variables.get("UV_PUBLISH_URL")
+        or variables.get("NPM_CONFIG_REGISTRY") or variables.get("npm_config_registry")
+        or variables.get("TWINE_REPOSITORY") or ""
+    ).lower().rstrip("/")
     host, pattern = PACKAGE_PAGES[kind]
     try:
         page = urllib.parse.urlsplit(environment)
         page_host = (page.hostname or "").lower().removeprefix("www.")
     except ValueError:
         return []
+    owner = repository.partition("/")[0].lower()
+    github_registry = {
+        "npm_package": ("npm.pkg.github.com", "npm", ""),
+        "nuget_package": ("nuget.pkg.github.com", "nuget", f"/{owner}/index.json"),
+    }.get(kind)
+    if github_registry:
+        github_host, package_type, suffix = github_registry
+        endpoint = f"https://{github_host}{suffix}"
+        if override == endpoint or page_host == "github.com":
+            if not owner or (override and override != endpoint):
+                return []
+            host = github_host
+            kind = f"github_packages_{package_type}"
+            pattern = rf"(?:orgs|users)/{re.escape(owner)}/packages/{package_type}/package/([\w.-]+)"
+            if environment and page_host != "github.com":
+                return []
+            page_host = host
+            override = ""
     if page_host == "test.pypi.org" and kind == "pypi_python_package":
         host = page_host
     if environment and (page.scheme != "https" or page_host != host):
         return []
     match = re.fullmatch(pattern, urllib.parse.unquote(page.path).strip("/"), re.I)
+    if github_registry and host == github_registry[0] and environment and not match:
+        return []
     name = match[1] if match else ""
     if kind in {"maven_package", "gradle_maven_package"}:
         name = name.replace("/", ":")
@@ -274,6 +304,12 @@ def _publication_identities(
         explicit = flags.get("--package") or flags.get("-p") or explicit
     if kind == "powershell_gallery_module":
         explicit = flags.get("-Name") or explicit
+    if kind == "github_packages_npm":
+        if explicit and not explicit.lower().startswith(f"@{owner}/"):
+            return []
+        explicit = explicit.partition("/")[2]
+    if kind == "github_packages_nuget" and "/" in explicit:
+        return []
     if explicit:
         if name and name.casefold() != explicit.casefold():
             return []
@@ -282,16 +318,6 @@ def _publication_identities(
         return []
     if kind in {"maven_package", "gradle_maven_package"} and ":" not in name:
         return []
-    # A package page cannot override an explicit upload endpoint. An unknown
-    # registry must not cause a query to a similarly named public package.
-    override = str(
-        options.get("repository-url") or options.get("repository_url") or options.get("registry")
-        or flags.get("--repository-url") or flags.get("--publish-url") or flags.get("--registry")
-        or flags.get("--source") or flags.get("-Repository") or flags.get("--repository")
-        or variables.get("TWINE_REPOSITORY_URL") or variables.get("UV_PUBLISH_URL")
-        or variables.get("NPM_CONFIG_REGISTRY") or variables.get("npm_config_registry")
-        or variables.get("TWINE_REPOSITORY") or ""
-    ).lower().rstrip("/")
     if override:
         allowed = {
             "pypi.org": {"https://upload.pypi.org/legacy", "pypi"},
@@ -352,7 +378,7 @@ def collect_registries(
             registry = "github_packages"
             owner = str(parameters["owner"])
             package = re.sub(
-                rf"^(?:ghcr\.io/)?(?:{re.escape(owner)}/)?", "", name, flags=re.IGNORECASE,
+                rf"^(?:ghcr\.io/)?@?(?:{re.escape(owner)}/)?", "", name, flags=re.IGNORECASE,
             ).split(":", 1)[0].split("@sha256", 1)[0]
             key = f"{package_type}/{package}"
         elif artifact_type == "docker_oci_image" and host not in {
@@ -400,7 +426,9 @@ def collect_registries(
                 matches = re.sub(r"[-_.]+", "-", actual.casefold()) == re.sub(r"[-_.]+", "-", name.casefold())
             else:
                 matches = actual.casefold() == name.casefold()
-            if not matches or not result.get("version") or not result.get("files"):
+            # GitHub's package versions API returns version records, not download URLs.
+            requires_files = registry != "github_packages" or package_type == "container"
+            if not matches or not result.get("version") or (requires_files and not result.get("files")):
                 result.update(ok=False, problem="Published name, version or downloadable files missing or mismatched")
         packages[key] = {**result, "artifact_types": [artifact_type]}
     for registry, values in state.items():

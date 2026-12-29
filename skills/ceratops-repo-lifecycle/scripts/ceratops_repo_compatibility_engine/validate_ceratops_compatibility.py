@@ -534,6 +534,8 @@ def validate_ceratops_compatibility(
             for job in jobs.values():
                 if not isinstance(job, Mapping) or job.get("continue-on-error"):
                     continue
+                if str(job.get("if", "")).strip().removeprefix("${{").removesuffix("}}").strip().lower() == "false":
+                    continue
                 steps = job.get("steps", [])
                 if not isinstance(steps, list):
                     continue
