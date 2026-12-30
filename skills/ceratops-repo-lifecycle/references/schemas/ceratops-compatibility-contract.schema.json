@@ -270,7 +270,7 @@
         "require_explicit_fork_scope",
         "renovate_preset_repository", "renovate_inherited_owners", "dependency_owned_paths", "upstream_dependency_manifests"
       ],
-      "description": "Executable: native configuration reader, dependency setup and repository health share these defaults. Live job outcomes belong to dependency maintenance.",
+      "description": "Executable: the native configuration reader, dependency setup and dependency maintenance share these defaults.",
       "properties": {
         "renovate_version": {
           "type": "string",

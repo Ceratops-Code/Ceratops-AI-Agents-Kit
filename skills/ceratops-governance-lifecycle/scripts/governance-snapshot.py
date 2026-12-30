@@ -181,47 +181,65 @@ def automations_inventory(
     }
 
 
-def expected_automation_reasoning_effort() -> str:
-    """Return the uniform maximum-effort automation policy."""
-    return "max"
-
-
-def automation_reasoning_effort_inventory(
-    runtime_inventory: dict[str, object],
-    source_inventory: dict[str, object],
+def automation_control_inventory(
+    source: dict[str, object], runtime: dict[str, object],
 ) -> dict[str, object]:
-    """Report source and installed-runtime drift from one effort policy."""
-    mismatches: list[dict[str, object]] = []
-    checked_count = 0
-    for scope, inventory in (
-        ("runtime", runtime_inventory),
-        ("source", source_inventory),
-    ):
-        for item in cast(list[dict[str, object]], inventory["items"]):
-            automation_id = str(item.get("id") or "")
-            actual = item.get("reasoning_effort")
-            expected = expected_automation_reasoning_effort()
-            checked_count += 1
-            if actual == expected:
-                continue
-            mismatches.append(
-                {
-                    "scope": scope,
-                    "root": inventory["root"],
-                    "path": item["path"],
-                    "id": automation_id,
-                    "expected": expected,
-                    "actual": actual,
-                }
-            )
+    """Pair definitions once, retaining drift even when both copies violate policy."""
+    policy = {"model": "gpt-6.2-sol", "reasoning_effort": "xhigh"}
+    sections = {"source": source, "runtime": runtime}
+    controls: dict[str, dict[str, dict[str, Any]]] = {}
+    for scope, section in sections.items():
+        for entry in evidence_rows(section["items"], f"{scope} automations"):
+            path = entry["path"]
+            pair = controls.setdefault(path, {})
+            if scope in pair:
+                raise ValueError(f"duplicate {scope} automation path: {path}")
+            pair[scope] = entry
+
+    # Prefer matching paths to expose renamed IDs. Pair a moved definition
+    # by ID only when it identifies a single unmatched copy on each side.
+    unmatched: dict[str, list[str]] = {}
+    for path, pair in controls.items():
+        if len(pair) == 1 and (identifier := next(iter(pair.values())).get("id")):
+            unmatched.setdefault(identifier, []).append(path)
+    for paths in unmatched.values():
+        if len(paths) == 2 and controls[paths[0]].keys() != controls[paths[1]].keys():
+            controls[paths[0]].update(controls.pop(paths[1]))
+
+    fields = (
+        "id", "name", "status", "schedule", "cwds", "helper_refs", "control_refs",
+        "artifact_refs", "memory_refs", "prompt_sha256", "helper_fingerprints",
+    )
+    rows = []
+    for path, entries in sorted(controls.items()):
+        mismatches = {}
+        for field, expected in policy.items():
+            actual = {scope: entry.get(field) for scope, entry in entries.items()
+                      if entry.get(field) != expected}
+            if actual:
+                mismatches[field] = {"expected": expected, "actual": actual}
+        rows.append({
+            "id": (entries.get("source") or entries["runtime"]).get("id") or path,
+            **{
+                f"{scope}_path": control_file_path(section["root"], entries[scope]["path"])
+                if scope in entries else None
+                for scope, section in sections.items()
+            },
+            "policy_mismatches": mismatches,
+            "differences": {
+                field: {scope: entries.get(scope, {}).get(field) for scope in sections}
+                for field in fields
+                if len(entries) != 2 or entries["source"].get(field) != entries["runtime"].get(field)
+            },
+            "unresolved_helpers": {
+                scope: entry["helper_errors"] for scope, entry in entries.items()
+                if entry.get("helper_errors")
+            },
+        })
     return {
-        "policy": {
-            "medium_ids": [],
-            "default": "max",
-        },
-        "checked_count": checked_count,
-        "mismatch_count": len(mismatches),
-        "mismatches": mismatches,
+        "policy": policy,
+        "items": rows,
+        "mismatch_count": sum(bool(row["policy_mismatches"]) for row in rows),
     }
 
 
@@ -756,14 +774,11 @@ def build_snapshot(args: argparse.Namespace) -> dict[str, object]:
     runtime_inventory = automations_inventory(runtime_root, codex_home=codex_home)
     source_inventory = automations_inventory(source_root, documents=source_documents, codex_home=codex_home)
     return {
-        "schema": "global-governance-consistency-audit/snapshot.v5",
+        "schema": "global-governance-consistency-audit/snapshot.v6",
         "generated_at": utc_now(),
         "automations": runtime_inventory,
         "automation_source": source_inventory,
-        "automation_reasoning_effort": automation_reasoning_effort_inventory(
-            runtime_inventory,
-            source_inventory,
-        ),
+        "automation_controls": automation_control_inventory(source_inventory, runtime_inventory),
         "agents": agents_inventory(projects_root, codex_home, agent_texts=agent_texts),
         "agents_rule_graph": agents_rule_graph_inventory(
             projects_root, codex_home, agent_texts=agent_texts,
@@ -842,10 +857,7 @@ def build_decision_payload(
     """Return counts and review targets without reopening inventoried files."""
     automations = cast(dict[str, Any], snapshot["automations"])
     automation_source = cast(dict[str, Any], snapshot["automation_source"])
-    reasoning_effort = cast(
-        dict[str, Any],
-        snapshot["automation_reasoning_effort"],
-    )
+    controls = cast(dict[str, Any], snapshot["automation_controls"])
     agents = cast(dict[str, Any], snapshot["agents"])
     rule_graph = cast(dict[str, Any], snapshot["agents_rule_graph"])
     git = cast(dict[str, Any], snapshot["git"])
@@ -855,7 +867,7 @@ def build_decision_payload(
     )
     d_rule_brevity = cast(dict[str, Any], snapshot["d_rule_brevity"])
     return {
-        "schema": "global-governance-consistency-audit/decision.v3",
+        "schema": "global-governance-consistency-audit/decision.v4",
         "evidence_path": str(evidence_path),
         "evidence_schema": snapshot["schema"],
         "state_sha256": snapshot_state_sha256(snapshot),
@@ -863,9 +875,7 @@ def build_decision_payload(
         "counts": {
             "automations": automations["count"],
             "source_automations": automation_source["count"],
-            "automation_reasoning_effort_mismatches": reasoning_effort[
-                "mismatch_count"
-            ],
+            "automation_policy_mismatches": controls["mismatch_count"],
             "duplicate_schedules": len(automations["duplicate_schedules"]),
             "agents": agents["count"],
             "repeated_rule_lines": len(agents["repeated_rule_lines"]),
@@ -912,8 +922,8 @@ def build_review_clusters(snapshot: dict[str, Any]) -> dict[str, object]:
     """Project recorded review facts; preserve findings, IDs and approved debt.
 
     These are review candidates, not newly confirmed contradictions. Approval
-    status stays separate from unresolved reviews, and automation controls are
-    paired by their recorded relative path so a stale ID cannot hide a file.
+    status stays separate from unresolved reviews. Reuse the saved automation
+    pairs without reading the current source or installed definitions.
     """
     graph = snapshot["agents_rule_graph"]
     rules: dict[str, dict[str, Any]] = {}
@@ -943,52 +953,10 @@ def build_review_clusters(snapshot: dict[str, Any]) -> dict[str, object]:
         ))
     ]
     sections = {"source": snapshot["automation_source"], "runtime": snapshot["automations"]}
-    controls: dict[str, dict[str, dict[str, Any] | None]] = {}
-    fields = (
-        "id", "name", "status", "schedule", "model", "reasoning_effort",
-        "cwds", "helper_refs", "control_refs", "artifact_refs",
-        "memory_refs",
-        "prompt_sha256", "helper_fingerprints",
-    )
-    for scope, section in sections.items():
-        by_path = {}
-        for entry in evidence_rows(section["items"], f"{scope} automations"):
-            path = entry["path"]
-            if path in by_path:
-                raise ValueError(f"duplicate {scope} automation path: {path}")
-            by_path[path] = entry
-            row = controls.setdefault(path, {"source": None, "runtime": None})
-            row[scope] = entry
-    pairs = []
-    for path, entries in sorted(controls.items()):
-        source, runtime = entries["source"], entries["runtime"]
-        present = source or runtime
-        assert present is not None  # Each pair originates from an inventory row.
-        row = {
-            "id": present["id"],
-            "source_path": control_file_path(sections["source"]["root"], path) if source else None,
-            "runtime_path": control_file_path(sections["runtime"]["root"], path) if runtime else None,
-            "differences": {
-                field: {"source": source.get(field) if source else None,
-                        "runtime": runtime.get(field) if runtime else None}
-                for field in fields
-                if source is None or runtime is None or source.get(field) != runtime.get(field)
-            },
-            "unresolved_helpers": {
-                scope: entry.get("helper_errors", {})
-                for scope, entry in entries.items() if entry and entry.get("helper_errors")
-            },
-        }
-        pairs.append(row)
-    mismatches = []
-    for entry in evidence_rows(snapshot["automation_reasoning_effort"]["mismatches"], "effort mismatches"):
-        section = sections[entry["scope"]]
-        mismatches.append({**entry, "path": control_file_path(section["root"], entry["path"])})
     return {
         "rules": flagged_rules,
-        "automation_controls": pairs,
+        "automation_controls": evidence_rows(snapshot["automation_controls"]["items"], "automation controls"),
         "models": {scope: section["models"] for scope, section in sections.items()},
-        "effort_mismatches": mismatches,
         "duplicate_schedules": {
             scope: {schedule: [entry["id"] for entry in section["items"]
                                if entry["schedule"] == schedule]
@@ -1008,8 +976,8 @@ def build_review_clusters(snapshot: dict[str, Any]) -> dict[str, object]:
 def summarize_evidence(path: pathlib.Path) -> dict[str, object]:
     """Read one caller-owned snapshot; never scan projects or write artifacts."""
     snapshot = json.loads(read_text(path))
-    if not isinstance(snapshot, dict) or snapshot.get("schema") != "global-governance-consistency-audit/snapshot.v5":
-        raise ValueError("expected global-governance-consistency-audit/snapshot.v5 object")
+    if not isinstance(snapshot, dict) or snapshot.get("schema") != "global-governance-consistency-audit/snapshot.v6":
+        raise ValueError("expected global-governance-consistency-audit/snapshot.v6 object")
     for field in ("automations", "automation_source"):
         if not isinstance(snapshot[field]["duplicate_schedules"], dict):
             raise ValueError(f"{field}.duplicate_schedules must be an object")

@@ -163,8 +163,8 @@ output and supplies the task folder for other requested operations.
 - Promote only explicitly selected task branches.
 - Keep unselected branches and worktrees outside promotion checks; Ship owns
   repository-wide cleanup through its cleanup helper's eligibility gates.
-- Supply the promotion trigger, tested release branch, and exact assembled
-  commit to the SDLC test phase; leave test selection to the repository runner.
+- Promote passes the task branch and exact assembled commit to the SDLC test
+  phase internally. The repository runner checks both against Git and selects tests.
 - Use the promoting chat's task worktree for all submitted commits and the
   current release commit. Preserve those commits through normal merges.
   Conflicts return their filenames after aborting only the helper's unfinished

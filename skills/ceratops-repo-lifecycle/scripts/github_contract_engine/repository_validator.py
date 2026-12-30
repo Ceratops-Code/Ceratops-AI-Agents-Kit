@@ -109,8 +109,8 @@ def _merge_selection(
 
 def _selection(
     args: argparse.Namespace, contracts: dict[str, dict[str, Any]]
-) -> tuple[dict[str, set[str]], list[dict[str, str]]]:
-    selected: dict[str, set[str]] = {surface: set() for surface in REPO_SURFACES}
+) -> tuple[dict[str, set[str]], list[dict[str, str]], dict[str, set[str]]]:
+    """Combine checks by surface, retaining full coverage for shared checks."""
     descriptors: list[dict[str, str]] = []
     if args.select:
         if args.surface != "all" or args.subset != "all":
@@ -125,15 +125,18 @@ def _selection(
                 or subset not in SUBSET_CHOICES
             ):
                 raise ValueError(f"--select must be SURFACE:SUBSET, got {raw!r}")
-            _merge_selection(
-                selected, repo_subset_ids(contracts, subset), contracts, surface
-            )
             descriptors.append({"surface": surface, "subset": subset})
     else:
-        _merge_selection(
-            selected, repo_subset_ids(contracts, args.subset), contracts, args.surface
-        )
         descriptors.append({"surface": args.surface, "subset": args.subset})
+    health: dict[str, set[str]] = {surface: set() for surface in REPO_SURFACES}
+    full: dict[str, set[str]] = {surface: set() for surface in REPO_SURFACES}
+    for pair in descriptors:
+        subset = pair["subset"]
+        _merge_selection(
+            health if subset == "health" else full,
+            repo_subset_ids(contracts, subset), contracts, pair["surface"],
+        )
+    selected = {surface: health[surface] | full[surface] for surface in REPO_SURFACES}
     requested = set(args.check_id or [])
     if requested:
         selected_union = set().union(*selected.values())
@@ -145,7 +148,8 @@ def _selection(
         selected = {
             surface: ids.intersection(requested) for surface, ids in selected.items()
         }
-    return selected, descriptors
+    health_only = {surface: ids - full[surface] for surface, ids in health.items()}
+    return selected, descriptors, health_only
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -237,13 +241,14 @@ def main(argv: list[str] | None = None) -> int:
             surface: load_json(path) for surface, path in contract_paths.items()
         }
         parameters = _parameters(args, contracts)
-        selected_ids, selections = _selection(args, contracts)
+        selected_ids, selections, health_only = _selection(args, contracts)
         desired_state = compose_desired_state(
             contract_paths,
             parameters,
             selected_ids,
             explicit_check_ids=args.check_id,
             bundle_ids=args.bundle,
+            health_only_checks=health_only,
         )
     except ValueError as exc:
         parser.error(str(exc))

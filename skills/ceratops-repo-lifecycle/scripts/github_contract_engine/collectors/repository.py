@@ -9,12 +9,16 @@ import json
 import pathlib
 import re
 import shlex
+from collections.abc import Collection
 from fnmatch import fnmatchcase
 from typing import Any
 from urllib.parse import quote
 
 import yaml
-from ceratops_repo_compatibility_engine.compatibility_contract import load_compatibility_contract
+from ceratops_repo_compatibility_engine.compatibility_contract import (
+    DEPENDENCY_PR_AUTHORS,
+    load_compatibility_contract,
+)
 
 from ..github_api import (
     ApiResult,
@@ -37,6 +41,14 @@ from .local_repository import (
 
 from .registries import _publication_identities
 
+DEPENDENCY_BRANCH_PREFIXES = ("dependabot/", "renovate/")
+DEPENDENCY_WORKFLOWS = {
+    "dynamic/dependabot/dependabot-updates",
+    ".github/workflows/renovate.yml",
+    ".github/workflows/renovate.yaml",
+    ".github/workflows/dependabot.yml",
+    ".github/workflows/dependabot.yaml",
+}
 COLLECTION_KEYS = {
     "report_open_prs_older_than_days",
     "ignored_branch_names",
@@ -1274,8 +1286,9 @@ def collect_repository(
     local: dict[str, Any],
     rules: list[dict[str, Any]],
     artifact_type_system: dict[str, Any] | None = None,
+    *, health_only_checks: Collection[str] = (),
 ) -> dict[str, Any]:
-    """Build one repository fact tree; no function dispatches on check IDs."""
+    """Build one repository fact tree and limit only health-exclusive observations."""
 
     repo_response = _result(fetched, "/repos/${owner}/${repo}", parameters)
     repo = (
@@ -1616,14 +1629,42 @@ def collect_repository(
     )
     runs = _items(runs_response.data)
     relevant_runs = _latest_completed_runs_per_workflow(runs)
+    failed_runs = [item for item in relevant_runs if item.get("conclusion") != "success"]
+    stale_pulls = stale_pull_request_candidates(pulls, stale_expected["stale_state.pull_requests"])
+    stale_branches = stale_branch_candidates(
+        branches, pulls, default_branch, stale_expected["stale_state.branches"]
+    )
+    if "actions.latest_default_branch_runs" in health_only_checks:
+        # A bot can trigger ordinary CI or CodeQL. Exclude only the updater
+        # workflow itself. Keep the full run count and all PR heads above.
+        failed_runs = [
+            run for run in failed_runs
+            if run.get("event") != "dependabot_updates"
+            and str(run.get("path", "")).partition("@")[0] not in DEPENDENCY_WORKFLOWS
+            and str(run.get("name", "")).casefold() not in {"dependabot updates", "renovate"}
+        ]
+    if "stale_state.pull_requests" in health_only_checks:
+        stale_pulls = [
+            pr for pr in stale_pulls
+            if str((pr.get("user") or {}).get("login", "")).casefold() not in DEPENDENCY_PR_AUTHORS
+        ]
+    if "stale_state.branches" in health_only_checks:
+        stale_branches = [
+            branch for branch in stale_branches
+            if not str(branch.get("name", "")).startswith(DEPENDENCY_BRANCH_PREFIXES)
+        ]
     workflow_text = local.get("workflows", {}).get("text", "")
     hosted_dependencies = bool(not repo.get("archived") and (
         _uses_state_path(rules, "/repository/content/dependency_updates/")
         or _uses_state_path(rules, "/repository/content/dependabot_label_referenced")
     ))
     issues = fetched.get(("GET", f"/repos/{slug}/issues?state=open&per_page=100&sort=updated&direction=desc")) if hosted_dependencies else None
-    coverage = collect_dependency_coverage(None if hosted_dependencies else local, default_branch,
-        is_fork=repo.get("fork") is True, repository=slug, issues=issues)
+    coverage = {}
+    if hosted_dependencies or (not rules and not health_only_checks):
+        coverage = collect_dependency_coverage(
+            None if hosted_dependencies else local, default_branch,
+            is_fork=repo.get("fork") is True, repository=slug, issues=issues,
+        )
     community = _result(
         fetched, "/repos/${owner}/${repo}/community/profile", parameters
     )
@@ -1790,11 +1831,7 @@ def collect_repository(
             "runs": {
                 "available": runs_response.ok,
                 "count": len(relevant_runs),
-                "failed": [
-                    item
-                    for item in relevant_runs
-                    if item.get("conclusion") != "success"
-                ],
+                "failed": failed_runs,
             },
         },
         "security": {
@@ -1857,7 +1894,7 @@ def collect_repository(
             "community_profile": community_data,
             "codeowners_errors_available": codeowners.ok,
             "codeowners_errors": codeowners_errors,
-            "dependabot_label_referenced": coverage["dependencies_label"],
+            "dependabot_label_referenced": coverage.get("dependencies_label"),
             "dependabot_label_exists": dependency_label.ok,
             "dependency_updates": {
                 key: value for key, value in coverage.items() if key not in {
@@ -1874,18 +1911,11 @@ def collect_repository(
         "stale": {
             "pull_requests": {
                 "inventory": pulls,
-                "candidates": stale_pull_request_candidates(
-                    pulls, stale_expected["stale_state.pull_requests"]
-                ),
+                "candidates": stale_pulls,
             },
             "branches": {
                 "inventory": branches,
-                "candidates": stale_branch_candidates(
-                    branches,
-                    pulls,
-                    default_branch,
-                    stale_expected["stale_state.branches"],
-                ),
+                "candidates": stale_branches,
             },
             "tags": {
                 "inventory": tags,

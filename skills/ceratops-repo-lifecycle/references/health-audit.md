@@ -36,10 +36,9 @@ credential-bound fixes precisely.
 - The release-summary check reads the current default-branch workflows on
   GitHub. It reports publication paths that can omit `check_summary.json`.
   Published release history does not affect this check.
-- For dependency coverage, the audit uses Renovate’s GitHub Dependency
-  Dashboard and the repository’s Dependabot settings on GitHub. Workspace
-  declarations on the scanned branch can include projects outside the
-  declaring directory.
+- Leave dependency maintenance to `dependency-maintenance` in single and
+  batch audits. Exclude dependency-only checks from collection and repair.
+  Keep CodeQL, unrelated parts of mixed findings and every coverage blocker.
 - Single and batch health audits discover publishers in the default branch's
   workflow YAML, including called reusable workflows. The audit reads GitHub
   Releases by full repository name and queries supported registries for the
@@ -117,7 +116,7 @@ the caller's lower limit.
   check.
 - Inspect local workflow files when available so mutable external action refs
   are classified from file evidence.
-- Inspect validation configs, dependency pins, CI wiring, and local validation
+- Inspect validation configs, CI wiring, and local validation
   guidance when repository contents are part of the health surface.
 - Inspect generic manifest structure, deployment schema, and repository
   validation wiring through `ceratops_repo_compatibility_engine` when local
@@ -134,8 +133,8 @@ the caller's lower limit.
 
 #### 2. Run contract checks first
 
-- (D) Run the full GitHub, code, and artifact contract checker before treating
-  repo health as clean.
+- Run the GitHub, code and artifact checks selected by `--subset health`
+  before treating repo health as clean.
 - (D) Treat checker output as the source of truth for machine-checkable GitHub
   settings, repo-content posture, stale queues, local checks, and artifact
   registry evidence.
@@ -158,12 +157,10 @@ the caller's lower limit.
 
 #### 4. Repair safe gaps
 
-- Apply low-risk reversible fixes directly.
-- In `RomanOstr/Codex-Desktop-App-Code`, inspect all open Dependabot alerts
-  and bot PRs. Prove upstream-only scope against the official package on
-  `original`; report those items, dismiss their alerts as `tolerable_risk`
-  with an upstream-ownership reason, and close their bot PRs. Keep local-tooling
-  and mixed-scope items in the normal dependency workflow.
+- Apply low-risk reversible fixes directly within the health scope. Leave
+  dependency configuration, alerts, bot PRs, update runs and stale bot
+  branches to dependency maintenance. In mixed results, address only the
+  independent health issues.
 - Treat a successful mutation command as evidence for that exact setting or file
   change; rerun the checker only for uncertain state, asynchronous effects, or a
   broader clean-health claim.
@@ -190,9 +187,8 @@ the caller's lower limit.
 - Any broad current-health claim is backed by
   `python -m github_contract_engine validate repo` or equivalent command-result
   evidence.
-- Every applicable `validate_ceratops_compatibility` result is valid with no
-  errors; repository-validator and test execution remain outside the health
-  collector.
+- Every applicable health-scope compatibility check passes. Repository
+  validators and tests run separately.
 - Actions hardening claims are backed by a fresh local workflow scan when repo
   files were available.
 - Local state is verified for every touched repo, worktree, generated file,

@@ -86,9 +86,6 @@ FAILED_STATUSES = frozenset(
     }
 )
 MUTATION_CATEGORIES = frozenset({"build", "deploy-local", "publish"})
-PROMOTION_RECHECK_EXEMPT_UNTIL_COMMIT_EVIDENCE_REDESIGN = frozenset(
-    {"Codex-Desktop-App-Code", "Codex-Desktop-App-Patcher"}
-)
 
 
 @dataclass(frozen=True)
@@ -1269,12 +1266,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Execute commands only; never dispatch skill handoffs.",
     )
     parser.add_argument(
-        "--test-trigger",
-        choices=["promotion"],
-        help="Bind promotion test context to the required clean commit and current branch.",
+        "--qualification-level", choices=["alpha", "beta", "rc", "final"], default="alpha",
+        help="Required qualification of newly executed or reused checks (default: alpha).",
     )
-    parser.add_argument("--qualification-level", choices=["alpha", "beta", "rc", "final"],
-                        help="Required qualification of newly executed or reused checks; default alpha, beta for promotion tests.")
     parser.add_argument("--confirm-previous-commands-stopped", action="store_true")
     parser.add_argument("--evidence-file", type=pathlib.Path)
     parser.add_argument("--report-directory", type=pathlib.Path)
@@ -1320,18 +1314,6 @@ def main(argv: list[str] | None = None) -> int:
         parameters = parse_parameters(args.parameter)
         artifacts = json.loads(args.artifacts) if args.artifacts else {}
         conditional = parse_parameters(args.parameter_if_declared)
-        test_context = None
-        if args.test_trigger:
-            if not args.commit or args.ci:
-                raise OperationError("Promotion check context requires --commit outside CI.")
-            branch = subprocess.run(
-                ["git", "branch", "--show-current"], cwd=root,
-                capture_output=True, text=True, check=False,
-            )
-            if branch.returncode or not branch.stdout.strip():
-                raise OperationError("Promotion checks require a checked-out release branch.")
-            test_context = {"trigger": args.test_trigger, "branch": branch.stdout.strip(), "commit": args.commit}
-        level = args.qualification_level or ("beta" if test_context else "alpha")
         requests = [OperationRequest(name, parameters, conditional, args.if_declared)
                     for name in args.operation]
         for name in args.validation_operation or ():
@@ -1346,8 +1328,8 @@ def main(argv: list[str] | None = None) -> int:
         if scheduled or any(item.check_phase == "pre-build" and item.artifact_references for item in prepared):
             result = execute_build(
                 root, requests, args.sdlc_contract, context=context, artifacts=artifacts,
-                qualification_level=level, expected_commit=args.commit,
-                validation_operations=args.validation_operation, test_context=test_context,
+                qualification_level=args.qualification_level, expected_commit=args.commit,
+                validation_operations=args.validation_operation,
                 report_directory=args.report_directory,
                 diagnostic_owner=(args.diagnostic_repo_root or root, args.diagnostic_action),
                 confirm_stopped=args.confirm_previous_commands_stopped, prepare_only=args.prepare_only,
@@ -1365,11 +1347,7 @@ def main(argv: list[str] | None = None) -> int:
         reuse_operation_checks.artifact_inputs(root, artifacts)
         if args.commit:
             require_clean_commit(root, args.commit)
-        # Preserve the existing repository-specific promotion exception until its
-        # commit evidence can replace that declared exemption.
-        if test_context and root.name in PROMOTION_RECHECK_EXEMPT_UNTIL_COMMIT_EVIDENCE_REDESIGN:
-            prepared = [item for item in prepared if not item.check_phase]
-        prepared = [replace(item, qualification_level=level, test_context=test_context,
+        prepared = [replace(item, qualification_level=args.qualification_level,
                             check_answers=args.check_answers) for item in prepared]
         if args.prepare_only:
             result = {"status": "prepared", "operations": [item.operation for item in prepared]}

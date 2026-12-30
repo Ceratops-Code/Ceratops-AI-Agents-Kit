@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import pathlib
 import runpy
 import subprocess
@@ -209,126 +208,6 @@ def test_auto_promotion_context_is_bound_before_collection(
         assert code != 0 and result["status"] == "configuration-error"
         assert not execution.final_pytest
         assert not any("--collect-only" in command for command in calls)
-
-
-@pytest.mark.parametrize(
-    "context",
-    [
-        "ordinary",
-        "promotion",
-        "missing-commit",
-        "ci",
-        "detached",
-    ],
-)
-def test_sdlc_passes_requested_test_context_to_checks(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    context: str,
-) -> None:
-    """Use real Git and the real SDLC CLI; the declared probe records its context."""
-    scripts = ROOT / "skills/ceratops-repo-lifecycle/scripts"
-    monkeypatch.syspath_prepend(str(scripts))
-    monkeypatch.delenv("CERATOPS_SDLC_TEST_CONTEXT", raising=False)
-    monkeypatch.setenv("GITHUB_ACTIONS", "false")
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    (repo / ".ceratops/sdlc").mkdir(parents=True)
-    record = tmp_path / "test-context.json"
-    contract = {
-        "version": 6,
-        "kind": "ceratops-sdlc",
-        "repository": {
-            "tools": {},
-            "actions": {"pre-build-checks": {"check-groups": {'source': {
-                    "requires": {"tools": []},
-                    "steps": [
-                        {
-                            "run": [
-                                sys.executable,
-                                "-c",
-                                "import os,pathlib; "
-                                f"pathlib.Path({str(record)!r} + '.source').write_text("
-                                "os.environ.get('CERATOPS_SDLC_TEST_CONTEXT', 'null'))",
-                            ]
-                        }
-                    ],
-                }, 'tests': {
-                    "requires": {"tools": []},
-                    "steps": [
-                        {
-                            "run": [
-                                sys.executable,
-                                "-c",
-                                (
-                                    "import os,pathlib; "
-                                    f"pathlib.Path({str(record)!r}).write_text("
-                                    "os.environ.get('CERATOPS_SDLC_TEST_CONTEXT', 'null'))"
-                                ),
-                            ]
-                        }
-                    ],
-                }}}, },
-        },
-    }
-    (repo / ".ceratops/sdlc/sdlc.yml").write_text(json.dumps(contract), encoding="utf-8")
-    for command in (
-        ["git", "init", "-b", "integ"],
-        ["git", "add", "."],
-        [
-            "git",
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-m",
-            "fixture",
-        ],
-    ):
-        subprocess.run(command, cwd=repo, check=True, capture_output=True)
-    commit = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
-    ).strip()
-    command = [
-        sys.executable, str(scripts / "repository_operation.py"),
-        "--repo-root", str(repo),
-        "--operation", "repository.actions.pre-build-checks",
-        "--commit", commit, "--test-trigger", "promotion",
-    ]
-    trigger_index = command.index("--test-trigger")
-    assert command[trigger_index + 1] == "promotion"
-    if context == "ordinary":
-        del command[trigger_index:trigger_index + 2]
-    elif context == "missing-commit":
-        index = command.index("--commit")
-        del command[index : index + 2]
-    elif context == "ci":
-        command.append("--ci")
-    elif context == "detached":
-        subprocess.run(
-            ["git", "checkout", "--detach"], cwd=repo, check=True, capture_output=True
-        )
-    result = subprocess.run(
-        command, cwd=repo, capture_output=True, text=True, check=False
-    )
-    if context not in {"ordinary", "promotion"}:
-        assert result.returncode != 0
-        assert not record.exists()
-        assert (
-            "check context requires" in result.stderr
-            or "require a checked-out release branch" in result.stderr
-        )
-        return
-    assert result.returncode == 0, result.stderr
-    expected = (
-        {"trigger": "promotion", "branch": "integ", "commit": commit}
-        if context == "promotion"
-        else None
-    )
-    assert json.loads(record.read_text()) == expected
-    assert json.loads(pathlib.Path(str(record) + ".source").read_text()) == expected
-    assert "CERATOPS_SDLC_TEST_CONTEXT" not in os.environ
 
 
 class DeterministicExecution:

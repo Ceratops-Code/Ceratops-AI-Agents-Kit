@@ -17,6 +17,18 @@ from .github_api import load_json, substitute
 from .schema_validation import validate_contract_document
 
 REPO_SURFACES = ("repo", "code", "artifact")
+# Dependency maintenance also reads shared security checks. Only its
+# exclusive checks leave the health request plan.
+DEPENDENCY_ONLY_CHECKS = frozenset({
+    "security.vulnerability_alerts_enabled",
+    "security.dependabot_security_updates_enabled",
+    "security.open_dependabot_alert_queue",
+    "security.open_dependabot_pr_queue",
+    "security.dependency_review_availability",
+    "content.dependencies_label_when_dependabot_uses_it",
+    "security.dependabot_config_file",
+    "security.dependency_maintenance_policy",
+})
 CONTRACT_IDENTITIES = {
     "org": ("github_organization_contract", "ceratops_github_org_deterministic_contract"),
     "repo": ("github_repository_contract", "ceratops_github_repo_deterministic_contract"),
@@ -173,8 +185,14 @@ def repo_subset_ids(
     """Select the workflow-oriented repository slice requested by callers."""
 
     ids = {surface: check_ids(contract) for surface, contract in contracts.items()}
-    if subset in {"all", "health"}:
+    if subset == "all":
         return {surface: None for surface in REPO_SURFACES}
+    if subset == "health":
+        return {
+            "repo": ids.get("repo", set()) - DEPENDENCY_ONLY_CHECKS,
+            "code": ids.get("code", set()) - DEPENDENCY_ONLY_CHECKS,
+            "artifact": None,
+        }
     if subset == "settings":
         return {
             "repo": _prefixes(
@@ -191,11 +209,7 @@ def repo_subset_ids(
                 if item.startswith("security.")
                 or item == "content.dependencies_label_when_dependabot_uses_it"
             },
-            "code": {
-                item
-                for item in ids["code"]
-                if item in {"security.dependabot_config_file", "security.dependency_maintenance_policy"}
-            },
+            "code": ids["code"] & DEPENDENCY_ONLY_CHECKS,
             "artifact": set(),
         }
     if subset == "content":
@@ -339,6 +353,7 @@ def compose_desired_state(
     *,
     explicit_check_ids: Iterable[str] | None = None,
     bundle_ids: Iterable[str] | None = None,
+    health_only_checks: Mapping[str, set[str]] | None = None,
 ) -> dict[str, Any]:
     """Load, select, parameterize, and combine contract state assertions.
 
@@ -374,6 +389,7 @@ def compose_desired_state(
                 f"unknown fetch bundle id(s): {', '.join(sorted(unknown_bundles))}"
             )
 
+    health = health_only_checks or {}
     rules: list[dict[str, Any]] = []
     requests: list[dict[str, Any]] = []
     selected_by_surface: dict[str, list[str]] = {}
@@ -392,6 +408,12 @@ def compose_desired_state(
                     f"deterministic check has no state assertions: {check['id']}"
                 )
             parameterized = substitute(check, parameters)
+            if check["id"] == "security.security_and_analysis_status" and check["id"] in health.get(surface, set()):
+                # Secret scanning shares this rule with the dependency graph.
+                parameterized["assertions"] = [
+                    assertion for assertion in parameterized["assertions"]
+                    if assertion["path"] != "/repository/security/settings/dependency_graph/status"
+                ]
             for assertion in parameterized["assertions"]:
                 operator = assertion.get("operator")
                 if operator not in OPERATORS:
@@ -426,5 +448,6 @@ def compose_desired_state(
         "rules": rules,
         "requests": list(unique_requests.values()),
         "selected_ids": selected_by_surface,
+        "health_only_checks": {surface: sorted(ids) for surface, ids in health.items() if ids},
         "bundle_ids": sorted(bundles) if bundles else None,
     }
