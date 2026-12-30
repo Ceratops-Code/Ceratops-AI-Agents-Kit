@@ -1144,10 +1144,10 @@ def test_later_success_replaces_failure_without_pinning_old_local_history(tmp_pa
     assert fresh.decision["record"]["result_id"] == lower["check_result"]["result_id"]
 
 
-def test_promotion_pass_is_consumed_by_a_later_package_build(tmp_path, capsys):
+def test_beta_pass_is_consumed_by_a_later_package_build(tmp_path, capsys):
     commit = _fixture(tmp_path)
     assert runner.main(["--repo-root", str(tmp_path), "--operation", "repository.actions.pre-build-checks.check-groups.tests", "--commit", commit,
-                        "--test-trigger", "promotion"]) == 0
+                        "--qualification-level", "beta"]) == 0
     first = json.loads(capsys.readouterr().out)
     original = next(item for item in first["results"] if item["operation"] == "repository.actions.pre-build-checks.check-groups.tests")
     assert original["check_decision"] == "executed"

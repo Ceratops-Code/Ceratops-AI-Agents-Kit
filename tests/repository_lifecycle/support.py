@@ -203,6 +203,7 @@ def prepare_repository_lifecycle_repo(
 def prepare_divergent_promotion_repo(
     root: pathlib.Path,
     *,
+    task_name: str = "approved-worktree",
     conflict: bool = False,
     published: bool = False,
     nonlinear: bool = False,
@@ -214,7 +215,7 @@ def prepare_divergent_promotion_repo(
     if published:
         assert run_git(repo, "push", "-u", "origin", "approved").returncode == 0
     assert run_git(repo, "switch", "main").returncode == 0
-    source_worktree = root / "approved-worktree"
+    source_worktree = root / task_name
     assert (
         run_git(repo, "worktree", "add", str(source_worktree), "approved").returncode
         == 0

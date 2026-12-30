@@ -1041,10 +1041,13 @@ def test_task_merge_preserves_main_merges_and_reports_conflicts(
 @pytest.mark.parametrize("case", ["success", "failure", "outside-writer", "interrupted-checkout",
                                  "metadata-only", "product-change", "install-required",
                                  "missing-contract", "invalid-contract", "unreadable-contract",
-                                 "missing-result", "lost-check", "empty-scope", "alpha-package"])
+                                 "missing-result", "lost-check", "empty-scope", "alpha-package",
+                                 "Codex-Desktop-App-Code", "Codex-Desktop-App-Patcher"])
 def test_checks_finish_before_release_moves(tmp_path, case, monkeypatch):
     fails = case == "failure"
-    repo, task, submitted, release_head, _ = prepare_divergent_promotion_repo(tmp_path / "checked")
+    repo, task, submitted, release_head, _ = prepare_divergent_promotion_repo(
+        tmp_path / "checked", task_name=case,
+    )
     optional_builder = None
     if case in {"metadata-only", "product-change", "install-required"}:
         (repo / "product").mkdir()

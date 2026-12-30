@@ -235,8 +235,8 @@ class RuleGraphTests(unittest.TestCase):
             # Equal prompt lengths and unchanged helper names are insufficient
             # evidence that source and installed automation behavior matches.
             parser = GOVERNANCE_SNAPSHOT["parse_automation"]
-            source_path = source_root / "routine-audit/automation.toml"
-            runtime_path = runtime_root / "routine-audit/automation.toml"
+            source_path = source_root / "compliant/automation.toml"
+            runtime_path = runtime_root / "compliant/automation.toml"
             for path in (source_path, runtime_path):
                 path.write_text(path.read_text().replace("Audit deterministically.", "Run `probe.py`."))
                 (path.parent / "probe.py").write_text("print('first')\n")

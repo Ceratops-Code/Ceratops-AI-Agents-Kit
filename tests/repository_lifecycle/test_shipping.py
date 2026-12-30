@@ -1052,35 +1052,28 @@ def _saved_stage_fixture(
     return repo, "deliverables.apps.fixture.actions.deploy"
 
 
-def test_promotion_skips_rechecks_only_for_patcher(
+@pytest.mark.parametrize("repository_name", [
+    "stage repository", "Codex-Desktop-App-Code", "Codex-Desktop-App-Patcher",
+])
+def test_required_checks_run_only_at_the_requested_commit(
     tmp_path: pathlib.Path,
     capsys: pytest.CaptureFixture[str],
+    repository_name: str,
 ) -> None:
     import importlib
 
     runner = importlib.import_module("repository_operation")
-    repo, _deploy = _saved_stage_fixture(tmp_path, "Codex-Desktop-App-Patcher")
+    repo, _deploy = _saved_stage_fixture(tmp_path, repository_name)
     head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
-    base = ["--repo-root", str(repo)]
+    request = ["--repo-root", str(repo), "--operation", "repository.actions.pre-build-checks", "--commit"]
+    events = repo / "_ship-output/events"
+    assert runner.main([*request, "0" * len(head)]) == 1
+    assert "HEAD changed" in capsys.readouterr().err
+    assert not events.exists()
 
-    assert runner.main(
-        [
-            *base,
-            "--operation", "repository.actions.pre-build-checks",
-            "--commit",
-            head,
-            "--test-trigger",
-            "promotion",
-        ]
-    ) == 0
-    result = json.loads(capsys.readouterr().out)
-    assert result["status"] == "completed"
-    assert result["results"] == []
-    assert not (repo / "_ship-output/events").exists()
-
-    assert runner.main([*base, "--operation", "repository.actions.pre-build-checks.check-groups.source"]) == 0
-    capsys.readouterr()
-    assert (repo / "_ship-output/events").read_text().splitlines() == ["validation"]
+    assert runner.main([*request, head]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "completed"
+    assert events.read_text().splitlines() == ["validation", "tests"]
 
 
 @pytest.mark.parametrize("repository_ignores_build", [False, True])
