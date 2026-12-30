@@ -203,6 +203,15 @@ a command or delegate to `ceratops-mcp-server-lifecycle`.
 | `actions.build.checks.<name>.uses-artifacts` | Optional unique list of other products whose files that check needs. Use `{}` for a check with none. |
 | `actions.build.result-commit-field` | Optional top-level JSON field name starting with a letter, then letters, digits or underscores. Use when the final command commits work. It must report success and identify the clean descendant now checked out. Without this setting the prepared revision must stay unchanged. |
 
+If B lists A in `build-after`, Ceratops prepares A first. B keeps its accepted
+version when its own inputs match. A changed artifact consumed by B's build or
+an updated version pin in B's source can trigger a rebuild.
+
+For a check that must run against a new A even when B is reused, declare
+`uses-artifacts` on a pre-build or post-build check group. Checks inside
+`actions.build.checks` run only with the builder. Reusing B preserves their
+original results for the files they tested.
+
 Choose `result-schema` only for a final command printing a complete structured
 result. A zero exit with an invalid required report still fails.
 

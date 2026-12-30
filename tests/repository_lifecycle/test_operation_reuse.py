@@ -29,7 +29,7 @@ runner = importlib.import_module("repository_operation")
 reuse = importlib.import_module("reuse_operation_checks")
 
 
-def _release_build_graph(root, monkeypatch):
+def _release_build_graph(root, monkeypatch, *, pinned_chain=False):
     """Five declared producers, a joint test and an installer use returned bytes."""
     _fixture(root)
     skill = root / ".git/codex/skills/ceratops-skill-lifecycle"
@@ -43,6 +43,11 @@ def _release_build_graph(root, monkeypatch):
         ("widget", "skills"), ("desktop", "apps"))}
     dependencies = {"engine": [], "core": ["engine"], "bridge": ["core"],
                     "widget": ["core"], "desktop": ["bridge"]}
+    if pinned_chain:
+        # Core embeds the engine version. Widget receives core both directly
+        # and through bridge, without a Python manifest of its own.
+        dependencies["core"] = []
+        dependencies["widget"].append("bridge")
     source = '''import argparse, hashlib, json, os, pathlib, sys
 p = argparse.ArgumentParser()
 p.add_argument('action'); p.add_argument('name'); p.add_argument('target')
@@ -105,10 +110,17 @@ print(json.dumps({'schema':'ceratops-builder-output','status':'passed',
                   "actions": {"pre-build-checks": {"check-groups": {'source': _no_op(), 'tests': _no_op()}}, "build": build}}
         record["version"] = {"file": f"{name}/pyproject.toml", "field": "project.version"}
         (root / name).mkdir()
-        (root / name / "pyproject.toml").write_text(f'[project]\nname="{name}"\nversion="1.0.0b1"\n'.replace("\n", chr(10)))
+        if pinned_chain and name == "widget":
+            record["version"] = {"file": "widget/package.json", "field": "version"}
+            (root / "widget/package.json").write_text(json.dumps({"version": "1.0.0b1"}))
+        else:
+            manifest = f'[project]\nname="{name}"\nversion="1.0.0b1"\n'
+            if pinned_chain and name == "core":
+                record["build-after"] = [references["engine"]]
+                manifest += 'dependencies=["engine==1.0.0b1"]\n'
+            (root / name / "pyproject.toml").write_text(manifest)
         if kind == "packages":
             record["project"] = f"{name}/pyproject.toml"
-            (root / record["project"]).write_text(f'[project]\nname="{name}"\nversion="1.0.0b1"\n')
         else:
             record["actions"]["deploy"] = action("install", name) if name == "desktop" else _no_op()
         if kind == "mcp-servers":
@@ -121,7 +133,6 @@ print(json.dumps({'schema':'ceratops-builder-output','status':'passed',
                     "lifecycle": "ceratops-skill-lifecycle", "action": name_of_action, "inputs": {"skill": name}}}]}
         if kind in {"apps", "mcp-servers"}:
             record["manifest"] = f"{name}/pyproject.toml"
-            (root / record["manifest"]).write_text(f'[project]\nname="{name}"\nversion="1.0.0b1"\n')
         data["deliverables"].setdefault(kind, {})[name] = record
     (root / runner.DEFAULT_CONTRACT).write_text(json.dumps(data))
     assert run_git(root, "add", ".").returncode == 0
@@ -192,27 +203,52 @@ def test_release_builds_expand_all_kinds_and_pass_exact_outputs(tmp_path, monkey
 
 
 @pytest.mark.parametrize("point", ["before", "after"])
-def test_release_build_failure_ignores_stale_output_and_can_repeat(tmp_path, monkeypatch, point):
-    references = _release_build_graph(tmp_path, monkeypatch)
+@pytest.mark.parametrize("pinned_chain", [False, True], ids=["direct", "pinned-chain"])
+def test_release_build_failure_ignores_stale_output_and_can_repeat(tmp_path, monkeypatch, point, pinned_chain):
+    references = _release_build_graph(tmp_path, monkeypatch, pinned_chain=pinned_chain)
     request = runner.OperationRequest(references["desktop"] + ".actions.deploy", {"target": "one"})
+    log = tmp_path / ".order"
+    start = 0
+    if pinned_chain:
+        baseline = runner.execute_build(tmp_path, [request], qualification_level="beta")
+        assert baseline["status"] == "completed", baseline
+        start = len(log.read_text().splitlines())
+        (tmp_path / "engine/source.txt").write_text("updated engine")
+    tags = run_git(tmp_path, "tag", "--list").stdout
     (tmp_path / ".outputs/one").mkdir(parents=True)
     (tmp_path / ".outputs/one/bridge.bin").write_text("stale earlier output")
     (tmp_path / ".fault").write_text("bridge:" + point)
     head = runner.repository_commit(tmp_path)
-    failed = runner.execute_build(tmp_path, [request])
+    failed = runner.execute_build(tmp_path, [request], qualification_level="beta")
     assert failed["status"] == "operation_failed", failed
-    assert "install:desktop:one" not in (tmp_path / ".order").read_text()
+    assert "install:desktop:one" not in log.read_text().splitlines()[start:]
     assert run_git(tmp_path, "merge-base", "--is-ancestor", head, "HEAD").returncode == 0
-    assert not run_git(tmp_path, "tag", "--list").stdout.strip()
+    assert run_git(tmp_path, "tag", "--list").stdout == tags
+    if pinned_chain:
+        # All consumers have their versions before the failed builder runs.
+        assert "engine==1.0.0b2" in (tmp_path / "core/pyproject.toml").read_text()
+        assert json.loads((tmp_path / "widget/package.json").read_text())["version"] == "1.0.0b2"
     (tmp_path / ".fault").unlink()
-    result = runner.execute_build(tmp_path, [request])
+    result = runner.execute_build(tmp_path, [request], qualification_level="beta")
     assert result["status"] == "completed", result
-    order = (tmp_path / ".order").read_text().splitlines()
+    order = log.read_text().splitlines()[start:]
     # Finished dependencies retain their passing receipts even when a later
     # producer fails; that failure does not discard their completed work.
     assert order.count("build:engine:one") == order.count("build:core:one") == 1
     assert order.count("build:bridge:one") == 2
     assert order[-1] == "install:desktop:one"
+    if pinned_chain:
+        assert order.count("build:widget:one") == 1
+        assert "build:desktop:one" not in order
+        repeated = runner.execute_build(tmp_path, [request], qualification_level="beta")
+        assert repeated["status"] == "completed", repeated
+        accepted = {row["operation"]: row["step_results"][0]["result"] for row in repeated["build_results"]
+                    if row["operation"].endswith(".build") and row.get("build_decision") == "reused"}
+        for name, ref in references.items():
+            receipt = accepted[ref + ".actions.build"]
+            assert receipt["identity"]["version"] == ("1.0.0b1" if name == "desktop" else "1.0.0b2")
+        widget = accepted[references["widget"] + ".actions.build"]
+        assert sorted(row["version"] for row in widget["dependencies"]) == ["1.0.0b2", "1.0.0b2"]
 
 
 def test_release_builds_keep_different_target_outputs_separate(tmp_path, monkeypatch):
@@ -242,6 +278,14 @@ def test_release_builds_preserve_accepted_bytes_receipts_and_original_results(tm
     declaration = json.loads(path.read_text())
     engine = declaration["deliverables"]["packages"]["engine"]["actions"]["build"]
     engine["environment-variables"] = ["ENGINE_BUILD_SETTING"]
+    # Widget only waits for bridge. Desktop's compiler check and core's
+    # independent integration check read bridge without packaging it.
+    declaration["deliverables"]["skills"]["widget"]["build-after"] = [references["bridge"]]
+    # Desktop also embeds an exact engine pin, independent of the bridge check.
+    declaration["deliverables"]["apps"]["desktop"]["build-after"].append(references["engine"])
+    manifest = task / "desktop/pyproject.toml"
+    with manifest.open("a") as project:
+        project.write('dependencies=["engine==1.0.0b1"]\n')
     # Core consumes engine when built. Bridge is used only by the second check.
     regression = references["core"] + ".actions.post-build-checks.check-groups.regression"
     probe = (
@@ -258,7 +302,7 @@ def test_release_builds_preserve_accepted_bytes_receipts_and_original_results(tm
         }
     }
     path.write_text(json.dumps(declaration))
-    assert run_git(task, "add", str(path)).returncode == 0
+    assert run_git(task, "add", str(path), str(manifest)).returncode == 0
     assert run_git(task, "commit", "-m", "Declare the engine build setting").returncode == 0
     request = runner.OperationRequest(references["desktop"] + ".actions.build", {"target": "one"})
     first = runner.execute_build(task, [request], qualification_level="beta")
@@ -330,17 +374,51 @@ def test_release_builds_preserve_accepted_bytes_receipts_and_original_results(tm
     assert {item.operation for item in prepared} == {consumer.operation, references["engine"] + ".actions.build"}
     assert (task / ".order").read_text().splitlines() == order
 
-    # A new supplier version invalidates the consumer even with identical output bytes.
+    # Only the bridge builder and the independently runnable integration check
+    # need the new bridge. Its scheduling edges must not allocate new versions.
     path.write_text(original_declaration)
+    (task / "bridge/source.txt").write_text("changed bridge")
+    changed_bridge = runner.execute_build(task, [request], qualification_level="beta")
+    assert changed_bridge["status"] == "completed", changed_bridge
+    previous_builds = {item["operation"]: item for item in first["results"] if "artifact_identity" in item}
+    current = {item["operation"]: item for item in changed_bridge["results"]}
+    bridge = references["bridge"] + ".actions.build"
+    assert current[bridge]["artifact_identity"]["version"] != previous_builds[bridge]["artifact_identity"]["version"]
+    assert list(current).index(bridge) < list(current).index(references["widget"] + ".actions.build")
+    for name in ("widget", "desktop", "core"):
+        operation = references[name] + ".actions.build"
+        assert current[operation]["build_decision"] == "reused"
+        assert current[operation]["artifact_identity"] == previous_builds[operation]["artifact_identity"]
+        assert current[operation]["artifacts"] == previous_builds[operation]["artifacts"]
+    accepted_desktop = next(item for item in second["results"] if item["operation"] == request.operation)
+    assert current[request.operation]["check_summary"] == accepted_desktop["check_summary"]
+    assert references["bridge"] in previous_builds[request.operation]["build_check_artifact_inputs"][
+        request.operation + ".checks.compiler"]
+    assert "build_check_artifact_inputs" not in current[request.operation]
+    assert current[regression]["no_op"] == "accepted_artifact_unchanged"
+    new_calls = (task / ".order").read_text().splitlines()[len(order):]
+    assert [line for line in new_calls if line.startswith("build:")] == ["build:bridge:one"]
+    [checked] = [json.loads(line) for line in new_calls if line.startswith("{")]
+    assert pathlib.Path(checked[references["bridge"]][0]).name == pathlib.Path(
+        changed_bridge["artifacts"][references["bridge"]][0]).name
+
+    # A new supplier version invalidates the consumer even with identical output bytes.
     monkeypatch.setenv("ENGINE_BUILD_SETTING", "new")
     changed_build = runner.execute_build(task, [request], qualification_level="beta")
     assert changed_build["status"] == "completed", changed_build
     rebuilt = {item["operation"]: item for item in changed_build["results"]}
     supplier = references["engine"] + ".actions.build"
-    previous = next(item for item in first["results"] if item["operation"] == supplier)
-    assert rebuilt[supplier]["artifact_identity"]["version"] != previous["artifact_identity"]["version"]
+    version = rebuilt[supplier]["artifact_identity"]["version"]
+    assert version != previous_builds[supplier]["artifact_identity"]["version"]
     assert rebuilt[consumer.operation].get("build_decision", "built") == "built"
     assert rebuilt[regression]["status"] == "completed"
+    assert f"engine=={version}" in manifest.read_text()
+    assert rebuilt[request.operation]["artifact_identity"]["version"] != accepted_desktop["artifact_identity"]["version"]
+    repeated = runner.execute_build(task, [request], qualification_level="beta")
+    assert repeated["status"] == "completed", repeated
+    assert {item["deliverable"] for item in repeated["builds"] if item["decision"] == "reused"} == set(references.values())
+    calls = (task / ".order").read_text().splitlines()
+    assert calls.count("build:core:one") == calls.count("build:desktop:one") == 2
 
 
 def _fixture(root: pathlib.Path):

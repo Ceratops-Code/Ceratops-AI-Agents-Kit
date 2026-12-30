@@ -15,6 +15,7 @@ import re
 import sys
 from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import replace
+from graphlib import CycleError, TopologicalSorter
 from typing import Any
 
 import complete_artifact_builds
@@ -207,10 +208,15 @@ def _commit_source(root: pathlib.Path, paths: Sequence[str], *,
     return head.stdout.strip()
 
 
-def prepare_package_versions(root, contract, declarations, versions, *, targets, qualification_level,
-                             build_references, explicit_versions, deployment_versions=None, contract_path=None):
-    """Prepare selected versions and linked Python requirements before any check.
+def prepare_package_versions(root, contract, declarations, versions, *, targets, artifact_inputs, qualification_level,
+                             build_references, explicit_versions, source_commit, deployment_versions=None,
+                             contract_path=None):
+    """Prepare all selected versions and consumed inputs before any check.
 
+    Return the allocations and the source commit they belong to.
+    The caller supplies the selected builders in producer-first order. Changes
+    to shared files can reach a builder anywhere in that order. Each new owner
+    feeds its own consumers and receives just one allocation across all targets.
     Native manifests identify local consumers; packaging parses requirements and
     uv owns dependency resolution. Only exact pins bound to the selected local
     project move with it. Independent older consumers and compatible ranges keep
@@ -232,10 +238,7 @@ def prepare_package_versions(root, contract, declarations, versions, *, targets,
 
     deployment_versions = deployment_versions or {}
     if not build_references and not deployment_versions:
-        return {}
-    head = _git(root, 'rev-parse', 'HEAD')
-    _require_command(head, root=root)
-    source_commit = head.stdout.strip()
+        return {}, source_commit
     common = _git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir')
     _require_command(common, root=root)
     repository = pathlib.Path(common.stdout.strip()).parent.name
@@ -363,13 +366,13 @@ def prepare_package_versions(root, contract, declarations, versions, *, targets,
     server_paths = {projects[ref] for ref in deployment_versions}
     allocations: dict[str, store_artifacts.ArtifactVersionAllocation] = {}
     while True:
-        missing_choices = {ref for ref in required - set(build_references) - set(explicit_versions)
+        missing_choices = {ref for ref in required - build_references - explicit_versions
                            if Version(versions[ref]).pre is None}
         if missing_choices:
             error = store_artifacts.OperationError('Linked metadata also changes packages that need a version decision.')
             error.__dict__['payload'] = {'status': 'version_decision_required', 'source_commit': source_commit,
                 'version_decisions': [{'reference': ref, 'current_version': versions[ref],
-                                      'reason': 'A shared package requirement or lockfile will change.'} for ref in sorted(missing_choices)],
+                                      'reason': 'A declared source file or consumed artifact will change.'} for ref in sorted(missing_choices)],
                 'completed_operations': [], 'answer_schema': {'version_source_commit': source_commit,
                     'version_choices': {ref: {'version': '<recommended complete version>'} for ref in sorted(missing_choices)}}}
             raise error
@@ -400,19 +403,23 @@ def prepare_package_versions(root, contract, declarations, versions, *, targets,
                 elif not requirement.url and not requirement.specifier.contains(Version(version), prereleases=True):
                     conflicts.append({'reference': reference, 'file': path.relative_to(root).as_posix(),
                         'requirement': text, 'requested_version': version})
-        # A compatible range keeps its manifest unchanged. Only an actual pin
-        # edit or a consumed lockfile can make an accepted consumer need work.
+        # A compatible range with no lock edit leaves the manifest alone.
         changed_metadata = {root / name for reference in allocations for name in (
             [declarations[reference]['version']['file']] if 'file' in declarations[reference]['version']
             else declarations[reference]['version'].get('files', []))}
         changed_metadata.update(edits)
         changed_metadata.update(server_paths)
-        changed_metadata.update(directory / 'uv.lock' for directory in lock_roots if (directory / 'uv.lock').is_file())
+        locks = {directory / 'uv.lock' for directory in lock_roots if (directory / 'uv.lock').is_file()}
+        changed_metadata.update(locks)
         changed_names = {path.relative_to(root).as_posix() for path in changed_metadata}
-        affected = {ref for ref, names in paths_by_reference.items() if changed_names.intersection(names)}
-        if affected <= required:
+        required.update(ref for ref, names in paths_by_reference.items() if not changed_names.isdisjoint(names))
+        # Follow the new identities through the whole selected build graph.
+        # Scheduling prerequisites and files used only by checks stay out.
+        for consumer, suppliers in artifact_inputs.items():
+            if not required.isdisjoint(suppliers):
+                required.add(consumer)
+        if required == allocations.keys():
             break
-        required.update(affected)
     if conflicts:
         error = store_artifacts.OperationError('Linked package requirements conflict with the requested versions.')
         error.__dict__['payload'] = {'status': 'version_decision_required', 'source_commit': source_commit,
@@ -420,7 +427,6 @@ def prepare_package_versions(root, contract, declarations, versions, *, targets,
             'answer_schema': {'version_source_commit': source_commit,
                 'version_choices': {row['reference']: {'version': '<compatible complete version>'} for row in conflicts}}}
         raise error
-    locks = {directory / 'uv.lock' for directory in lock_roots if (directory / 'uv.lock').is_file()}
     metadata = changed_metadata
     original = {path: path.read_bytes() for path in metadata}
     committed = False
@@ -459,7 +465,7 @@ def prepare_package_versions(root, contract, declarations, versions, *, targets,
         for reference, allocation in list(allocations.items()):
             if not isinstance(allocation, store_artifacts.ArtifactVersionTransaction):
                 allocations[reference] = store_artifacts.bind_artifact_inputs(allocation, pre_test_commit=commit)
-        return allocations
+        return allocations, commit
     finally:
         current = _git(root, 'rev-parse', 'HEAD')
         # An interruption just after Git commits must retain that consistent
@@ -552,7 +558,9 @@ def execute_build(
     """
     import repository_operation as operations
     import reuse_operation_checks
-    from ceratops_repo_compatibility_engine.sdlc_contract_validation import deliverable_source_files
+    from ceratops_repo_compatibility_engine.sdlc_contract_validation import (
+        deliverable_source_files,
+    )
     from github_pr_workflow.command import CommandError, report_failure
     from packaging.requirements import Requirement
     from packaging.utils import canonicalize_name
@@ -688,9 +696,20 @@ def execute_build(
             # or starts builders. Reuse is evaluated with the existing comparer;
             # its accepted results are passed to the scheduler, not hashed again.
             version_choices = dict(version_choices or {})
-            owners = {item.operation.rsplit('.actions.', 1)[0]:
-                      declaration['deliverables'][item.operation.split('.')[1]][item.operation.split('.')[2]]
-                      for _, batch in batches for item in batch if item.result_schema == 'ceratops-builder-output'}
+            builders: dict[str, operations.PreparedOperation] = {}
+            for _, batch in batches:
+                for item in batch:
+                    if item.result_schema == 'ceratops-builder-output':
+                        builders.setdefault(item.operation.rsplit('.actions.', 1)[0], item)
+            # Every target uses the same declared dependencies. Order the selected
+            # producers once, leaving externally supplied packages outside the plan.
+            dependencies = {ref: sorted(build_dependencies(item) & builders.keys()) for ref, item in builders.items()}
+            try:
+                build_order = tuple(TopologicalSorter(dependencies).static_order())
+            except CycleError as exc:
+                raise operations.OperationError('Build dependency cycle prevents version preparation.') from exc
+            artifact_inputs = {ref: builders[ref].artifact_references for ref in build_order}
+            owners = {ref: declaration['deliverables'][ref.split('.')[1]][ref.split('.')[2]] for ref in build_order}
             owners.update({'repository.release-bundles.' + name: bundle_declarations[name] for name in bundles})
             # The MCP installer registers project.version even when only its
             # supplier has an SDLC Build. Compare the selected servers with
@@ -759,8 +778,7 @@ def execute_build(
             current_versions = {}
             incompatible_versions = {}
             for reference, product in owners.items():
-                member = next((item for _, batch in batches for item in batch
-                               if item.operation == reference + '.actions.build'), None)
+                member = builders.get(reference)
                 if reference in deployments:
                     current = deployments[reference]['current_version']
                 else:
@@ -851,12 +869,14 @@ def execute_build(
                             stale_choice = True
                             break
             comparisons = {}
+            build_targets: dict[str, list[str]] = {}
             accepted_members: dict[tuple[str, str | None], dict[str, Any]] = {}
             needs_decision = set(incompatible_versions)
             rebuilt: set[str] = set()
             adjusted_batches = []
             for target, batch in batches:
                 adjusted = []
+                selected = {}
                 for item in batch:
                     reference = item.operation.rsplit('.actions.', 1)[0]
                     if item.result_schema == 'ceratops-builder-output':
@@ -867,36 +887,34 @@ def execute_build(
                             item = replace(prepared_choice, qualification_level=item.qualification_level,
                                 current_version=item.current_version, version_explicit=True)
                         item = replace(item, build_target=target or dict(item.parameters).get('target', 'native'))
+                        selected[reference] = item
+                        build_targets.setdefault(reference, []).append(item.build_target or 'native')
                     adjusted.append(item)
                 adjusted_batches.append((target, adjusted))
                 available = dict(artifacts or {})
-                remaining = {item.operation.rsplit('.actions.', 1)[0]: item for item in adjusted
-                             if item.result_schema == 'ceratops-builder-output'}
-                while remaining:
-                    ready = [reference for reference, item in remaining.items() if not (build_dependencies(item) & remaining.keys())]
-                    if not ready:
-                        raise operations.OperationError('Build dependency cycle prevents version preparation.')
-                    for reference in ready:
-                        item = remaining.pop(reference)
+                for reference in build_order:
+                    if reference not in selected:
+                        continue
+                    item = selected[reference]
+                    consumed = artifact_inputs[reference]
+                    if rebuilt.isdisjoint(consumed):
                         comparison = recorded_build(item.with_artifacts(available), {
-                            ref: available[ref] for ref in item.artifact_references if ref in available},
+                            ref: available[ref] for ref in consumed if ref in available},
                             supplier_results=[*supplied_results, *(value for (_, built_target), value in accepted_members.items()
                                                if built_target == item.build_target)])
-                        comparison['compared_commit'] = current_commit
-                        comparisons[(item.operation, item.build_target)] = comparison
+                        comparisons[(reference, item.build_target)] = comparison
                         accepted = comparison['result']
-                        if accepted is not None and not (build_dependencies(item) & rebuilt):
+                        if accepted is not None:
                             available.update(accepted['artifacts'])
                             accepted_members[(reference, item.build_target)] = accepted
-                        else:
-                            comparison['result'] = None
-                            rebuilt.add(reference)
-                            if item.deferred_parameters:
-                                operations._collect_operation_parameters(entries[item.operation],
-                                    operations.OperationRequest(item.operation, parameters=dict(item.parameters)))
-                            if stale_choice or (not item.version_explicit and
-                                    (not item.current_version or Version(item.current_version).pre is None)):
-                                needs_decision.add(reference)
+                            continue
+                    rebuilt.add(reference)
+                    if item.deferred_parameters:
+                        operations._collect_operation_parameters(entries[item.operation],
+                            operations.OperationRequest(item.operation, parameters=dict(item.parameters)))
+                    if stale_choice or (not item.version_explicit and
+                            (not item.current_version or Version(item.current_version).pre is None)):
+                        needs_decision.add(reference)
             batches = adjusted_batches
             deployment_versions: dict[str, str] = {}
             if deployments and compare_builds_from is not None:
@@ -918,8 +936,8 @@ def execute_build(
                         if supplier in rebuilt or str(pin.specifier) != '==' + wheel_version:
                             wheel_changes[supplier] = {'requirement': str(pin), 'current_version': current_versions[supplier],
                                 'selected_version': None if supplier in needs_decision else wheel_version,
-                                'rebuild_reasons': [reason for (operation, _), facts in comparisons.items()
-                                    if operation == supplier + '.actions.build' for reason in facts['rebuild_reasons']]}
+                                'rebuild_reasons': [reason for (ref, _), facts in comparisons.items()
+                                    if ref == supplier for reason in facts['rebuild_reasons']]}
                     server['wheel_changes'] = wheel_changes
                     if not wheel_changes and not sources.intersection(changed_paths):
                         continue
@@ -1012,22 +1030,15 @@ def execute_build(
                             if ref in deployments else {'version': '<recommended complete version>'})
                             for ref in sorted(needs_decision)}}}}
             result = {"status": "completed", "results": [], "completed_operations": [], "pending_operations": []}
-            build_context: dict[str, Any] = {"transactions": {}, "prepared": {}, "receipts": {}, "contract_path": contract_path,
-                             "targets": {}, "supplied_results": supplied_results, 'comparisons': comparisons}
             bundle_versions = {name: selected_versions['repository.release-bundles.' + name] for name in bundles}
             bundle_transactions = {}
-            versions_to_prepare = {reference: selected_versions[reference] for reference in rebuilt}
-            for target, batch in batches:
-                for item in batch:
-                    if item.result_schema == 'ceratops-builder-output':
-                        reference = item.operation.split('.actions.', 1)[0]
-                        build_context['targets'].setdefault(reference, []).append(
-                            target or dict(item.parameters).get('target', 'native'))
             for name, version in bundle_versions.items():
                 reference = 'repository.release-bundles.' + name
                 product = bundle_declarations[name]
                 key = sdlc_results.artifact_storage_key(bundle=name)
                 targets = [target or 'native' for target, _ in batches]
+                artifact_inputs[reference] = product['members']
+                build_targets[reference] = targets
                 unchanged = True
                 for target in targets:
                     previous_builds = sdlc_results.select_build_check_summaries(root, unit=key, target=target,
@@ -1038,22 +1049,24 @@ def execute_build(
                     if old is not None:
                         unchanged = unchanged and {item['deliverable']: item['identity'] for item in old['members']} == {
                             member: accepted_members.get((member, target), {}).get('artifact_identity') for member in product['members']}
-                if unchanged:
-                    continue
-                versions_to_prepare[reference] = version
-                build_context['targets'][reference] = targets
-            allocations = prepare_package_versions(root, declaration, owners,
+                if not unchanged:
+                    rebuilt.add(reference)
+            allocations, prepared_commit = prepare_package_versions(root, declaration, owners,
                 {ref: version for ref, version in selected_versions.items() if ref not in deployments},
-                deployment_versions=deployment_versions,
-                targets=build_context['targets'], qualification_level=qualification_level,
-                build_references=versions_to_prepare, contract_path=contract_path,
+                deployment_versions=deployment_versions, artifact_inputs=artifact_inputs,
+                source_commit=current_commit, targets=build_targets, qualification_level=qualification_level,
+                build_references=rebuilt, contract_path=contract_path,
                 explicit_versions={item.operation.rsplit('.actions.', 1)[0] for _, batch in batches
                                    for item in batch if item.version_explicit} | set(version_choices))
-            build_context['allocations'] = allocations
-            # Native version preparation can commit source metadata. Bind all
-            # command categories to that source; the executor still rejects
-            # any later HEAD change before running an effect.
-            prepared_commit = operations.repository_commit(root) if allocations or deployment_versions else None
+            # Preparation accounts for all selected sources and consumed artifacts.
+            # Carry decisions for unaffected owners across its own metadata commit.
+            # The executor still guards against an independent change to HEAD.
+            build_context: dict[str, Any] = {
+                "transactions": {}, "prepared": {}, "receipts": {}, "contract_path": contract_path,
+                "targets": build_targets, "supplied_results": supplied_results, "allocations": allocations,
+                "comparisons": {(ref + '.actions.build', target): {**facts, 'compared_commit': prepared_commit}
+                                for (ref, target), facts in comparisons.items() if ref not in allocations},
+            }
             for reference, allocation in allocations.items():
                 if reference.startswith('repository.release-bundles.'):
                     name = reference.removeprefix('repository.release-bundles.')

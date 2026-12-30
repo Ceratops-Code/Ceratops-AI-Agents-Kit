@@ -21,6 +21,7 @@ from tests.skill_lifecycle.support import (
     REPOSITORY_LIFECYCLE_SOURCE,
     RUNTIME_INSTALLER,
     install_bundle_manifest,
+    prepare_skill_source,
     runtime_owner,
 )
 from tests.support.processes import COMPATIBILITY_ENGINE, run_compatibility_engine
@@ -163,6 +164,7 @@ def test_bootstrap_full_install_materializes_lifecycle_bundle_with_source_runtim
         ".git", ".venv", "dist", "node_modules", "__pycache__",
         ".pytest_cache", ".ruff_cache", ".mypy_cache",
     ))
+    prepare_skill_source(managed_source)
     managed_root = tmp_path / "managed-installed"
     managed = subprocess.run(
         [sys.executable, str(LIFECYCLE_SOURCE / "scripts/runtime/install-managed-skills.py"),
@@ -176,6 +178,8 @@ def test_bootstrap_full_install_materializes_lifecycle_bundle_with_source_runtim
     assert set(receipt["deployed"]) == set(expected)
     assert not receipt["cleanup_debt"]
     assert managed_source.resolve().parent == tmp_path.resolve()
+    # The test runner owns cleanup of read-only Git objects on Windows.
+    (managed_source / ".git").rename(tmp_path / ".managed-source.git")
     shutil.rmtree(managed_source)
     for skill, script in (("ceratops-skill-lifecycle", "skill-update-workflow.py"),
                           ("ceratops-repo-lifecycle", "promote-repository.py")):
@@ -278,6 +282,7 @@ def test_bootstrap_ignores_stale_broken_installed_bundle(
     repo = tmp_path / "compatible"
     create_compatible_repo(repo, "example/external", ["alpha-tool"])
     prepare_script_environment(repo)
+    prepare_skill_source(repo)
     result = subprocess.run(
         [
             sys.executable,
@@ -460,6 +465,7 @@ def test_runtime_update_preserves_an_active_helper_environment(tmp_path: pathlib
         json.dumps(section_manifest, indent=2) + "\n", encoding="utf-8", newline="\n",
     )
     installed = tmp_path / "codex/skills"
+    prepare_skill_source(repo)
     command = [sys.executable, str(BOOTSTRAP), "--repo-root", str(repo), "--install-root", str(installed), "--skill", "alpha-tool"]
     first = subprocess.run(command, capture_output=True, text=True, check=False)
     assert first.returncode == 0, first.stderr
@@ -491,6 +497,7 @@ def test_runtime_update_preserves_an_active_helper_environment(tmp_path: pathlib
                 capture_output=True, text=True, check=False,
             )
             assert locked.returncode == 0, locked.stderr
+            prepare_skill_source(repo)
             updated = subprocess.run(command, capture_output=True, text=True, check=False)
             assert updated.returncode == 0, updated.stderr
             selected.append(pathlib.Path(json.loads(manifest.read_text())["python_runtime"]))
@@ -662,6 +669,7 @@ def test_public_installers_build_packages_in_the_selected_checkout(tmp_path, ent
     declaration = json.loads(manifest.read_text(encoding="utf-8"))
     declaration["python_runtime_skills"] = ["alpha-tool"]
     manifest.write_text(json.dumps(declaration), encoding="utf-8")
+    prepare_skill_source(repo)
     destination = tmp_path / "profile/skills"
     command = [sys.executable, str(entrypoint), "--repo-root", str(repo),
                "--install-root", str(destination), "--skill", "alpha-tool"]
@@ -679,6 +687,7 @@ def test_public_installers_build_packages_in_the_selected_checkout(tmp_path, ent
         assert pathlib.Path(origin.stdout.strip()).resolve() == package.resolve()
     assert selected[0] == selected[1]
     assert repo.resolve().parent == tmp_path.resolve()
+    (repo / ".git").rename(tmp_path / ".source.git")
     shutil.rmtree(repo)
     usable = subprocess.run([selected[-1], "-I", "-c", "import checkout_probe; print(checkout_probe.VALUE)"],
                             cwd=tmp_path, capture_output=True, text=True, check=False)

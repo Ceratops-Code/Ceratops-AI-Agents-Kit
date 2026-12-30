@@ -62,8 +62,6 @@ EXECUTABLE_SUFFIXES = {
 class FastChangeError(RuntimeError):
     """One compact orchestration or compensation failure."""
 
-    runtime_activated: bool = False
-
 
 class DecisionRequired(FastChangeError):
     """The complete request is outside deterministic fast-change scope."""
@@ -691,7 +689,7 @@ def _cleanup_successful_request(spec: ChangeSpec) -> dict[str, str]:
     return {"request": "removed", "task_temp_root": task_status}
 
 
-def _run_installer(spec: ChangeSpec) -> bool:
+def _run_installer(spec: ChangeSpec, commit: str) -> None:
     """Call the normal installer once while sharing this thread's release lock."""
 
     installer = runpy.run_path(str(_runtime_installer(spec.repo_root)))
@@ -699,16 +697,10 @@ def _run_installer(spec: ChangeSpec) -> bool:
         repo_root=spec.repo_root, install_root=spec.install_root,
         skill=spec.selected_skills,
     ))
-    if result == "OK" or (isinstance(result, Mapping)
-                          and result.get("status") in {"completed", "no_op"}):
-        return True
-    activated = isinstance(result, Mapping) and (
-        result.get("status") == "cleanup_blocked"
-        or str(result.get("rollback", "")).startswith("incomplete")
-    )
-    error = FastChangeError(f"targeted installation failed: {json.dumps(result)}")
-    error.runtime_activated = activated
-    raise error
+    if (isinstance(result, Mapping) and result.get("status") in {"completed", "no_op"}
+            and result.get("commit") == commit):
+        return
+    raise FastChangeError(f"targeted installation did not confirm the committed change: {json.dumps(result)}")
 
 
 def _reverse_patch(spec: ChangeSpec, *, staged: bool) -> None:
@@ -760,7 +752,7 @@ def execute(spec: ChangeSpec) -> dict[str, object]:
     with _release_write_context(spec.repo_root):
         patch_applied = False
         staged = False
-        runtime_activated = False
+        commit: str | None = None
         committed = False
         phase = "apply"
         try:
@@ -801,12 +793,10 @@ def execute(spec: ChangeSpec) -> dict[str, object]:
                     cwd=spec.repo_root,
                     failure="targeted helper tests failed",
                 )
-            phase = "installation"
-            runtime_activated = _run_installer(spec)
             phase = "staging"
             if _working_paths(spec.repo_root) != set(spec.paths):
                 raise FastChangeError(
-                    "tests or installation changed undeclared working-tree paths"
+                    "checks changed undeclared working-tree paths"
                 )
             _git(
                 spec.repo_root,
@@ -839,14 +829,27 @@ def execute(spec: ChangeSpec) -> dict[str, object]:
                 failure="commit failed",
             )
             committed = True
+            phase = "post_commit"
             commit = _git(spec.repo_root, "rev-parse", "HEAD").splitlines()[0]
+            phase = "installation"
+            _run_installer(spec, commit)
             return {
                 "status": "committed",
                 "branch": spec.release_branch,
                 "commit": commit,
                 "skills": list(spec.selected_skills),
             }
-        except (FastChangeError, OSError, subprocess.SubprocessError) as exc:
+        except (FastChangeError, OSError, subprocess.SubprocessError, ValueError) as exc:
+            if committed:
+                # A retry deploys the saved revision. Reapplying its edits would duplicate the change.
+                raise FastChangeError(json.dumps({
+                    "phase": phase, "reason": getattr(exc, "command_failure", str(exc)),
+                    "branch": spec.release_branch, "commit": commit,
+                    "repo_root": str(spec.repo_root), "skills": list(spec.selected_skills),
+                    "install_root": str(spec.install_root) if spec.install_root else None,
+                    "compensation": ["not_attempted_after_commit"],
+                    "next_action": "deploy",
+                }, separators=(",", ":"))) from exc
             if not _release_lock_module().local_commands_stopped():
                 # Reversing files while an interrupted launcher may still have a
                 # writer alive can race that writer. Preserve the request and flag.
@@ -854,20 +857,6 @@ def execute(spec: ChangeSpec) -> dict[str, object]:
                     "phase": phase, "reason": getattr(exc, "command_failure", str(exc)),
                     "compensation": ["not_attempted_while_commands_may_be_running"],
                 }, separators=(",", ":"))) from exc
-            if committed:
-                raise FastChangeError(
-                    json.dumps(
-                        {
-                            "phase": "post_commit",
-                            "reason": str(exc),
-                            "compensation": ["not_attempted_after_commit"],
-                        },
-                        separators=(",", ":"),
-                    )
-                ) from exc
-            runtime_activated = runtime_activated or bool(
-                getattr(exc, "runtime_activated", False)
-            )
             compensation: list[str] = []
             if patch_applied:
                 try:
@@ -875,12 +864,6 @@ def execute(spec: ChangeSpec) -> dict[str, object]:
                     compensation.append("source_restored")
                 except (FastChangeError, OSError, subprocess.SubprocessError):
                     compensation.append("source_restore_failed")
-            if runtime_activated and "source_restored" in compensation:
-                try:
-                    _run_installer(spec)
-                    compensation.append("runtime_restored")
-                except (FastChangeError, OSError, subprocess.SubprocessError):
-                    compensation.append("runtime_restore_failed")
             raise FastChangeError(
                 json.dumps(
                     {

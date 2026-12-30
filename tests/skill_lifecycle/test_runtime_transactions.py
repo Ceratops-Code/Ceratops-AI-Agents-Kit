@@ -20,6 +20,7 @@ from tests.skill_lifecycle.support import (
     RUNTIME_MANIFEST,
     add_action_sections,
     load_runtime_builder,
+    prepare_skill_source,
     load_runtime_installer,
     run_builder,
     runtime_owner,
@@ -45,6 +46,7 @@ def test_current_skill_keeps_watched_directory_and_only_needed_effects(
     reference = repo / "skills/alpha-tool/references/source.md"
     reference.parent.mkdir()
     reference.write_bytes(b"Stable reference.\n")
+    prepare_skill_source(repo)
     builder = load_runtime_builder()
     builder["install_transaction"](repo, destination, all_managed=True)
     alpha = destination / "alpha-tool"
@@ -58,6 +60,7 @@ def test_current_skill_keeps_watched_directory_and_only_needed_effects(
     if changed_sibling:
         source = repo / "skills/beta-tool/SKILL.md"
         source.write_bytes(source.read_bytes() + b"\nUpdated sibling.\n")
+        prepare_skill_source(repo)
     # Runtime caches are not deployable source and must not trigger a swap.
     cache = alpha / "__pycache__"
     cache.mkdir()
@@ -87,15 +90,16 @@ def test_current_skill_keeps_watched_directory_and_only_needed_effects(
             assert getattr(blocked.value, "winerror", None) == 5
         for attempt in range(2):
             result = builder["install_transaction"](repo, destination, all_managed=True)
-            affected = ({"alpha-tool", "beta-tool"} if other_source_root else
-                        {"beta-tool"} if changed_sibling else set())
+            affected = {"alpha-tool", "beta-tool"} if other_source_root or changed_sibling else set()
             assert set(result.deployed) == (affected if attempt == 0 else set())
             assert result.status == ("ok" if affected and attempt == 0 else "no_op")
         assert directory_identity == (alpha.stat().st_ino, (alpha / "references").stat().st_ino)
         for relative, (data, mtime) in before.items():
             current = alpha / relative
-            if other_source_root and relative.as_posix() == RUNTIME_MANIFEST:
-                assert json.loads(current.read_bytes())["source_repository_root"] == str(repo)
+            if (other_source_root or changed_sibling) and relative.as_posix() == RUNTIME_MANIFEST:
+                metadata = json.loads(current.read_bytes())
+                assert metadata["source_repository_root"] == str(repo)
+                assert metadata["source_commit"] == run_git(repo, "rev-parse", "HEAD").stdout.strip()
             else:
                 assert (current.read_bytes(), current.stat().st_mtime_ns) == (data, mtime)
         assert (cache / "helper.pyc").read_bytes() == b"runtime cache"
@@ -116,6 +120,7 @@ def test_source_location_update_repeats_after_interruption(
     """Metadata and payload changes retain rollback and fresh-call convergence."""
     repo, destination = tmp_path / "repo", tmp_path / "installed"
     create_compatible_repo(repo, "example/provenance", ["alpha-tool", "beta-tool"])
+    prepare_skill_source(repo)
     builder = load_runtime_builder()
     builder["install_transaction"](repo, destination, all_managed=True)
     original = (destination / "alpha-tool" / RUNTIME_MANIFEST).read_bytes()
@@ -123,6 +128,7 @@ def test_source_location_update_repeats_after_interruption(
     shutil.copytree(repo, other)
     source = other / "skills/beta-tool/SKILL.md"
     source.write_bytes(source.read_bytes() + b"\nNew payload.\n")
+    prepare_skill_source(other)
 
     class LostWorker(BaseException):
         pass
@@ -171,6 +177,7 @@ def test_source_location_update_repeats_after_interruption(
 def test_current_source_still_repairs_target_drift(tmp_path, drift):
     repo, destination = tmp_path / "repo", tmp_path / "installed"
     create_compatible_repo(repo, "example/drift", ["alpha-tool"])
+    prepare_skill_source(repo)
     builder = load_runtime_builder()
     builder["install_transaction"](repo, destination, all_managed=True)
     alpha = destination / "alpha-tool"
@@ -264,6 +271,7 @@ def test_runtime_installer_releases_installed_working_directory(
     install_root = tmp_path / "installed"
     skill = "ceratops-skill-lifecycle"
     create_compatible_repo(repo, "example/compatible", [skill])
+    prepare_skill_source(repo)
     assert run_builder(repo, install_root, "--skill", skill).returncode == 0
     installed_skill = install_root / skill
     installed_runtime = installed_skill / "scripts" / "runtime"
@@ -280,6 +288,7 @@ def test_runtime_installer_releases_installed_working_directory(
         encoding="utf-8",
         newline="\n",
     )
+    prepare_skill_source(repo)
 
     # A Windows venv redirector remains in its launch directory while the child
     # runs. Start it outside the target, then exercise the actual installer's
@@ -327,14 +336,10 @@ def test_managed_deploy_repeated_relative_options_restore_entry_directory(
     destination = tmp_path / "installed"
     source_repo = tmp_path / "base" if source_layout == "task-worktree" else repo
     create_compatible_repo(source_repo, "example/relative", ["alpha-tool"])
+    prepare_skill_source(source_repo)
     if source_layout == "task-worktree":
-        for arguments in (
-            ("init", "-b", "main"), ("config", "user.email", "test@example.invalid"),
-            ("config", "user.name", "Test Agent"), ("add", "-A"), ("commit", "-m", "Source"),
-            ("worktree", "add", "-b", "codex/explicit-deploy", str(repo)),
-        ):
-            git_result = run_git(source_repo, *arguments)
-            assert git_result.returncode == 0, git_result.stderr
+        git_result = run_git(source_repo, "worktree", "add", "-b", "codex/explicit-deploy", str(repo))
+        assert git_result.returncode == 0, git_result.stderr
     monkeypatch.chdir(tmp_path)
     checked = []
 
@@ -378,6 +383,7 @@ def test_managed_deploy_concurrent_repositories_keep_source_and_receipt_ownershi
     names = ("alpha-tool", "beta-tool")
     for index, repo in enumerate(repos):
         create_compatible_repo(repo, f"example/source-{index}", [names[index]])
+        prepare_skill_source(repo)
     monkeypatch.setitem(owner, "_check_deployment_sources", lambda *args: None)
     first_staging = threading.Event()
     release_first = threading.Event()
@@ -571,12 +577,15 @@ def test_full_install_removes_only_same_source_stale_skills(tmp_path: pathlib.Pa
     repo_b = tmp_path / "repo-b"
     install_root = tmp_path / "installed"
     create_compatible_repo(repo_a, "example/source-a", ["alpha-tool", "retired-tool"])
+    prepare_skill_source(repo_a)
     create_compatible_repo(repo_b, "example/source-b", ["beta-tool"])
+    prepare_skill_source(repo_b)
 
     assert run_builder(repo_a, install_root, "--all-managed").returncode == 0
     assert run_builder(repo_b, install_root, "--all-managed").returncode == 0
     shutil.rmtree(repo_a / "skills" / "retired-tool")
     write_manifest(repo_a, "example/source-a")
+    prepare_skill_source(repo_a)
 
     result = run_builder(repo_a, install_root, "--all-managed")
 
@@ -591,18 +600,22 @@ def test_targeted_install_keeps_stale_and_rejects_other_source_collision(tmp_pat
     repo_b = tmp_path / "repo-b"
     install_root = tmp_path / "installed"
     create_compatible_repo(repo_a, "example/source-a", ["alpha-tool", "retired-tool"])
+    prepare_skill_source(repo_a)
     create_compatible_repo(repo_b, "example/source-b", ["beta-tool"])
+    prepare_skill_source(repo_b)
     assert run_builder(repo_a, install_root, "--all-managed").returncode == 0
     assert run_builder(repo_b, install_root, "--all-managed").returncode == 0
 
     shutil.rmtree(repo_a / "skills" / "retired-tool")
     write_manifest(repo_a, "example/source-a")
+    prepare_skill_source(repo_a)
     targeted = run_builder(repo_a, install_root, "--skill", "alpha-tool")
     assert targeted.returncode == 0, targeted.stderr
     assert (install_root / "retired-tool").is_dir()
 
     add_skill(repo_b, "alpha-tool")
     write_manifest(repo_b, "example/source-b")
+    prepare_skill_source(repo_b)
     collision = run_builder(repo_b, install_root, "--skill", "alpha-tool")
     assert collision.returncode == 1
     assert "owned by 'example/source-a'" in collision.stderr
@@ -613,6 +626,7 @@ def test_targeted_install_keeps_stale_and_rejects_other_source_collision(tmp_pat
     (unmanaged / "sentinel.txt").write_text("keep\n", encoding="utf-8")
     add_skill(repo_b, "unmanaged-tool")
     write_manifest(repo_b, "example/source-b")
+    prepare_skill_source(repo_b)
     unmanaged_collision = run_builder(repo_b, install_root, "--skill", "unmanaged-tool")
     assert unmanaged_collision.returncode == 1
     assert "unmanaged runtime skill folder" in unmanaged_collision.stderr
@@ -626,6 +640,7 @@ def test_targeted_install_keeps_stale_and_rejects_other_source_collision(tmp_pat
     )
     add_skill(repo_b, "legacy-tool")
     write_manifest(repo_b, "example/source-b")
+    prepare_skill_source(repo_b)
     legacy_collision = run_builder(repo_b, install_root, "--skill", "legacy-tool")
     assert legacy_collision.returncode == 1
     assert "unsupported ownership manifest" in legacy_collision.stderr
@@ -643,9 +658,11 @@ def test_explicit_runtime_source_identity_migration_is_scoped(
         old_source,
         ["alpha-tool", "beta-tool", "retired-tool"],
     )
+    prepare_skill_source(repo)
     assert run_builder(repo, install_root, "--all-managed").returncode == 0
     shutil.rmtree(repo / "skills" / "retired-tool")
     write_manifest(repo, new_source)
+    prepare_skill_source(repo)
 
     rejected = run_builder(repo, install_root, "--skill", "alpha-tool")
     assert rejected.returncode == 1
@@ -704,6 +721,7 @@ def test_transaction_stages_complete_batch_before_canonical_mutation(
     repo = tmp_path / "compatible"
     install_root = tmp_path / "installed"
     create_compatible_repo(repo, "example/compatible", ["alpha-tool", "beta-tool"])
+    prepare_skill_source(repo)
     assert run_builder(repo, install_root, "--all-managed").returncode == 0
     before = {
         name: runtime_skill_text(install_root, name)
@@ -717,6 +735,7 @@ def test_transaction_stages_complete_batch_before_canonical_mutation(
             newline="\n",
         )
 
+    prepare_skill_source(repo)
     builder = load_runtime_builder()
     original_write = builder["write_expected_skill"]
     observed: list[tuple[str, dict[str, str]]] = []
@@ -760,6 +779,7 @@ def test_transaction_staging_or_activation_failure_restores_prior_batch(
     repo = tmp_path / "compatible"
     install_root = tmp_path / "installed"
     create_compatible_repo(repo, "example/compatible", ["alpha-tool", "beta-tool"])
+    prepare_skill_source(repo)
     assert run_builder(repo, install_root, "--all-managed").returncode == 0
     before = {
         name: runtime_skill_text(install_root, name)
@@ -773,6 +793,7 @@ def test_transaction_staging_or_activation_failure_restores_prior_batch(
             newline="\n",
         )
 
+    prepare_skill_source(repo)
     staging_builder = load_runtime_builder()
     original_write = staging_builder["write_expected_skill"]
 
@@ -866,6 +887,7 @@ def test_transaction_retry_policy_and_acl_order(
     repo = tmp_path / "compatible"
     install_root = tmp_path / "installed"
     create_compatible_repo(repo, "example/compatible", ["alpha-tool"])
+    prepare_skill_source(repo)
     order: list[str] = []
     original_rename = builder["rename_with_retry"]
 
@@ -902,6 +924,7 @@ def test_transaction_recovers_interrupted_and_blocks_ambiguous_remnants(
     repo = tmp_path / "compatible"
     install_root = tmp_path / "installed"
     create_compatible_repo(repo, "example/compatible", ["alpha-tool", "beta-tool"])
+    prepare_skill_source(repo)
     assert run_builder(repo, install_root, "--all-managed").returncode == 0
     source = repo / "skills" / "alpha-tool" / "SKILL.md"
     source.write_text(
@@ -909,6 +932,7 @@ def test_transaction_recovers_interrupted_and_blocks_ambiguous_remnants(
         encoding="utf-8",
         newline="\n",
     )
+    prepare_skill_source(repo)
     builder = load_runtime_builder()
     builder["configure_repo"](repo)
     manifest = builder["load_manifest"]()
@@ -951,6 +975,7 @@ def test_transaction_rejects_conflicting_remnant_ids(
     repo = tmp_path / "compatible"
     install_root = tmp_path / "installed"
     create_compatible_repo(repo, "example/compatible", ["alpha-tool"])
+    prepare_skill_source(repo)
     assert run_builder(repo, install_root, "--all-managed").returncode == 0
     for transaction in ("c" * 32, "d" * 32):
         shutil.copytree(
@@ -976,16 +1001,19 @@ def test_transaction_supports_explicit_add_remove_and_rename(
     repo = tmp_path / "compatible"
     install_root = tmp_path / "installed"
     create_compatible_repo(repo, "example/compatible", ["alpha-tool", "old-tool"])
+    prepare_skill_source(repo)
     assert run_builder(repo, install_root, "--all-managed").returncode == 0
 
     add_skill(repo, "beta-tool")
     write_manifest(repo, "example/compatible")
+    prepare_skill_source(repo)
     added = run_builder(repo, install_root, "--skill", "beta-tool")
     assert added.returncode == 0, added.stderr
     assert (install_root / "beta-tool").is_dir()
 
     shutil.rmtree(repo / "skills" / "old-tool")
     write_manifest(repo, "example/compatible")
+    prepare_skill_source(repo)
     removed = run_builder(repo, install_root, "--remove-skill", "old-tool")
     assert removed.returncode == 0, removed.stderr
     assert not (install_root / "old-tool").exists()
@@ -1000,6 +1028,7 @@ def test_transaction_supports_explicit_add_remove_and_rename(
         newline="\n",
     )
     write_manifest(repo, "example/compatible")
+    prepare_skill_source(repo)
     renamed = run_builder(
         repo,
         install_root,
@@ -1204,6 +1233,7 @@ def test_transaction_hard_crash_converges_only_matching_scope(
     repo = tmp_path / "compatible"
     install_root = tmp_path / "installed"
     create_compatible_repo(repo, "example/compatible", ["alpha-tool", "beta-tool"])
+    prepare_skill_source(repo)
     assert run_builder(repo, install_root, "--skill", "alpha-tool").returncode == 0
     builder = load_runtime_builder()
     builder["configure_repo"](repo)
@@ -1219,6 +1249,7 @@ def test_transaction_hard_crash_converges_only_matching_scope(
         encoding="utf-8",
         newline="\n",
     )
+    prepare_skill_source(repo)
 
     unrelated = run_builder(repo, install_root, "--skill", "alpha-tool")
     assert unrelated.returncode == 0, unrelated.stderr
@@ -1236,6 +1267,7 @@ def test_transaction_cleanup_blocker_keeps_new_batch_and_serializes_writers(
     repo = tmp_path / "compatible"
     install_root = tmp_path / "installed"
     create_compatible_repo(repo, "example/compatible", ["alpha-tool"])
+    prepare_skill_source(repo)
     assert run_builder(repo, install_root, "--all-managed").returncode == 0
     source = repo / "skills" / "alpha-tool" / "SKILL.md"
     source.write_text(
@@ -1243,6 +1275,7 @@ def test_transaction_cleanup_blocker_keeps_new_batch_and_serializes_writers(
         encoding="utf-8",
         newline="\n",
     )
+    prepare_skill_source(repo)
     builder = load_runtime_builder()
     original_remove = builder["_remove_tree"]
 
@@ -1335,12 +1368,11 @@ def test_installer_preserves_transaction_failures_and_cleanup_evidence(
     repo = tmp_path / "source"
     destination = tmp_path / "installed"
     create_compatible_repo(repo, "example/receipt-debt", ["alpha-tool"])
+    prepare_skill_source(repo)
     assert run_builder(repo, destination, "--all-managed").returncode == 0
     original = (destination / "alpha-tool/SKILL.md").read_bytes()
     (repo / "skills/alpha-tool/notes.txt").write_text("new payload")
-    for args in (("init", "-b", "main"), ("config", "user.email", "test@example.invalid"),
-                 ("config", "user.name", "Test Agent"), ("add", "."), ("commit", "-m", "source")):
-        assert run_git(repo, *args).returncode == 0
+    prepare_skill_source(repo)
     monkeypatch.chdir(tmp_path)
     installer = load_runtime_installer()
     builder = installer["runtime_builder"]

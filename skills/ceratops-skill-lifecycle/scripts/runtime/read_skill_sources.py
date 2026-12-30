@@ -52,9 +52,9 @@ def _redact(value: str) -> str:
 
 
 def git_command(
-    repo: pathlib.Path, *arguments: str, optional: bool = False, input_data: bytes | None = None,
-) -> str | None:
-    """Run local Git only; optional detection accepts an absent Git repository."""
+    repo: pathlib.Path, *arguments: str, input_data: bytes | None = None,
+) -> str:
+    """Read Git data or report the failing command and its output."""
 
     command = ["git", "-C", str(repo), *arguments]
     try:
@@ -69,8 +69,6 @@ def git_command(
                                    "stdout": captured(error.stdout),
                                    "stderr": captured(error.stderr)}) from error
     except FileNotFoundError:
-        if optional and not (repo / ".git").exists():
-            return None
         raise SourceError("Git is unavailable for the recorded source commit",
                           details={"operation": "source_git", "target": str(repo),
                                    "command": command, "exit_code": None,
@@ -83,8 +81,6 @@ def git_command(
     stdout = result.stdout.decode("utf-8", "surrogateescape")
     stderr = result.stderr.decode("utf-8", "surrogateescape")
     if result.returncode:
-        if optional and "not a git repository" in stderr.casefold():
-            return None
         raise SourceError("Source Git command failed",
                           details={"operation": "source_git", "target": str(repo),
                                    "command": command, "exit_code": result.returncode,
@@ -133,29 +129,29 @@ def _remove_owned(path: pathlib.Path, boundary: pathlib.Path) -> None:
         path.unlink()
 
 
-def read_source_identity(repo: pathlib.Path) -> dict[str, Any]:
-    """Record a clean Git commit; local changes have no exact commit."""
+def read_source_identity(repo: pathlib.Path) -> dict[str, str]:
+    """Require a clean checkout and identify its primary repository and HEAD."""
 
     repo = repo.resolve()
-    git = git_command(repo, "rev-parse", "--git-dir", optional=True) is not None
-    head = git_command(repo, "rev-parse", "--revs-only", "HEAD") if git else None
-    commit = head.strip() if head and head.strip() else None
-    primary = repo
-    if git:
-        common = pathlib.Path(str(git_command(
-            repo, "rev-parse", "--path-format=absolute", "--git-common-dir",
-        )).strip())
-        if common.name == ".git":
-            primary = common.parent.resolve()
-        if git_command(repo, "status", "--porcelain", "-z"):
-            commit = None
+    root, common = git_command(
+        repo, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir",
+    ).splitlines()
+    if pathlib.Path(root).resolve() != repo:
+        raise SourceError(f"Deployment source must be the Git checkout root: {repo}")
+    commit = git_command(repo, "rev-parse", "--verify", "HEAD^{commit}").strip()
+    if not COMMIT_RE.fullmatch(commit):
+        raise SourceError(f"Deployment source has no Git commit: {repo}")
+    if git_command(repo, "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"):
+        raise SourceError(f"Commit all changes before deploying skills from {repo}")
+    git_dir = pathlib.Path(common)
+    primary = git_dir.parent.resolve() if git_dir.name == ".git" else repo
     return {"source_repository_root": str(primary), "source_commit": commit}
 
 
 def read_commit_files(repo: pathlib.Path, commit: str, target: pathlib.Path) -> list[str]:
     """Read exact Git blobs in one batch, without archives, filters or index changes."""
 
-    listing = git_command(repo, "ls-tree", "--full-tree", "-rz", commit) or ""
+    listing = git_command(repo, "ls-tree", "--full-tree", "-rz", commit)
     entries: list[tuple[str, str, str]] = []
     directories: list[pathlib.Path] = []
     seen: set[str] = set()
@@ -184,7 +180,7 @@ def read_commit_files(repo: pathlib.Path, commit: str, target: pathlib.Path) -> 
         repo, "cat-file", "--batch",
         input_data="".join(object_id + "\n" for _, object_id, _ in entries).encode("ascii"),
     ) if entries else ""
-    blobs = io.BytesIO((data or "").encode("utf-8", "surrogateescape"))
+    blobs = io.BytesIO(data.encode("utf-8", "surrogateescape"))
     target.mkdir()
     for directory in directories:
         directory.mkdir(parents=True, exist_ok=True)
@@ -219,12 +215,12 @@ def read_commit_files(repo: pathlib.Path, commit: str, target: pathlib.Path) -> 
 
 
 def manifest_source_errors(value: Mapping[str, Any]) -> list[str]:
-    """Check optional exact-source declarations without opening source artifacts."""
+    """Require an exact source commit without opening source artifacts."""
 
     errors: list[str] = []
     commit = value.get("source_commit")
-    if commit is not None and (not isinstance(commit, str) or COMMIT_RE.fullmatch(commit) is None):
-        errors.append("source_commit must be a full Git object ID or null")
+    if not isinstance(commit, str) or COMMIT_RE.fullmatch(commit) is None:
+        errors.append("source_commit must be a full Git object ID")
     return errors
 
 
@@ -280,14 +276,11 @@ def resolve_review_source(
     errors = manifest_source_errors(runtime)
     if errors:
         raise SourceError(errors[0])
-    commit = runtime.get("source_commit")
-    if commit is None:
-        raise SourceError("This installation has no recorded clean Git commit; exact source comparison is unavailable")
+    commit = runtime["source_commit"]
     requested = requested.resolve()
     revisions: ReviewRevisions | None = None
     if shared_sources is not None:
         common_path = git_command(requested, "rev-parse", "--path-format=absolute", "--git-common-dir")
-        assert common_path is not None
         common = pathlib.Path(common_path.rstrip("\r\n")).resolve(strict=True)
         if common not in shared_sources:
             # A short number keeps Windows process working directories usable.

@@ -29,6 +29,7 @@ from tests.skill_lifecycle.support import (
     RUNTIME_INSTALLER,
     fast_change_request,
     load_runtime_installer,
+    prepare_skill_source,
 )
 from tests.support.repositories import run_git
 
@@ -538,6 +539,7 @@ def test_installer_launch_failures_keep_unfinished_flag(tmp_path, monkeypatch, l
             project.mkdir(parents=True)
             (project / "pyproject.toml").write_text("[project]\nname='fixture'\nversion='0.0.0'\n")
             (project / "uv.lock").write_text("fixture lock")
+            prepare_skill_source(repo)
             environments = module["runtime_builder"].python_environments
             monkeypatch.setattr(module["runtime_builder"], "install_transaction",
                                 lambda *a, **k: environments.prepare_python_runtime(repo, request.install_root))

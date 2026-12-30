@@ -21,6 +21,7 @@ from tests.skill_lifecycle.support import (
     add_action_sections,
     install_packet_checker,
     load_source_validator,
+    prepare_skill_source,
     write_multi_action_skill,
 )
 from tests.support.repositories import (
@@ -210,6 +211,7 @@ def test_consistency_review_packet_uses_tracked_helpers_and_repo_resources(
 def test_bootstrap_native_roots_preserve_profile_and_repeat(tmp_path, renderer):
     repo = tmp_path / "source"
     create_compatible_repo(repo, "test-source", ["alpha-tool"])
+    prepare_skill_source(repo)
     profile = tmp_path / "profile"
     profile.mkdir()
     config = profile / "config.toml"
@@ -307,6 +309,7 @@ def test_bootstrap_native_roots_use_primary_checkout_and_explicit_environment(tm
 def test_bootstrap_native_roots_repeat_after_interrupted_effect(tmp_path, monkeypatch, renderer, effect, after):
     repo = tmp_path / "source"
     create_compatible_repo(repo, "test-source", ["alpha-tool"])
+    prepare_skill_source(repo)
     profile = tmp_path / "profile"
     destination = profile / "skills"
     installer = runpy.run_path(str(renderer))
@@ -372,6 +375,7 @@ def test_skills_audit_requires_roots_in_native_config_even_when_inherited(tmp_pa
 def test_bootstrap_native_roots_preserve_concurrent_profile_changes(tmp_path, renderer, monkeypatch, capsys):
     repo = tmp_path / "source"
     create_compatible_repo(repo, "test-source", ["alpha-tool"])
+    prepare_skill_source(repo)
     profile = tmp_path / "profile"
     profile.mkdir()
     config = profile / "config.toml"
@@ -1036,6 +1040,9 @@ def test_full_validation_excludes_git_ignored_files(tmp_path: pathlib.Path) -> N
         encoding="utf-8",
         newline="\n",
     )
+    summary = repo / ".ceratops/check_summary.json"
+    summary.write_text(json.dumps({"checks": [{"name": "test_prompt[Use $unknown-skill]"}]}))
+    assert run_git(repo, "add", ".ceratops/check_summary.json").returncode == 0
 
     result = subprocess.run(
         [sys.executable, str(VALIDATOR), "--repo-root", str(repo), "--mode", "full"],
@@ -1046,6 +1053,13 @@ def test_full_validation_excludes_git_ignored_files(tmp_path: pathlib.Path) -> N
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok: 1"
+
+    instructions = summary.with_name("instructions.json")
+    instructions.write_text(json.dumps({"prompt": "Use $unknown-skill"}))
+    blocked = subprocess.run(result.args, capture_output=True, text=True, check=False)
+    assert blocked.returncode != 0
+    assert "instructions.json: unknown skill reference $unknown-skill" in blocked.stderr
+    assert "check_summary.json" not in blocked.stderr
 
 
 def test_full_validation_scans_manifest_runtime_inputs_only(tmp_path: pathlib.Path) -> None:

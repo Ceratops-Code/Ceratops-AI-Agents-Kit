@@ -122,6 +122,7 @@ def test_fast_change_commits_cohesive_rules_only_multi_skill_scope(
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
     assert payload["status"] == "committed"
+    assert payload["commit"] == run_git(repo, "rev-parse", "HEAD").stdout.strip()
     assert payload["skills"] == ["alpha-tool", "beta-tool"]
     assert payload["request_cleanup"] == {
         "request": "removed",
@@ -302,13 +303,18 @@ def test_fast_change_helper_tests_and_compensates_failures(
         environment={**os.environ, "FAST_INSTALL_FAIL": "1"},
     )
     assert install_failure.returncode == 1
-    assert "description: Test" in (
+    detail = json.loads(install_failure.stderr)["detail"]
+    assert detail["phase"] == "installation"
+    assert detail["commit"] == run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    assert detail["next_action"] == "deploy" and detail["skills"] == ["alpha-tool"]
+    assert detail["compensation"] == ["not_attempted_after_commit"]
+    assert "description: Failed" in (
         repo / "skills" / "alpha-tool" / "SKILL.md"
     ).read_text(encoding="utf-8")
     assert run_git(repo, "status", "--porcelain").stdout == ""
 
 
-def test_fast_change_commit_failure_restores_source_and_runtime(
+def test_fast_change_commit_failure_restores_source_without_installing(
     tmp_path: pathlib.Path,
 ) -> None:
     repo = prepare_fast_change_repo(tmp_path)
@@ -332,10 +338,9 @@ def test_fast_change_commit_failure_restores_source_and_runtime(
         repo / "skills" / "alpha-tool" / "SKILL.md"
     ).read_text(encoding="utf-8")
     assert run_git(repo, "status", "--porcelain").stdout == ""
-    installs = (repo.parent / "install.log").read_text(encoding="utf-8").splitlines()
-    assert len(installs) == 2
+    assert not (repo.parent / "install.log").exists()
     detail = json.loads(result.stderr)["detail"]
-    assert detail["compensation"] == ["source_restored", "runtime_restored"]
+    assert detail["compensation"] == ["source_restored"]
 
 
 def test_fast_change_rejects_complete_ineligible_or_dirty_scope_before_mutation(

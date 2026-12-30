@@ -846,10 +846,11 @@ def test_non_python_skill_needs_no_shared_skill_runtime(
     )
     assert compatibility.validate_ceratops_compatibility(repo)["valid"] is True
 
-    # The compatibility fixture's placeholder is not a real Git checkout.
-    # Bootstrap derives machine roots through Git, so give it a real checkout.
-    (repo / ".git").unlink()
-    run_git(repo, "init")
+    # Deploy the generated files from the linked checkout that produced them.
+    assert run_git(repo, "add", "-A").returncode == 0
+    committed = run_git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                        "-c", "commit.gpgsign=false", "commit", "-m", "Generated skill source")
+    assert committed.returncode == 0, committed.stderr
     install_root = tmp_path / "installed"
     installed = subprocess.run(
         [sys.executable, str(repo / "scripts/deploy-skills.py"),
@@ -862,6 +863,7 @@ def test_non_python_skill_needs_no_shared_skill_runtime(
         (install_root / "alpha-tool/.runtime-manifest.json").read_text()
     )
     assert "python_runtime" not in installed_manifest
+    assert installed_manifest["source_commit"] == run_git(repo, "rev-parse", "HEAD").stdout.strip()
     assert not (tmp_path / "runtimes/ceratops").exists()
 
 

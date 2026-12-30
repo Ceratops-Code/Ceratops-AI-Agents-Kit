@@ -84,9 +84,10 @@ preserving versions referenced by installed manifests or running interpreters.
 Its foreground commands use the same command-stop tracking as the installer.
 
 Runtime manifests record the primary repository, relative skill path and exact
-Git commit for clean source. Uncommitted or non-Git source remains installable,
-but is recorded without a commit. Source checks, Python package builds and skill
-rendering read the selected checkout directly; the managed installer holds its
+Git commit. Both installers require a clean Git checkout. Fast-change commits
+its checked edits before deployment and keeps that commit if deployment fails.
+Source checks, Python package builds and skill rendering read the selected
+checkout directly. The managed installer holds its
 release-source lock throughout primary or release checkout builds and
 installation. No installer creates a retained source copy.
 
@@ -99,8 +100,7 @@ common directory and recorded commit to select one source tree per revision.
 Linked worktrees share this identity. Independent repositories have separate
 trees even when their commit IDs match. Each installed skill gets a separate
 JSON file in the run directory. The original inventory identifies those files
-during interrupted cleanup. A missing commit or source installed with local
-changes blocks that skill's exact comparison.
+during interrupted cleanup. A missing commit blocks that skill's exact comparison.
 
 One environment does not need both requirements files and a pyproject dependency
 list. The thread selected pyproject plus its lockfile and removal of the root
@@ -2139,10 +2139,9 @@ The source checker's imported `check_skill_runtime_inputs.py` owns checks of
 declared payload paths, shared Python declarations and files destined for the
 installed skills. Each call receives its repository and selection explicitly;
 the helper stores no repository selection, writes no files and adds no CLI.
-Clean Git sources are checked for commit movement before installation and
-before reporting commit-bound completion. Dirty and non-Git source installs
-remain supported, but carry no commit attestation. This flow does not freeze
-files against simultaneous edits.
+Both installers check the clean source revision before staging and before
+activation. The managed installer also checks it before reporting completion.
+The release lock coordinates cooperating writers. External edits remain possible.
 
 The existing runtime transaction remains responsible for destination ownership,
 activation, rollback and retired-output cleanup. The installer adds no storage

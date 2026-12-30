@@ -643,9 +643,8 @@ def expected_skill_content(
     skill_name: str,
     manifest: Mapping[str, object],
     *,
-    source_repository_root: pathlib.Path | None = None,
+    source_identity: Mapping[str, str],
     python_runtime: pathlib.Path | None = None,
-    source_identity: Mapping[str, Any] | None = None,
 ) -> ExpectedSkillContent:
     """Render desired bytes in memory before deciding which target effects remain."""
 
@@ -707,14 +706,13 @@ def expected_skill_content(
         "runtime_source_id": source_id,
         "validation_profile": validation_profile,
         "source_path": source_dir.relative_to(ROOT).as_posix(),
-        "source_repository_root": str(source_repository_root or ROOT),
+        "source_repository_root": source_identity["source_repository_root"],
+        "source_commit": source_identity["source_commit"],
         "generated_from": SECTION_MANIFEST.relative_to(ROOT).as_posix(),
         "payload_patterns": declarations,
     }
     if python_runtime is not None:
         runtime_manifest["python_runtime"] = str(python_runtime)
-    if source_identity is not None:
-        runtime_manifest.update(source_identity)
     relative = pathlib.PurePosixPath(MANIFEST_NAME)
     files[relative] = (json.dumps(runtime_manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
     copied_sources.pop(relative, None)
@@ -726,7 +724,6 @@ def write_expected_skill(
     target_skill: pathlib.Path,
     manifest: Mapping[str, object],
     *,
-    source_repository_root: pathlib.Path | None = None,
     python_runtime: pathlib.Path | None = None,
     content: ExpectedSkillContent | None = None,
 ) -> None:
@@ -735,7 +732,7 @@ def write_expected_skill(
     if target_skill.exists() or target_skill.is_symlink():
         raise FileExistsError(f"staging target already exists: {target_skill}")
     desired = content or expected_skill_content(
-        skill_name, manifest, source_repository_root=source_repository_root,
+        skill_name, manifest, source_identity=source_provenance.read_source_identity(ROOT),
         python_runtime=python_runtime,
     )
     target_skill.mkdir(parents=True)
@@ -1270,6 +1267,9 @@ def install_transaction(
                 ):
                     raise ValueError("staged runtime manifest identity mismatch")
 
+            phase = "source_identity"
+            if source_provenance.read_source_identity(repo_root) != source_identity:
+                raise ValueError("Deployment source changed while staging skills")
             phase = "retirement"
             for skill in sorted(replace_names | remove_names):
                 current_skill = skill

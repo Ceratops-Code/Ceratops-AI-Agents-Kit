@@ -656,27 +656,12 @@ def write_inventory(runtime_root: pathlib.Path, output: pathlib.Path) -> None:
     )
 
 
-def _source_commit(repo_root: pathlib.Path) -> str | None:
-    """Only a clean Git root can attest an exact deployed commit.
-
-    Ordinary uncommitted installations remain supported, but their receipts
-    cannot finalize a promotion. No installed-content scan is needed.
-    """
-    result = source_locks.run_protected_command(["git", "-C", str(repo_root), "rev-parse", "--show-toplevel"],
-                            capture_output=True, text=True, check=False)
-    if result.returncode == 128:
-        return None
-    if result.returncode:
-        raise InstallerError("could not inspect the deployment source")
-    if pathlib.Path(result.stdout.strip()).resolve() != repo_root:
-        return None
-    if _git_text(repo_root, "status", "--porcelain").strip():
-        return None
-    return _git_text(repo_root, "rev-parse", "HEAD").strip()
-
+def _source_commit(repo_root: pathlib.Path) -> str:
+    """Use the same clean checkout requirement as the runtime builder."""
+    return source_provenance.read_source_identity(repo_root)["source_commit"]
 
 def _completion_receipt(result: runtime_builder.TransactionResult, repo_root: pathlib.Path,
-                        install_root: pathlib.Path, commit: str | None) -> dict[str, Any]:
+                        install_root: pathlib.Path, commit: str) -> dict[str, Any]:
     """Return only this installation's actual outcome and runtime cleanup debt."""
     return {
         "schema": "ceratops-deployment-completion.v1", "producer": "ceratops-skill-lifecycle/deploy",
@@ -881,7 +866,7 @@ def deploy_managed_skills(args: DeployOptions) -> dict[str, Any] | str:
             try:
                 if _source_commit(repo_root) != commit:
                     receipt["status"] = "source_changed"
-            except (InstallerError, OSError) as exc:
+            except (InstallerError, source_provenance.SourceError, OSError) as exc:
                 receipt["status"] = "source_changed"
                 receipt["message"] = str(exc)
             return receipt

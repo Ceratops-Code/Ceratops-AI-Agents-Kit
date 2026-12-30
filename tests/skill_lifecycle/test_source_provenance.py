@@ -23,24 +23,11 @@ from tests.skill_lifecycle.support import (
     install_packet_checker,
     load_runtime_builder,
     load_runtime_installer,
+    prepare_skill_source,
 )
 from tests.support.repositories import create_compatible_repo, run_git
 
 PACKET = LIFECYCLE_SOURCE / "scripts/skills-consistency-review-packet.py"
-
-
-def source_repo(tmp_path, *, committed=True):
-    repo = tmp_path / "source"
-    create_compatible_repo(repo, "test/retained-source", ["alpha-tool", "beta-tool"])
-    checker = repo / "skills/ceratops-skill-lifecycle/scripts/skills-consistency-source-validator.py"
-    checker.parent.mkdir(parents=True)
-    checker.write_text("raise SystemExit(0)\n", encoding="utf-8")
-    if committed:
-        for arguments in (("init", "-b", "main"), ("config", "user.email", "test@example.invalid"),
-                          ("config", "user.name", "Test"), ("add", "."), ("commit", "-m", "source")):
-            result = run_git(repo, *arguments)
-            assert result.returncode == 0, result.stderr
-    return repo
 
 
 def owner(skill):
@@ -58,14 +45,18 @@ def packet_call(repo, installed, output, *, cleanup=False):
 
 @pytest.mark.parametrize("entrypoint", [BOOTSTRAP, INSTALLER_TEMPLATE, BUILDER, RUNTIME_INSTALLER],
                          ids=["repository-bootstrap", "compatible-bootstrap", "builder", "managed"])
-@pytest.mark.parametrize("state", ["clean", "dirty", "untracked", "non-git"])
+@pytest.mark.parametrize("state", ["clean", "dirty", "staged", "untracked", "non-git", "unborn"])
 def test_public_installers_record_git_source_without_archives(tmp_path, entrypoint, state):
-    repo = source_repo(tmp_path, committed=state != "non-git")
-    commit = run_git(repo, "rev-parse", "HEAD").stdout.strip() if state != "non-git" else None
+    repo = prepare_skill_source(tmp_path / "source", committed=state not in {"non-git", "unborn"})
+    if state == "unborn":
+        assert run_git(repo, "init", "-b", "main").returncode == 0
     source = repo / "skills/alpha-tool/SKILL.md"
-    if state == "dirty":
+    if state in {"dirty", "staged"}:
         source.write_bytes(source.read_bytes() + b"\nLocal source change.\n")
+        if state == "staged":
+            assert run_git(repo, "add", ".").returncode == 0
     elif state == "untracked":
+        assert run_git(repo, "config", "status.showUntrackedFiles", "no").returncode == 0
         added = repo / "skills/alpha-tool/references/new.md"
         added.parent.mkdir(exist_ok=True)
         added.write_text("new source", encoding="utf-8")
@@ -75,39 +66,41 @@ def test_public_installers_record_git_source_without_archives(tmp_path, entrypoi
                "--install-root", str(destination), "--skill", "alpha-tool"]
     for _ in range(2):
         result = subprocess.run(command, capture_output=True, text=True, check=False)
+        if state != "clean":
+            assert result.returncode != 0
+            assert not (destination / "alpha-tool").exists()
+            continue
         assert result.returncode == 0, result.stderr
+    if state != "clean":
+        return
     installed = destination / "alpha-tool"
     metadata = owner(installed)
     assert metadata["source_repository_root"] == str(repo)
-    assert metadata["source_commit"] == (commit if state == "clean" else None)
+    assert metadata["source_commit"] == run_git(repo, "rev-parse", "HEAD").stdout.strip()
     assert "source_snapshot" not in metadata
     assert not list(tmp_path.rglob(".source-*.zip"))
     assert not (destination.parent / "artifacts").exists()
     output = tmp_path / "packet.json"
     result = packet_call(repo, installed, output)
-    if state != "clean":
-        assert result.returncode == 2 and "no recorded clean Git commit" in result.stderr
-        assert not output.exists()
-    else:
-        assert result.returncode == 0, result.stderr
-        packet = json.loads(output.read_text(encoding="utf-8"))
-        assert packet["identity"]["source_resolution"] == "git_commit"
-        selected = pathlib.Path(packet["identity"]["source_repository_root"])
-        assert (selected / "skills/alpha-tool/SKILL.md").read_bytes() == expected
-        assert not list(selected.parent.glob("*.zip"))
-        for _ in range(2):
-            assert packet_call(repo, installed, output, cleanup=True).returncode == 0
-        assert not output.exists() and not selected.exists()
-        repo.rename(tmp_path / "retired-source")
-        result = packet_call(repo, installed, output)
-        assert result.returncode == 2
-        assert not output.exists()
+    assert result.returncode == 0, result.stderr
+    packet = json.loads(output.read_text(encoding="utf-8"))
+    assert packet["identity"]["source_resolution"] == "git_commit"
+    selected = pathlib.Path(packet["identity"]["source_repository_root"])
+    assert (selected / "skills/alpha-tool/SKILL.md").read_bytes() == expected
+    assert not list(selected.parent.glob("*.zip"))
+    for _ in range(2):
+        assert packet_call(repo, installed, output, cleanup=True).returncode == 0
+    assert not output.exists() and not selected.exists()
+    repo.rename(tmp_path / "retired-source")
+    result = packet_call(repo, installed, output)
+    assert result.returncode == 2
+    assert not output.exists()
 
 
 @pytest.mark.parametrize("entrypoint", [BOOTSTRAP, INSTALLER_TEMPLATE, BUILDER, RUNTIME_INSTALLER],
                          ids=["repository-bootstrap", "compatible-bootstrap", "builder", "managed"])
 def test_public_installers_render_checkout_without_source_copy(tmp_path, monkeypatch, entrypoint):
-    repo = source_repo(tmp_path, committed=False)
+    repo = prepare_skill_source(tmp_path / "source")
     destination = tmp_path / "profile/skills"
     module = (load_runtime_installer() if entrypoint == RUNTIME_INSTALLER else
               load_runtime_builder() if entrypoint == BUILDER else runpy.run_path(str(entrypoint)))
@@ -117,13 +110,14 @@ def test_public_installers_render_checkout_without_source_copy(tmp_path, monkeyp
     for attempt in range(2):
         marker = f"Source content from attempt {attempt}."
         source.write_text(source.read_text(encoding="utf-8") + "\n" + marker + "\n", encoding="utf-8")
+        prepare_skill_source(repo)
         assert module["main"]() == 0
         assert marker in (destination / "alpha-tool/SKILL.md").read_text(encoding="utf-8")
         assert not list(tmp_path.rglob(".source-*.zip"))
 
 
 def test_worktree_install_records_primary_and_reads_exact_old_commit(tmp_path):
-    repo = source_repo(tmp_path)
+    repo = prepare_skill_source(tmp_path / "source")
     binary = repo / "skills/alpha-tool/assets/binary.bin"
     binary.parent.mkdir(exist_ok=True)
     binary.write_bytes(bytes(range(256)) + b"\r\n\n")
@@ -180,21 +174,17 @@ def test_worktree_install_records_primary_and_reads_exact_old_commit(tmp_path):
     assert run_git(repo, "worktree", "remove", str(task)).returncode == 0
 
 
-@pytest.mark.parametrize("damage", ["dirty", "missing-commit", "malformed"])
+@pytest.mark.parametrize("damage", ["null", "missing-commit", "malformed"])
 def test_unavailable_git_source_blocks_comparison_without_using_head(tmp_path, damage):
-    repo = source_repo(tmp_path)
-    if damage == "dirty":
-        source = repo / "skills/alpha-tool/SKILL.md"
-        source.write_bytes(source.read_bytes() + b"\nDirty source.\n")
+    repo = prepare_skill_source(tmp_path / "source")
     builder = load_runtime_builder()
     destination = tmp_path / "profile/skills"
     builder["install_transaction"](repo, destination, selected=["alpha-tool"])
     installed = destination / "alpha-tool"
     metadata = owner(installed)
-    if damage != "dirty":
-        metadata["source_commit"] = "f" * 40 if damage == "missing-commit" else "main"
-        (installed / ".runtime-manifest.json").write_text(json.dumps(metadata), encoding="utf-8")
-    if damage == "malformed":
+    metadata["source_commit"] = {"null": None, "malformed": "main", "missing-commit": "f" * 40}[damage]
+    (installed / ".runtime-manifest.json").write_text(json.dumps(metadata), encoding="utf-8")
+    if damage != "missing-commit":
         inventory = load_runtime_installer()["runtime_inventory"](destination)
         assert inventory["managed"] == 0 and len(inventory["blockers"]) == 1
     output = tmp_path / "packet.json"
@@ -214,7 +204,7 @@ class LostWorker(BaseException):
 def test_git_identity_publication_repeats_after_interruption(
     tmp_path, monkeypatch, after_effect, failure, payload_change,
 ):
-    repo = source_repo(tmp_path)
+    repo = prepare_skill_source(tmp_path / "source")
     builder = load_runtime_builder()
     destination = tmp_path / "profile/skills"
     builder["install_transaction"](repo, destination, all_managed=True)
@@ -256,7 +246,7 @@ def test_git_identity_publication_repeats_after_interruption(
 @pytest.mark.parametrize("scope", ["individual", "inventory"])
 @pytest.mark.parametrize("after_effect", [False, True])
 def test_git_comparison_repeats_after_interruption(tmp_path, monkeypatch, after_effect, scope):
-    repo = source_repo(tmp_path)
+    repo = prepare_skill_source(tmp_path / "source")
     builder = load_runtime_builder()
     provenance = builder["source_provenance"]
     destination = tmp_path / "profile/skills"
@@ -344,7 +334,7 @@ def test_git_comparison_repeats_after_interruption(tmp_path, monkeypatch, after_
     ("inventory", "source-cleanup"), ("inventory", "inventory-cleanup"),
 ])
 def test_packet_and_cleanup_repeat_after_interruption(tmp_path, monkeypatch, after_effect, scope, boundary):
-    repo = source_repo(tmp_path)
+    repo = prepare_skill_source(tmp_path / "source")
     builder = load_runtime_builder()
     destination = tmp_path / "profile/skills"
     builder["install_transaction"](repo, destination, selected=["alpha-tool"])
@@ -413,7 +403,7 @@ def test_packet_and_cleanup_repeat_after_interruption(tmp_path, monkeypatch, aft
 
 @pytest.mark.parametrize("name", ["../outside.txt", "C:/outside.txt", "a/../../outside.txt"])
 def test_git_source_links_cannot_escape_comparison_directory(tmp_path, name):
-    repo = source_repo(tmp_path)
+    repo = prepare_skill_source(tmp_path / "source")
     result = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
                             input=name.encode(), capture_output=True, check=False)
     assert result.returncode == 0, result.stderr
@@ -432,7 +422,7 @@ def test_git_source_links_cannot_escape_comparison_directory(tmp_path, name):
 def test_bootstrap_git_identity_repeats_after_interruption(
     tmp_path, monkeypatch, entrypoint, after_effect,
 ):
-    repo = source_repo(tmp_path)
+    repo = prepare_skill_source(tmp_path / "source")
     destination = tmp_path / "profile/skills"
     installed = destination / "alpha-tool"
     module = runpy.run_path(str(entrypoint))
@@ -441,6 +431,7 @@ def test_bootstrap_git_identity_repeats_after_interruption(
     assert module["main"]() == 0
     old = owner(installed)
     (repo / "README.md").write_text("Changed source history\n", encoding="utf-8")
+    prepare_skill_source(repo)
     original = os.replace
     triggered = False
 
@@ -465,6 +456,7 @@ def test_bootstrap_git_identity_repeats_after_interruption(
         assert active == old
     for _ in range(2):
         assert module["main"]() == 0
+    assert owner(installed)["source_commit"] == run_git(repo, "rev-parse", "HEAD").stdout.strip()
     assert owner(installed) != old
     assert not list(tmp_path.rglob(".source-*.zip"))
 

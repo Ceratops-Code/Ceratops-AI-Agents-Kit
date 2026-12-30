@@ -30,7 +30,7 @@ from typing import Any, cast
 import tomlkit
 from tomlkit.exceptions import ParseError
 
-INSTALLER_VERSION = 23
+INSTALLER_VERSION = 24
 MANIFEST_NAME = ".runtime-manifest.json"
 RUNTIME_MANIFEST_SCHEMA = "ceratops-runtime-skill.v3"
 START = "<!-- CERATOPS_SHARED_SECTIONS_START -->"
@@ -833,7 +833,7 @@ def build_skill(
     manifest: Mapping[str, object],
     skill: str,
     python_runtime: pathlib.Path | None,
-    source_record: Mapping[str, object] | None = None,
+    source_record: Mapping[str, str],
 ) -> None:
     """Fully resolve and stage one skill without touching its destination."""
 
@@ -879,8 +879,7 @@ def build_skill(
     }
     if python_runtime is not None:
         metadata["python_runtime"] = str(python_runtime)
-    if source_record is not None:
-        metadata.update(source_record)
+    metadata.update(source_record)
     (target / MANIFEST_NAME).write_text(
         json.dumps(metadata, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -1021,12 +1020,10 @@ def write_codex_root_settings(
     os.replace(scratch, config)
 
 
-def bootstrap_git(repo: pathlib.Path, *arguments: str, detect: bool = False) -> str | None:
+def bootstrap_git(repo: pathlib.Path, *arguments: str) -> str:
     """Read source identity with complete child-command failure evidence."""
 
     command = ["git", "-C", str(repo), *arguments]
-    if detect and shutil.which("git") is None and not (repo / ".git").exists():
-        return None
     try:
         result = subprocess.run(command, capture_output=True, text=True,
                                 encoding="utf-8", errors="surrogateescape", check=False, timeout=60)
@@ -1035,28 +1032,27 @@ def bootstrap_git(repo: pathlib.Path, *arguments: str, detect: bool = False) -> 
                            f"stdout={getattr(error, 'stdout', None) or '<absent>'!r}, "
                            f"stderr={getattr(error, 'stderr', None) or '<absent>'!r}, error={error}") from error
     if result.returncode:
-        if detect and "not a git repository" in result.stderr.casefold():
-            return None
         raise RuntimeError(f"source capture for {repo}: command={command!r}, exit_code={result.returncode}, "
                            f"stdout={result.stdout or '<absent>'!r}, stderr={result.stderr or '<absent>'!r}")
     return result.stdout
 
 
-def read_bootstrap_source_identity(repo: pathlib.Path) -> dict[str, object]:
-    """Record the clean Git commit without creating another source copy."""
+def read_bootstrap_source_identity(repo: pathlib.Path) -> dict[str, str]:
+    """Require a clean checkout and identify its primary repository and HEAD."""
 
-    git = bootstrap_git(repo, "rev-parse", "--git-dir", detect=True) is not None
-    head = bootstrap_git(repo, "rev-parse", "--revs-only", "HEAD") if git else None
-    commit = head.strip() if head and head.strip() else None
-    primary = repo
-    if git:
-        common = pathlib.Path(str(bootstrap_git(
-            repo, "rev-parse", "--path-format=absolute", "--git-common-dir",
-        )).strip())
-        if common.name == ".git":
-            primary = common.parent.resolve()
-        if bootstrap_git(repo, "status", "--porcelain", "-z"):
-            commit = None
+    repo = repo.resolve()
+    root, common = bootstrap_git(
+        repo, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir",
+    ).splitlines()
+    if pathlib.Path(root).resolve() != repo:
+        raise RuntimeError(f"Deployment source must be the Git checkout root: {repo}")
+    commit = bootstrap_git(repo, "rev-parse", "--verify", "HEAD^{commit}").strip()
+    if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
+        raise RuntimeError(f"Deployment source has no Git commit: {repo}")
+    if bootstrap_git(repo, "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"):
+        raise RuntimeError(f"Commit all changes before deploying skills from {repo}")
+    git_dir = pathlib.Path(common)
+    primary = git_dir.parent.resolve() if git_dir.name == ".git" else repo
     return {"source_repository_root": str(primary), "source_commit": commit}
 
 
@@ -1072,6 +1068,7 @@ def install_batch(
 ) -> None:
     """Render and overlay selected skills, preserving all destination-only data."""
 
+    source_record = read_bootstrap_source_identity(repo_root)
     action_assignments(repo_root, manifest, set(skills) if skills else None)
     root_settings = root_settings or prepare_codex_root_settings(repo_root, install_root)
     install_root.mkdir(parents=True, exist_ok=True)
@@ -1086,7 +1083,6 @@ def install_batch(
             if STAGE_RE.fullmatch(abandoned.name):
                 remove_stage(abandoned, install_root)
         staging.mkdir()
-        source_record = read_bootstrap_source_identity(repo_root)
         manifest = read_manifest(repo_root)
         python_skills = declared_python_skills(repo_root, manifest, skills)
         if python_skills and python_runtime is None:
@@ -1099,6 +1095,8 @@ def install_batch(
                 python_runtime if skill in python_skills else None,
                 source_record,
             )
+        if read_bootstrap_source_identity(repo_root) != source_record:
+            raise RuntimeError("Deployment source changed while staging skills")
         # Inspect only paths being written; retained files are not audited.
         for skill in skills:
             for source in (staging / skill).rglob("*"):
