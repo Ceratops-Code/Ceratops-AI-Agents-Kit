@@ -301,7 +301,7 @@ class DependabotCoverageTests(unittest.TestCase):
                                "src/Demo.csproj": "<Project/>"}, [self.entry("nuget", directory="/")])
         self.assertEqual(facts["missing_manifest_directories"], [])
 
-    def test_repository_health_reports_dependabot_settings(self):
+    def test_dependency_review_reports_dependabot_settings(self):
         local = self.facts({"tools/demo/requirements.txt": "pytest"}, [self.entry("pip", directory="/")])
         contract = json.loads((SCRIPTS.parent / "references/contracts/code-repo-deterministic-contract.json").read_text())
         rule = next(rule for rule in contract["checks"] if rule["id"] == "security.dependabot_config_file")

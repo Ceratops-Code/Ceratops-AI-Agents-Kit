@@ -367,6 +367,7 @@ def _manifest_errors(
 
 def _environment_errors(
     root: pathlib.Path, contract: Mapping[str, Any], *, has_python_skills: bool,
+    check_dependency_jobs: bool,
 ) -> list[str]:
     """Check declarations and the installed runtime without installing or running it.
 
@@ -393,6 +394,8 @@ def _environment_errors(
     interpreter = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if environment.is_symlink() or not (environment / "pyvenv.cfg").is_file() or not interpreter.is_file():
         errors.append("validator environment must contain its own Python interpreter; apply compatibility or run uv sync")
+    if not check_dependency_jobs:
+        return errors
     try:
         config = root / ".github/dependabot.yml"
         alternate = config.with_suffix(".yaml")
@@ -462,6 +465,7 @@ def _skill_runtime_errors(
 def validate_ceratops_compatibility(
     repo_root: pathlib.Path, *, result_directory: pathlib.Path | None = None,
     runner_command: list[str] | None = None, qualify_scratch: bool = True,
+    check_dependency_jobs: bool = True,
 ) -> CompatibilityResult:
     """Check structure and optionally qualify observable runner behavior."""
 
@@ -594,7 +598,9 @@ def validate_ceratops_compatibility(
                 for entry in tests for step in entry.get("steps", [])
             ):
                 errors.append("detected Python tests require an executable SDLC tests operation")
-    errors.extend(_environment_errors(root, contract, has_python_skills=bool(python_skills)))
+    errors.extend(_environment_errors(
+        root, contract, has_python_skills=bool(python_skills), check_dependency_jobs=check_dependency_jobs,
+    ))
     errors.extend(_skill_runtime_errors(root, contract, has_python_skills=bool(python_skills)))
     for relative in [contract["runtime"]["lockfile"]]:
         if error := _regular_file_error(root, pathlib.Path(relative)):

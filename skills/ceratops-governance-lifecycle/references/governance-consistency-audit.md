@@ -13,8 +13,8 @@ domain audits owned by other lifecycle actions.
   --projects-root <projects-root> --evidence-output <task-temp-file>` before
   deep-reading.
 - (D) With `--evidence-output`, the helper atomically writes the complete
-  `global-governance-consistency-audit/snapshot.v5` evidence and emits only
-  `global-governance-consistency-audit/decision.v3` with the evidence path,
+  `global-governance-consistency-audit/snapshot.v6` evidence and emits only
+  `global-governance-consistency-audit/decision.v4` with the evidence path,
   stable state fingerprint, and decision-cluster counts; nonzero execution,
   unreadable JSON, or unreadable evidence blocks the audit.
 - (D) `--automation-root` is installed runtime; automation source defaults to
@@ -68,12 +68,8 @@ domain audits owned by other lifecycle actions.
 
 ### Skill-Specific Rules
 
-- Keep the audit report-only. When invoked by the
-  `global-governance-consistency-audit` automation, updating an installed
-  automation `model` field that is neither the latest nor the immediately
-  previous officially verified Codex model to the corresponding source model is
-  the only pre-authorized mutation, and only when that source model is one of
-  those two; otherwise report it.
+- Keep the audit report-only except for the installed model correction in
+  step 5 when invoked by `global-governance-consistency-audit`.
 - Do not mutate AGENTS files, skills, helpers, repository configuration, Git
   state, managed runtime, or external services during the audit.
 - Compare every inspected automation prompt with each helper it directly
@@ -81,9 +77,10 @@ domain audits owned by other lifecycle actions.
 - Prefer local evidence and helper contracts. Use official OpenAI sources only
   to identify the latest and immediately previous Codex models or resolve a
   concrete prompt-guidance ambiguity.
-- Enforce `max` reasoning effort for every automation in both source and
-  installed runtime; report each mismatch with its scope, automation ID,
-  expected, and actual value.
+- Require `model = "gpt-6.2-sol"` and `reasoning_effort = "xhigh"` for each
+  source and installed automation. Report each affected automation once by ID,
+  grouping all differing or missing settings with their scope, file, expected
+  and actual values. Include any correction in that same finding.
 - Review config- and prompt-level credit waste without inferring actual usage or
   billing when saved local evidence is absent.
 - Do not treat portable variables or relative paths alone as contradictions.
@@ -113,7 +110,7 @@ domain audits owned by other lifecycle actions.
 ### 1. Build the cheap-pass inventory
 
 - Run the deterministic helper once and inventory files, schedules, model and
-  source/runtime effort-policy drift, workspaces, prompt names, helper
+  effort policy drift in both scopes, workspaces, prompt names, helper
   references, literal memory-file paths, Git state, repeated text, rule IDs,
   metadata, statuses, histories, relation edges and cycles, stack interaction,
   and `(D)` rule-brevity candidates.
@@ -168,11 +165,11 @@ domain audits owned by other lifecycle actions.
 
 ### 5. Apply the model-only exception
 
-- When the automation-specific mutation exception applies, verify the latest
-  and immediately previous Codex models from official sources and treat either
-  as current. Update only installed automation `model` fields outside that pair
-  to the corresponding source model, and only when the source model belongs to
-  the pair; record each automation id with its old and new values.
+- Only for the authorized automation caller, establish the latest and
+  immediately previous Codex models from official sources. Update an installed
+  model outside that pair only when its source uses the required model and
+  that model belongs to the pair. Record the old and new values. This limits
+  automatic corrections. Both scopes always use the same audit requirements.
 - Do not apply any recommendation beyond that exact exception.
 
 ### 6. Close from aligned evidence
@@ -206,7 +203,7 @@ Report only:
   blocking defect
 - a `Recommendations` section covering every finding and confirmed config- or
   prompt-level credit opportunity, or `None`
-- automation model fields changed, with automation id and old/new model
+- any installed model correction within the affected automation’s finding
 - important areas checked and consistent
 - important unverified areas and unavailable evidence
 

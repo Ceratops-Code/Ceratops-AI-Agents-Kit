@@ -86,9 +86,7 @@ FAILED_STATUSES = frozenset(
     }
 )
 MUTATION_CATEGORIES = frozenset({"build", "deploy-local", "publish"})
-PROMOTION_RECHECK_EXEMPT_UNTIL_COMMIT_EVIDENCE_REDESIGN = frozenset(
-    {"Codex-Desktop-App-Code", "Codex-Desktop-App-Patcher"}
-)
+PROMOTION_RECHECK_EXEMPT_UNTIL_COMMIT_EVIDENCE_REDESIGN = "Codex-Desktop-App-Patcher"
 
 
 @dataclass(frozen=True)
@@ -1367,7 +1365,7 @@ def main(argv: list[str] | None = None) -> int:
             require_clean_commit(root, args.commit)
         # Preserve the existing repository-specific promotion exception until its
         # commit evidence can replace that declared exemption.
-        if test_context and root.name in PROMOTION_RECHECK_EXEMPT_UNTIL_COMMIT_EVIDENCE_REDESIGN:
+        if test_context and root.name == PROMOTION_RECHECK_EXEMPT_UNTIL_COMMIT_EVIDENCE_REDESIGN:
             prepared = [item for item in prepared if not item.check_phase]
         prepared = [replace(item, qualification_level=level, test_context=test_context,
                             check_answers=args.check_answers) for item in prepared]

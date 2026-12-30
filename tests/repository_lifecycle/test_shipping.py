@@ -1052,19 +1052,14 @@ def _saved_stage_fixture(
     return repo, "deliverables.apps.fixture.actions.deploy"
 
 
-@pytest.mark.parametrize(
-    "repository_name",
-    ["Codex-Desktop-App-Code", "Codex-Desktop-App-Patcher"],
-)
-def test_promotion_skips_rechecks_only_for_codex_desktop_repositories(
+def test_promotion_skips_rechecks_only_for_patcher(
     tmp_path: pathlib.Path,
     capsys: pytest.CaptureFixture[str],
-    repository_name: str,
 ) -> None:
     import importlib
 
     runner = importlib.import_module("repository_operation")
-    repo, _deploy = _saved_stage_fixture(tmp_path, repository_name)
+    repo, _deploy = _saved_stage_fixture(tmp_path, "Codex-Desktop-App-Patcher")
     head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
     base = ["--repo-root", str(repo)]
 

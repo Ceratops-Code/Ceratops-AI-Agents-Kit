@@ -384,12 +384,14 @@ def collect_observed_states(desired_state: dict[str, Any]) -> dict[str, Any]:
     parameters = desired_state["parameters"]
     rules = desired_state["rules"]
     fetched = _fetch_all(desired_state)
+    health = desired_state.get("health_surfaces", ())
     local = collect_local_repository(
         parameters.get("local_repo_path"),
         rules,
         parameters.get("default_branch"),
         parameters.get("repository_validation_evidence_file"),
         repository=f"{parameters['owner']}/{parameters['repo']}" if parameters.get("owner") and parameters.get("repo") else None,
+        health="code" in health,
     )
     raw_artifact_type_system: Any = next(
         (
@@ -406,7 +408,7 @@ def collect_observed_states(desired_state: dict[str, Any]) -> dict[str, Any]:
     )
     if parameters.get("owner") and parameters.get("repo"):
         repository = collect_repository(
-            fetched, parameters, local, rules, artifact_type_system
+            fetched, parameters, local, rules, artifact_type_system, health="repo" in health
         )
     else:
         repository = {

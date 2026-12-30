@@ -506,7 +506,7 @@ class GHContractStateEngineTests(unittest.TestCase):
         content = repo_subset_ids(self.contracts, "content")
         create = repo_subset_ids(self.contracts, "create")
 
-        self.assertIsNone(health["code"])
+        self.assertIn("content.repository_validation", health["code"] or set())
         self.assertNotIn("content.repository_validation", content["code"] or set())
         self.assertNotIn("content.repository_validation", create["code"] or set())
 

@@ -206,7 +206,7 @@ def _dependabot_ecosystems(
     native_files: dict[str, list[str]] | None = None,
     *, dashboard_inventory: bool = False,
 ) -> dict[str, list[str]]:
-    """Identify package manifests for repository setup and health. Runtime pins belong to Renovate."""
+    """Identify package manifests for setup and dependency maintenance."""
 
     # Dependency manifests may live under a tooling or application directory.
     # Keep workflow patterns anchored, while basename patterns cover any depth.
@@ -1401,12 +1401,14 @@ def _sdlc_contract_facts(local: dict[str, Any]) -> dict[str, Any]:
     return facts
 
 
-def _compatibility_facts(local: dict[str, Any], *, configuration_only: bool = False) -> CompatibilityResult:
-    """Return the shared read-only compatibility result unchanged."""
+def _compatibility_facts(
+    local: dict[str, Any], *, configuration_only: bool = False, health: bool = False,
+) -> CompatibilityResult:
+    """Keep dependency job registration with setup and dependency maintenance."""
 
     if configuration_only or not local["available"] or not local["root"]:
         return {"applicable": False, "valid": None, "errors": []}
-    return validate_ceratops_compatibility(pathlib.Path(local["root"]))
+    return validate_ceratops_compatibility(pathlib.Path(local["root"]), check_dependency_jobs=not health)
 
 
 def _repository_validation_facts(
@@ -1854,6 +1856,7 @@ def collect_local_repository(
     default_branch: str | None = None,
     repository_validation_evidence_file: str | None = None,
     repository: str | None = None,
+    *, health: bool = False,
 ) -> dict[str, Any]:
     """Collect local paths, text-derived facts, configured scans, and git state."""
 
@@ -1881,7 +1884,7 @@ def collect_local_repository(
                 ):
                     matches.append({"path": name, "pattern": pattern})
         scans[rule["id"]] = {"matches": matches}
-    read_dependencies = not repository and (not rules or any(
+    read_dependencies = not repository and not health and (not rules or any(
         "/dependency_updates/" in str(assertion.get("path", ""))
         or "/renovate/" in str(assertion.get("path", ""))
         for rule in rules for assertion in rule.get("assertions", [])
@@ -1913,11 +1916,11 @@ def collect_local_repository(
                 ),
                 None,
             ),
-            "ecosystems": _dependabot_ecosystems(local["files"], local["texts"], renovate.get("manager_files")) if not repository else {},
+            "ecosystems": _dependabot_ecosystems(local["files"], local["texts"], renovate.get("manager_files")) if read_dependencies else {},
         },
         "manifests": _manifest_facts(local),
         "sdlc_contract": _sdlc_contract_facts(local),
-        "compatibility": _compatibility_facts(local, configuration_only=configuration_only),
+        "compatibility": _compatibility_facts(local, configuration_only=configuration_only, health=health),
         "repository_validation": _repository_validation_facts(
             local, rules, repository_validation_evidence_file,
             configuration_only=configuration_only,

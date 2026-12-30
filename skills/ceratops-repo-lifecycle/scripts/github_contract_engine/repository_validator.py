@@ -238,12 +238,17 @@ def main(argv: list[str] | None = None) -> int:
         }
         parameters = _parameters(args, contracts)
         selected_ids, selections = _selection(args, contracts)
+        health_surfaces = {
+            surface for pair in selections if pair["subset"] == "health"
+            for surface in (REPO_SURFACES if pair["surface"] == "all" else (pair["surface"],))
+        }
         desired_state = compose_desired_state(
             contract_paths,
             parameters,
             selected_ids,
             explicit_check_ids=args.check_id,
             bundle_ids=args.bundle,
+            health_surfaces=health_surfaces,
         )
     except ValueError as exc:
         parser.error(str(exc))

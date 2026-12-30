@@ -54,8 +54,9 @@ class RuleGraphTests(unittest.TestCase):
     def write_automation(
         root: pathlib.Path,
         automation_id: str,
-        reasoning_effort: str,
+        reasoning_effort: str | None,
         prompt: str = "Audit deterministically.",
+        model: str | None = "gpt-6.2-sol",
     ) -> None:
         automation = root / automation_id
         automation.mkdir(parents=True)
@@ -65,13 +66,13 @@ class RuleGraphTests(unittest.TestCase):
             f'prompt = "{prompt}"\n'
             'status = "ACTIVE"\n'
             'rrule = "FREQ=DAILY"\n'
-            'model = "gpt-5.6-sol"\n'
-            f'reasoning_effort = "{reasoning_effort}"\n',
+            + (f'model = "{model}"\n' if model is not None else "")
+            + (f'reasoning_effort = "{reasoning_effort}"\n' if reasoning_effort is not None else ""),
             encoding="utf-8",
             newline="\n",
         )
 
-    def test_governance_snapshot_uses_source_repo_and_checks_both_effort_scopes(self):
+    def test_governance_snapshot_groups_model_and_effort_by_automation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
             projects_root = root / "projects"
@@ -87,10 +88,13 @@ class RuleGraphTests(unittest.TestCase):
                 + "\n  - self: exceeds-limit\n", encoding="utf-8",
             )
 
-            self.write_automation(source_root, "diskfinventorycheck", "max")
-            self.write_automation(source_root, "routine-audit", "max")
-            self.write_automation(runtime_root, "diskfinventorycheck", "medium")
-            self.write_automation(runtime_root, "routine-audit", "medium")
+            for scope in (source_root, runtime_root):
+                self.write_automation(scope, "diskfinventorycheck", "max", model="old")
+                self.write_automation(scope, "compliant", "xhigh")
+            self.write_automation(source_root, "routine-audit", "xhigh", model=None)
+            self.write_automation(runtime_root, "routine-audit", None, prompt="Installed prompt.")
+            self.write_automation(runtime_root, "installed-only", "xhigh", model="old")
+            (runtime_root / "routine-audit").rename(runtime_root / "moved-audit")
             self.assertEqual(run_git(source_repo, "init", "-b", "main").returncode, 0)
             ignore = source_repo / ".gitignore"
             ignore.write_text(
@@ -133,31 +137,22 @@ class RuleGraphTests(unittest.TestCase):
             ]
             self.assertEqual(snapshot["automation_gitignore"]["unignored_paths"], exposed)
             self.assertIsNone(snapshot["automation_gitignore"]["error"])
-            mismatches = snapshot["automation_reasoning_effort"]["mismatches"]
-            self.assertEqual(
-                {(item["scope"], item["id"]) for item in mismatches},
-                {
-                    ("runtime", "diskfinventorycheck"),
-                    ("runtime", "routine-audit"),
-                },
-            )
-            self.assertEqual(
-                snapshot["automation_reasoning_effort"]["policy"],
-                {"medium_ids": [], "default": "max"},
-            )
+            controls = snapshot["automation_controls"]
+            self.assertEqual(controls["policy"], {"model": "gpt-6.2-sol", "reasoning_effort": "xhigh"})
+            self.assertEqual(controls["mismatch_count"], 3)
             self.assertEqual(
                 snapshot["d_rule_brevity"]["sources_checked"],
-                3,
+                4,
             )
             self.assertEqual(
                 snapshot["schema"],
-                "global-governance-consistency-audit/snapshot.v5",
+                "global-governance-consistency-audit/snapshot.v6",
             )
             self.assertNotIn("misplaced_worktree_count", snapshot["git"])
             decision = build_decision_payload(snapshot, root / "evidence.json")
             self.assertEqual(
                 decision["schema"],
-                "global-governance-consistency-audit/decision.v3",
+                "global-governance-consistency-audit/decision.v4",
             )
             self.assertNotIn("misplaced_worktrees", decision["counts"])
             self.assertEqual(decision["counts"]["unignored_generated_paths"], len(exposed))
@@ -168,9 +163,26 @@ class RuleGraphTests(unittest.TestCase):
             self.assertEqual(clusters["rules"][0]["reviews"][0]["rule_ids"], ["AUDIT-01"])
             self.assertEqual(clusters["rules"][0]["relation_reviews"][0]["rules"], ["AUDIT-01", "AUDIT-02"])
             self.assertEqual(clusters["rules"][0]["approved_debt"][0]["rule_ids"], ["AUDIT-03"])
-            self.assertEqual(clusters["automation_controls"][0]["source_path"], str(source_root / "diskfinventorycheck/automation.toml"))
-            self.assertEqual(clusters["automation_controls"][0]["differences"]["reasoning_effort"], {"source": "max", "runtime": "medium"})
-            self.assertTrue(all(pathlib.Path(row["path"]).is_absolute() for row in clusters["effort_mismatches"]))
+            self.assertEqual(decision["counts"]["automation_policy_mismatches"], 3)
+            self.assertEqual(len(clusters["automation_controls"]), 4)
+            rows = {row["id"]: row for row in clusters["automation_controls"]}
+            self.assertEqual(rows["compliant"]["policy_mismatches"], {})
+            self.assertEqual(rows["diskfinventorycheck"]["policy_mismatches"], {
+                "model": {"expected": "gpt-6.2-sol", "actual": {"source": "old", "runtime": "old"}},
+                "reasoning_effort": {"expected": "xhigh", "actual": {"source": "max", "runtime": "max"}},
+            })
+            routine = rows["routine-audit"]
+            self.assertEqual(routine["source_path"], str(source_root / "routine-audit/automation.toml"))
+            self.assertEqual(routine["runtime_path"], str(runtime_root / "moved-audit/automation.toml"))
+            self.assertIn("prompt_sha256", routine["differences"])
+            self.assertEqual(routine["policy_mismatches"], {
+                "model": {"expected": "gpt-6.2-sol", "actual": {"source": None}},
+                "reasoning_effort": {"expected": "xhigh", "actual": {"runtime": None}},
+            })
+            self.assertIsNone(rows["installed-only"]["source_path"])
+            self.assertEqual(rows["installed-only"]["policy_mismatches"], {
+                "model": {"expected": "gpt-6.2-sol", "actual": {"runtime": "old"}},
+            })
             evidence = root / "evidence.json"
             GOVERNANCE_SNAPSHOT["write_evidence"](evidence, snapshot, False)
             original = evidence.read_bytes()
