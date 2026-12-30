@@ -9,6 +9,7 @@ import json
 import pathlib
 import re
 import shlex
+from collections.abc import Collection
 from fnmatch import fnmatchcase
 from typing import Any
 from urllib.parse import quote
@@ -1285,9 +1286,9 @@ def collect_repository(
     local: dict[str, Any],
     rules: list[dict[str, Any]],
     artifact_type_system: dict[str, Any] | None = None,
-    *, health: bool = False,
+    *, health_only_checks: Collection[str] = (),
 ) -> dict[str, Any]:
-    """Build one repository fact tree; no function dispatches on check IDs."""
+    """Build one repository fact tree and limit only health-exclusive observations."""
 
     repo_response = _result(fetched, "/repos/${owner}/${repo}", parameters)
     repo = (
@@ -1633,7 +1634,7 @@ def collect_repository(
     stale_branches = stale_branch_candidates(
         branches, pulls, default_branch, stale_expected["stale_state.branches"]
     )
-    if health:
+    if "actions.latest_default_branch_runs" in health_only_checks:
         # A bot can trigger ordinary CI or CodeQL. Exclude only the updater
         # workflow itself. Keep the full run count and all PR heads above.
         failed_runs = [
@@ -1642,10 +1643,12 @@ def collect_repository(
             and str(run.get("path", "")).partition("@")[0] not in DEPENDENCY_WORKFLOWS
             and str(run.get("name", "")).casefold() not in {"dependabot updates", "renovate"}
         ]
+    if "stale_state.pull_requests" in health_only_checks:
         stale_pulls = [
             pr for pr in stale_pulls
             if str((pr.get("user") or {}).get("login", "")).casefold() not in DEPENDENCY_PR_AUTHORS
         ]
+    if "stale_state.branches" in health_only_checks:
         stale_branches = [
             branch for branch in stale_branches
             if not str(branch.get("name", "")).startswith(DEPENDENCY_BRANCH_PREFIXES)
@@ -1657,7 +1660,7 @@ def collect_repository(
     ))
     issues = fetched.get(("GET", f"/repos/{slug}/issues?state=open&per_page=100&sort=updated&direction=desc")) if hosted_dependencies else None
     coverage = {}
-    if hosted_dependencies or (not rules and not health):
+    if hosted_dependencies or (not rules and not health_only_checks):
         coverage = collect_dependency_coverage(
             None if hosted_dependencies else local, default_branch,
             is_fork=repo.get("fork") is True, repository=slug, issues=issues,

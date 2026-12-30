@@ -353,7 +353,7 @@ def compose_desired_state(
     *,
     explicit_check_ids: Iterable[str] | None = None,
     bundle_ids: Iterable[str] | None = None,
-    health_surfaces: Iterable[str] = (),
+    health_only_checks: Mapping[str, set[str]] | None = None,
 ) -> dict[str, Any]:
     """Load, select, parameterize, and combine contract state assertions.
 
@@ -389,7 +389,7 @@ def compose_desired_state(
                 f"unknown fetch bundle id(s): {', '.join(sorted(unknown_bundles))}"
             )
 
-    health = set(health_surfaces)
+    health = health_only_checks or {}
     rules: list[dict[str, Any]] = []
     requests: list[dict[str, Any]] = []
     selected_by_surface: dict[str, list[str]] = {}
@@ -408,7 +408,7 @@ def compose_desired_state(
                     f"deterministic check has no state assertions: {check['id']}"
                 )
             parameterized = substitute(check, parameters)
-            if surface in health and check["id"] == "security.security_and_analysis_status":
+            if check["id"] == "security.security_and_analysis_status" and check["id"] in health.get(surface, set()):
                 # Secret scanning shares this rule with the dependency graph.
                 parameterized["assertions"] = [
                     assertion for assertion in parameterized["assertions"]
@@ -448,6 +448,6 @@ def compose_desired_state(
         "rules": rules,
         "requests": list(unique_requests.values()),
         "selected_ids": selected_by_surface,
-        "health_surfaces": sorted(health),
+        "health_only_checks": {surface: sorted(ids) for surface, ids in health.items() if ids},
         "bundle_ids": sorted(bundles) if bundles else None,
     }

@@ -872,7 +872,10 @@ jobs:
             self.assertNotIn(check, health[surface] or set())
             self.assertIn(check, dependency[surface] or set())
         params = {"owner": "Ceratops-Code", "repo": "example", "default_branch": "main"}
-        desired = compose_desired_state(paths, params, health, health_surfaces={"repo", "code"})
+        desired = compose_desired_state(
+            paths, params, health,
+            health_only_checks={surface: ids for surface, ids in health.items() if ids},
+        )
         urls = [item["endpoint"] for item in desired["requests"]]
         self.assertTrue(any("/code-scanning/alerts" in url for url in urls))
         for endpoint in ("/dependabot/", "/dependency-graph/", "/automated-security-fixes",
@@ -887,7 +890,12 @@ jobs:
         alert = {"number": 7, "rule": {"security_severity_level": "high"}}
         updated = "2001-01-01T00:00:00Z"
         responses = {
-            "": {"archived": False, "visibility": "public", "default_branch": "main"},
+            "": {"archived": False, "visibility": "public", "default_branch": "main",
+                 "security_and_analysis": {
+                     "dependency_graph": {"status": "disabled"},
+                     "secret_scanning": {"status": "enabled"},
+                     "secret_scanning_push_protection": {"status": "enabled"},
+                 }},
             "/code-scanning/alerts?state=open&per_page=100": [alert],
             "/pulls?state=open&per_page=100": [
                 {"updated_at": updated, "user": {"login": login}, "head": {"ref": branch}}
@@ -902,7 +910,8 @@ jobs:
         }
         fetched = {("GET", api + suffix): ApiResult(True, "GET", api + suffix, value)
                    for suffix, value in responses.items()}
-        selected = {"security.open_code_scanning_alert_queue", "actions.latest_default_branch_runs",
+        selected = {"security.open_code_scanning_alert_queue", "security.security_and_analysis_status",
+                    "actions.latest_default_branch_runs",
                     "stale_state.pull_requests", "stale_state.branches"}
         args = ["--repo", "Ceratops-Code/example", "--json"]
         for check in sorted(selected):
@@ -911,17 +920,35 @@ jobs:
             mock.patch.object(collection, "_fetch_all", return_value=fetched),
             mock.patch.object(repository, "collect_dependency_coverage", side_effect=AssertionError("dependency scan")),
             mock.patch.object(repository, "_search_dependabot_prs", side_effect=AssertionError("bot PR search")),
-            mock.patch.object(repository_validator, "write_json"),
+            mock.patch.object(repository_validator, "write_json") as report,
             mock.patch.object(repository_validator, "compare_states", wraps=repository_validator.compare_states) as compare,
         ):
-            for selection in (["--subset", "health"], ["--select", "repo:health"]):
+            # Each additional subset restores only the checks it actually requests.
+            for selection, graph, updater_runs, bot_prs in (
+                (["--subset", "health"], False, False, False),
+                (["--select", "repo:health"], False, False, False),
+                (["--select", "repo:health", "--select", "repo:dependency"], True, False, False),
+                (["--select", "repo:dependency", "--select", "repo:health"], True, False, False),
+                (["--select", "repo:health", "--select", "code:dependency"], False, False, False),
+                (["--select", "repo:health", "--select", "repo:settings"], True, True, False),
+                (["--select", "repo:all", "--select", "repo:health"], True, True, True),
+            ):
                 repository_validator.main([*args, *selection])
+                disabled = [
+                    item["actual"] for item in report.call_args.args[0]["findings"]
+                    if item["path"] == "/repository/security/settings/dependency_graph/status"
+                ]
+                self.assertEqual(disabled, ["disabled"] if graph else [], selection)
                 observed = compare.call_args.args[0]["repository"]
                 self.assertEqual(observed["security"]["code_scanning_alerts"]["high"], [alert])
                 stale = observed["stale"]
-                self.assertEqual([row["name"] for row in stale["branches"]["candidates"]], ["task"])
-                self.assertEqual([row["user"]["login"] for row in stale["pull_requests"]["candidates"]], ["human"])
-                self.assertEqual({row["name"] for row in observed["actions"]["runs"]["failed"]}, {"CodeQL", "Build"})
+                self.assertEqual({row["name"] for row in stale["branches"]["candidates"]},
+                                 {"task", "dependabot/npm/old", "renovate/old"} if bot_prs else {"task"}, selection)
+                self.assertEqual({row["user"]["login"] for row in stale["pull_requests"]["candidates"]},
+                                 {"human", "dependabot[bot]", "renovate[bot]"} if bot_prs else {"human"}, selection)
+                self.assertEqual({row["name"] for row in observed["actions"]["runs"]["failed"]},
+                                 {"CodeQL", "Build", "Dependabot Updates", "Renovate"} if updater_runs
+                                 else {"CodeQL", "Build"}, selection)
 
 
     def test_origin_matches_repo_accepts_https_and_ssh_origins(self) -> None:
