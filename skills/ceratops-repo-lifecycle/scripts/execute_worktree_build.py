@@ -552,7 +552,9 @@ def execute_build(
     """
     import repository_operation as operations
     import reuse_operation_checks
-    from ceratops_repo_compatibility_engine.sdlc_contract_validation import deliverable_source_files
+    from ceratops_repo_compatibility_engine.sdlc_contract_validation import (
+        deliverable_source_files,
+    )
     from github_pr_workflow.command import CommandError, report_failure
     from packaging.requirements import Requirement
     from packaging.utils import canonicalize_name
@@ -885,7 +887,10 @@ def execute_build(
                         comparison['compared_commit'] = current_commit
                         comparisons[(item.operation, item.build_target)] = comparison
                         accepted = comparison['result']
-                        if accepted is not None and not (build_dependencies(item) & rebuilt):
+                        # Ordering and check-only prerequisites affect scheduling.
+                        # Only a supplier used by the builder can invalidate this
+                        # comparison. Version preparation handles linked pins below.
+                        if accepted is not None and not rebuilt.intersection(item.artifact_references):
                             available.update(accepted['artifacts'])
                             accepted_members[(reference, item.build_target)] = accepted
                         else:

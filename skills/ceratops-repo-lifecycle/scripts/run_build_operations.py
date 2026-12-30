@@ -1065,7 +1065,7 @@ def execute_sdlc_operations(
                 inputs = reuse_operation_checks.artifact_inputs(item.repo_root, dict(item.selected_artifacts or {}))
                 check_inputs = {
                     group: reuse_operation_checks.artifact_inputs(item.repo_root, files)
-                    for group, files in (item.build_check_artifacts or {}).items()
+                    for group, files in (item.build_check_artifacts or {}).items() if files
                 }
                 comparison = None
                 if original is None or build_context is not None:
@@ -1098,8 +1098,7 @@ def execute_sdlc_operations(
                         and sufficient_level(original, item)
                         and original.get("parameters", {}) == dict(item.parameters)
                         and original.get("artifact_inputs", {}) == inputs
-                        and (original.get("build_tag") or original.get("build_check_artifact_inputs", {}) ==
-                             {group: files for group, files in check_inputs.items() if files})
+                        and (original.get("build_tag") or original.get("build_check_artifact_inputs", {}) == check_inputs)
                         and (produced := produced_files(item, original))):
                     result = {**original, "build_decision": "reused"}
                     results.append(result)
@@ -1130,8 +1129,9 @@ def execute_sdlc_operations(
                             transaction.repository, transaction.release_bundle, transaction.version,
                             key[1], transaction.attempt_id)
                     result["artifact_inputs"] = inputs
-                    if any(check_inputs.values()):
-                        result["build_check_artifact_inputs"] = {group: files for group, files in check_inputs.items() if files}
+                    # A reused builder result never tested today's check-only files.
+                    if check_inputs and result.get("build_decision") != "reused":
+                        result["build_check_artifact_inputs"] = check_inputs
                     result["artifacts"] = produced
                     available.update(produced)
                     completed_work.add(operation)

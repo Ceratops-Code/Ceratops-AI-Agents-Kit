@@ -242,6 +242,14 @@ def test_release_builds_preserve_accepted_bytes_receipts_and_original_results(tm
     declaration = json.loads(path.read_text())
     engine = declaration["deliverables"]["packages"]["engine"]["actions"]["build"]
     engine["environment-variables"] = ["ENGINE_BUILD_SETTING"]
+    # Widget only waits for bridge. Desktop's compiler check and core's
+    # independent integration check read bridge without packaging it.
+    declaration["deliverables"]["skills"]["widget"]["build-after"] = [references["bridge"]]
+    # Desktop also embeds an exact engine pin, independent of the bridge check.
+    declaration["deliverables"]["apps"]["desktop"]["build-after"].append(references["engine"])
+    manifest = task / "desktop/pyproject.toml"
+    with manifest.open("a") as project:
+        project.write('dependencies=["engine==1.0.0b1"]\n')
     # Core consumes engine when built. Bridge is used only by the second check.
     regression = references["core"] + ".actions.post-build-checks.check-groups.regression"
     probe = (
@@ -258,7 +266,7 @@ def test_release_builds_preserve_accepted_bytes_receipts_and_original_results(tm
         }
     }
     path.write_text(json.dumps(declaration))
-    assert run_git(task, "add", str(path)).returncode == 0
+    assert run_git(task, "add", str(path), str(manifest)).returncode == 0
     assert run_git(task, "commit", "-m", "Declare the engine build setting").returncode == 0
     request = runner.OperationRequest(references["desktop"] + ".actions.build", {"target": "one"})
     first = runner.execute_build(task, [request], qualification_level="beta")
@@ -330,17 +338,51 @@ def test_release_builds_preserve_accepted_bytes_receipts_and_original_results(tm
     assert {item.operation for item in prepared} == {consumer.operation, references["engine"] + ".actions.build"}
     assert (task / ".order").read_text().splitlines() == order
 
-    # A new supplier version invalidates the consumer even with identical output bytes.
+    # Only the bridge builder and the independently runnable integration check
+    # need the new bridge. Its scheduling edges must not allocate new versions.
     path.write_text(original_declaration)
+    (task / "bridge/source.txt").write_text("changed bridge")
+    changed_bridge = runner.execute_build(task, [request], qualification_level="beta")
+    assert changed_bridge["status"] == "completed", changed_bridge
+    previous_builds = {item["operation"]: item for item in first["results"] if "artifact_identity" in item}
+    current = {item["operation"]: item for item in changed_bridge["results"]}
+    bridge = references["bridge"] + ".actions.build"
+    assert current[bridge]["artifact_identity"]["version"] != previous_builds[bridge]["artifact_identity"]["version"]
+    assert list(current).index(bridge) < list(current).index(references["widget"] + ".actions.build")
+    for name in ("widget", "desktop", "core"):
+        operation = references[name] + ".actions.build"
+        assert current[operation]["build_decision"] == "reused"
+        assert current[operation]["artifact_identity"] == previous_builds[operation]["artifact_identity"]
+        assert current[operation]["artifacts"] == previous_builds[operation]["artifacts"]
+    accepted_desktop = next(item for item in second["results"] if item["operation"] == request.operation)
+    assert current[request.operation]["check_summary"] == accepted_desktop["check_summary"]
+    assert references["bridge"] in previous_builds[request.operation]["build_check_artifact_inputs"][
+        request.operation + ".checks.compiler"]
+    assert "build_check_artifact_inputs" not in current[request.operation]
+    assert current[regression]["no_op"] == "accepted_artifact_unchanged"
+    new_calls = (task / ".order").read_text().splitlines()[len(order):]
+    assert [line for line in new_calls if line.startswith("build:")] == ["build:bridge:one"]
+    [checked] = [json.loads(line) for line in new_calls if line.startswith("{")]
+    assert pathlib.Path(checked[references["bridge"]][0]).name == pathlib.Path(
+        changed_bridge["artifacts"][references["bridge"]][0]).name
+
+    # A new supplier version invalidates the consumer even with identical output bytes.
     monkeypatch.setenv("ENGINE_BUILD_SETTING", "new")
     changed_build = runner.execute_build(task, [request], qualification_level="beta")
     assert changed_build["status"] == "completed", changed_build
     rebuilt = {item["operation"]: item for item in changed_build["results"]}
     supplier = references["engine"] + ".actions.build"
-    previous = next(item for item in first["results"] if item["operation"] == supplier)
-    assert rebuilt[supplier]["artifact_identity"]["version"] != previous["artifact_identity"]["version"]
+    version = rebuilt[supplier]["artifact_identity"]["version"]
+    assert version != previous_builds[supplier]["artifact_identity"]["version"]
     assert rebuilt[consumer.operation].get("build_decision", "built") == "built"
     assert rebuilt[regression]["status"] == "completed"
+    assert f"engine=={version}" in manifest.read_text()
+    assert rebuilt[request.operation]["artifact_identity"]["version"] != accepted_desktop["artifact_identity"]["version"]
+    repeated = runner.execute_build(task, [request], qualification_level="beta")
+    assert repeated["status"] == "completed", repeated
+    assert {item["deliverable"] for item in repeated["builds"] if item["decision"] == "reused"} == set(references.values())
+    calls = (task / ".order").read_text().splitlines()
+    assert calls.count("build:core:one") == calls.count("build:desktop:one") == 2
 
 
 def _fixture(root: pathlib.Path):
