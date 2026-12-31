@@ -1570,6 +1570,15 @@ jobs:
             "steps": [{"uses": "NuGet/login@v1"}, {"run": "dotnet nuget push Demo.nupkg"}],
         }
         cases = [
+            ({"jobs": {"publish": {"steps": [
+                {"run": 'gh release upload "$tag" "$file" --repo "$GITHUB_REPOSITORY"'}]}}}, "current release"),
+            ({"jobs": {"publish": {"steps": [
+                {"run": "gh release upload v1 file --repo '$GITHUB_REPOSITORY'"}]}}}, "unresolved"),
+            ({"jobs": {"publish": {"steps": [
+                {"run": 'gh release upload v1 file --repo "$GITHUB_REPOSITORY"',
+                 "env": {"GITHUB_REPOSITORY": "other/tool"}}]}}}, "unresolved"),
+            ({"jobs": {"publish": {"steps": [
+                {"run": "gh release upload v1 file --repo other/tool"}]}}}, "unresolved"),
             ({"jobs": {"npm": github_npm, "nuget": github_nuget}}, "github"),
             ({"jobs": {"npm": npm, "nuget": nuget}}, "public"),
             ({"jobs": {"github": github_npm, "npm": npm, "nuget": github_nuget}}, "mixed"),
@@ -1659,6 +1668,12 @@ jobs:
                                          {"github_packages_npm", "github_packages_nuget"})
                     if outcome == "github":
                         self.assertEqual(findings["common.live_registry_verification"], "PASS")
+                elif outcome == "current release":
+                    self.assertEqual(
+                        [(item["artifact_type"], item["registry"], item["package_or_image_name"])
+                         for item in actual["destinations"]],
+                        [("github_release_binary", "github.com", "owner/tool")],
+                    )
                 elif outcome == "found":
                     contents.assert_called_once_with("GET", endpoint)
                     registry.assert_called_once_with("https://registry.npmjs.org/@group%2Fworkbench")

@@ -231,6 +231,15 @@ def _publication_identities(
             flags[key] = value if separator else next(iter(args[index + 1:index + 2]), "")
     if kind in {"github_release_binary", "github_pages_site"}:
         target = options.get("repository") or flags.get("--repo") or flags.get("-R") or variables.get("GH_REPO") or repository
+        # GitHub supplies the caller's owner/name, including in reusable workflows.
+        # shlex removes quoting, so require an expandable shell token in the original text.
+        if (
+            kind == "github_release_binary"
+            and target == flags.get("--repo") == "$GITHUB_REPOSITORY"
+            and "GITHUB_REPOSITORY" not in variables
+            and re.search(r'(?:^|\s)--repo(?:=|\s+)(?:"\$GITHUB_REPOSITORY"|\$GITHUB_REPOSITORY)(?=\s|$)', arguments)
+        ):
+            target = repository
         if str(target).casefold() != repository.casefold():
             return []
         return [(kind, "github.com", repository)]
