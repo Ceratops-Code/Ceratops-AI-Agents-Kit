@@ -149,3 +149,10 @@ jobs:
             fi
             gh release edit "$tag" --draft=false
           fi
+      - name: Check GitHub's signed record of the published summary
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: gh release verify "v$RELEASE_VERSION" --repo "$GH_REPO"

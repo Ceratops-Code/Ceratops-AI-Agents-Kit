@@ -37,6 +37,10 @@ def test_release_uses_check_results(tmp_path: pathlib.Path) -> None:
     assert workflow["permissions"] == {"contents": "read"}
     assert publish["needs"] == "release-checks" and "if" not in publish
     assert publish["permissions"] == {"contents": "write"}
+    publish_step, attestation_step = publish["steps"][-2:]
+    assert "if" not in attestation_step and "continue-on-error" not in attestation_step
+    assert attestation_step["env"]["GH_REPO"] == "${{ github.repository }}"
+    assert attestation_step["env"]["RELEASE_VERSION"] == "${{ inputs.version }}"
     upload = checks["steps"][-1]["with"]
     assert upload["path"] == ".ceratops/check_summary.json"
     assert publish["steps"][0]["with"]["name"] == upload["name"]
@@ -105,6 +109,9 @@ case "$1 $2" in
     [[ "$3" == v1.2.3 && "$4" == --draft=false && -f asset ]]
     echo false > release
     echo publish >> effects ;;
+  "release verify")
+    [[ "$3" == v1.2.3 && "$4" == --repo && "$5" == fixture/repo && "$(cat release)" == false && -f asset ]]
+    if [[ "$INTERRUPT" == bad-attestation ]]; then exit 74; fi ;;
   *) printf 'Unexpected gh command: %s\\n' "$*" >&2; exit 1 ;;
 esac
 """,
@@ -112,7 +119,8 @@ esac
     )
     gh.chmod(0o755)
     command = [bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-s"]
-    script = 'export PATH="$PWD/../bin:/usr/bin:$PATH"\n' + publish["steps"][-1]["run"]
+    script = 'export PATH="$PWD/../bin:/usr/bin:$PATH"\n' + publish_step["run"]
+    attestation = 'export PATH="$PWD/../bin:/usr/bin:$PATH"\n' + attestation_step["run"]
     source = "a" * 40
     summary = b'{"checks":[{"status":"passed"}]}\n'
     environment = {**os.environ, "GH_REPO": "fixture/repo", "RELEASE_SOURCE": source,
@@ -135,6 +143,10 @@ esac
             attempt = subprocess.run(command, cwd=directory, env={**environment, "INTERRUPT": ""},
                                      input=script, text=True, capture_output=True, check=False)
             assert attempt.returncode == 0, attempt.stdout + attempt.stderr
+            for failure, expected in (("bad-attestation", 74), ("", 0)):
+                checked = subprocess.run(command, cwd=directory, env={**environment, "INTERRUPT": failure},
+                                         input=attestation, text=True, capture_output=True, check=False)
+                assert checked.returncode == expected, checked.stdout + checked.stderr
             assert (directory / "asset").read_bytes() == summary
             assert (directory / "tag").read_text(encoding="utf-8").strip() == source
             assert (directory / "release").read_text(encoding="utf-8").strip() == "false"

@@ -1015,6 +1015,8 @@ Start Release in GitHub Actions for a final version and a commit on main.
 The Ubuntu suite can reuse matching passes from an immutable GitHub release
 whose tag the tested commit contains. A passing suite allows GitHub to tag
 the tested commit and attach `check_summary.json` to the published release.
+The workflow checks GitHub's signed release record after publication, including
+when it resumes a release that already has the summary.
 The temporary Actions artifact expires after seven days. Release cleanup
 keeps the newest published release with a check summary regardless of age.
 
