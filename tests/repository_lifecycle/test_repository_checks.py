@@ -514,6 +514,7 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
     custom = "      - name: Repository custom check\n        run: echo custom\n"
     # Refresh an older generated workflow, including its former unguarded job.
     old = current.replace("on:\n", "on:\n  push:\n", 1)
+    old = old.replace("branches: [main]", "branches: [main, integ]").replace("name: validate-repository", "name: old")
     start = old.index("    if: >-")
     old = old[:start] + old[old.index("    runs-on:", start):]
     old = old.replace("    steps:\n", "    steps:\n      - name: Check pull request source for main\n"
@@ -524,6 +525,9 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
         result = run_compatibility_engine(REPOSITORY_LIFECYCLE_SCRIPTS, "apply", "--target-repo-root", str(repo))
         assert result.returncode == 0, result.stdout + result.stderr
         updated = workflow.read_text()
+        refreshed_jobs = yaml.safe_load(updated)["jobs"]
+        assert refreshed_jobs["repository-checks"]["name"] == "validate-repository"
+        assert yaml.safe_load(updated)[True]["pull_request"]["branches"] == ["main"]
         assert not any(step.get("name") == "Check pull request source for main" for step in
                        yaml.safe_load(updated)["jobs"]["repository-checks"]["steps"])
         assessment = collector.assess_workflow_triggers({path_in_repo: updated}, "example/project", "main")
@@ -627,6 +631,24 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
     second = run_compatibility_engine(REPOSITORY_LIFECYCLE_SCRIPTS, "apply", "--target-repo-root", str(repo))
     assert second.returncode == 0, second.stdout + second.stderr
     assert workflow.read_bytes() == refreshed
+
+    for trigger, expected_filter in (
+        ("pull_request:", {"branches": ["main"]}),
+        ("pull_request: {branches: [main, integ, dev]}", {"branches": ["main", "dev"]}),
+        ("pull_request: {branches: ['**']}", {"branches": ["**", "!integ"]}),
+        ("pull_request: {branches-ignore: [dev]}", {"branches-ignore": ["dev", "integ"]}),
+        ("pull_request_target: {branches: [main, integ]}", {"branches": ["main"]}),
+    ):
+        event = trigger.split(":")[0]
+        source = f"on:\n  {trigger}\n  workflow_dispatch:\njobs:\n  repository-checks:\n    runs-on: ubuntu-latest\n    steps: [{{run: test}}]\n"
+        workflow.write_text(source, encoding="utf-8")
+        updated = generator.repository_workflow(repo, [], markdown_files={}, sdlc={})
+        assert updated is not None
+        payload = yaml.safe_load(updated)
+        assert payload[True] == {event: expected_filter, "workflow_dispatch": None}
+        assert payload["jobs"]["repository-checks"]["name"] == "validate-repository"
+        workflow.write_bytes(updated.encode())
+        assert generator.repository_workflow(repo, [], markdown_files={}, sdlc={}) is None
 
     # Push alone must never turn a pre-existing publisher into an automated PR
     # job when the narrow refresh adds its own PR check. It stays dispatchable.

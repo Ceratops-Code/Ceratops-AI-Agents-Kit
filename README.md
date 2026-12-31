@@ -211,6 +211,12 @@ a declared event produces a finding. Evaluate-mode denials are informational.
 Organization checks inspect the policies themselves. Each repository checks
 inherited restrictions against its own workflows. No caller settings are needed.
 
+The repository check job uses the ID `repository-checks` and the GitHub name
+`validate-repository`. A multi-OS job adds the operating system in parentheses.
+GitHub PR checks target `main`. The audit reports jobs that can start on a PR
+to `integ`, including workflows with no branch filter. Local promotion still
+runs the checks before advancing `integ`.
+
 For each ruleset that gates a default-branch merge, including on a fork, the
 check looks for a pull-request-only bypass for the organization administrator
 or, on a personal repository, the owner or administrator role. A plan that

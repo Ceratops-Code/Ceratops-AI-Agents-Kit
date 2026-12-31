@@ -659,7 +659,19 @@
       "id": "actions.pull_request_workflow_policy",
       "kind": "api_composite",
       "applies_when": "repo.archived == false",
+      "collection": {
+        "repository_check_name": "validate-repository",
+        "excluded_pr_target": "integ"
+      },
       "assertions": [
+        {
+          "path": "/repository/actions/pr_workflows/invalid_check_names",
+          "operator": "empty"
+        },
+        {
+          "path": "/repository/actions/pr_workflows/excluded_target_jobs",
+          "operator": "empty"
+        },
         {
           "path": "/repository/actions/pr_workflows/push",
           "operator": "empty"

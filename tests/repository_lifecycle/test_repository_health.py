@@ -165,6 +165,33 @@ class RepositoryHealthTests(unittest.TestCase):
                     self.assertEqual(bool(errors), not (configuration_only and workflow))
 
         filename = ".github/workflows/test.yml"
+        policy = next(item["collection"] for item in contract["checks"]
+                      if item["id"] == "actions.pull_request_workflow_policy")
+        for trigger, starts_on_integ in (
+            ("pull_request", True), ("pull_request: {branches: [main, integ]}", True),
+            ("pull_request: {branches: ['**', '!integ']}", False),
+            ("pull_request: {branches-ignore: [integ]}", False),
+            ("pull_request: {branches: [main]}", False),
+            ("pull_request_target: {branches: [integ]}", True),
+            ("workflow_dispatch", False),
+        ):
+            header = f"on:\n  {trigger}" if ":" in trigger else f"on: {trigger}"
+            source = f"{header}\njobs:\n  repository-checks:\n    name: wrong\n    runs-on: ubuntu-latest\n"
+            result = assess_workflow_triggers({filename: source}, "owner/repo", "main", policy=policy)
+            self.assertEqual(bool(result["excluded_target_jobs"]), starts_on_integ, trigger)
+            self.assertIn("expected validate-repository, found wrong", result["invalid_check_names"][0])
+            gated = source.replace("name: wrong", "name: validate-repository\n    if: github.base_ref == 'main'")
+            result = assess_workflow_triggers({filename: gated}, "owner/repo", "main", policy=policy)
+            self.assertEqual(result["excluded_target_jobs"] + result["invalid_check_names"], [])
+        matrix = """on: pull_request
+jobs:
+  repository-checks:
+    name: validate-repository (${{ matrix.os }})
+    strategy: {matrix: {os: [ubuntu-latest, windows-latest]}}
+    if: github.base_ref == 'main'
+"""
+        result = assess_workflow_triggers({filename: matrix}, "owner/repo", "main", policy=policy)
+        self.assertEqual(result["invalid_check_names"], [])
         authors = ("dependabot", "dependabot[bot]", "renovate", "renovate[bot]")
         author_guard = "!contains(fromJSON('" + json.dumps(authors) + "'), github.event.pull_request.user.login)"
         for header in ("on: push", "'on': [push, pull_request]", '"on": {push: {tags: ["v*"]}}',
@@ -238,7 +265,7 @@ class RepositoryHealthTests(unittest.TestCase):
         )
         api = "/repos/owner/repo"
         tree = {"tree": [{"type": "blob", "path": filename, "sha": "1" * 40}], "truncated": False}
-        ci_workflow = ("on: pull_request\njobs:\n  repository-checks:\n"
+        ci_workflow = ("on: pull_request\njobs:\n  repository-checks:\n    name: validate-repository\n"
                   "    if: github.head_ref == 'integ' && github.base_ref == 'main' && "
                   f"github.event.pull_request.head.repo.full_name == github.repository && {author_guard}\n"
                   "    runs-on: ubuntu-latest\n    steps: [{run: test}]\n")
@@ -276,7 +303,7 @@ class RepositoryHealthTests(unittest.TestCase):
             (ApiResult(False, "GET", "setup", status=403, message="Resource not accessible by integration"), False, True),
         ):
             fetched[("GET", api + "/code-scanning/default-setup")] = setup
-            release_workflow = "on: {push: {tags: ['v*']}, pull_request: {branches: [dev]}}\n" + job
+            release_workflow = "on: {push: {tags: ['v*']}, pull_request: {branches: [integ]}}\n" + job
             release_blob = ApiResult(True, "GET", "blob", {"encoding": "base64",
                                      "content": base64.b64encode(release_workflow.encode()).decode()})
             release_tree = {"tree": [{"type": "blob", "path": filename, "sha": "2" * 40}]}
@@ -284,6 +311,8 @@ class RepositoryHealthTests(unittest.TestCase):
                                    side_effect=[blob, ApiResult(True, "GET", "release tree", release_tree), release_blob]):
                 state = collect_repository(fetched, dict(parameters), {"texts": {}, "files": []}, workflows_only)
             observed = state["actions"]["pr_workflows"]
+            self.assertTrue(any(item.startswith("integ:") and "into integ" in item
+                                for item in observed["excluded_target_jobs"]))
             for key in ("push", "bot_jobs"):
                 self.assertTrue(any(item.startswith("integ:") for item in observed[key]))
                 self.assertEqual(any("GitHub-managed CodeQL" in item for item in observed[key]), violates)

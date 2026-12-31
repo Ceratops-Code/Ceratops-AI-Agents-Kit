@@ -493,6 +493,48 @@ def repository_workflow(
         else:
             entries = []
         names = {name for name, _, _ in entries}
+        pr_filters = defaults.get("on", defaults.get(True))["pull_request"]
+        # Refresh the trigger as well as the job guard. Otherwise existing
+        # unfiltered workflows can still start custom jobs on PRs to integ.
+        current = yaml.safe_load(previous)
+        triggers = current.get("on", current.get(True))
+        for event, key, value in entries:
+            if event not in {"pull_request", "pull_request_target"}:
+                continue
+            filters = triggers[event] if isinstance(triggers, dict) else None
+            config = dict(filters) if isinstance(filters, dict) else {}
+            branches = config.get("branches")
+            if branches:
+                # Never widen a custom trigger to main. A final negative
+                # pattern also excludes integ from earlier wildcard matches.
+                if not any(branch == "integ" or "*" in branch or "?" in branch for branch in branches):
+                    continue
+                if branches[-1] == "!integ":
+                    continue
+                allowed_branches = [branch for branch in branches if branch != "integ"]
+                if not any(not branch.startswith("!") for branch in allowed_branches):
+                    raise RuntimeError(f"{event} targets only integ; remove the obsolete trigger before refreshing")
+                if any("*" in branch or "?" in branch for branch in allowed_branches):
+                    allowed_branches.append("!integ")
+                config["branches"] = allowed_branches
+            elif "branches-ignore" in config:
+                if "integ" in config["branches-ignore"]:
+                    continue
+                config["branches-ignore"] = [*config["branches-ignore"], "integ"]
+            else:
+                config["branches"] = pr_filters["branches"]
+            if isinstance(events, yaml.MappingNode):
+                replacement = yaml.safe_dump(config, default_flow_style=True, sort_keys=False, width=4096).strip()
+                start, stop = key.end_mark.index, value.end_mark.index
+                if value.end_mark.line > key.end_mark.line:
+                    stop -= value.end_mark.column
+                    replacement += newline
+                edits.append((start, stop, ": " + replacement))
+            elif "push" not in names:
+                event_config = {name: pr_filters if name in {"pull_request", "pull_request_target"} else None
+                                for name, _, _ in entries}
+                replacement = yaml.safe_dump(event_config, default_flow_style=True, sort_keys=False, width=4096).strip()
+                edits.append((events.start_mark.index, events.end_mark.index, replacement))
         adds_pr = False
         if events is not None and "push" in names:
             names.remove("push")
@@ -500,9 +542,11 @@ def repository_workflow(
                 "repository-checks" in managed_jobs
                 or ("dependency-configuration" in managed_jobs or dependency_policy_only) and not central_renovate
             )
-            pr_filters = defaults.get("on", defaults.get(True))["pull_request"]
-            if not names or (adds_pr and isinstance(events, yaml.SequenceNode)):
+            if not names or (isinstance(events, yaml.SequenceNode) and (adds_pr or names & PR_PAYLOAD_EVENTS)):
                 remaining = {name: None for name, _, _ in entries if name != "push"}
+                for event in ("pull_request", "pull_request_target"):
+                    if event in remaining:
+                        remaining[event] = pr_filters
                 # A custom publisher that used push alone remains available
                 # for manual invocation without ever publishing on a new PR.
                 has_custom_jobs = any(key.value not in managed_jobs for key, _ in jobs)
@@ -563,6 +607,12 @@ def repository_workflow(
                 if not pulls and "workflow_call" not in names:
                     continue
                 fields = {key.value: val for key, val in job.value}
+                display = fields.get("name")
+                expected = defaults["jobs"]["repository-checks"]["name"]
+                if name.value == "repository-checks":
+                    if (isinstance(display, yaml.ScalarNode) and display.value != expected
+                            and "matrix.os" not in display.value):
+                        edits.append((display.start_mark.index, display.end_mark.index, expected))
                 old_if = fields.get("if")
                 if not job.value or (old_if is not None and not isinstance(old_if, yaml.ScalarNode)):
                     raise RuntimeError(f"Cannot update the job condition in {name.value}: expected a scalar condition")
@@ -594,12 +644,16 @@ def repository_workflow(
                     condition = f"({existing}) && ({policy})"
                 else:
                     condition = policy
-                if old_if is None:
+                missing_name = name.value == "repository-checks" and display is None
+                if old_if is None or missing_name:
                     first_key = job.value[0][0]
                     indent = " " * first_key.start_mark.column
-                    edits.append((first_key.start_mark.index, first_key.start_mark.index,
-                                  "if: " + json.dumps(condition) + (", " if job.flow_style else newline + indent)))
-                elif isinstance(old_if, yaml.ScalarNode):
+                    separator = ", " if job.flow_style else newline + indent
+                    prefix = f"name: {expected}" + separator if missing_name else ""
+                    if old_if is None:
+                        prefix += "if: " + json.dumps(condition) + separator
+                    edits.append((first_key.start_mark.index, first_key.start_mark.index, prefix))
+                if isinstance(old_if, yaml.ScalarNode):
                     if original_condition != condition:
                         previous_token = previous[old_if.start_mark.index:old_if.end_mark.index]
                         trailing = newline if previous_token.endswith("\n") else ""

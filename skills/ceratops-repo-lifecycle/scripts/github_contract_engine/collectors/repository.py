@@ -1330,6 +1330,8 @@ def collect_repository(
     # Read the branch definitions that GitHub actually uses, including repositories
     # with no local checkout. Equal blobs on main and integ are read once.
     workflow_policy: dict[str, list[str]] = {}
+    checks = {rule["id"]: rule for rule in rules}
+    pr_policy = checks.get("actions.pull_request_workflow_policy", {}).get("collection", {})
     default_workflows: dict[str, str] | None = None
     default_setup = _result(
         fetched, "/repos/${owner}/${repo}/code-scanning/default-setup", parameters
@@ -1422,7 +1424,7 @@ def collect_repository(
                 default_workflows = files
             if not (check_prs or check_events):
                 continue
-            assessed = assess_workflow_triggers(files, slug, default_branch)
+            assessed = assess_workflow_triggers(files, slug, default_branch, policy=pr_policy)
             for path, triggers in assessed.pop("workflow_events").items():
                 event_requirements.setdefault(path, set()).update(triggers)
             event_errors.extend(f"{branch}: {error}" for error in assessed.pop("event_errors"))
@@ -1436,7 +1438,8 @@ def collect_repository(
                 workflow_policy.setdefault("unknown", []).append(
                     f"{branch}: eligible jobs found, but the repository’s full check job could not be identified"
                 )
-        for key in ("push", "bot_jobs", "unknown", "missing_combined", "ineligible_ci"):
+        for key in ("push", "bot_jobs", "unknown", "missing_combined", "ineligible_ci",
+                    "invalid_check_names", "excluded_target_jobs"):
             workflow_policy.setdefault(key, [])
 
     event_policies: dict[str, Any] = {"applicable": False}
@@ -1612,7 +1615,6 @@ def collect_repository(
     tags = _items(
         _result(fetched, "/repos/${owner}/${repo}/tags?per_page=100", parameters).data
     )
-    checks = {rule["id"]: rule for rule in rules}
     stale_expected = {
         key: checks.get(key, {}).get("collection", {})
         for key in (
