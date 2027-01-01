@@ -660,10 +660,20 @@
       "kind": "api_composite",
       "applies_when": "repo.archived == false",
       "collection": {
+        "repository_workflow_title": "Validate",
+        "repository_check_job_id": "repository-checks",
         "repository_check_name": "validate-repository",
         "excluded_pr_target": "integ"
       },
       "assertions": [
+        {
+          "path": "/repository/actions/pr_workflows/invalid_workflow_titles",
+          "operator": "empty"
+        },
+        {
+          "path": "/repository/actions/pr_workflows/invalid_check_job_ids",
+          "operator": "empty"
+        },
         {
           "path": "/repository/actions/pr_workflows/invalid_check_names",
           "operator": "empty"

@@ -34,8 +34,10 @@ def assess_workflow_triggers(
     """
     findings: dict[str, set[str]] = {key: set() for key in (
         "push", "bot_jobs", "unknown", "combined_jobs", "full_check_jobs", "ineligible_ci",
-        "invalid_check_names", "excluded_target_jobs",
+        "invalid_workflow_titles", "invalid_check_job_ids", "invalid_check_names", "excluded_target_jobs",
     )}
+    expected_title = (policy or {}).get("repository_workflow_title")
+    check_id = (policy or {}).get("repository_check_job_id", "repository-checks")
     expected_name = (policy or {}).get("repository_check_name")
     excluded_target = (policy or {}).get("excluded_pr_target")
     workflow_events: dict[str, list[str]] = {}
@@ -67,16 +69,23 @@ def assess_workflow_triggers(
         if "push" in events:
             findings["push"].add(name)
         jobs_by_path[name] = doc["jobs"]
-        check = doc["jobs"].get("repository-checks")
+        check = doc["jobs"].get(check_id)
+        if expected_title and (name == ".github/workflows/validate.yml" or check_id in doc["jobs"]):
+            title = doc.get("name", "<missing>")
+            if title != expected_title:
+                findings["invalid_workflow_titles"].add(f"{name}: expected {expected_title}, found {title}")
+            if not isinstance(check, dict):
+                observed_ids = ", ".join(sorted(map(str, doc["jobs"]))) or "<missing>"
+                findings["invalid_check_job_ids"].add(f"{name}: expected {check_id}, found {observed_ids}")
         if expected_name and isinstance(check, dict):
-            display = check.get("name", "repository-checks")
+            display = check.get("name", check_id)
             matrix = (check.get("strategy") or {}).get("matrix") if isinstance(check.get("strategy"), dict) else None
             # The two required OS checks need distinct GitHub status names.
             os_matrix = isinstance(matrix, dict) and isinstance(matrix.get("os"), list) and len(matrix["os"]) > 1
             required_name = expected_name + " (${{ matrix.os }})" if os_matrix else expected_name
             if display != required_name:
                 findings["invalid_check_names"].add(
-                    f"{name} / repository-checks: expected {required_name}, found {display}"
+                    f"{name} / {check_id}: expected {required_name}, found {display}"
                 )
         if "workflow_call" in events:
             reusable_workflows.add(name)
@@ -240,8 +249,7 @@ def assess_workflow_triggers(
                 else:
                     findings["unknown"].add(f"{label}{subject}: {expression}")
                 continue
-            full_check = (job_name == "repository-checks" or job.get("name") == "repository-checks"
-                          or any(caller_job == "repository-checks" for _, caller_job in chain))
+            full_check = job_name == check_id or any(caller_job == check_id for _, caller_job in chain)
             if not decision:
                 if combined and full_check:
                     findings["unknown"].add(f"{label}: the repository check is disabled on the combined PR")
@@ -260,7 +268,7 @@ def assess_workflow_triggers(
             if isinstance(called, str):
                 parents = {parent for parent, _ in chain} | {name}
                 if called.startswith("./") and called[2:] in reusable_workflows and called[2:] not in parents:
-                    hop = (name, "repository-checks" if full_check else str(job_name))
+                    hop = (name, check_id if full_check else str(job_name))
                     scenarios.append((called[2:], event, base, author, actor, rerunner, (*chain, hop)))
                 else:
                     findings["unknown"].add(f"{label}: reusable workflow {called} requires review")

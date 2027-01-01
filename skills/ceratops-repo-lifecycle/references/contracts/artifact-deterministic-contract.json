@@ -1675,6 +1675,11 @@
       "applies_when": "artifact_type intersects github_release_binary,generic_binary_archive,installer_or_cli_binary && (workflow_emits_attestation_or_provenance == true || immutable_release_detected == true)",
       "assertions": [
         {
+          "path": "/repository/release_assets/workflows_missing_attestation",
+          "operator": "empty",
+          "level": "WARN"
+        },
+        {
           "path": "/artifact/workflows/verification_command_detected",
           "operator": "equal",
           "expected": true,

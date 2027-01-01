@@ -167,6 +167,19 @@ class RepositoryHealthTests(unittest.TestCase):
         filename = ".github/workflows/test.yml"
         policy = next(item["collection"] for item in contract["checks"]
                       if item["id"] == "actions.pull_request_workflow_policy")
+        workflow_path = ".github/workflows/validate.yml"
+        standard = ("name: Validate\non: pull_request\njobs:\n  repository-checks:\n"
+                    "    name: validate-repository\n    runs-on: ubuntu-latest\n")
+        for title, job_id in (("Validate", "repository-checks"), ("Repository checks", "repository-checks"),
+                              ("Validate", "repo-check"), ("Renovate configuration", "validate-repository")):
+            source = standard.replace("name: Validate", f"name: {title}").replace("repository-checks:", f"{job_id}:")
+            result = assess_workflow_triggers({workflow_path: source}, "owner/repo", "main", policy=policy)
+            self.assertEqual(bool(result["invalid_workflow_titles"]), title != "Validate")
+            self.assertEqual(bool(result["invalid_check_job_ids"]), job_id != "repository-checks")
+            self.assertEqual(bool(result["full_check_jobs"]), job_id == "repository-checks")
+        unrelated = "name: Release\non: workflow_dispatch\njobs: {publish: {runs-on: ubuntu-latest}}"
+        result = assess_workflow_triggers({".github/workflows/release.yml": unrelated}, "owner/repo", "main", policy=policy)
+        self.assertEqual(result["invalid_workflow_titles"] + result["invalid_check_job_ids"], [])
         for trigger, starts_on_integ in (
             ("pull_request", True), ("pull_request: {branches: [main, integ]}", True),
             ("pull_request: {branches: ['**', '!integ']}", False),
@@ -265,7 +278,7 @@ jobs:
         )
         api = "/repos/owner/repo"
         tree = {"tree": [{"type": "blob", "path": filename, "sha": "1" * 40}], "truncated": False}
-        ci_workflow = ("on: pull_request\njobs:\n  repository-checks:\n    name: validate-repository\n"
+        ci_workflow = ("name: Validate\non: pull_request\njobs:\n  repository-checks:\n    name: validate-repository\n"
                   "    if: github.head_ref == 'integ' && github.base_ref == 'main' && "
                   f"github.event.pull_request.head.repo.full_name == github.repository && {author_guard}\n"
                   "    runs-on: ubuntu-latest\n    steps: [{run: test}]\n")
@@ -759,6 +772,8 @@ jobs:
         # local checkout tells a different story. No per-tag requests are needed.
         release_script = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         path = ".github/workflows/release.yml"
+        from github_contract_engine.collectors.repository import collect_release_assets
+        self.assertEqual(collect_release_assets([], workflows={path: release_script})["workflows_missing_attestation"], [])
         repo_url = "/repos/Ceratops-Code/example"
         tree_url = repo_url + "/git/trees/main?recursive=1"
         inventory_url = repo_url + "/releases?per_page=100"

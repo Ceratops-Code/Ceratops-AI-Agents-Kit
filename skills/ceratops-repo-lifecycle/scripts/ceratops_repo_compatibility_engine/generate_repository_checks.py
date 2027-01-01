@@ -462,7 +462,9 @@ def repository_workflow(
         "__RENOVATE_SCHEDULE__", json.dumps(maintenance["renovate_expected_settings"]["schedule"]),
     )
     defaults = yaml.safe_load(template)
-    managed_if = defaults["jobs"]["repository-checks"]["if"]
+    check_id = next(iter(defaults["jobs"]))
+    check_defaults = defaults["jobs"][check_id]
+    managed_if = check_defaults["if"]
     managed_event_condition = managed_if
     begin = "      # Begin generated repository steps"
     end = "      # End generated repository steps"
@@ -476,13 +478,73 @@ def repository_workflow(
         roots = {key.value: value for key, value in document.value}
         jobs_node = roots.get("jobs")
         jobs = jobs_node.value if isinstance(jobs_node, yaml.MappingNode) else []
+        edits: list[tuple[int, int, str]] = []
+        title = roots.get("name")
+        # Identify the existing check before editing references. A custom
+        # publishing job must never become the repository check by position.
+        candidates = []
+        for key, job in jobs:
+            if not isinstance(job, yaml.MappingNode):
+                continue
+            properties = {field.value: value for field, value in job.value}
+            label = properties.get("name")
+            job_source = previous[job.start_mark.index:job.end_mark.index]
+            if (key.value == check_id or begin in job_source and end in job_source
+                    or isinstance(label, yaml.ScalarNode) and label.value in {
+                        check_defaults["name"], check_defaults["name"] + " (${{ matrix.os }})",
+                    } or key.value in {"validate-repository", "repo-check"}):
+                candidates.append(key)
+        if len(candidates) > 1:
+            raise RuntimeError("Multiple jobs match the repository check; choose a single job before refresh")
+        if candidates and candidates[0].value != check_id:
+            old_key = candidates[0]
+            old_id = old_key.value
+            replacements = [(old_key.start_mark.index, old_key.end_mark.index, check_id)]
+            for _, job in jobs:
+                if not isinstance(job, yaml.MappingNode):
+                    continue
+                for field, value in job.value:
+                    if field.value != "needs":
+                        continue
+                    dependencies = value.value if isinstance(value, yaml.SequenceNode) else [value]
+                    for dependency in dependencies:
+                        if isinstance(dependency, yaml.ScalarNode) and dependency.value == old_id:
+                            replacements.append((dependency.start_mark.index, dependency.end_mark.index, check_id))
+            # Rewrite GitHub context references in scalar values, excluding comments.
+            reference = re.compile(r"\b(needs|jobs)(?:\." + re.escape(old_id)
+                                   + r"(?![\w-])|\[['\"]" + re.escape(old_id) + r"['\"]\])")
+            for token in yaml.scan(previous):
+                if not isinstance(token, yaml.ScalarToken) or old_id not in token.value:
+                    continue
+                start, stop = token.start_mark.index, token.end_mark.index
+                raw = previous[start:stop]
+                updated = reference.sub(r"\1." + check_id, raw)
+                if updated != raw:
+                    replacements.append((start, stop, updated))
+            for start, stop, value in sorted(set(replacements), reverse=True):
+                previous = previous[:start] + value + previous[stop:]
+            # All remaining edits use the updated document's offsets.
+            document = yaml.compose(previous)
+            if not isinstance(document, yaml.MappingNode):
+                raise RuntimeError("The renamed workflow must be a mapping")
+            roots = {key.value: value for key, value in document.value}
+            jobs_node = roots["jobs"]
+            jobs = jobs_node.value if isinstance(jobs_node, yaml.MappingNode) else []
+        title = roots.get("name")
+        if title is None:
+            start = document.start_mark.index + int(bool(document.flow_style))
+            separator = ", " if document.flow_style else newline
+            edits.append((start, start, f"name: {defaults['name']}" + separator))
+        elif not isinstance(title, yaml.ScalarNode):
+            raise RuntimeError("The workflow title must be a scalar")
+        elif title.value != defaults["name"]:
+            edits.append((title.start_mark.index, title.end_mark.index, defaults["name"]))
         managed_jobs = set()
         for key, job in jobs:
             job_source = previous[job.start_mark.index:job.end_mark.index]
-            if ((key.value == "repository-checks" and begin in job_source and end in job_source)
+            if ((key.value == check_id and begin in job_source and end in job_source)
                     or (key.value == "dependency-configuration" and "id: renovate_node" in job_source)):
                 managed_jobs.add(key.value)
-        edits: list[tuple[int, int, str]] = []
         events = roots.get("on")
         if isinstance(events, yaml.MappingNode):
             entries = [(key.value, key, value) for key, value in events.value]
@@ -539,7 +601,7 @@ def repository_workflow(
         if events is not None and "push" in names:
             names.remove("push")
             adds_pr = "pull_request" not in names and (
-                "repository-checks" in managed_jobs
+                check_id in managed_jobs
                 or ("dependency-configuration" in managed_jobs or dependency_policy_only) and not central_renovate
             )
             if not names or (isinstance(events, yaml.SequenceNode) and (adds_pr or names & PR_PAYLOAD_EVENTS)):
@@ -608,11 +670,14 @@ def repository_workflow(
                     continue
                 fields = {key.value: val for key, val in job.value}
                 display = fields.get("name")
-                expected = defaults["jobs"]["repository-checks"]["name"]
-                if name.value == "repository-checks":
-                    if (isinstance(display, yaml.ScalarNode) and display.value != expected
-                            and "matrix.os" not in display.value):
-                        edits.append((display.start_mark.index, display.end_mark.index, expected))
+                expected = check_defaults["name"]
+                if name.value == check_id:
+                    strategy = current["jobs"][check_id].get("strategy") or {}
+                    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+                    if isinstance(matrix, dict) and isinstance(matrix.get("os"), list) and len(matrix["os"]) > 1:
+                        expected += " (${{ matrix.os }})"
+                    if isinstance(display, yaml.ScalarNode) and display.value != expected:
+                        edits.append((display.start_mark.index, display.end_mark.index, json.dumps(expected)))
                 old_if = fields.get("if")
                 if not job.value or (old_if is not None and not isinstance(old_if, yaml.ScalarNode)):
                     raise RuntimeError(f"Cannot update the job condition in {name.value}: expected a scalar condition")
@@ -644,7 +709,7 @@ def repository_workflow(
                     condition = f"({existing}) && ({policy})"
                 else:
                     condition = policy
-                missing_name = name.value == "repository-checks" and display is None
+                missing_name = name.value == check_id and display is None
                 if old_if is None or missing_name:
                     first_key = job.value[0][0]
                     indent = " " * first_key.start_mark.column
@@ -658,7 +723,7 @@ def repository_workflow(
                         previous_token = previous[old_if.start_mark.index:old_if.end_mark.index]
                         trailing = newline if previous_token.endswith("\n") else ""
                         edits.append((old_if.start_mark.index, old_if.end_mark.index, json.dumps(condition) + trailing))
-                if managed and name.value == "repository-checks" and isinstance(fields.get("steps"), yaml.SequenceNode):
+                if managed and name.value == check_id and isinstance(fields.get("steps"), yaml.SequenceNode):
                     for step in fields["steps"].value:
                         if not isinstance(step, yaml.MappingNode):
                             continue

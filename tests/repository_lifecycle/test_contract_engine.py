@@ -1390,6 +1390,22 @@ class GHContractStateEngineTests(unittest.TestCase):
         self.assertEqual(artifact["identity"]["missing_types"], [])
 
     def test_release_attestation_verification_uses_workflow_or_immutability(self):
+        publish = {"run": "gh release create v1 bundle.zip"}
+        check = {"run": "gh release verify v1"}
+        for steps, expected_missing in (
+            ([publish, check], False),
+            ([{"run": "gh release create v1 bundle.zip\ngh release verify v1"}], False),
+            ([check, publish], True), ([publish, {"run": "gh release verify-asset v1 bundle.zip"}], True),
+            ([publish, {**check, "if": "always()"}], True),
+            ([publish, {**check, "continue-on-error": True}], True),
+            ([publish, {"run": "if ready; then\n  gh release verify v1\nfi"}], True),
+            ([publish, {"run": "# gh release verify v1"}], True),
+        ):
+            workflow = {"jobs": {"publish": {"steps": steps}, "unrelated": {"steps": [check]}}}
+            facts = collect_release_assets([], workflows={".github/workflows/release.yml": json.dumps(workflow)})
+            self.assertEqual(bool(facts["workflows_missing_attestation"]), expected_missing, steps)
+            if expected_missing:
+                self.assertIn("release.yml: publish", facts["workflows_missing_attestation"][0])
         rule = next(
             item
             for item in self.contracts["artifact"]["checks"]
