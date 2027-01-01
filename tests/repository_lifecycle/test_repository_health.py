@@ -178,7 +178,7 @@ class RepositoryHealthTests(unittest.TestCase):
             self.assertEqual(bool(result["invalid_check_job_ids"]), job_id != "repository-checks")
             self.assertEqual(bool(result["full_check_jobs"]), job_id == "repository-checks")
             self.assertEqual(bool(result["invalid_release_source_jobs"]), job_id == "repository-checks")
-        workflow = (REPO_ROOT / workflow_path).read_text(encoding="utf-8")
+        workflow_text = (REPO_ROOT / workflow_path).read_text(encoding="utf-8")
         for original, replacement, invalid in (
             ("", "", False),
             ("exit 1", "exit 0", True),
@@ -186,11 +186,11 @@ class RepositoryHealthTests(unittest.TestCase):
             ("github.event.pull_request.head.repo.full_name != github.repository", "false", True),
         ):
             result = assess_workflow_triggers(
-                {workflow_path: workflow.replace(original, replacement)}, "owner/repo", "main", policy=policy
+                {workflow_path: workflow_text.replace(original, replacement)}, "owner/repo", "main", policy=policy
             )
             self.assertEqual(bool(result["invalid_release_source_jobs"]), invalid)
             self.assertEqual(result["ineligible_ci"], [])
-        unsafe = workflow.replace("github.head_ref == 'integ' && ", "")
+        unsafe = workflow_text.replace("github.head_ref == 'integ' && ", "")
         result = assess_workflow_triggers({workflow_path: unsafe}, "owner/repo", "main", policy=policy)
         self.assertTrue(result["ineligible_ci"])
         unrelated = "name: Release\non: workflow_dispatch\njobs: {publish: {runs-on: ubuntu-latest}}"
@@ -289,14 +289,14 @@ jobs:
                    for item in rule.get("assertions", []))
         }
         create_checks = repo_subset_ids({"repo": contract, "code": code_contract}, "create")
-        self.assertIn("actions.pull_request_workflow_policy", create_checks["repo"])
+        self.assertIn("actions.pull_request_workflow_policy", create_checks["repo"] or set())
         selected = compose_desired_state(
             {"repo": str(contract_path)}, parameters,
             {"repo": branch_checks | {"actions.pull_request_workflow_policy"}},
         )
         api = "/repos/owner/repo"
         tree = {"tree": [{"type": "blob", "path": filename, "sha": "1" * 40}], "truncated": False}
-        ci_workflow = workflow
+        ci_workflow = workflow_text
         blob = ApiResult(True, "GET", "blob", {"encoding": "base64",
                          "content": base64.b64encode(ci_workflow.encode()).decode()})
         repo = {"archived": False, "fork": False, "visibility": "public", "default_branch": "main"}
@@ -901,18 +901,18 @@ jobs:
             (json.dumps({"jobs": {"publish": {"steps": [conditional]}}}), [], True, False),
             ("invalid: [", old, False, True), ("unreadable", old, False, True),
         )
-        for source, inventory, expect_missing, expect_unknown in cases:
+        for source, release_inventory, expect_missing, expect_unknown in cases:
             entries = [] if source is None else [{"path": path, "sha": "current", "type": "blob", "mode": "100644"}]
             fetched = {
                 ("GET", repo_url): ApiResult(True, "GET", repo_url, {"archived": False, "default_branch": "main"}),
                 ("GET", tree_url): ApiResult(True, "GET", tree_url, {"tree": entries}),
-                ("GET", inventory_url): ApiResult(True, "GET", inventory_url, inventory),
+                ("GET", inventory_url): ApiResult(True, "GET", inventory_url, release_inventory),
             }
             blob_url = repo_url + "/git/blobs/current"
             blob = ApiResult(source != "unreadable", "GET", blob_url, {"encoding": "base64",
                 "content": base64.b64encode((source or "").encode()).decode()}, message="unreadable")
             with (
-                self.subTest(source=(source or "")[:60], old_release=bool(inventory)),
+                self.subTest(source=(source or "")[:60], old_release=bool(release_inventory)),
                 mock.patch.object(observations, "_fetch_all", return_value=fetched),
                 mock.patch.object(observations, "collect_local_repository", return_value={
                     "files": [path], "texts": {path: release_script if expect_missing else missing}}),

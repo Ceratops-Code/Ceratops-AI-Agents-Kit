@@ -609,7 +609,7 @@ def repository_workflow(
                     stop -= value.end_mark.column
                     replacement += newline
                 edits.append((start, stop, ": " + replacement))
-            elif "push" not in names:
+            elif events is not None and "push" not in names:
                 event_config = {name: pr_filters if name in {"pull_request", "pull_request_target"} else None
                                 for name, _, _ in entries}
                 replacement = yaml.safe_dump(event_config, default_flow_style=True, sort_keys=False, width=4096).strip()
