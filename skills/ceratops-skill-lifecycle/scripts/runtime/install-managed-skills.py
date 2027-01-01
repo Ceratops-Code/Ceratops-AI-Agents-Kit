@@ -631,6 +631,7 @@ def runtime_inventory(runtime_root: pathlib.Path) -> dict[str, object]:
                 {
                     "installed_path": str(skill_dir.resolve()),
                     "skill": str(value["skill"]),
+                    "report": f"{skill_dir.name}.json",
                     "source_repository_root": str(
                         value["source_repository_root"]
                     ),

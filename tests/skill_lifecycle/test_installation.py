@@ -757,6 +757,7 @@ def test_runtime_inventory_lists_direct_manifests_and_malformed_blockers(
     assert inventory["managed"] == 2
     assert inventory["blocked"] == 1
     assert [item["skill"] for item in inventory["skills"]] == ["alpha-tool", "beta-tool"]
+    assert [item["report"] for item in inventory["skills"]] == ["alpha-tool.json", "beta-tool.json"]
     assert inventory["blockers"][0]["directory"] == "broken-tool"
     assert "unreadable runtime manifest" in inventory["blockers"][0]["errors"][0]
 
