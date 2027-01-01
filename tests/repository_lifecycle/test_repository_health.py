@@ -272,6 +272,8 @@ jobs:
             if any(item.get("path", "").startswith("/repository/protection_facts/")
                    for item in rule.get("assertions", []))
         }
+        create_checks = repo_subset_ids({"repo": contract, "code": code_contract}, "create")
+        self.assertIn("actions.pull_request_workflow_policy", create_checks["repo"])
         selected = compose_desired_state(
             {"repo": str(contract_path)}, parameters,
             {"repo": branch_checks | {"actions.pull_request_workflow_policy"}},
@@ -309,6 +311,17 @@ jobs:
         self.assertEqual({finding["level"] for finding in health_report["findings"]}, {"PASS"})
         self.assertEqual(state["actions"]["pr_workflows"]["unknown"], [])
         workflows_only = [r for r in selected["rules"] if r["id"] == "actions.pull_request_workflow_policy"]
+        # Initial publication reads the title from GitHub. An outdated title
+        # must fail even if the job and its separate display name are correct.
+        old_title = ci_workflow.replace("name: Validate", "name: Repository checks")
+        outdated = ApiResult(True, "GET", "blob", {"encoding": "base64",
+                             "content": base64.b64encode(old_title.encode()).decode()})
+        with mock.patch.object(sys.modules[collect_repository.__module__], "run_gh_api",
+                               side_effect=[outdated, ApiResult(True, "GET", "release tree", tree)]):
+            state = collect_repository(fetched, dict(parameters), {"texts": {}, "files": []}, workflows_only)
+        report = compare_states({"repo": repo, "repository": state}, {**selected, "rules": workflows_only})
+        self.assertTrue(any(finding["level"] == "ERROR" and finding["path"].endswith("/invalid_workflow_titles")
+                            for finding in report["findings"]))
         for setup, violates, unreadable in (
             (ApiResult(True, "GET", "setup", {"state": "configured"}), True, False),
             (ApiResult(False, "GET", "setup", status=403, message="Advanced Security must be enabled"), False, False),
