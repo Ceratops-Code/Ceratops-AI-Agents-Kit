@@ -479,7 +479,6 @@ def repository_workflow(
         jobs_node = roots.get("jobs")
         jobs = jobs_node.value if isinstance(jobs_node, yaml.MappingNode) else []
         edits: list[tuple[int, int, str]] = []
-        title = roots.get("name")
         # Identify the existing check before editing references. A custom
         # publishing job must never become the repository check by position.
         candidates = []
@@ -547,15 +546,17 @@ def repository_workflow(
             roots = {key.value: value for key, value in document.value}
             jobs_node = roots["jobs"]
             jobs = jobs_node.value if isinstance(jobs_node, yaml.MappingNode) else []
-        title = roots.get("name")
-        if title is None:
-            start = document.start_mark.index + int(bool(document.flow_style))
-            separator = ", " if document.flow_style else newline
-            edits.append((start, start, f"name: {defaults['name']}" + separator))
-        elif not isinstance(title, yaml.ScalarNode):
-            raise RuntimeError("The workflow title must be a scalar")
-        elif title.value != defaults["name"]:
-            edits.append((title.start_mark.index, title.end_mark.index, defaults["name"]))
+        # A custom workflow without a repository check keeps its own title.
+        if candidates:
+            title = roots.get("name")
+            if title is None:
+                start = document.start_mark.index + int(bool(document.flow_style))
+                separator = ", " if document.flow_style else newline
+                edits.append((start, start, f"name: {defaults['name']}" + separator))
+            elif not isinstance(title, yaml.ScalarNode):
+                raise RuntimeError("The workflow title must be a scalar")
+            elif title.value != defaults["name"]:
+                edits.append((title.start_mark.index, title.end_mark.index, defaults["name"]))
         managed_jobs = set()
         for key, job in jobs:
             job_source = previous[job.start_mark.index:job.end_mark.index]
