@@ -338,6 +338,7 @@
           "endpoint": "/repos/${owner}/${repo}/releases?per_page=100",
           "paginate": true,
           "covers_checks": [
+            "stale_state.tags",
             "stale_state.releases"
           ]
         },
@@ -346,7 +347,8 @@
           "endpoint": "/repos/${owner}/${repo}/tags?per_page=100",
           "paginate": true,
           "covers_checks": [
-            "stale_state.tags"
+            "stale_state.tags",
+            "stale_state.releases"
           ]
         },
         {
@@ -1113,7 +1115,7 @@
       "id": "stale_state.tags",
       "kind": "api",
       "endpoint": "/repos/${owner}/${repo}/tags?per_page=100",
-      "applies_when": "detected_external_artifact_count > 0",
+      "applies_when": "always",
       "assertions": [
         {
           "path": "/repository/stale/tags/candidates",

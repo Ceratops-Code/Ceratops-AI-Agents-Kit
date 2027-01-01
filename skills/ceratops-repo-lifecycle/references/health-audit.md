@@ -39,12 +39,11 @@ credential-bound fixes precisely.
 - Leave dependency maintenance to `dependency-maintenance` in single and
   batch audits. Exclude dependency-only checks from collection and repair.
   Keep CodeQL, unrelated parts of mixed findings and every coverage blocker.
-- Single and batch health audits discover publishers in the default branch's
-  workflow YAML, including called reusable workflows. The audit reads GitHub
-  Releases by full repository name and queries supported registries for the
-  declared package, published version and downloadable files. An unresolved
-  destination identifies the workflow, job and missing declaration. A failed
-  registry read leaves coverage blocked. A missing package is a separate finding.
+- Single and batch health audits compare GitHub tags with published releases
+  in the repository under review. A tag without a release is a review item.
+  A release without its tag is also a review item. Drafts stay separate.
+  A failed inventory read blocks the comparison. Publication planning owns
+  workflow destination checks.
   This inspection is read-only. The repository's release workflow owns publishing
   and can be dispatched through its SDLC action.
 - Report each `content.sdlc_migration` finding as an advisory proposal naming

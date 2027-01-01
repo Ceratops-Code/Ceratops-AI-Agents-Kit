@@ -680,7 +680,7 @@ jobs:
                     self.assertEqual(retained.read_text(encoding="utf-8"), "keep")
 
 
-    def test_health_discovers_published_registry_packages(self) -> None:
+    def test_health_compares_tags_with_published_releases(self) -> None:
         with mock.patch.object(sys, "path", [str(HEALTH_TARGETS_PATH.parent), *sys.path]):
             from github_contract_engine import repository_validator
             from github_contract_engine.collectors import registries
@@ -707,6 +707,77 @@ jobs:
         repo_url = "/repos/Ceratops-Code/example"
         tree_url = repo_url + "/git/trees/main?recursive=1"
         inventory_url = repo_url + "/releases?per_page=100"
+        tags_url = repo_url + "/tags?per_page=100"
+        health_args = [*args, "--check-id", "common.identity_contract",
+                       "--check-id", "stale_state.tags", "--check-id", "stale_state.releases"]
+        for check in ("stale_state.tags", "stale_state.releases"):
+            with (
+                self.subTest(check=check),
+                mock.patch.object(observations, "run_gh_api") as inventory,
+                mock.patch.object(repository_validator, "write_json") as report,
+            ):
+                inventory.side_effect = [
+                    ApiResult(True, "GET", repo_url, {"default_branch": "main", "archived": False}),
+                    ApiResult(True, "GET", inventory_url, [{"tag_name": "v1"}]),
+                    ApiResult(True, "GET", tags_url, [{"name": "v1"}]),
+                ]
+                repository_validator.main(["--repo", "Ceratops-Code/example", "--surface", "repo",
+                                           "--subset", "health", "--check-id", check, "--summary-json"])
+                self.assertEqual(inventory.call_args_list[1:], [
+                    mock.call("GET", inventory_url, paginate=True), mock.call("GET", tags_url, paginate=True)
+                ])
+                comparison = report.call_args.args[0]["github_tag_comparison"]
+                self.assertEqual(comparison["errors"], [])
+                self.assertEqual(comparison["tags_without_release"]["count"], 0)
+                self.assertEqual(comparison["releases_without_tag"]["count"], 0)
+        for tags, releases, unmatched_tags, unmatched_releases, failed in (
+            ([], [], [], [], None),
+            (["v1"], [], ["v1"], [], None),
+            (["v1", "v2"], [{"tag_name": "v1"}, {"tag_name": "v3"}], ["v2"], ["v3"], None),
+            (["v1"], [{"tag_name": "v1", "draft": True}], ["v1"], [], None),
+            (["v1"], [{"tag_name": "v1", "prerelease": True}], [], [], None),
+            (["v1"], [], [], [], inventory_url),
+            ([], [{"tag_name": "v1"}], [], [], tags_url),
+        ):
+            with (
+                self.subTest(tags=tags, releases=releases, failed=failed),
+                mock.patch.object(observations, "run_gh_api") as inventory,
+                mock.patch("github_contract_engine.collectors.repository.run_gh_api") as workflows,
+                mock.patch.object(registries, "http_json") as registry,
+                mock.patch.object(repository_validator, "write_json") as report,
+            ):
+                responses = {
+                    repo_url: {"default_branch": "main", "archived": False},
+                    inventory_url: releases,
+                    tags_url: [{"name": tag} for tag in tags],
+                    tree_url: {"tree": [{"path": ".github/workflows/release-flows.yml",
+                                         "type": "blob", "sha": "current"}]},
+                }
+                inventory.side_effect = [
+                    ApiResult(url != failed, "GET", url, value, status=503 if url == failed else 200,
+                              message="unavailable" if url == failed else None)
+                    for url, value in responses.items()
+                ]
+                repository_validator.main(health_args)
+                self.assertEqual(inventory.call_args_list.count(mock.call("GET", tags_url, paginate=True)), 1)
+                self.assertEqual(inventory.call_args_list.count(mock.call("GET", inventory_url, paginate=True)), 1)
+                workflows.assert_not_called()
+                registry.assert_not_called()
+                summary = report.call_args.args[0]
+                comparison = summary["github_tag_comparison"]
+                self.assertEqual(comparison["tags_without_release"]["sample"], unmatched_tags)
+                self.assertEqual(comparison["releases_without_tag"]["sample"], unmatched_releases)
+                self.assertEqual(bool(comparison["errors"]), bool(failed))
+                findings = {item["check_id"]: item for item in summary["findings"]}
+                for check, unmatched in (("stale_state.tags", unmatched_tags),
+                                         ("stale_state.releases", unmatched_releases)):
+                    if failed:
+                        self.assertEqual(findings[check]["kind"], "collection_error")
+                    else:
+                        self.assertEqual(findings[check]["level"], "NEEDS_AI_AGENT_REVIEW" if unmatched else "PASS")
+
+        # The separate artifact audit still checks package registries and workflow targets.
+        args[args.index("--subset") + 1] = "all"
         path = ".github/workflows/distribute.yaml"
         url = "https://pypi.org/pypi/pdf-form-tools/json"
         publish_source = """on: push
@@ -794,6 +865,7 @@ jobs:
                 else:
                     self.assertEqual((package["version"], package["file_count"]), ("1.0", int(downloadable)))
 
+        args[args.index("--subset") + 1] = "health"
         # Use GitHub's current default branch even when an older release or the
         # local checkout tells a different story. No per-tag requests are needed.
         release_script = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
@@ -1597,7 +1669,7 @@ jobs:
         helper = ".github/workflows/package.yml"
         other = "owner/shared/.github/workflows/push.yaml@stable"
         endpoint = "/repos/owner/shared/contents/.github/workflows/push.yaml?ref=stable"
-        args = ["--repo", "owner/tool", "--surface", "artifact", "--subset", "health", "--summary-json",
+        args = ["--repo", "owner/tool", "--surface", "artifact", "--subset", "all", "--summary-json",
                 "--check-id", "common.identity_contract", "--check-id", "common.live_registry_verification"]
         caller = {"on": "push", "jobs": {"delivery": {"uses": "./" + helper, "with": {"package": "workbench"}}}}
         reusable = {"on": "workflow_call", "jobs": {"forward": {

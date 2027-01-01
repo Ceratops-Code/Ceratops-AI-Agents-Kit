@@ -804,7 +804,7 @@ def stale_tag_candidates(tags: list[Any], releases: list[Any]) -> list[dict[str,
     """Return tags with no matching GitHub release."""
 
     released = {
-        str(item.get("tag_name")) for item in releases if isinstance(item, dict)
+        str(item.get("tag_name")) for item in releases if isinstance(item, dict) and not item.get("draft")
     }
     return [
         _with_reason(item, "tag has no matching GitHub release")
@@ -836,7 +836,7 @@ def stale_release_candidates(
         ):
             reasons.append(f"prerelease older than {prerelease_days} days")
         tag = str(item.get("tag_name") or "")
-        if tag and tag not in tag_names:
+        if tag and not item.get("draft") and tag not in tag_names:
             reasons.append("release tag is missing from tag inventory")
         asset_names = [
             str(asset.get("name") or "")
@@ -1312,7 +1312,7 @@ def collect_repository(
     local: dict[str, Any],
     rules: list[dict[str, Any]],
     artifact_type_system: dict[str, Any] | None = None,
-    *, health_only_checks: Collection[str] = (),
+    *, health_only_checks: Collection[str] = (), health_artifacts: bool = False,
 ) -> dict[str, Any]:
     """Build one repository fact tree and limit only health-exclusive observations."""
 
@@ -1389,7 +1389,9 @@ def collect_repository(
             )
             if not feature_unavailable:
                 workflow_policy["unknown"] = [f"GitHub-managed CodeQL default setup: {message or 'unknown API state'}"]
-    discover = parameters.get("audit_only", True) and any(
+    # Health uses this repository's GitHub inventory. A publisher command can
+    # describe a future target but cannot establish what GitHub published.
+    discover = not health_artifacts and parameters.get("audit_only", True) and any(
         rule.get("surface") == "artifact" and any(
             str(a.get("path", "")).startswith(("/artifact/", "/repository/publication/", "/registries/"))
             for a in rule.get("assertions", [])
@@ -1483,20 +1485,38 @@ def collect_repository(
     local_for_types = {**local, "files": paths}
     release_response = _result(fetched, "/repos/${owner}/${repo}/releases?per_page=100", parameters)
     releases = _items(release_response.data)
+    tag_response = _result(fetched, "/repos/${owner}/${repo}/tags?per_page=100", parameters)
+    tags = _items(tag_response.data)
+    inventory_errors = []
+    compare_inventory = bool({"stale_state.tags", "stale_state.releases"}.intersection(health_only_checks))
+    if health_artifacts and (release_response.message != "response was not collected"
+                             or tag_response.message != "response was not collected"):
+        compare_inventory = True
+    if compare_inventory:
+        for response, field in ((tag_response, "name"), (release_response, "tag_name")):
+            if not response.ok or not isinstance(response.data, list) or any(
+                not isinstance(item, dict) or not isinstance(item.get(field), str) or not item[field]
+                for item in response.data
+            ):
+                inventory_errors.append(f"{response.endpoint}: {response.message or 'incomplete inventory'}")
     publication: dict[str, Any] = {}
     release_workflows = default_workflows if check_summaries else None
     plan = not parameters.get("audit_only", True) and any(rule.get("surface") == "artifact" for rule in rules)
-    if discover or plan:
+    if discover or plan or health_artifacts:
         publication = {
             "destinations": [], "publishers": [], "unresolved": [],
-            "errors": list(release_read_errors) if discover else [],
+            "errors": list(release_read_errors) if discover else list(inventory_errors),
             "missing_tokens": {kind: [] for kind in (
                 "pypi_python_package", "npm_package", "nuget_package", "rubygems_package",
             )},
             "missing_packages": [], "unknown_credentials": [], "missing_login": [],
             "missing_npm_command": [], "missing_install": [],
         }
-        if discover:
+        if health_artifacts:
+            # Keep workflow permissions and provenance evidence independent of
+            # registry discovery. Never follow publisher calls for health.
+            _, publication["workflows"] = _workflow_files({"texts": default_workflows or {}})
+        elif discover:
             release_workflows, publication["workflows"] = _workflow_files(
                 {"texts": default_workflows or {}}, repository=slug, errors=publication["errors"],
             )
@@ -1507,7 +1527,7 @@ def collect_repository(
                 local, repository=slug, errors=publication["errors"],
             )
     release_assets = collect_release_assets(
-        releases, workflows=release_workflows, publication=publication or None, repository=slug,
+        releases, workflows=release_workflows, publication=publication if discover or plan else None, repository=slug,
     )
     if publication:
         # Only public npm publishers require the npm trusted-publishing minimums.
@@ -1553,7 +1573,8 @@ def collect_repository(
         and contract.get("artifact_type") != "no_artifact"
     ]
     if publication:
-        # Only the GitHub jobs and release inventory establish publication.
+        # Only explicit publication plans or observed publication evidence
+        # establish external artifacts.
         # Local manifests are candidate build inputs, never registry coordinates.
         artifact_type_system = {**(artifact_type_system or {}), "external_publish_detectors": [
             d for d in (artifact_type_system or {}).get("external_publish_detectors", [])
@@ -1638,9 +1659,6 @@ def collect_repository(
         _result(
             fetched, "/repos/${owner}/${repo}/branches?per_page=100", parameters
         ).data
-    )
-    tags = _items(
-        _result(fetched, "/repos/${owner}/${repo}/tags?per_page=100", parameters).data
     )
     stale_expected = {
         key: checks.get(key, {}).get("collection", {})
@@ -1777,6 +1795,20 @@ def collect_repository(
     ):
         release_exists = True
 
+    tag_candidates = stale_tag_candidates(tags, releases) if not inventory_errors else []
+    release_candidates = stale_release_candidates(
+        releases, tags, stale_expected["stale_state.releases"]
+    ) if not inventory_errors else []
+    if compare_inventory:
+        tag_names = {tag["name"] for tag in tags} if not inventory_errors else set()
+        release_assets["tag_comparison"] = {
+            "errors": inventory_errors,
+            "tags_without_release": [item["name"] for item in tag_candidates],
+            "releases_without_tag": [
+                item["tag_name"] for item in release_candidates
+                if not item.get("draft") and item["tag_name"] not in tag_names
+            ],
+        }
     return {
         "repo": repo,
         "owner": owner,
@@ -1948,13 +1980,11 @@ def collect_repository(
             },
             "tags": {
                 "inventory": tags,
-                "candidates": stale_tag_candidates(tags, releases),
+                "candidates": tag_candidates,
             },
             "releases": {
                 "inventory": releases,
-                "candidates": stale_release_candidates(
-                    releases, tags, stale_expected["stale_state.releases"]
-                ),
+                "candidates": release_candidates,
             },
         },
     }

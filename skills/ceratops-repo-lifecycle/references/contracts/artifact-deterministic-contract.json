@@ -30,7 +30,7 @@
     "artifact_contracts": {
       "type": "array",
       "required": false,
-      "description": "Publication planning input for non-audit operations. Health discovers actual destinations in default-branch workflows and reads published metadata."
+      "description": "Publication planning input for non-audit operations. Health compares GitHub tags and published releases for the repository under review."
     },
     "publish_requested": {
       "type": "boolean",
@@ -679,7 +679,7 @@
       },
       {
         "id": "candidate_evidence_is_not_publication",
-        "rule": "Manifest and build metadata populate artifact_candidates only. Health identifies external publications from publishing jobs, GitHub release assets or an enabled Pages site."
+        "rule": "Manifest and build metadata populate artifact_candidates only. Health uses GitHub release assets and enabled Pages sites as publication evidence. It compares tags and non-draft releases by exact name regardless of asset count. An unmatched tag is review evidence, not a publication requirement."
       },
       {
         "id": "explicit_contract_confirms_manual_publication",
@@ -711,6 +711,7 @@
         }
       ],
       "feeds_checks": [
+        "common.identity_contract",
         "common.version_source",
         "common.live_registry_verification",
         "github_release_assets.assets_and_tags"

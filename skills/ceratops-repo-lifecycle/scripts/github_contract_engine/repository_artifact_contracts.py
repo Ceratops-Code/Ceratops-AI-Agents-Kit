@@ -1,7 +1,7 @@
 """Resolve repository-owned artifact identities for contract checks.
 
-Explicit records belong to publication planning. Health derives external
-destinations from the default branch without inspecting a local build layout.
+Explicit records belong to publication planning. Health compares GitHub tags
+with releases in the repository under review.
 """
 
 from __future__ import annotations

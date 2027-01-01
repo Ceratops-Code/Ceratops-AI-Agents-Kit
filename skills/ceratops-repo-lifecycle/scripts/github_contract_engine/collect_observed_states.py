@@ -410,6 +410,7 @@ def collect_observed_states(desired_state: dict[str, Any]) -> dict[str, Any]:
         repository = collect_repository(
             fetched, parameters, local, rules, artifact_type_system,
             health_only_checks=health_only.get("repo", ()),
+            health_artifacts=bool(health_only.get("artifact")),
         )
     else:
         repository = {

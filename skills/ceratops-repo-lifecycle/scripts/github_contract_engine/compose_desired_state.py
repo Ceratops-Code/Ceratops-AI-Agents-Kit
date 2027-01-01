@@ -408,6 +408,13 @@ def compose_desired_state(
                     f"deterministic check has no state assertions: {check['id']}"
                 )
             parameterized = substitute(check, parameters)
+            if check["id"] == "common.identity_contract" and check["id"] in health.get(surface, set()):
+                # A health report concerns published evidence. A publication
+                # plan can additionally require a declared workflow target.
+                parameterized["assertions"] = [
+                    assertion for assertion in parameterized["assertions"]
+                    if assertion["path"] != "/repository/publication/unresolved"
+                ]
             if check["id"] == "security.security_and_analysis_status" and check["id"] in health.get(surface, set()):
                 # Secret scanning shares this rule with the dependency graph.
                 parameterized["assertions"] = [
