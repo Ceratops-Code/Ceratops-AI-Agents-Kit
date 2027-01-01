@@ -19,6 +19,8 @@ import yaml
 from ceratops_repo_compatibility_engine.compatibility_contract import (
     DEPENDENCY_PR_AUTHORS,
     PR_PAYLOAD_EVENTS,
+    PULL_REQUEST_AUTHOR_CONDITION,
+    template_path,
 )
 
 from ..github_api import ApiResult, run_gh_api
@@ -35,11 +37,20 @@ def assess_workflow_triggers(
     findings: dict[str, set[str]] = {key: set() for key in (
         "push", "bot_jobs", "unknown", "combined_jobs", "full_check_jobs", "ineligible_ci",
         "invalid_workflow_titles", "invalid_check_job_ids", "invalid_check_names", "excluded_target_jobs",
+        "invalid_release_source_jobs",
     )}
     expected_title = (policy or {}).get("repository_workflow_title")
     check_id = (policy or {}).get("repository_check_job_id", "repository-checks")
     expected_name = (policy or {}).get("repository_check_name")
     excluded_target = (policy or {}).get("excluded_pr_target")
+    source_id = (policy or {}).get("release_source_job_id")
+    source_job = None
+    if source_id:
+        # Compare the parsed job, including its failure step. A matching name
+        # alone cannot prove that a fork or a different branch will fail.
+        template = template_path("workflow").read_text(encoding="utf-8")
+        rendered = template.replace("__PULL_REQUEST_AUTHOR_CONDITION__", PULL_REQUEST_AUTHOR_CONDITION)
+        source_job = yaml.safe_load(rendered)["jobs"][source_id]
     workflow_events: dict[str, list[str]] = {}
     event_errors: list[str] = []
     jobs_by_path: dict[str, dict[str, Any]] = {}
@@ -70,6 +81,12 @@ def assess_workflow_triggers(
             findings["push"].add(name)
         jobs_by_path[name] = doc["jobs"]
         check = doc["jobs"].get(check_id)
+        if source_id and check_id in doc["jobs"] and PR_PAYLOAD_EVENTS.intersection(events):
+            if doc["jobs"].get(source_id) != source_job:
+                findings["invalid_release_source_jobs"].add(
+                    f"{name}: {source_id} must fail PRs to {main_branch} from another branch or fork "
+                    "in a separate job without checkout"
+                )
         if expected_title and (name == ".github/workflows/validate.yml" or check_id in doc["jobs"]):
             title = doc.get("name", "<missing>")
             if title != expected_title:

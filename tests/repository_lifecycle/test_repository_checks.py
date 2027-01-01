@@ -501,6 +501,9 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
     generated_workflow = yaml.safe_load(current)
     assert generated_workflow["name"] == "Validate"
     assert generated_workflow["jobs"]["repository-checks"]["name"] == "validate-repository"
+    source_job = generated_workflow["jobs"]["release-source"]
+    assert source_job["name"] == "validate-release-source"
+    assert "needs" not in generated_workflow["jobs"]["repository-checks"]
     assert set(generated_workflow.get("on", generated_workflow.get(True))) == {"pull_request"}
     collector = importlib.import_module("github_contract_engine.collectors.repository")
     path_in_repo = ".github/workflows/validate.yml"
@@ -515,6 +518,7 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
     custom = "      - name: Repository custom check\n        run: echo custom\n"
     # Refresh an older generated workflow, including its former unguarded job.
     old = current.replace("on:\n", "on:\n  push:\n", 1)
+    old = old[:old.index("  release-source:")] + old[old.index("  repository-checks:"):]
     old = old.replace("name: Validate", "name: Repository checks").replace("  repository-checks:", "  repo-check:")
     old = old.replace("branches: [main]", "branches: [main, integ]").replace("name: validate-repository", "name: old")
     start = old.index("    if: >-")
@@ -531,6 +535,7 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
         assert yaml.safe_load(updated)["name"] == "Validate"
         assert "repo-check" not in refreshed_jobs
         assert refreshed_jobs["repository-checks"]["name"] == "validate-repository"
+        assert refreshed_jobs["release-source"] == source_job
         assert yaml.safe_load(updated)[True]["pull_request"]["branches"] == ["main"]
         assert not any(step.get("name") == "Check pull request source for main" for step in
                        yaml.safe_load(updated)["jobs"]["repository-checks"]["steps"])
@@ -639,12 +644,16 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
     for old_id, title in (("validate-repository", "Renovate configuration"), ("repo-check", "Repository checks")):
         source = (
             f"name: {title}\non: {{pull_request: {{branches: [main]}}}}\njobs:\n"
+            "  source-check:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - name: Check pull request source for main\n"
+            "        env: {PR_HEAD_BRANCH: old, PR_HEAD_REPO: old, PR_BASE_REPO: old}\n"
+            "        run: exit 1\n"
             f"  {old_id}:\n    name: validate-repository\n    runs-on: ubuntu-latest\n"
             "    strategy: {matrix: {os: [ubuntu-latest, windows-latest]}}\n"
             "    steps: [{run: test}]\n"
             f"  installer:\n    needs: {old_id}\n    if: needs.{old_id}.result == 'success'\n"
             "    runs-on: ubuntu-latest\n    steps: [{run: build}]\n"
-            f"  follow-up:\n    needs: [installer, {old_id}]\n"
+            f"  follow-up:\n    needs: [installer, {old_id}, source-check]\n"
             f"    if: needs['{old_id}'].result == 'success'\n"
             "    runs-on: ubuntu-latest\n    steps: [{run: test}]\n"
         )
@@ -653,10 +662,11 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
         assert updated is not None
         payload = yaml.safe_load(updated)
         assert payload["name"] == "Validate"
-        assert set(payload["jobs"]) == {"repository-checks", "installer", "follow-up"}
+        assert set(payload["jobs"]) == {"release-source", "repository-checks", "installer", "follow-up"}
+        assert payload["jobs"]["release-source"] == source_job
         assert payload["jobs"]["repository-checks"]["name"] == "validate-repository (${{ matrix.os }})"
         assert payload["jobs"]["installer"]["needs"] == "repository-checks"
-        assert payload["jobs"]["follow-up"]["needs"] == ["installer", "repository-checks"]
+        assert payload["jobs"]["follow-up"]["needs"] == ["installer", "repository-checks", "release-source"]
         for job in ("installer", "follow-up"):
             assert "needs.repository-checks.result" in payload["jobs"][job]["if"]
         workflow.write_bytes(updated.encode())

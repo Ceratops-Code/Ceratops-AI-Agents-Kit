@@ -27,18 +27,20 @@ from ..github_api import (
     run_json_command,
     substitute,
 )
-from .collect_actions_policies import assess_workflow_triggers, collect_actions_event_policies
+from .collect_actions_policies import (
+    assess_workflow_triggers,
+    collect_actions_event_policies,
+)
 from .local_repository import (
     _dependabot_ecosystems,
     _dependabot_project_links,
-    _workspace_member,
-    _workspace_patterns,
     _workflow_files,
     _workflow_publishers,
+    _workspace_member,
+    _workspace_patterns,
     classify_repository,
     read_renovate_configuration,
 )
-
 from .registries import _publication_identities
 
 DEPENDENCY_BRANCH_PREFIXES = ("dependabot/", "renovate/")
@@ -51,6 +53,11 @@ DEPENDENCY_WORKFLOWS = {
 }
 COLLECTION_KEYS = {
     "report_open_prs_older_than_days",
+    "repository_workflow_title",
+    "repository_check_job_id",
+    "repository_check_name",
+    "release_source_job_id",
+    "excluded_pr_target",
     "ignored_branch_names",
     "retained_branch_name_patterns",
     "draft_review_after_days",
@@ -1458,7 +1465,8 @@ def collect_repository(
                     f"{branch}: eligible jobs found, but the repository’s full check job could not be identified"
                 )
         for key in ("push", "bot_jobs", "unknown", "missing_combined", "ineligible_ci",
-                    "invalid_workflow_titles", "invalid_check_job_ids", "invalid_check_names", "excluded_target_jobs"):
+                    "invalid_workflow_titles", "invalid_check_job_ids", "invalid_check_names",
+                    "invalid_release_source_jobs", "excluded_target_jobs"):
             workflow_policy.setdefault(key, [])
 
     event_policies: dict[str, Any] = {"applicable": False}

@@ -663,6 +663,7 @@
         "repository_workflow_title": "Validate",
         "repository_check_job_id": "repository-checks",
         "repository_check_name": "validate-repository",
+        "release_source_job_id": "release-source",
         "excluded_pr_target": "integ"
       },
       "assertions": [
@@ -676,6 +677,10 @@
         },
         {
           "path": "/repository/actions/pr_workflows/invalid_check_names",
+          "operator": "empty"
+        },
+        {
+          "path": "/repository/actions/pr_workflows/invalid_release_source_jobs",
           "operator": "empty"
         },
         {

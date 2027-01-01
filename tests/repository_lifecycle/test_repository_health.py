@@ -177,6 +177,22 @@ class RepositoryHealthTests(unittest.TestCase):
             self.assertEqual(bool(result["invalid_workflow_titles"]), title != "Validate")
             self.assertEqual(bool(result["invalid_check_job_ids"]), job_id != "repository-checks")
             self.assertEqual(bool(result["full_check_jobs"]), job_id == "repository-checks")
+            self.assertEqual(bool(result["invalid_release_source_jobs"]), job_id == "repository-checks")
+        workflow = (REPO_ROOT / workflow_path).read_text(encoding="utf-8")
+        for original, replacement, invalid in (
+            ("", "", False),
+            ("exit 1", "exit 0", True),
+            ("github.head_ref != 'integ' || ", "", True),
+            ("github.event.pull_request.head.repo.full_name != github.repository", "false", True),
+        ):
+            result = assess_workflow_triggers(
+                {workflow_path: workflow.replace(original, replacement)}, "owner/repo", "main", policy=policy
+            )
+            self.assertEqual(bool(result["invalid_release_source_jobs"]), invalid)
+            self.assertEqual(result["ineligible_ci"], [])
+        unsafe = workflow.replace("github.head_ref == 'integ' && ", "")
+        result = assess_workflow_triggers({workflow_path: unsafe}, "owner/repo", "main", policy=policy)
+        self.assertTrue(result["ineligible_ci"])
         unrelated = "name: Release\non: workflow_dispatch\njobs: {publish: {runs-on: ubuntu-latest}}"
         result = assess_workflow_triggers({".github/workflows/release.yml": unrelated}, "owner/repo", "main", policy=policy)
         self.assertEqual(result["invalid_workflow_titles"] + result["invalid_check_job_ids"], [])
@@ -280,10 +296,7 @@ jobs:
         )
         api = "/repos/owner/repo"
         tree = {"tree": [{"type": "blob", "path": filename, "sha": "1" * 40}], "truncated": False}
-        ci_workflow = ("name: Validate\non: pull_request\njobs:\n  repository-checks:\n    name: validate-repository\n"
-                  "    if: github.head_ref == 'integ' && github.base_ref == 'main' && "
-                  f"github.event.pull_request.head.repo.full_name == github.repository && {author_guard}\n"
-                  "    runs-on: ubuntu-latest\n    steps: [{run: test}]\n")
+        ci_workflow = workflow
         blob = ApiResult(True, "GET", "blob", {"encoding": "base64",
                          "content": base64.b64encode(ci_workflow.encode()).decode()})
         repo = {"archived": False, "fork": False, "visibility": "public", "default_branch": "main"}

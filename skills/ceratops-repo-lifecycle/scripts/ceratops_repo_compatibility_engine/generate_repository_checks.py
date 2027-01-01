@@ -21,8 +21,8 @@ from typing import Any
 import yaml
 
 from .compatibility_contract import (
-    DEPENDENCY_PR_AUTHORS,
     PR_PAYLOAD_EVENTS,
+    PULL_REQUEST_AUTHOR_CONDITION,
     load_compatibility_contract,
     surface_path,
     template_path,
@@ -453,8 +453,7 @@ def repository_workflow(
     workflow = repo_root / surface_path("workflow")
     previous = workflow.read_bytes().decode("utf-8") if workflow.is_file() else None
     original = previous
-    authors_json = json.dumps(DEPENDENCY_PR_AUTHORS, separators=(",", ":"))
-    author_guard = f"!contains(fromJSON('{authors_json}'), github.event.pull_request.user.login)"
+    author_guard = PULL_REQUEST_AUTHOR_CONDITION
     maintenance = load_compatibility_contract()["dependency_maintenance"]
     template = template_path("workflow").read_text(encoding="utf-8").replace(
         "__PULL_REQUEST_AUTHOR_CONDITION__", author_guard,
@@ -462,7 +461,8 @@ def repository_workflow(
         "__RENOVATE_SCHEDULE__", json.dumps(maintenance["renovate_expected_settings"]["schedule"]),
     )
     defaults = yaml.safe_load(template)
-    check_id = next(iter(defaults["jobs"]))
+    source_id = "release-source"
+    check_id = "repository-checks"
     check_defaults = defaults["jobs"][check_id]
     managed_if = check_defaults["if"]
     managed_event_condition = managed_if
@@ -483,12 +483,23 @@ def repository_workflow(
         # Identify the existing check before editing references. A custom
         # publishing job must never become the repository check by position.
         candidates = []
+        source_candidates = []
+        existing_jobs = yaml.safe_load(previous)["jobs"]
         for key, job in jobs:
             if not isinstance(job, yaml.MappingNode):
                 continue
             properties = {field.value: value for field, value in job.value}
             label = properties.get("name")
             job_source = previous[job.start_mark.index:job.end_mark.index]
+            job_steps = existing_jobs[key.value].get("steps", [])
+            if key.value == source_id or (
+                key.value != check_id and isinstance(job_steps, list)
+                and len(job_steps) == 1 and isinstance(job_steps[0], dict)
+                and job_steps[0].get("name") == "Check pull request source for main"
+                and isinstance(job_steps[0].get("env"), dict)
+                and set(job_steps[0]["env"]) == {"PR_HEAD_BRANCH", "PR_HEAD_REPO", "PR_BASE_REPO"}
+            ):
+                source_candidates.append(key)
             if (key.value == check_id or begin in job_source and end in job_source
                     or isinstance(label, yaml.ScalarNode) and label.value in {
                         check_defaults["name"], check_defaults["name"] + " (${{ matrix.os }})",
@@ -496,10 +507,15 @@ def repository_workflow(
                 candidates.append(key)
         if len(candidates) > 1:
             raise RuntimeError("Multiple jobs match the repository check; choose a single job before refresh")
-        if candidates and candidates[0].value != check_id:
-            old_key = candidates[0]
+        if len(source_candidates) > 1:
+            raise RuntimeError("Multiple jobs match the release source check; choose a single job before refresh")
+        replacements: list[tuple[int, int, str]] = []
+        for matches, target_id in ((candidates, check_id), (source_candidates, source_id)):
+            if not matches or matches[0].value == target_id:
+                continue
+            old_key = matches[0]
             old_id = old_key.value
-            replacements = [(old_key.start_mark.index, old_key.end_mark.index, check_id)]
+            replacements.append((old_key.start_mark.index, old_key.end_mark.index, target_id))
             for _, job in jobs:
                 if not isinstance(job, yaml.MappingNode):
                     continue
@@ -509,7 +525,7 @@ def repository_workflow(
                     dependencies = value.value if isinstance(value, yaml.SequenceNode) else [value]
                     for dependency in dependencies:
                         if isinstance(dependency, yaml.ScalarNode) and dependency.value == old_id:
-                            replacements.append((dependency.start_mark.index, dependency.end_mark.index, check_id))
+                            replacements.append((dependency.start_mark.index, dependency.end_mark.index, target_id))
             # Rewrite GitHub context references in scalar values, excluding comments.
             reference = re.compile(r"\b(needs|jobs)(?:\." + re.escape(old_id)
                                    + r"(?![\w-])|\[['\"]" + re.escape(old_id) + r"['\"]\])")
@@ -518,9 +534,10 @@ def repository_workflow(
                     continue
                 start, stop = token.start_mark.index, token.end_mark.index
                 raw = previous[start:stop]
-                updated = reference.sub(r"\1." + check_id, raw)
+                updated = reference.sub(r"\1." + target_id, raw)
                 if updated != raw:
                     replacements.append((start, stop, updated))
+        if replacements:
             for start, stop, value in sorted(set(replacements), reverse=True):
                 previous = previous[:start] + value + previous[stop:]
             # All remaining edits use the updated document's offsets.
@@ -542,7 +559,7 @@ def repository_workflow(
         managed_jobs = set()
         for key, job in jobs:
             job_source = previous[job.start_mark.index:job.end_mark.index]
-            if ((key.value == check_id and begin in job_source and end in job_source)
+            if (key.value in {check_id, source_id}
                     or (key.value == "dependency-configuration" and "id: renovate_node" in job_source)):
                 managed_jobs.add(key.value)
         events = roots.get("on")
@@ -661,9 +678,29 @@ def repository_workflow(
         elif other_events:
             allowed_events = " || ".join(f"github.event_name == '{name}'" for name in other_events)
             managed_event_condition = f"({managed_if}) || ({allowed_events})"
+        if pulls and candidates and isinstance(jobs_node, yaml.MappingNode):
+            # Refresh the independent source job from the same template used
+            # for new repositories. Never move application steps into it.
+            source_start = template.index(f"  {source_id}:")
+            source_end = template.index(f"  {check_id}:", source_start)
+            source_block = template[source_start:source_end].replace("\n", newline)
+            if jobs_node.flow_style:
+                raise RuntimeError("Expected a block-style jobs mapping for the release source job")
+            source_entry = next(((key, job) for key, job in jobs if key.value == source_id), None)
+            if source_entry:
+                source_key, source_value = source_entry
+                if current["jobs"][source_id] != defaults["jobs"][source_id]:
+                    if len(current["jobs"][source_id].get("steps", [])) != 1:
+                        raise RuntimeError("Move custom steps out of the release source job before refreshing")
+                    start = previous.rfind("\n", 0, source_key.start_mark.index) + 1
+                    stop = previous.rfind("\n", 0, source_value.end_mark.index) + 1
+                    edits.append((start, stop, source_block))
+            else:
+                start = previous.rfind("\n", 0, jobs[0][0].start_mark.index) + 1
+                edits.append((start, start, source_block))
         if isinstance(jobs_node, yaml.MappingNode):
             for name, job in jobs_node.value:
-                if not isinstance(job, yaml.MappingNode):
+                if name.value == source_id or not isinstance(job, yaml.MappingNode):
                     continue
                 managed = name.value in managed_jobs
                 if not pulls and "workflow_call" not in names:
@@ -732,7 +769,7 @@ def repository_workflow(
                         if (isinstance(title, yaml.ScalarNode) and title.value == "Check pull request source for main"
                                 and isinstance(env, yaml.MappingNode)
                                 and {key.value for key, _ in env.value} == {"PR_HEAD_BRANCH", "PR_HEAD_REPO", "PR_BASE_REPO"}):
-                            # The job guard now owns this former generated shell step.
+                            # The separate source job now owns this former generated shell step.
                             start = previous.rfind("\n", 0, step.start_mark.index) + 1
                             stop = previous.rfind("\n", 0, step.end_mark.index) + 1
                             edits.append((start, stop, ""))

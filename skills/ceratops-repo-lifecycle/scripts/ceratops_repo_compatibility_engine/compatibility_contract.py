@@ -21,6 +21,10 @@ from .sdlc_contract_validation import load_contract, validation_errors
 BUNDLE_ROOT = pathlib.Path(__file__).resolve().parents[2]
 CONTRACT_NAME = "ceratops-compatibility-deterministic-contract.json"
 DEPENDENCY_PR_AUTHORS = ("dependabot", "dependabot[bot]", "renovate", "renovate[bot]")
+PULL_REQUEST_AUTHOR_CONDITION = (
+    f"!contains(fromJSON('{json.dumps(DEPENDENCY_PR_AUTHORS, separators=(',', ':'))}'), "
+    "github.event.pull_request.user.login)"
+)
 PR_PAYLOAD_EVENTS = frozenset({
     "pull_request", "pull_request_target", "pull_request_review",
     "pull_request_review_comment", "pull_request_review_thread",
