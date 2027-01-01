@@ -11,7 +11,6 @@ import time
 
 import pytest
 
-
 from tests.skill_lifecycle.support import (
     BOOTSTRAP,
     BUILDER,
@@ -527,8 +526,12 @@ def test_runtime_update_preserves_an_active_helper_environment(tmp_path: pathlib
 
 
 @pytest.mark.parametrize("owner", ["repository", "template", "managed"])
-def test_shared_project_selects_runtime_dependencies_without_development_tools(tmp_path, owner):
+def test_shared_project_selects_runtime_dependencies_without_development_tools(
+    tmp_path_factory: pytest.TempPathFactory, owner,
+):
     from tests.skill_lifecycle.support import INSTALLER_TEMPLATE
+    # Leave room for the versioned runtime and psutil DLL under long Windows checkout names.
+    tmp_path = tmp_path_factory.mktemp("_rt")
     entry = {"repository": BOOTSTRAP, "template": INSTALLER_TEMPLATE,
              "managed": LIFECYCLE_SOURCE / "scripts/runtime/prepare_python_runtime.py"}[owner]
     prepare = runpy.run_path(str(entry))["prepare_python_runtime"]
