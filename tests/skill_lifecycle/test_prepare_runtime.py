@@ -11,7 +11,6 @@ import time
 
 import pytest
 
-
 from tests.skill_lifecycle.support import (
     BOOTSTRAP,
     BUILDER,
@@ -527,8 +526,7 @@ def test_runtime_update_preserves_an_active_helper_environment(tmp_path: pathlib
 
 
 @pytest.mark.parametrize("owner", ["repository", "template", "managed"])
-def test_shared_project_selects_runtime_dependencies_without_development_tools(tmp_path, owner):
-    from tests.skill_lifecycle.support import INSTALLER_TEMPLATE
+def test_shared_project_selects_runtime_dependencies_without_development_tools(tmp_path: pathlib.Path, owner):
     entry = {"repository": BOOTSTRAP, "template": INSTALLER_TEMPLATE,
              "managed": LIFECYCLE_SOURCE / "scripts/runtime/prepare_python_runtime.py"}[owner]
     prepare = runpy.run_path(str(entry))["prepare_python_runtime"]
@@ -536,10 +534,12 @@ def test_shared_project_selects_runtime_dependencies_without_development_tools(t
     project = repo / "scripts"
     project.mkdir(parents=True)
     declaration = project / "pyproject.toml"
+    windows_paths = pathlib.Path(__file__).parent / "fixtures" / "windows_paths"
     declaration.write_text(
         '[project]\nname="runtime-scope"\nversion="0.0.0"\n'
-        'requires-python=">=3.14,<3.15"\ndependencies=["filelock==4.2.4"]\n'
-        '[dependency-groups]\ndev=["packaging==26.3"]\n[tool.uv]\npackage=false\n',
+        'requires-python=">=3.14,<3.15"\ndependencies=["filelock==4.2.4", "windows-paths"]\n'
+        '[dependency-groups]\ndev=["packaging==26.3"]\n[tool.uv]\npackage=false\n'
+        f'[tool.uv.sources]\nwindows-paths={{path="{windows_paths.as_posix()}"}}\n',
         encoding="utf-8",
     )
     def lock():
@@ -559,8 +559,15 @@ def test_shared_project_selects_runtime_dependencies_without_development_tools(t
     lock()
     second = prepare(repo, destination)
     assert second is not None and second != first and first.is_file()
-    probe = subprocess.run([str(second), "-c", "import filelock,psutil"], capture_output=True, text=True)
-    assert probe.returncode == 0, probe.stderr
+    for flags in ([], ["-I"]):
+        probe = subprocess.run(
+            [str(second), *flags, "-c", "import filelock,psutil; print(psutil._psutil_windows.__file__)"
+             if os.name == "nt" else "import filelock,psutil"],
+            capture_output=True, text=True,
+        )
+        assert probe.returncode == 0, probe.stderr
+        if os.name == "nt":
+            assert probe.stdout.strip().startswith("\\\\?\\")
     local = subprocess.run(["uv", "run", "--project", str(project), "--locked", "python", "-c", "import filelock,psutil,tomlkit"], capture_output=True, text=True)
     assert local.returncode == 0, local.stderr
     assert prepare(repo, destination) == second

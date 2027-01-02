@@ -1896,8 +1896,10 @@ staged, unstaged and new source files before deploying.
 the comparison request. It reads Git blobs directly without changing the branch
 or index. An individual review keeps its source beside the report at
 `.<packet-name>.source` until `--cleanup-output <packet>`. In a global
-review, the action reads the caller's inventory and writes each skill's JSON
-directly in the existing review temp directory. Within that run each repository
+review, the inventory lists each skill's report filename in `skills[].report`.
+The review helper writes the reports beside the inventory and prints
+`reports_ready` when all are available. The caller reads them before sending
+`finish` to trigger cleanup. Within that run each repository
 gets a number. Skills from its first repository at the same commit share
 `sources/1/<commit>/` until the last review finishes. The next global
 review clears files abandoned by a stopped helper and leaves live reviews alone.

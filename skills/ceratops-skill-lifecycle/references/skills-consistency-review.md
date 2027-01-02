@@ -69,9 +69,10 @@ installed-runtime surface.
   same runtime. Supply the caller's automation roots as in an individual review.
   In Codex, start the command with `exec_command` and `tty: true`. Keep its
   session ID while reading the reports.
-- When the helper prints `packets_ready`, use the listed `<skill>.json`
-  for that skill's review in step 1. Report `inventory_blockers` and each
-  blocked report's cause. Skills installed from the same repository and
+- When the helper prints `reports_ready`, read `_inventory.json`. For each
+  entry in `skills`, open its `report` file beside the inventory and use it
+  for that skill's review in step 1. Report the inventory's `blockers` and
+  each blocked report's cause. Skills installed from the same repository and
   commit share one source directory. Each still gets its own checks and review.
 - The automation may aggregate results, but it must not deduplicate skills that
   share a source repository or make this action perform global discovery.
