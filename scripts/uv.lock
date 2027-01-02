@@ -135,7 +135,7 @@ dev = [
 
 [[package]]
 name = "ceratops-mcp-server-manager"
-version = "0.5.0"
+version = "0.5.1"
 source = { editable = "../mcp-servers/ceratops_mcp_server_manager" }
 dependencies = [
     { name = "mcp" },
@@ -847,7 +847,7 @@ wheels = [
 
 [[package]]
 name = "source-search-mcp"
-version = "1.0.5"
+version = "1.0.6"
 source = { editable = "../mcp-servers/source_search_mcp" }
 dependencies = [
     { name = "anyio" },
