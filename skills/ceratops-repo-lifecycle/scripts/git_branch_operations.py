@@ -378,29 +378,17 @@ def _preflight_sources(
                 # retry target. First distinguish a genuinely new submission.
                 accepted = task
         if accepted:
-            # A new source requires a normal promotion. A contributor may have
-            # continued from the exact side parent we already integrated, or
-            # resolved the interrupted merge by committing it on their branch.
+            # Only a submitted tip already included in the accepted release,
+            # or a direct resolution of its synchronization merge, can resume.
+            # Sharing a previous merge parent says nothing about newer work.
             for name, state in states.items():
                 if name == task_branch or _is_ancestor(repo_root, state.head, accepted):
                     continue
                 parents = require_output(_git(repo_root, "show", "-s", "--format=%P", state.head), cwd=repo_root).split()
                 if len(parents) == 2 and parents[1] == accepted:
                     continue
-                if _is_ancestor(repo_root, accepted, state.head):
-                    accepted = None
-                    break
-                bases = run_command(_git(repo_root, "merge-base", "--all", accepted, state.head), cwd=repo_root)
-                if bases.returncode not in {0, 1}:
-                    raise PromotionError(f"Could not identify prior work from {name}.")
-                shared = bases.stdout.split()
-                if len(shared) != 1:
-                    raise PromotionError(f"Cannot identify a unique common commit for {name}.")
-                merges = require_output(_git(repo_root, "log", "--first-parent", "--merges", "--format=%P",
-                                              f"{shared[0]}..{accepted}"), cwd=repo_root)
-                if not any(shared[0] in line.split()[1:] for line in merges.splitlines()):
-                    accepted = None
-                    break
+                accepted = None
+                break
             if accepted == tested and accepted != release_head:
                 # An older ancestor, even a merge, does not prove where
                 # promotion finished. Never substitute a later release.

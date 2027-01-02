@@ -594,12 +594,14 @@ def main(argv: list[str] | None = None) -> int:
             if args.inventory is not None:
                 inventory = read_json(target, "review inventory")
                 rows = inventory["skills"]
-                packets = [workspace / (entry["skill"] + ".json") for entry in rows]
+                for entry in rows:
+                    if entry.get("report") != f"{entry['skill']}.json":
+                        raise PacketError(f"Invalid report filename for {entry['skill']} in {target}")
+                packets = [workspace / entry["report"] for entry in rows]
                 source_provenance.remove_review_source(target, packets=packets)
                 for output in packets:
                     output_path(output)
                 shared_sources: source_provenance.ReviewSources = {}
-                blocked = []
                 try:
                     (workspace / "sources").mkdir()
                     for entry, output in zip(rows, packets, strict=True):
@@ -612,16 +614,13 @@ def main(argv: list[str] | None = None) -> int:
                             result = packet(selection, shared_sources=shared_sources)
                         except (PacketError, source_provenance.SourceError, OSError, ValueError) as exc:
                             # An unavailable revision blocks only the skills that depend on it.
-                            blocked.append(entry["skill"])
                             result = {"schema": SCHEMA, "status": "blocked", "identity": entry,
                                       "blockers": [str(exc)], "details": getattr(exc, "details", {})}
                         output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n",
                                           encoding="utf-8", newline="\n")
-                    print(json.dumps({"status": "packets_ready", "reports": [str(path) for path in packets],
-                                      "blocked_skills": blocked,
-                                      "inventory_blockers": inventory.get("blockers", [])}), flush=True)
-                    # The caller keeps stdin open while using the paths in these
-                    # reports. No timers, polling or age guesses about other readers.
+                    # Keep paths and blockers in the files. A terminal can redraw
+                    # long lines while the caller holds this session open.
+                    print("reports_ready", flush=True)
                     answer = sys.stdin.readline()
                     if answer and answer.strip() != "finish":
                         raise PacketError("Expected finish after consuming the review packets")

@@ -71,6 +71,10 @@ ambiguous, paid, or credential-bound.
 
 - Execute the GitHub repo and code repo contracts as creation and hardening
   work, not as passive audit.
+- Before the first push, use `apply-ceratops-compatibility` to prepare the
+  `Validate` workflow when it is missing or differs from the GitHub repository
+  contract. Use `actions.pull_request_workflow_policy` in the `create` subset
+  to check the published workflow on the default branch and `integ` when present.
 - Execute the artifact contract only for the real deliverable.
 - Replace internal, misleading, or broken defaults before publication.
 - Add ecosystem-standard manifests and metadata only when relevant to the
@@ -83,8 +87,7 @@ ambiguous, paid, or credential-bound.
 - When setting up a new repository with Dependabot, create `integ`
   at the initial default-branch commit and publish both branches on the first
   push. Set `target-branch: integ` for every version-update entry.
-  Preserve security-only entries on the default branch. Use CI that tests PRs
-  to `integ` and checks the source of PRs to `main`.
+  Preserve security-only entries on the default branch.
 - Turn off unused live features such as wiki or projects when the repo does not
   actually use them.
 - When the host supports repository rulesets, implement maintainer self-ship as

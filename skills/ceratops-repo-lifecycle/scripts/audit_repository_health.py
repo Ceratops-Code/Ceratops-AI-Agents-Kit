@@ -7,7 +7,7 @@ config exclusions are removed before work is queued.
 Portable checkout overrides may use the $CODEX_HOME or $CODEX_PROJECTS_ROOT
 prefix; missing local checkouts are reported as per-repo blockers so live health
 checks can still run while code consistency is blocked for that repo. Batch mode
-runs the same workflow-based publication audit as a single-repository request.
+runs the same GitHub tag and release comparison as a single-repository request.
 Semantic classification and consistency audits remain model-owned. This helper owns only its current evidence and capture files
 under ``<projects-root>/tmp/Ceratops-AI-Agents-Kit/<task-id>``. Batch startup
 replaces that task's evidence atomically; after every consumer finishes, the
@@ -30,7 +30,6 @@ from pathlib import Path
 from typing import Any
 
 import psutil
-
 from collect_repository_targets import (
     RepositoryScopeConfig,
     RepositoryScopeError,

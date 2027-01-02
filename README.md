@@ -211,6 +211,12 @@ a declared event produces a finding. Evaluate-mode denials are informational.
 Organization checks inspect the policies themselves. Each repository checks
 inherited restrictions against its own workflows. No caller settings are needed.
 
+The `Validate` workflow uses the job ID `repository-checks` and the GitHub name
+`validate-repository`. A multi-OS job adds the operating system in parentheses.
+GitHub PR checks target `main`. The audit reports jobs that can start on a PR
+to `integ`, including workflows with no branch filter. Local promotion still
+runs the checks before advancing `integ`.
+
 For each ruleset that gates a default-branch merge, including on a fork, the
 check looks for a pull-request-only bypass for the organization administrator
 or, on a personal repository, the owner or administrator role. A plan that
@@ -1015,6 +1021,8 @@ Start Release in GitHub Actions for a final version and a commit on main.
 The Ubuntu suite can reuse matching passes from an immutable GitHub release
 whose tag the tested commit contains. A passing suite allows GitHub to tag
 the tested commit and attach `check_summary.json` to the published release.
+The workflow checks GitHub's signed release record after publication, including
+when it resumes a release that already has the summary.
 The temporary Actions artifact expires after seven days. Release cleanup
 keeps the newest published release with a check summary regardless of age.
 
@@ -1888,8 +1896,10 @@ staged, unstaged and new source files before deploying.
 the comparison request. It reads Git blobs directly without changing the branch
 or index. An individual review keeps its source beside the report at
 `.<packet-name>.source` until `--cleanup-output <packet>`. In a global
-review, the action reads the caller's inventory and writes each skill's JSON
-directly in the existing review temp directory. Within that run each repository
+review, the inventory lists each skill's report filename in `skills[].report`.
+The review helper writes the reports beside the inventory and prints
+`reports_ready` when all are available. The caller reads them before sending
+`finish` to trigger cleanup. Within that run each repository
 gets a number. Skills from its first repository at the same commit share
 `sources/1/<commit>/` until the last review finishes. The next global
 review clears files abandoned by a stopped helper and leaves live reviews alone.

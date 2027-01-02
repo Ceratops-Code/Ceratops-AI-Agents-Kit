@@ -8,7 +8,7 @@
   "evidence": {
     "command": "python -m github_contract_engine collect --surface artifact --repo OWNER/REPO --local-repo-path PATH --json",
     "notes": [
-      "Inspect publishing jobs, their reusable workflow calls and explicit destinations on the default branch. An unresolved destination requires the exact job and missing declaration.",
+      "For health, compare the repository's tags and published releases. For publication planning, inspect publishing jobs and their declared destinations.",
       "Use the repository's release inventory and the registry's published metadata, versions and downloadable files. Report unavailable evidence separately from a missing package."
     ]
   },
@@ -35,8 +35,8 @@
     },
     {
       "id": "ND.artifact.identity-contract-fit",
-      "applies_when": "Any external artifact exists or is planned.",
-      "review_required": "Assess whether each workflow publisher targets the intended registry and package. For a requested publication, also assess its version, release policy, tag style, changelog and consumer check.",
+      "applies_when": "A publication is planned.",
+      "review_required": "Assess whether each workflow publisher targets the intended registry and package. Assess the version, release policy, tag style, changelog and consumer check.",
       "deterministic_check_ids": ["common.identity_contract"],
       "evidence_keys": ["repository.publication", "artifact.contracts", "registries"]
     },

@@ -2248,6 +2248,15 @@
       ]
     },
     {
+      "id": "windows-paths-fixture",
+      "paths": [
+        "tests/skill_lifecycle/fixtures/windows_paths/**"
+      ],
+      "suites": [
+        "skill-installation"
+      ]
+    },
+    {
       "id": "skill-test-package",
       "paths": [
         "tests/skill_lifecycle/__init__.py"

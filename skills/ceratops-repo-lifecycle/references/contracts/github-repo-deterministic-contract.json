@@ -338,6 +338,7 @@
           "endpoint": "/repos/${owner}/${repo}/releases?per_page=100",
           "paginate": true,
           "covers_checks": [
+            "stale_state.tags",
             "stale_state.releases"
           ]
         },
@@ -346,7 +347,8 @@
           "endpoint": "/repos/${owner}/${repo}/tags?per_page=100",
           "paginate": true,
           "covers_checks": [
-            "stale_state.tags"
+            "stale_state.tags",
+            "stale_state.releases"
           ]
         },
         {
@@ -659,7 +661,34 @@
       "id": "actions.pull_request_workflow_policy",
       "kind": "api_composite",
       "applies_when": "repo.archived == false",
+      "collection": {
+        "repository_workflow_title": "Validate",
+        "repository_check_job_id": "repository-checks",
+        "repository_check_name": "validate-repository",
+        "release_source_job_id": "release-source",
+        "excluded_pr_target": "integ"
+      },
       "assertions": [
+        {
+          "path": "/repository/actions/pr_workflows/invalid_workflow_titles",
+          "operator": "empty"
+        },
+        {
+          "path": "/repository/actions/pr_workflows/invalid_check_job_ids",
+          "operator": "empty"
+        },
+        {
+          "path": "/repository/actions/pr_workflows/invalid_check_names",
+          "operator": "empty"
+        },
+        {
+          "path": "/repository/actions/pr_workflows/invalid_release_source_jobs",
+          "operator": "empty"
+        },
+        {
+          "path": "/repository/actions/pr_workflows/excluded_target_jobs",
+          "operator": "empty"
+        },
         {
           "path": "/repository/actions/pr_workflows/push",
           "operator": "empty"
@@ -1086,7 +1115,7 @@
       "id": "stale_state.tags",
       "kind": "api",
       "endpoint": "/repos/${owner}/${repo}/tags?per_page=100",
-      "applies_when": "detected_external_artifact_count > 0",
+      "applies_when": "always",
       "assertions": [
         {
           "path": "/repository/stale/tags/candidates",

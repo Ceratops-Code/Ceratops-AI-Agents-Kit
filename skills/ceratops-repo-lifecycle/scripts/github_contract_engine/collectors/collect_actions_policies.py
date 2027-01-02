@@ -19,13 +19,15 @@ import yaml
 from ceratops_repo_compatibility_engine.compatibility_contract import (
     DEPENDENCY_PR_AUTHORS,
     PR_PAYLOAD_EVENTS,
+    PULL_REQUEST_AUTHOR_CONDITION,
+    template_path,
 )
 
 from ..github_api import ApiResult, run_gh_api
 
 
 def assess_workflow_triggers(
-    workflows: dict[str, str], repository: str, main_branch: str
+    workflows: dict[str, str], repository: str, main_branch: str, *, policy: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """Read workflow documents as data. Trace local reusable jobs from their calling PR.
 
@@ -34,7 +36,21 @@ def assess_workflow_triggers(
     """
     findings: dict[str, set[str]] = {key: set() for key in (
         "push", "bot_jobs", "unknown", "combined_jobs", "full_check_jobs", "ineligible_ci",
+        "invalid_workflow_titles", "invalid_check_job_ids", "invalid_check_names", "excluded_target_jobs",
+        "invalid_release_source_jobs",
     )}
+    expected_title = (policy or {}).get("repository_workflow_title")
+    check_id = (policy or {}).get("repository_check_job_id", "repository-checks")
+    expected_name = (policy or {}).get("repository_check_name")
+    excluded_target = (policy or {}).get("excluded_pr_target")
+    source_id = (policy or {}).get("release_source_job_id")
+    source_job = None
+    if source_id:
+        # Compare the parsed job, including its failure step. A matching name
+        # alone cannot prove that a fork or a different branch will fail.
+        template = template_path("workflow").read_text(encoding="utf-8")
+        rendered = template.replace("__PULL_REQUEST_AUTHOR_CONDITION__", PULL_REQUEST_AUTHOR_CONDITION)
+        source_job = yaml.safe_load(rendered)["jobs"][source_id]
     workflow_events: dict[str, list[str]] = {}
     event_errors: list[str] = []
     jobs_by_path: dict[str, dict[str, Any]] = {}
@@ -64,6 +80,30 @@ def assess_workflow_triggers(
         if "push" in events:
             findings["push"].add(name)
         jobs_by_path[name] = doc["jobs"]
+        check = doc["jobs"].get(check_id)
+        if source_id and check_id in doc["jobs"] and PR_PAYLOAD_EVENTS.intersection(events):
+            if doc["jobs"].get(source_id) != source_job:
+                findings["invalid_release_source_jobs"].add(
+                    f"{name}: {source_id} must fail PRs to {main_branch} from another branch or fork "
+                    "in a separate job without checkout"
+                )
+        if expected_title and (name == ".github/workflows/validate.yml" or check_id in doc["jobs"]):
+            title = doc.get("name", "<missing>")
+            if title != expected_title:
+                findings["invalid_workflow_titles"].add(f"{name}: expected {expected_title}, found {title}")
+            if not isinstance(check, dict):
+                observed_ids = ", ".join(sorted(map(str, doc["jobs"]))) or "<missing>"
+                findings["invalid_check_job_ids"].add(f"{name}: expected {check_id}, found {observed_ids}")
+        if expected_name and isinstance(check, dict):
+            display = check.get("name", check_id)
+            matrix = (check.get("strategy") or {}).get("matrix") if isinstance(check.get("strategy"), dict) else None
+            # The two required OS checks need distinct GitHub status names.
+            os_matrix = isinstance(matrix, dict) and isinstance(matrix.get("os"), list) and len(matrix["os"]) > 1
+            required_name = expected_name + " (${{ matrix.os }})" if os_matrix else expected_name
+            if display != required_name:
+                findings["invalid_check_names"].add(
+                    f"{name} / {check_id}: expected {required_name}, found {display}"
+                )
         if "workflow_call" in events:
             reusable_workflows.add(name)
         for event in (PR_PAYLOAD_EVENTS | indirect).intersection(events):
@@ -82,9 +122,9 @@ def assess_workflow_triggers(
                 for bot in DEPENDENCY_PR_AUTHORS:
                     for actor, rerunner in (("", ""), (bot, bot), (bot, "<human>"), ("<human>", "<human>")):
                         scenarios.append((name, event, base, bot, actor, rerunner, ()))
-            if event != "pull_request":
+            if event not in {"pull_request", "pull_request_target"}:
                 continue
-            allowed = True
+            targets = {main_branch, excluded_target} if excluded_target else {main_branch}
             for key in ("branches", "branches-ignore"):
                 if key not in filters:
                     continue
@@ -93,18 +133,23 @@ def assess_workflow_triggers(
                     isinstance(item, str) and re.fullmatch(r"!?[A-Za-z0-9_./*?-]+", item) for item in patterns
                 ):
                     findings["unknown"].add(f"{name}: unsupported {event}.{key} filter for {main_branch}")
-                    allowed = False
+                    targets.clear()
                     break
-                matched = False
-                for pattern in patterns:
-                    glob = pattern.removeprefix("!")
-                    regex = "".join({"/**/": "/(?:.*/)?", "**/": "(?:.*/)?", "**": ".*", "*": "[^/]*",
-                                     "?": "[^/]"}.get(token, re.escape(token))
-                                    for token in re.findall(r"/\*\*/|\*\*/|\*\*|\*|\?|.", glob))
-                    if re.fullmatch(regex, main_branch):
-                        matched = not pattern.startswith("!")
-                allowed &= matched if key == "branches" else not matched
-            if allowed:
+                for target in tuple(targets):
+                    matched = False
+                    for pattern in patterns:
+                        glob = pattern.removeprefix("!")
+                        regex = "".join({"/**/": "/(?:.*/)?", "**/": "(?:.*/)?", "**": ".*", "*": "[^/]*",
+                                         "?": "[^/]"}.get(token, re.escape(token))
+                                        for token in re.findall(r"/\*\*/|\*\*/|\*\*|\*|\?|.", glob))
+                        if re.fullmatch(regex, target):
+                            matched = not pattern.startswith("!")
+                    if matched == (key == "branches-ignore"):
+                        targets.remove(target)
+            if excluded_target and excluded_target in targets:
+                for source in ("<other-branch>", "<fork>"):
+                    scenarios.append((name, event, excluded_target, "", source, "", ()))
+            if event == "pull_request" and main_branch in targets:
                 types = filters.get("types", ["opened", "synchronize", "reopened"])
                 if isinstance(types, list) and "synchronize" in types and "opened" in types:
                     for source in ("", "<fork>", "<other-branch>"):
@@ -121,8 +166,9 @@ def assess_workflow_triggers(
     expressions: dict[str, ast.expr | None] = {}
     while scenarios:
         name, event, base, author, actor, rerunner, chain = scenarios.pop()
-        combined = not author and not actor
-        other_pr = not author and bool(actor)
+        excluded_pr = bool(excluded_target and base == excluded_target and not author)
+        combined = not author and not actor and not excluded_pr
+        other_pr = not author and bool(actor) and not excluded_pr
         ctx = {"github.event_name": event, "github.repository": repository}
         if actor or not author:
             ctx["github.actor"] = actor if author else "<human>"
@@ -220,8 +266,7 @@ def assess_workflow_triggers(
                 else:
                     findings["unknown"].add(f"{label}{subject}: {expression}")
                 continue
-            full_check = (job_name == "repository-checks" or job.get("name") == "repository-checks"
-                          or any(caller_job == "repository-checks" for _, caller_job in chain))
+            full_check = job_name == check_id or any(caller_job == check_id for _, caller_job in chain)
             if not decision:
                 if combined and full_check:
                     findings["unknown"].add(f"{label}: the repository check is disabled on the combined PR")
@@ -230,6 +275,9 @@ def assess_workflow_triggers(
                 # A job that calls another workflow or waits for another job
                 # still needs to exclude the author before it starts.
                 findings["bot_jobs"].add(f"{label}: {author}")
+            if excluded_pr:
+                findings["excluded_target_jobs"].add(label)
+                continue
             if job.get("needs"):
                 findings["unknown"].add(f"{label}: startup depends on other job outcomes")
                 continue
@@ -237,7 +285,7 @@ def assess_workflow_triggers(
             if isinstance(called, str):
                 parents = {parent for parent, _ in chain} | {name}
                 if called.startswith("./") and called[2:] in reusable_workflows and called[2:] not in parents:
-                    hop = (name, "repository-checks" if full_check else str(job_name))
+                    hop = (name, check_id if full_check else str(job_name))
                     scenarios.append((called[2:], event, base, author, actor, rerunner, (*chain, hop)))
                 else:
                     findings["unknown"].add(f"{label}: reusable workflow {called} requires review")

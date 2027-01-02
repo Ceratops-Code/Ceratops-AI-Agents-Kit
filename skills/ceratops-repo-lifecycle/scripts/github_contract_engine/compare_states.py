@@ -444,6 +444,10 @@ def _source_collection_error(
     """Return unavailable source evidence that invalidates a normalized fact."""
 
     path = str(assertion["path"])
+    if path in {"/repository/stale/tags/candidates", "/repository/stale/releases/candidates"}:
+        comparison = observed_states.get("repository", {}).get("release_assets", {}).get("tag_comparison", {})
+        if comparison.get("errors"):
+            return {"errors": comparison["errors"]}
     if path.startswith(("/organization/event_policies/", "/repository/actions/event_policies/")):
         policy_state = pointer_get(observed_states, path.rsplit("/", 1)[0])
         if isinstance(policy_state, dict) and policy_state.get("available") is False:

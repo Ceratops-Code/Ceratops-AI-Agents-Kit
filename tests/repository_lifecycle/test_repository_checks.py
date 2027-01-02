@@ -37,6 +37,10 @@ def test_release_uses_check_results(tmp_path: pathlib.Path) -> None:
     assert workflow["permissions"] == {"contents": "read"}
     assert publish["needs"] == "release-checks" and "if" not in publish
     assert publish["permissions"] == {"contents": "write"}
+    publish_step, attestation_step = publish["steps"][-2:]
+    assert "if" not in attestation_step and "continue-on-error" not in attestation_step
+    assert attestation_step["env"]["GH_REPO"] == "${{ github.repository }}"
+    assert attestation_step["env"]["RELEASE_VERSION"] == "${{ inputs.version }}"
     upload = checks["steps"][-1]["with"]
     assert upload["path"] == ".ceratops/check_summary.json"
     assert publish["steps"][0]["with"]["name"] == upload["name"]
@@ -105,6 +109,9 @@ case "$1 $2" in
     [[ "$3" == v1.2.3 && "$4" == --draft=false && -f asset ]]
     echo false > release
     echo publish >> effects ;;
+  "release verify")
+    [[ "$3" == v1.2.3 && "$4" == --repo && "$5" == fixture/repo && "$(cat release)" == false && -f asset ]]
+    if [[ "$INTERRUPT" == bad-attestation ]]; then exit 74; fi ;;
   *) printf 'Unexpected gh command: %s\\n' "$*" >&2; exit 1 ;;
 esac
 """,
@@ -112,7 +119,8 @@ esac
     )
     gh.chmod(0o755)
     command = [bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-s"]
-    script = 'export PATH="$PWD/../bin:/usr/bin:$PATH"\n' + publish["steps"][-1]["run"]
+    script = 'export PATH="$PWD/../bin:/usr/bin:$PATH"\n' + publish_step["run"]
+    attestation = 'export PATH="$PWD/../bin:/usr/bin:$PATH"\n' + attestation_step["run"]
     source = "a" * 40
     summary = b'{"checks":[{"status":"passed"}]}\n'
     environment = {**os.environ, "GH_REPO": "fixture/repo", "RELEASE_SOURCE": source,
@@ -135,6 +143,10 @@ esac
             attempt = subprocess.run(command, cwd=directory, env={**environment, "INTERRUPT": ""},
                                      input=script, text=True, capture_output=True, check=False)
             assert attempt.returncode == 0, attempt.stdout + attempt.stderr
+            for failure, expected in (("bad-attestation", 74), ("", 0)):
+                checked = subprocess.run(command, cwd=directory, env={**environment, "INTERRUPT": failure},
+                                         input=attestation, text=True, capture_output=True, check=False)
+                assert checked.returncode == expected, checked.stdout + checked.stderr
             assert (directory / "asset").read_bytes() == summary
             assert (directory / "tag").read_text(encoding="utf-8").strip() == source
             assert (directory / "release").read_text(encoding="utf-8").strip() == "false"
@@ -487,7 +499,11 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
     workflow = repo / ".github/workflows/validate.yml"
     current = workflow.read_text()
     generated_workflow = yaml.safe_load(current)
+    assert generated_workflow["name"] == "Validate"
     assert generated_workflow["jobs"]["repository-checks"]["name"] == "validate-repository"
+    source_job = generated_workflow["jobs"]["release-source"]
+    assert source_job["name"] == "validate-release-source"
+    assert "needs" not in generated_workflow["jobs"]["repository-checks"]
     assert set(generated_workflow.get("on", generated_workflow.get(True))) == {"pull_request"}
     collector = importlib.import_module("github_contract_engine.collectors.repository")
     path_in_repo = ".github/workflows/validate.yml"
@@ -502,6 +518,9 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
     custom = "      - name: Repository custom check\n        run: echo custom\n"
     # Refresh an older generated workflow, including its former unguarded job.
     old = current.replace("on:\n", "on:\n  push:\n", 1)
+    old = old[:old.index("  release-source:")] + old[old.index("  repository-checks:"):]
+    old = old.replace("name: Validate", "name: Repository checks").replace("  repository-checks:", "  repo-check:")
+    old = old.replace("branches: [main]", "branches: [main, integ]").replace("name: validate-repository", "name: old")
     start = old.index("    if: >-")
     old = old[:start] + old[old.index("    runs-on:", start):]
     old = old.replace("    steps:\n", "    steps:\n      - name: Check pull request source for main\n"
@@ -512,6 +531,12 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
         result = run_compatibility_engine(REPOSITORY_LIFECYCLE_SCRIPTS, "apply", "--target-repo-root", str(repo))
         assert result.returncode == 0, result.stdout + result.stderr
         updated = workflow.read_text()
+        refreshed_jobs = yaml.safe_load(updated)["jobs"]
+        assert yaml.safe_load(updated)["name"] == "Validate"
+        assert "repo-check" not in refreshed_jobs
+        assert refreshed_jobs["repository-checks"]["name"] == "validate-repository"
+        assert refreshed_jobs["release-source"] == source_job
+        assert yaml.safe_load(updated)[True]["pull_request"]["branches"] == ["main"]
         assert not any(step.get("name") == "Check pull request source for main" for step in
                        yaml.safe_load(updated)["jobs"]["repository-checks"]["steps"])
         assessment = collector.assess_workflow_triggers({path_in_repo: updated}, "example/project", "main")
@@ -615,6 +640,57 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
     second = run_compatibility_engine(REPOSITORY_LIFECYCLE_SCRIPTS, "apply", "--target-repo-root", str(repo))
     assert second.returncode == 0, second.stdout + second.stderr
     assert workflow.read_bytes() == refreshed
+
+    for old_id, title in (("validate-repository", "Renovate configuration"), ("repo-check", "Repository checks")):
+        source = (
+            f"name: {title}\non: {{pull_request: {{branches: [main]}}}}\njobs:\n"
+            "  source-check:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - name: Check pull request source for main\n"
+            "        env: {PR_HEAD_BRANCH: old, PR_HEAD_REPO: old, PR_BASE_REPO: old}\n"
+            "        run: exit 1\n"
+            f"  {old_id}:\n    name: validate-repository\n    runs-on: ubuntu-latest\n"
+            "    strategy: {matrix: {os: [ubuntu-latest, windows-latest]}}\n"
+            "    steps: [{run: test}]\n"
+            f"  installer:\n    needs: {old_id}\n    if: needs.{old_id}.result == 'success'\n"
+            "    runs-on: ubuntu-latest\n    steps: [{run: build}]\n"
+            f"  follow-up:\n    needs: [installer, {old_id}, source-check]\n"
+            f"    if: needs['{old_id}'].result == 'success' && needs.source-check.result == 'success'\n"
+            "    runs-on: ubuntu-latest\n    steps: [{run: test}]\n"
+        )
+        workflow.write_text(source, encoding="utf-8")
+        updated = generator.repository_workflow(repo, [], markdown_files={}, sdlc={})
+        assert updated is not None
+        payload = yaml.safe_load(updated)
+        assert payload["name"] == "Validate"
+        assert set(payload["jobs"]) == {"release-source", "repository-checks", "installer", "follow-up"}
+        assert payload["jobs"]["release-source"] == source_job
+        assert payload["jobs"]["repository-checks"]["name"] == "validate-repository (${{ matrix.os }})"
+        assert payload["jobs"]["installer"]["needs"] == "repository-checks"
+        assert payload["jobs"]["follow-up"]["needs"] == ["installer", "repository-checks", "release-source"]
+        assert payload["jobs"]["installer"]["if"].startswith("(needs.repository-checks.result == 'success') && ")
+        assert payload["jobs"]["follow-up"]["if"].startswith(
+            "(needs.repository-checks.result == 'success' && needs.release-source.result == 'success') && "
+        )
+        workflow.write_bytes(updated.encode())
+        assert generator.repository_workflow(repo, [], markdown_files={}, sdlc={}) is None
+
+    for trigger, expected_filter in (
+        ("pull_request:", {"branches": ["main"]}),
+        ("pull_request: {branches: [main, integ, dev]}", {"branches": ["main", "dev"]}),
+        ("pull_request: {branches: ['**']}", {"branches": ["**", "!integ"]}),
+        ("pull_request: {branches-ignore: [dev]}", {"branches-ignore": ["dev", "integ"]}),
+        ("pull_request_target: {branches: [main, integ]}", {"branches": ["main"]}),
+    ):
+        event = trigger.split(":")[0]
+        source = f"on:\n  {trigger}\n  workflow_dispatch:\njobs:\n  repository-checks:\n    runs-on: ubuntu-latest\n    steps: [{{run: test}}]\n"
+        workflow.write_text(source, encoding="utf-8")
+        updated = generator.repository_workflow(repo, [], markdown_files={}, sdlc={})
+        assert updated is not None
+        payload = yaml.safe_load(updated)
+        assert payload[True] == {event: expected_filter, "workflow_dispatch": None}
+        assert payload["jobs"]["repository-checks"]["name"] == "validate-repository"
+        workflow.write_bytes(updated.encode())
+        assert generator.repository_workflow(repo, [], markdown_files={}, sdlc={}) is None
 
     # Push alone must never turn a pre-existing publisher into an automated PR
     # job when the narrow refresh adds its own PR check. It stays dispatchable.

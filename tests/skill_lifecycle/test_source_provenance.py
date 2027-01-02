@@ -256,7 +256,7 @@ def test_git_comparison_repeats_after_interruption(tmp_path, monkeypatch, after_
         install_packet_checker(destination / "alpha-tool")
         # A broken skill is reported independently; both valid skills are reviewed.
         inventory["skills"].append({"skill": "missing-tool", "installed_path": str(destination / "missing-tool"),
-                                    "source_repository_root": str(repo)})
+                                    "source_repository_root": str(repo), "report": "missing-tool.json"})
         first, second = [tmp_path / f"_global-skills-consistency-review-{label}" for label in ("first", "second")]
         for folder in (first, second):
             folder.mkdir()
@@ -269,13 +269,10 @@ def test_git_comparison_repeats_after_interruption(tmp_path, monkeypatch, after_
             assert first_run.stdout is not None
             line = first_run.stdout.readline()
             assert line, first_run.communicate(timeout=15)[1]
-            ready = json.loads(line)
-            reports = [json.loads(pathlib.Path(path).read_bytes()) for path in ready["reports"]]
-            assert ready["status"] == "packets_ready"
-            assert ready["blocked_skills"] == ["missing-tool"], [report.get("blockers") for report in reports]
-            assert [pathlib.Path(path).name for path in ready["reports"]] == [
-                "alpha-tool.json", "beta-tool.json", "missing-tool.json",
-            ]
+            assert line == "reports_ready\n"
+            rows = json.loads((first / "_inventory.json").read_bytes())["skills"]
+            reports = [json.loads((first / row["report"]).read_bytes()) for row in rows]
+            assert [report["identity"]["skill"] for report in reports] == ["alpha-tool", "beta-tool", "missing-tool"]
             shared = pathlib.Path(reports[0]["identity"]["source_repository_root"])
             assert shared == pathlib.Path(reports[1]["identity"]["source_repository_root"])
             assert shared.is_relative_to(first / "sources")
@@ -292,7 +289,7 @@ def test_git_comparison_repeats_after_interruption(tmp_path, monkeypatch, after_
                 assert second_run.stdout is not None
                 line = second_run.stdout.readline()
                 assert line, second_run.communicate(timeout=15)[1]
-                assert json.loads(line)["status"] == "packets_ready"
+                assert line == "reports_ready\n"
                 assert (shared / "skills/alpha-tool/SKILL.md").is_file() is (not after_effect)
                 assert (first / "alpha-tool.json").exists() is (not after_effect)
                 stdout, stderr = second_run.communicate("finish\n", timeout=20)

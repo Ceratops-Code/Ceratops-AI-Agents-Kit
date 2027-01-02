@@ -374,6 +374,15 @@ def build_summary_report(
     }
     state = report["observed_states"]
     repository = state.get("repository", {})
+    comparison = repository.get("release_assets", {}).get("tag_comparison")
+    if comparison is not None:
+        summary["github_tag_comparison"] = {
+            "errors": comparison["errors"],
+            **{
+                name: {"count": len(comparison[name]), "sample": comparison[name][:sample_limit]}
+                for name in ("tags_without_release", "releases_without_tag")
+            },
+        }
     publication = repository.get("publication")
     if publication:
         # Carry observed names and versions into the same summary stored by the

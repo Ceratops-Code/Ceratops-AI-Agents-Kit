@@ -9,6 +9,19 @@ permissions:
   contents: read
 
 jobs:
+  release-source:
+    name: validate-release-source
+    if: >-
+      github.base_ref == 'main' &&
+      __PULL_REQUEST_AUTHOR_CONDITION__
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require integ as the source for main
+        if: github.head_ref != 'integ' || github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "Open release pull requests from this repository's integ branch."
+          exit 1
+
   repository-checks:
     name: validate-repository
     if: >-

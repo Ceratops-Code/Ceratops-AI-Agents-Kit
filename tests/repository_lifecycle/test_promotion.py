@@ -512,7 +512,7 @@ def test_promote_repository_rejects_noncanonical_release_branch_before_mutation(
     assert run_git(repo, "branch", "--list", "release/task").stdout == ""
 
 
-@pytest.mark.parametrize("participant", ["checked-out", "branch-only", "separate-task"])
+@pytest.mark.parametrize("participant", ["checked-out", "branch-only", "separate-task", "new-side-branch"])
 def test_promote_repository_leaves_unrelated_release_branch_untouched(
     tmp_path: pathlib.Path, participant: str,
 ) -> None:
@@ -564,6 +564,22 @@ def test_promote_repository_leaves_unrelated_release_branch_untouched(
         assert run_git(other, "status", "--porcelain").stdout == ""
     assert run_git(repo, "rev-parse", "integ").stdout.strip() == accepted
     assert run_git(repo, "rev-parse", "release").stdout.strip() == main_head
+    if participant == "new-side-branch":
+        # A new branch can start at an old merge parent without containing the
+        # accepted release. Its new tip must be integrated before synchronization.
+        assert run_git(other, "switch", "-c", "new-source", contributor).returncode == 0
+        (other / "search.txt").write_text("new work")
+        assert run_git(other, "commit", "-am", "new source work").returncode == 0
+        submitted = run_git(other, "rev-parse", "HEAD").stdout.strip()
+        command = ["new-source" if arg == "contributor" else arg for arg in result.args]
+        fresh = subprocess.run(command, capture_output=True, text=True, env=environment, check=False)
+        assert fresh.returncode == 0, fresh.stderr
+        assert not json.loads(fresh.stdout).get("resumed")
+        assert run_git(repo, "merge-base", "--is-ancestor", submitted, "integ").returncode == 0
+        assert run_git(repo, "show", "integ:search.txt").stdout == "new work"
+        retry = subprocess.run(command, capture_output=True, text=True, env=environment, check=False)
+        assert retry.returncode == 0, retry.stderr
+        assert run_git(repo, "rev-parse", "integ").stdout.strip() == json.loads(fresh.stdout)["accepted_commit"]
     if participant == "checked-out":
         # The same branch names can be a new submission. A new commit based
         # on the synchronized result must enter the ordinary checks again.

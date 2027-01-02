@@ -165,6 +165,62 @@ class RepositoryHealthTests(unittest.TestCase):
                     self.assertEqual(bool(errors), not (configuration_only and workflow))
 
         filename = ".github/workflows/test.yml"
+        policy = next(item["collection"] for item in contract["checks"]
+                      if item["id"] == "actions.pull_request_workflow_policy")
+        workflow_path = ".github/workflows/validate.yml"
+        standard = ("name: Validate\non: pull_request\njobs:\n  repository-checks:\n"
+                    "    name: validate-repository\n    runs-on: ubuntu-latest\n")
+        for title, job_id in (("Validate", "repository-checks"), ("Repository checks", "repository-checks"),
+                              ("Validate", "repo-check"), ("Renovate configuration", "validate-repository")):
+            source = standard.replace("name: Validate", f"name: {title}").replace("repository-checks:", f"{job_id}:")
+            result = assess_workflow_triggers({workflow_path: source}, "owner/repo", "main", policy=policy)
+            self.assertEqual(bool(result["invalid_workflow_titles"]), title != "Validate")
+            self.assertEqual(bool(result["invalid_check_job_ids"]), job_id != "repository-checks")
+            self.assertEqual(bool(result["full_check_jobs"]), job_id == "repository-checks")
+            self.assertEqual(bool(result["invalid_release_source_jobs"]), job_id == "repository-checks")
+        workflow_text = (REPO_ROOT / workflow_path).read_text(encoding="utf-8")
+        for original, replacement, invalid in (
+            ("", "", False),
+            ("exit 1", "exit 0", True),
+            ("github.head_ref != 'integ' || ", "", True),
+            ("github.event.pull_request.head.repo.full_name != github.repository", "false", True),
+        ):
+            result = assess_workflow_triggers(
+                {workflow_path: workflow_text.replace(original, replacement)}, "owner/repo", "main", policy=policy
+            )
+            self.assertEqual(bool(result["invalid_release_source_jobs"]), invalid)
+            self.assertEqual(result["ineligible_ci"], [])
+        unsafe = workflow_text.replace("github.head_ref == 'integ' && ", "")
+        result = assess_workflow_triggers({workflow_path: unsafe}, "owner/repo", "main", policy=policy)
+        self.assertTrue(result["ineligible_ci"])
+        unrelated = "name: Release\non: workflow_dispatch\njobs: {publish: {runs-on: ubuntu-latest}}"
+        result = assess_workflow_triggers({".github/workflows/release.yml": unrelated}, "owner/repo", "main", policy=policy)
+        self.assertEqual(result["invalid_workflow_titles"] + result["invalid_check_job_ids"], [])
+        for trigger, starts_on_integ in (
+            ("pull_request", True), ("pull_request: {branches: [main, integ]}", True),
+            ("pull_request: {branches: ['**', '!integ']}", False),
+            ("pull_request: {branches-ignore: [integ]}", False),
+            ("pull_request: {branches: [main]}", False),
+            ("pull_request_target: {branches: [integ]}", True),
+            ("workflow_dispatch", False),
+        ):
+            header = f"on:\n  {trigger}" if ":" in trigger else f"on: {trigger}"
+            source = f"{header}\njobs:\n  repository-checks:\n    name: wrong\n    runs-on: ubuntu-latest\n"
+            result = assess_workflow_triggers({filename: source}, "owner/repo", "main", policy=policy)
+            self.assertEqual(bool(result["excluded_target_jobs"]), starts_on_integ, trigger)
+            self.assertIn("expected validate-repository, found wrong", result["invalid_check_names"][0])
+            gated = source.replace("name: wrong", "name: validate-repository\n    if: github.base_ref == 'main'")
+            result = assess_workflow_triggers({filename: gated}, "owner/repo", "main", policy=policy)
+            self.assertEqual(result["excluded_target_jobs"] + result["invalid_check_names"], [])
+        matrix = """on: pull_request
+jobs:
+  repository-checks:
+    name: validate-repository (${{ matrix.os }})
+    strategy: {matrix: {os: [ubuntu-latest, windows-latest]}}
+    if: github.base_ref == 'main'
+"""
+        result = assess_workflow_triggers({filename: matrix}, "owner/repo", "main", policy=policy)
+        self.assertEqual(result["invalid_check_names"], [])
         authors = ("dependabot", "dependabot[bot]", "renovate", "renovate[bot]")
         author_guard = "!contains(fromJSON('" + json.dumps(authors) + "'), github.event.pull_request.user.login)"
         for header in ("on: push", "'on': [push, pull_request]", '"on": {push: {tags: ["v*"]}}',
@@ -232,16 +288,15 @@ class RepositoryHealthTests(unittest.TestCase):
             if any(item.get("path", "").startswith("/repository/protection_facts/")
                    for item in rule.get("assertions", []))
         }
+        create_checks = repo_subset_ids({"repo": contract, "code": code_contract}, "create")
+        self.assertIn("actions.pull_request_workflow_policy", create_checks["repo"] or set())
         selected = compose_desired_state(
             {"repo": str(contract_path)}, parameters,
             {"repo": branch_checks | {"actions.pull_request_workflow_policy"}},
         )
         api = "/repos/owner/repo"
         tree = {"tree": [{"type": "blob", "path": filename, "sha": "1" * 40}], "truncated": False}
-        ci_workflow = ("on: pull_request\njobs:\n  repository-checks:\n"
-                  "    if: github.head_ref == 'integ' && github.base_ref == 'main' && "
-                  f"github.event.pull_request.head.repo.full_name == github.repository && {author_guard}\n"
-                  "    runs-on: ubuntu-latest\n    steps: [{run: test}]\n")
+        ci_workflow = workflow_text
         blob = ApiResult(True, "GET", "blob", {"encoding": "base64",
                          "content": base64.b64encode(ci_workflow.encode()).decode()})
         repo = {"archived": False, "fork": False, "visibility": "public", "default_branch": "main"}
@@ -269,6 +324,17 @@ class RepositoryHealthTests(unittest.TestCase):
         self.assertEqual({finding["level"] for finding in health_report["findings"]}, {"PASS"})
         self.assertEqual(state["actions"]["pr_workflows"]["unknown"], [])
         workflows_only = [r for r in selected["rules"] if r["id"] == "actions.pull_request_workflow_policy"]
+        # Initial publication reads the title from GitHub. An outdated title
+        # must fail even if the job and its separate display name are correct.
+        old_title = ci_workflow.replace("name: Validate", "name: Repository checks")
+        outdated = ApiResult(True, "GET", "blob", {"encoding": "base64",
+                             "content": base64.b64encode(old_title.encode()).decode()})
+        with mock.patch.object(sys.modules[collect_repository.__module__], "run_gh_api",
+                               side_effect=[outdated, ApiResult(True, "GET", "release tree", tree)]):
+            state = collect_repository(fetched, dict(parameters), {"texts": {}, "files": []}, workflows_only)
+        report = compare_states({"repo": repo, "repository": state}, {**selected, "rules": workflows_only})
+        self.assertTrue(any(finding["level"] == "ERROR" and finding["path"].endswith("/invalid_workflow_titles")
+                            for finding in report["findings"]))
         for setup, violates, unreadable in (
             (ApiResult(True, "GET", "setup", {"state": "configured"}), True, False),
             (ApiResult(False, "GET", "setup", status=403, message="Advanced Security must be enabled"), False, False),
@@ -276,7 +342,7 @@ class RepositoryHealthTests(unittest.TestCase):
             (ApiResult(False, "GET", "setup", status=403, message="Resource not accessible by integration"), False, True),
         ):
             fetched[("GET", api + "/code-scanning/default-setup")] = setup
-            release_workflow = "on: {push: {tags: ['v*']}, pull_request: {branches: [dev]}}\n" + job
+            release_workflow = "on: {push: {tags: ['v*']}, pull_request: {branches: [integ]}}\n" + job
             release_blob = ApiResult(True, "GET", "blob", {"encoding": "base64",
                                      "content": base64.b64encode(release_workflow.encode()).decode()})
             release_tree = {"tree": [{"type": "blob", "path": filename, "sha": "2" * 40}]}
@@ -284,6 +350,8 @@ class RepositoryHealthTests(unittest.TestCase):
                                    side_effect=[blob, ApiResult(True, "GET", "release tree", release_tree), release_blob]):
                 state = collect_repository(fetched, dict(parameters), {"texts": {}, "files": []}, workflows_only)
             observed = state["actions"]["pr_workflows"]
+            self.assertTrue(any(item.startswith("integ:") and "into integ" in item
+                                for item in observed["excluded_target_jobs"]))
             for key in ("push", "bot_jobs"):
                 self.assertTrue(any(item.startswith("integ:") for item in observed[key]))
                 self.assertEqual(any("GitHub-managed CodeQL" in item for item in observed[key]), violates)
@@ -612,7 +680,7 @@ class RepositoryHealthTests(unittest.TestCase):
                     self.assertEqual(retained.read_text(encoding="utf-8"), "keep")
 
 
-    def test_health_discovers_published_registry_packages(self) -> None:
+    def test_health_compares_tags_with_published_releases(self) -> None:
         with mock.patch.object(sys, "path", [str(HEALTH_TARGETS_PATH.parent), *sys.path]):
             from github_contract_engine import repository_validator
             from github_contract_engine.collectors import registries
@@ -639,6 +707,77 @@ class RepositoryHealthTests(unittest.TestCase):
         repo_url = "/repos/Ceratops-Code/example"
         tree_url = repo_url + "/git/trees/main?recursive=1"
         inventory_url = repo_url + "/releases?per_page=100"
+        tags_url = repo_url + "/tags?per_page=100"
+        health_args = [*args, "--check-id", "common.identity_contract",
+                       "--check-id", "stale_state.tags", "--check-id", "stale_state.releases"]
+        for check in ("stale_state.tags", "stale_state.releases"):
+            with (
+                self.subTest(check=check),
+                mock.patch.object(observations, "run_gh_api") as inventory,
+                mock.patch.object(repository_validator, "write_json") as report,
+            ):
+                inventory.side_effect = [
+                    ApiResult(True, "GET", repo_url, {"default_branch": "main", "archived": False}),
+                    ApiResult(True, "GET", inventory_url, [{"tag_name": "v1"}]),
+                    ApiResult(True, "GET", tags_url, [{"name": "v1"}]),
+                ]
+                repository_validator.main(["--repo", "Ceratops-Code/example", "--surface", "repo",
+                                           "--subset", "health", "--check-id", check, "--summary-json"])
+                self.assertEqual(inventory.call_args_list[1:], [
+                    mock.call("GET", inventory_url, paginate=True), mock.call("GET", tags_url, paginate=True)
+                ])
+                comparison = report.call_args.args[0]["github_tag_comparison"]
+                self.assertEqual(comparison["errors"], [])
+                self.assertEqual(comparison["tags_without_release"]["count"], 0)
+                self.assertEqual(comparison["releases_without_tag"]["count"], 0)
+        for tags, releases, unmatched_tags, unmatched_releases, failed in (
+            ([], [], [], [], None),
+            (["v1"], [], ["v1"], [], None),
+            (["v1", "v2"], [{"tag_name": "v1"}, {"tag_name": "v3"}], ["v2"], ["v3"], None),
+            (["v1"], [{"tag_name": "v1", "draft": True}], ["v1"], [], None),
+            (["v1"], [{"tag_name": "v1", "prerelease": True}], [], [], None),
+            (["v1"], [], [], [], inventory_url),
+            ([], [{"tag_name": "v1"}], [], [], tags_url),
+        ):
+            with (
+                self.subTest(tags=tags, releases=releases, failed=failed),
+                mock.patch.object(observations, "run_gh_api") as inventory,
+                mock.patch("github_contract_engine.collectors.repository.run_gh_api") as workflows,
+                mock.patch.object(registries, "http_json") as registry,
+                mock.patch.object(repository_validator, "write_json") as report,
+            ):
+                responses = {
+                    repo_url: {"default_branch": "main", "archived": False},
+                    inventory_url: releases,
+                    tags_url: [{"name": tag} for tag in tags],
+                    tree_url: {"tree": [{"path": ".github/workflows/release-flows.yml",
+                                         "type": "blob", "sha": "current"}]},
+                }
+                inventory.side_effect = [
+                    ApiResult(url != failed, "GET", url, value, status=503 if url == failed else 200,
+                              message="unavailable" if url == failed else None)
+                    for url, value in responses.items()
+                ]
+                repository_validator.main(health_args)
+                self.assertEqual(inventory.call_args_list.count(mock.call("GET", tags_url, paginate=True)), 1)
+                self.assertEqual(inventory.call_args_list.count(mock.call("GET", inventory_url, paginate=True)), 1)
+                workflows.assert_not_called()
+                registry.assert_not_called()
+                summary = report.call_args.args[0]
+                comparison = summary["github_tag_comparison"]
+                self.assertEqual(comparison["tags_without_release"]["sample"], unmatched_tags)
+                self.assertEqual(comparison["releases_without_tag"]["sample"], unmatched_releases)
+                self.assertEqual(bool(comparison["errors"]), bool(failed))
+                findings = {item["check_id"]: item for item in summary["findings"]}
+                for check, unmatched in (("stale_state.tags", unmatched_tags),
+                                         ("stale_state.releases", unmatched_releases)):
+                    if failed:
+                        self.assertEqual(findings[check]["kind"], "collection_error")
+                    else:
+                        self.assertEqual(findings[check]["level"], "NEEDS_AI_AGENT_REVIEW" if unmatched else "PASS")
+
+        # The separate artifact audit still checks package registries and workflow targets.
+        args[args.index("--subset") + 1] = "all"
         path = ".github/workflows/distribute.yaml"
         url = "https://pypi.org/pypi/pdf-form-tools/json"
         publish_source = """on: push
@@ -726,10 +865,13 @@ jobs:
                 else:
                     self.assertEqual((package["version"], package["file_count"]), ("1.0", int(downloadable)))
 
+        args[args.index("--subset") + 1] = "health"
         # Use GitHub's current default branch even when an older release or the
         # local checkout tells a different story. No per-tag requests are needed.
         release_script = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         path = ".github/workflows/release.yml"
+        from github_contract_engine.collectors.repository import collect_release_assets
+        self.assertEqual(collect_release_assets([], workflows={path: release_script})["workflows_missing_attestation"], [])
         repo_url = "/repos/Ceratops-Code/example"
         tree_url = repo_url + "/git/trees/main?recursive=1"
         inventory_url = repo_url + "/releases?per_page=100"
@@ -759,18 +901,18 @@ jobs:
             (json.dumps({"jobs": {"publish": {"steps": [conditional]}}}), [], True, False),
             ("invalid: [", old, False, True), ("unreadable", old, False, True),
         )
-        for source, inventory, expect_missing, expect_unknown in cases:
+        for source, release_inventory, expect_missing, expect_unknown in cases:
             entries = [] if source is None else [{"path": path, "sha": "current", "type": "blob", "mode": "100644"}]
             fetched = {
                 ("GET", repo_url): ApiResult(True, "GET", repo_url, {"archived": False, "default_branch": "main"}),
                 ("GET", tree_url): ApiResult(True, "GET", tree_url, {"tree": entries}),
-                ("GET", inventory_url): ApiResult(True, "GET", inventory_url, inventory),
+                ("GET", inventory_url): ApiResult(True, "GET", inventory_url, release_inventory),
             }
             blob_url = repo_url + "/git/blobs/current"
             blob = ApiResult(source != "unreadable", "GET", blob_url, {"encoding": "base64",
                 "content": base64.b64encode((source or "").encode()).decode()}, message="unreadable")
             with (
-                self.subTest(source=(source or "")[:60], old_release=bool(inventory)),
+                self.subTest(source=(source or "")[:60], old_release=bool(release_inventory)),
                 mock.patch.object(observations, "_fetch_all", return_value=fetched),
                 mock.patch.object(observations, "collect_local_repository", return_value={
                     "files": [path], "texts": {path: release_script if expect_missing else missing}}),
@@ -1527,7 +1669,7 @@ jobs:
         helper = ".github/workflows/package.yml"
         other = "owner/shared/.github/workflows/push.yaml@stable"
         endpoint = "/repos/owner/shared/contents/.github/workflows/push.yaml?ref=stable"
-        args = ["--repo", "owner/tool", "--surface", "artifact", "--subset", "health", "--summary-json",
+        args = ["--repo", "owner/tool", "--surface", "artifact", "--subset", "all", "--summary-json",
                 "--check-id", "common.identity_contract", "--check-id", "common.live_registry_verification"]
         caller = {"on": "push", "jobs": {"delivery": {"uses": "./" + helper, "with": {"package": "workbench"}}}}
         reusable = {"on": "workflow_call", "jobs": {"forward": {
@@ -1570,6 +1712,15 @@ jobs:
             "steps": [{"uses": "NuGet/login@v1"}, {"run": "dotnet nuget push Demo.nupkg"}],
         }
         cases = [
+            ({"jobs": {"publish": {"steps": [
+                {"run": 'gh release upload "$tag" "$file" --repo "$GITHUB_REPOSITORY"'}]}}}, "current release"),
+            ({"jobs": {"publish": {"steps": [
+                {"run": "gh release upload v1 file --repo '$GITHUB_REPOSITORY'"}]}}}, "unresolved"),
+            ({"jobs": {"publish": {"steps": [
+                {"run": 'gh release upload v1 file --repo "$GITHUB_REPOSITORY"',
+                 "env": {"GITHUB_REPOSITORY": "other/tool"}}]}}}, "unresolved"),
+            ({"jobs": {"publish": {"steps": [
+                {"run": "gh release upload v1 file --repo other/tool"}]}}}, "unresolved"),
             ({"jobs": {"npm": github_npm, "nuget": github_nuget}}, "github"),
             ({"jobs": {"npm": npm, "nuget": nuget}}, "public"),
             ({"jobs": {"github": github_npm, "npm": npm, "nuget": github_nuget}}, "mixed"),
@@ -1659,6 +1810,12 @@ jobs:
                                          {"github_packages_npm", "github_packages_nuget"})
                     if outcome == "github":
                         self.assertEqual(findings["common.live_registry_verification"], "PASS")
+                elif outcome == "current release":
+                    self.assertEqual(
+                        [(item["artifact_type"], item["registry"], item["package_or_image_name"])
+                         for item in actual["destinations"]],
+                        [("github_release_binary", "github.com", "owner/tool")],
+                    )
                 elif outcome == "found":
                     contents.assert_called_once_with("GET", endpoint)
                     registry.assert_called_once_with("https://registry.npmjs.org/@group%2Fworkbench")
