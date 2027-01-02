@@ -508,13 +508,14 @@ def repository_workflow(
             raise RuntimeError("Multiple jobs match the repository check; choose a single job before refresh")
         if len(source_candidates) > 1:
             raise RuntimeError("Multiple jobs match the release source check; choose a single job before refresh")
-        replacements: list[tuple[int, int, str]] = []
+        # A condition can refer to both jobs. Edit each original span only once.
+        replacements: dict[tuple[int, int], str] = {}
         for matches, target_id in ((candidates, check_id), (source_candidates, source_id)):
             if not matches or matches[0].value == target_id:
                 continue
             old_key = matches[0]
             old_id = old_key.value
-            replacements.append((old_key.start_mark.index, old_key.end_mark.index, target_id))
+            replacements[old_key.start_mark.index, old_key.end_mark.index] = target_id
             for _, job in jobs:
                 if not isinstance(job, yaml.MappingNode):
                     continue
@@ -524,7 +525,7 @@ def repository_workflow(
                     dependencies = value.value if isinstance(value, yaml.SequenceNode) else [value]
                     for dependency in dependencies:
                         if isinstance(dependency, yaml.ScalarNode) and dependency.value == old_id:
-                            replacements.append((dependency.start_mark.index, dependency.end_mark.index, target_id))
+                            replacements[dependency.start_mark.index, dependency.end_mark.index] = target_id
             # Rewrite GitHub context references in scalar values, excluding comments.
             reference = re.compile(r"\b(needs|jobs)(?:\." + re.escape(old_id)
                                    + r"(?![\w-])|\[['\"]" + re.escape(old_id) + r"['\"]\])")
@@ -532,12 +533,12 @@ def repository_workflow(
                 if not isinstance(token, yaml.ScalarToken) or old_id not in token.value:
                     continue
                 start, stop = token.start_mark.index, token.end_mark.index
-                raw = previous[start:stop]
+                raw = replacements.get((start, stop), previous[start:stop])
                 updated = reference.sub(r"\1." + target_id, raw)
                 if updated != raw:
-                    replacements.append((start, stop, updated))
+                    replacements[start, stop] = updated
         if replacements:
-            for start, stop, value in sorted(set(replacements), reverse=True):
+            for (start, stop), value in sorted(replacements.items(), reverse=True):
                 previous = previous[:start] + value + previous[stop:]
             # All remaining edits use the updated document's offsets.
             document = yaml.compose(previous)

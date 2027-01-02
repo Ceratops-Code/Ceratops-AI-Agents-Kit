@@ -654,7 +654,7 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
             f"  installer:\n    needs: {old_id}\n    if: needs.{old_id}.result == 'success'\n"
             "    runs-on: ubuntu-latest\n    steps: [{run: build}]\n"
             f"  follow-up:\n    needs: [installer, {old_id}, source-check]\n"
-            f"    if: needs['{old_id}'].result == 'success'\n"
+            f"    if: needs['{old_id}'].result == 'success' && needs.source-check.result == 'success'\n"
             "    runs-on: ubuntu-latest\n    steps: [{run: test}]\n"
         )
         workflow.write_text(source, encoding="utf-8")
@@ -667,8 +667,10 @@ def test_shell_compatibility_declares_its_generated_check_and_repeats(tmp_path: 
         assert payload["jobs"]["repository-checks"]["name"] == "validate-repository (${{ matrix.os }})"
         assert payload["jobs"]["installer"]["needs"] == "repository-checks"
         assert payload["jobs"]["follow-up"]["needs"] == ["installer", "repository-checks", "release-source"]
-        for job in ("installer", "follow-up"):
-            assert "needs.repository-checks.result" in payload["jobs"][job]["if"]
+        assert payload["jobs"]["installer"]["if"].startswith("(needs.repository-checks.result == 'success') && ")
+        assert payload["jobs"]["follow-up"]["if"].startswith(
+            "(needs.repository-checks.result == 'success' && needs.release-source.result == 'success') && "
+        )
         workflow.write_bytes(updated.encode())
         assert generator.repository_workflow(repo, [], markdown_files={}, sdlc={}) is None
 
